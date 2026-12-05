@@ -2,8 +2,7 @@
 //! number each kernel family runs with on this device, and why.
 //!
 //! - `families` declares every parameter: its family, kind, type and range, the qualifier axis
-//!   it is keyed on, its generic default as a function of the device's [`DeviceFacts`], and the
-//!   older config knobs that are now aliases of it.
+//!   it is keyed on, and its generic default as a function of the device's [`DeviceFacts`].
 //! - `table.toml` (compiled in) holds tuned VALUES as rows that match device classes or specific
 //!   devices, each with its provenance. A user's tuning file uses the same schema
 //!   (`kernels.vulkan.tuning.file`).
@@ -16,6 +15,7 @@
 //! kernels read by field; nothing on a dispatch path looks a parameter up by name.
 
 pub(crate) mod families;
+pub(crate) mod ladder;
 pub mod report;
 pub(crate) mod resolve;
 pub(crate) mod table;
@@ -26,6 +26,7 @@ mod classes;
 pub(crate) mod tests;
 
 pub use report::{ParamReport, RowReport, TuningReport};
+pub use table::{audit_builtin_table, DefaultAuditCandidate, RedundantDefault, TableAudit};
 
 use crate::caps::DeviceArch;
 use ash::vk;
@@ -111,10 +112,14 @@ pub(crate) fn arch_name(a: DeviceArch) -> &'static str {
         DeviceArch::AmdRdna1 => "AmdRdna1",
         DeviceArch::AmdRdna2 => "AmdRdna2",
         DeviceArch::AmdRdna3 => "AmdRdna3",
+        DeviceArch::AmdRdna4 => "AmdRdna4",
         DeviceArch::IntelXe1 => "IntelXe1",
         DeviceArch::IntelXe2 => "IntelXe2",
         DeviceArch::NvidiaPreTuring => "NvidiaPreTuring",
         DeviceArch::NvidiaTuring => "NvidiaTuring",
+        DeviceArch::NvidiaAmpere => "NvidiaAmpere",
+        DeviceArch::NvidiaAda => "NvidiaAda",
+        DeviceArch::NvidiaBlackwell => "NvidiaBlackwell",
     }
 }
 
@@ -126,17 +131,22 @@ pub(crate) fn arch_from_name(s: &str) -> Option<DeviceArch> {
         DeviceArch::AmdRdna1,
         DeviceArch::AmdRdna2,
         DeviceArch::AmdRdna3,
+        DeviceArch::AmdRdna4,
         DeviceArch::IntelXe1,
         DeviceArch::IntelXe2,
         DeviceArch::NvidiaPreTuring,
         DeviceArch::NvidiaTuring,
+        DeviceArch::NvidiaAmpere,
+        DeviceArch::NvidiaAda,
+        DeviceArch::NvidiaBlackwell,
     ]
     .into_iter()
     .find(|&a| arch_name(a) == s)
 }
 
-/// The quant formats the `mmv_mw.warps` parameter is qualified by, in its storage order, with the
-/// qualifier spelling a key uses (`mmv_mw.warps@q4_k`): every format with an int8 decode arm.
+/// The quant formats the `mmv_mw.decode_int8` parameter is qualified by, in its storage order,
+/// with the qualifier spelling a key uses (`mmv_mw.decode_int8@q4_k`): every format with an int8
+/// decode arm.
 pub(crate) const MMV_MW_DTYPES: &[(&str, infr_core::DType)] = {
     use infr_core::DType::*;
     &[
@@ -151,13 +161,27 @@ pub(crate) const MMV_MW_DTYPES: &[(&str, infr_core::DType)] = {
         ("q4_1", Q4_1),
         ("q5_1", Q5_1),
         ("iq4_nl", Iq4Nl),
+        ("iq4_xs", Iq4Xs),
+        ("q2_0", Q2_0),
     ]
 };
 
-/// The most split-K partials the coopmat attention prefill can take: the adapter sizes the flash
-/// (`flash_po`/`pm`/`pl`) and PV (`nonfa_pv`) partials scratch for this many, and the
-/// `attn_flash.*` / `attn_pv.*` split counts are bounded by it.
+/// The most split-K partials the coopmat attention prefill can take: the adapter sizes the
+/// `attn_pv` (`nonfa_pv`) partials scratch and the unfolded flash (`flash_po`/`pm`/`pl`) scratch
+/// for this many, and the `attn_flash.*` / `attn_pv.*` split counts are bounded by it. The
+/// GQA-folded flash prefill raises past it and sizes its own scratch for the count it resolved
+/// ([`FLASH_FOLD_MAX_SPLITS`]).
 pub(crate) const ATTN_PREFILL_MAX_SPLITS: u32 = 8;
+
+/// The most split-K partials the GQA-folded flash prefill raises to as its folded grid shrinks
+/// (the adapter sizes its `flash_po`/`pm`/`pl` scratch for the count resolved, not for this).
+pub(crate) const FLASH_FOLD_MAX_SPLITS: u32 = 32;
+
+/// The fewest keys a raised GQA-fold split covers: a raised count is there to fill the device
+/// with work, and a split under a few 64-key blocks only adds combine work. At the flash floor
+/// (8k keys) this still lets a 4-KV-head model's single folded tile reach one workgroup a
+/// compute unit on a 96-unit part.
+const FLASH_FOLD_MIN_KV_PER_SPLIT: u32 = 256;
 
 /// The split-count policy one attention prefill family runs ([`Tuning::flash`] / [`Tuning::pv`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -204,6 +228,49 @@ impl AttnSplit {
                 .min((kv / self.kv_per_split).max(1))
         }
     }
+
+    /// The split count for the GQA-folded flash prefill, whose plain grid `base_wg` is one
+    /// workgroup per (query tile, KV head) — a fraction of the unfolded grid. Raise the policy's
+    /// aim until the dispatch covers the device's `compute_units` workgroups (0 = unknown: keep
+    /// the aim rather than derive a count from 0), up to [`FLASH_FOLD_MAX_SPLITS`] and no fewer
+    /// than [`FLASH_FOLD_MIN_KV_PER_SPLIT`] keys a split. When `compute_units` is known, cap at
+    /// `max(2, 2 * compute_units / base_wg)` (two full CU waves, monotonic even when
+    /// `base_wg > compute_units`) and snap down to a whole CU-wave multiple when one fits,
+    /// avoiding partial tail waves and excess combine traffic.
+    pub fn fold_count(&self, base_wg: u32, kv: u32, compute_units: u32) -> u32 {
+        if self.splits > 0 {
+            return self.splits;
+        }
+        let base = base_wg.max(1);
+        let fill = if compute_units == 0 {
+            0
+        } else {
+            compute_units.div_ceil(base)
+        };
+        let mut n = (self.target_wg / base)
+            .max(fill)
+            .clamp(2, FLASH_FOLD_MAX_SPLITS)
+            .min((kv / FLASH_FOLD_MIN_KV_PER_SPLIT).max(1))
+            .max(1);
+        if compute_units > 0 {
+            let two_waves = compute_units.saturating_mul(2) / base;
+            n = n.min(two_waves.max(2));
+            let step = compute_units / gcd_u32(base, compute_units);
+            if n >= step {
+                n = (n / step) * step;
+            }
+        }
+        n
+    }
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 /// `queue.family`: which of a device's queue families inference submits on.
@@ -249,11 +316,35 @@ impl QueueFamily {
 pub(crate) struct Tuning {
     /// `device.sg_pref`: the subgroup width the decode GEMV/reduction family pins.
     pub sg_pref: u32,
+    /// `device.llc_bytes` as a setting or row gives it. Its default, 0, stands for the measured
+    /// figure, which is settled on first read: read it through `VulkanBackend::llc`, not here.
+    pub llc_bytes: u64,
+    /// `device.i8_dot`: the packed int8 dot kernels may run where the device has the dot. ANDed
+    /// into `Capabilities::i8_dot`, so every arm gated on it follows.
+    pub i8_dot: bool,
     /// `gemv.variant`: the multi-row decode GEMV build (`None` = the plain RM path).
     pub gemv_variant: Option<String>,
     /// `gemv.kq_fma`: the fp32 decode GEMVs for devices without an accelerated int8 dot
     /// (`native_gemv_kq_fma` and its verify twin, `linear_f32_mo`, one-row `linear_bf16`).
     pub gemv_kq_fma: bool,
+    /// `gemv.kq_warp`: the 1-warp (32-lane), zero-barrier fp32 K-quant decode GEMV
+    /// (`native_gemv_kq_warp` and its bit-identical verify twin `native_gemv_kq_warp_mrow`).
+    pub gemv_kq_warp: bool,
+    /// `gemv.kq_warp_rows`: output rows per workgroup of `native_gemv_kq_warp` and its verify twin
+    /// (2 or 4).
+    pub gemv_kq_warp_rows: usize,
+    /// `gemv.bf16_dot`: opt-in native bfloat16 dot-product decode/mrow GEMV (`native_bf16_dot*`,
+    /// requires `caps.f16 && caps.bf16 && caps.bf16_dot`; takes precedence over
+    /// `gemv.subgroup_rotate` when both are enabled).
+    pub gemv_bf16_dot: bool,
+    /// `gemv.subgroup_rotate`: opt-in `subgroupRotate` butterfly reduction for the BF16 decode/mrow
+    /// GEMV (`native_bf16_sgrot*`, requires `caps.subgroup_rotate`; overridden by `gemv.bf16_dot`
+    /// when both are enabled).
+    pub gemv_subgroup_rotate: bool,
+    /// `gemv.coopvec`: opt-in `VK_NV_cooperative_vector` F16 decode (`m = 1`) GEMV
+    /// (`native_f16_coopvec{,_res}`, requires `caps.f16 && caps.coopvec`, `in_f % 32 == 0 &&
+    /// out_f % 16 == 0`, and 64-byte BDA alignment).
+    pub gemv_coopvec: bool,
     /// `gemv_rm.*`: the multi-output-row decode GEMV.
     pub gemv_rm_enabled: bool,
     pub gemv_rm_rows: u32,
@@ -265,34 +356,130 @@ pub(crate) struct Tuning {
     pub gemv_sg_rows: u32,
     pub gemv_sg_min_out: usize,
     pub gemv_sg_max_out: usize,
-    /// `mmv_mw.warps@<format>`, in [`MMV_MW_DTYPES`] order.
-    pub mmv_mw_warps: [u32; MMV_MW_DTYPES.len()],
-    /// `mmv_mrow.*`: when the int8 multi-row GEMV takes its four-outputs-per-workgroup build.
+    /// `mmv_mw.decode_int8@<format>`, in [`MMV_MW_DTYPES`] order: the formats whose one-row
+    /// `Linear` (and MTP verify batch) take the int8 decode GEMVs ([`Tuning::mmv_decode_int8`]).
+    pub mmv_mw_decode_int8: [bool; MMV_MW_DTYPES.len()],
+    /// `mmv_mw.moe_float`: a graph with routed experts keeps every one-row `Linear` off the int8
+    /// decode GEMVs, exactly as `mmv_mw.decode_int8 = false` does for every format
+    /// (`adapter::moe_decode_float`).
+    pub mmv_mw_moe_float: bool,
+    /// `mmv_mw.min_elems`: fewest weight elements (`in_f * out_f`) that take the one-row int8
+    /// decode GEMV (`adapter::mmv_mw_choice`).
+    pub mmv_mw_min_elems: usize,
+    /// `mmv_mw.q2_warp`: 1-warp (32-lane) int8 dp4a `Q2_0` decode GEMV and its bit-identical
+    /// multi-row MTP-verify twin (`native_mmv_q2_warp` / `native_mmv_q2_warp_mrow`): `off`, `nr2`,
+    /// `k16_nr1`, or `k16_nr2`.
+    pub mmv_q2_warp: crate::gemm::Q2WarpMode,
+    /// `mmv_mrow.*`: int8 multi-row GEMV entry gates (`MrowArm::Int8`), wide-output ceilings
+    /// (`mrow_bands`), and four-outputs build layout.
+    pub mmv_mrow_min_elems: usize,
+    pub mmv_mrow_min_m: usize,
+    pub mmv_mrow_narrow_max_m: usize,
+    pub mmv_mrow_max_m: usize,
+    pub mmv_mrow_max_out_f: usize,
+    pub mmv_mrow_wide_out_f_max: usize,
+    pub mmv_mrow_m16_wide_out_f_max: usize,
     pub mmv_o4_max_in_f: usize,
     pub mmv_o4_all_widths: bool,
+    /// `mmv_mrow.q4k_packed_meta`: the Q4_K four-outputs builds take their packed-metadata twin.
+    pub mmv_q4k_packed_meta: bool,
     /// `attn_flash.*`: the coopmat flash-attention prefill.
     pub flash: AttnSplit,
     pub flash_min_rows: usize,
+    pub flash_min_head_rows: usize,
+    pub flash_min_kv_deep: usize,
     pub flash_force_bm32: bool,
+    /// `attn_flash.row_own`: the coopmat flash prefill keeps O in loop-carried accumulators
+    /// (`attn_flash_own`) instead of the `Os` shared slab; bit-identical output.
+    pub flash_row_own: bool,
+    /// `attn_flash.sg_rows`: the hd=128 split-K flash prefill takes `attn_flash_sg`.
+    pub flash_sg_rows: bool,
+    /// `attn_flash.gqa_fold`: the coopmat flash prefill folds the query-head group of a KV head
+    /// into the tile's rows (`attn_flash_own`'s `GQA_FOLD` arm), so a few tokens fill a BM-row
+    /// tile; takes precedence over `attn_flash.sg_rows` and `attn_flash.row_own` on small-m GQA
+    /// calls where `flash_fold_plan` activates. Output bits move (tile row mapping and, for a
+    /// small grid, the raised split count).
+    pub flash_gqa_fold: bool,
     /// `attn_pv.*`: the non-flash coopmat attention's P·V split.
     pub pv: AttnSplit,
+    /// `attn_nc_fa.pv_unroll8`: the non-coopmat flash prefill takes its P·V-unrolled-by-8 builds
+    /// (`crate::gemm::attn_nc_fa_spv`), else their `-DPV_FULL_UNROLL` twins.
+    pub attn_nc_fa_pv_unroll8: bool,
+    /// `attn_nc_fa.gqa_heads`: the heads of one kv group a non-coopmat flash prefill workgroup
+    /// takes (1, 2 or 4; narrowed per layer by `crate::gemm::attn_gqa_heads`).
+    pub attn_nc_fa_gqa_heads: usize,
     /// `attn_split.decode_min_chunk`: the chunk floor of decode split-K attention
     /// (`crate::attn_chunk`).
     pub attn_decode_min_chunk: usize,
+    /// `attn_split.decode_gqa_heads`: the query heads of one kv group a decode split-K workgroup
+    /// takes (1, 2 or 4; `auto` is the built-in ladder `1@0;2@1;4@4` over the layer's K/V bytes
+    /// against `device.llc_bytes`, narrowed per layer by `crate::gemm::attn_decode_gqa_heads`).
+    pub attn_decode_gqa_heads: ladder::Schedule,
+    /// `attn_mrows.*`: the rows-batched split-K attention tier (`attn_partial_mrows_c256`).
+    pub attn_mrows_enabled: bool,
+    pub attn_mrows_min_rows: usize,
+    pub attn_mrows_min_kv: usize,
     /// `attn_canvas.chunks`: the canvas-mask split-K chunk divisor.
     pub canvas_chunks: usize,
     /// `moe.small_m`: the small-batch MoE path's row ceiling.
     pub moe_small_m: usize,
-    /// `split_k.*`: the coopmat prefill GEMM's narrow-grid split-K window.
+    /// `moe_mmq.*`: batched MoE expert MMQ tile selection (`recorder::matmul_mmq_experts*`).
+    pub moe_mmq_bm32_max_avg_rows: usize,
+    pub moe_mmq_wide_bn_max_k: usize,
+    pub moe_mmq_wide_bn_small_tile: bool,
+    /// `split_k.*`: the coopmat prefill GEMM's narrow-grid split-K window and caps.
     pub split_k_fixed_grid: usize,
     pub split_k_fill_per_cu: usize,
     pub split_k_scale_by_cu: bool,
+    pub split_k_min_k: usize,
+    pub split_k_max_splits: usize,
+    /// `gemm_warp.*`: coopmat warp-tile prefill GEMM tile selection (`recorder::matmul_native_*`
+    /// and `adapter::native_warp_gemm`).
+    pub gemm_warp_bm32_max_m: usize,
+    pub gemm_warp_bm16_max_m: usize,
+    pub gemm_warp_wide_min_grid: usize,
+    pub gemm_warp_wide_tile: bool,
+    pub gemm_warp_direct_a: bool,
     /// `gemm_i8cm_kq.*`: the int8 cooperative-matrix K-quant prefill GEMM.
     pub i8cm_kq_enabled: bool,
     pub i8cm_kq_l_fill_per_cu: usize,
+    /// `gemm_bf16cm.enabled`: opt-in native bfloat16 cooperative-matrix prefill GEMM
+    /// (`native_gemm_warp -DBF16CM`, requires `caps.bf16_coopmat()`).
+    pub gemm_bf16cm_enabled: bool,
+    /// `gemm_f8cm.enabled`: opt-in experimental FP8 (E4M3) cooperative-matrix Q8_0 prefill GEMM
+    /// (`native_gemm_f8cm_q8_0`, requires `caps.f8_coopmat()`).
+    pub gemm_f8cm_enabled: bool,
+    /// `gemm_f8cm.coopmat2`: opt-in `VK_NV_cooperative_matrix2` in-fragment descale epilogue for
+    /// the FP8 cooperative-matrix Q8_0 prefill GEMM (`native_gemm_f8cm_cm2_q8_0{,_n128}`, requires
+    /// `caps.f8_coopmat() && caps.coopmat2 && gemm_f8cm.enabled`).
+    pub gemm_f8cm_coopmat2: bool,
+    /// `gemm.kq_fma`: the fp32 K-quant prefill GEMM for devices without an accelerated int8 dot
+    /// (`native_gemm_kq_fma.comp`).
+    pub gemm_kq_fma: bool,
+    /// `gemm.kq_fma_split_k`: whether that GEMM may split its k range across workgroups
+    /// (`splitk_reduce_kahan` summing the slices), or always runs one slice.
+    pub gemm_kq_fma_split_k: bool,
+    /// `gemm.dp4a_kq`: the non-coopmat tier's K-quant prefill GEMMs take the register-blocked
+    /// packed-int8-dot kernel (`native_gemm_dp4a_kq.comp`) where its shape contract holds,
+    /// rather than the per-dtype `native_gemm_mmq_*` tile.
+    pub gemm_dp4a_kq: bool,
+    /// `gemm.dp4a_kq_min_rows`: rows at or below which `gemm.dp4a_kq` keeps the smaller mmq tile.
+    pub gemm_dp4a_kq_min_rows: usize,
+    /// `gemm.mmq_lo`: the non-coopmat tier's prefill GEMMs on two int8 codes per activation
+    /// (`quant_q8.comp`'s `-DLO` and the GEMMs' `-DACT_LO` builds).
+    pub gemm_mmq_lo: bool,
+    /// `gemm.mmq_wide`: tile width of the wide, low-register non-coopmat dp4a prefill MMQ GEMM
+    /// (`native_gemm_mmq_wide.comp`): `off`, `128x64`, or `128x128`.
+    pub gemm_mmq_wide: crate::gemm::MmqWideTile,
+    /// `gemm.mmq_wide_min_m`: fewest rows `m` that take `gemm.mmq_wide` instead of the 64x64 mmq
+    /// tile.
+    pub gemm_mmq_wide_min_m: usize,
     /// `rmsnorm.*`: the 1024-wide decode RMSNorm build.
     pub rmsnorm_wide: bool,
     pub rmsnorm_wide_min_dim: usize,
+    /// `quant_q8.experts_hi`: the routed experts' batched GEMMs on the outlier quantizer
+    /// (`quant_q8.comp`'s `-DHI` build) where their weight format has a build that reads it.
+    pub quant_q8_experts_hi: bool,
     /// `queue.family`: which queue family inference submits on
     /// (`VulkanBackend::pick_queue_family`).
     pub queue_family: QueueFamily,
@@ -305,14 +492,19 @@ pub(crate) struct Tuning {
     /// `submit.prior_gflops`: the throughput the work estimate assumes for a kernel this process
     /// has not measured yet, in GFLOP/s for the whole device.
     pub submit_prior_gflops: u32,
+    /// `submit.ubatch_rows`: default prefill chunk height (rows per forward) when `device.ubatch`
+    /// / `INFR_UBATCH` / `--ubatch` is unset; adaptive VRAM placement may still clamp lower.
+    pub submit_ubatch_rows: usize,
 }
 
 impl Tuning {
-    /// `mmv_mw.warps` for `dt`, or `None` for a format the parameter has no qualifier for.
-    pub fn mmv_mw_warps(&self, dt: infr_core::DType) -> Option<u32> {
+    /// `mmv_mw.decode_int8` for `dt`: whether its one-row `Linear` takes the int8 decode GEMVs,
+    /// and an MTP verify batch the int8 multi-row GEMV, so the two streams agree. `false` for a
+    /// format the parameter has no qualifier for, which has no int8 decode arm.
+    pub fn mmv_decode_int8(&self, dt: infr_core::DType) -> bool {
         MMV_MW_DTYPES
             .iter()
             .position(|&(_, d)| d == dt)
-            .map(|i| self.mmv_mw_warps[i])
+            .is_some_and(|i| self.mmv_mw_decode_int8[i])
     }
 }

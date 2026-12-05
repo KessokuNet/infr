@@ -9,10 +9,16 @@
 //! not exercised come back in an [`Evaluation`].
 
 use super::greedy::{greedy, GreedyOutcome};
-use super::{lookup, Check, Entry, PathClass, RouteScore, RunScore, FIRST_ROWS, MIN_TOP1_SCORED};
+use super::oracle::{Oracle, Query, RefCache};
+use super::table::{lookup_in, DEEP_TABLE};
+use super::{
+    lookup, Check, Entry, PathClass, RouteScore, RunScore, FIRST_ROWS, MIN_TOP1_SCORED, TABLE,
+};
 use crate::seam::{ForcedLogits, ForcedOn, PrefillHead, Routing};
 use crate::{EngineConfig, SeamModel};
 use anyhow::{anyhow, Context, Result};
+use infr_core::config::tune::split_key;
+use infr_core::op_math::OpMathReport;
 
 /// One thing an evaluation reports while it runs.
 #[derive(Clone, Copy, Debug)]
@@ -40,10 +46,14 @@ impl std::fmt::Display for Event<'_> {
 /// diagnostics by kind.
 pub type Log<'a> = &'a mut dyn FnMut(Event<'_>);
 
-/// The table's entry for `table` and `class`, or the error a caller-supplied pair with no row
-/// gets.
-pub(super) fn entry(table: &str, class: PathClass) -> Result<&'static Entry> {
-    lookup(table, class)
+/// The entry of `rows` (a case's table, [`Case::rows`]) for `table` and `class`, or the error a
+/// caller-supplied pair with no row gets.
+pub(super) fn entry(
+    rows: &'static [Entry],
+    table: &str,
+    class: PathClass,
+) -> Result<&'static Entry> {
+    lookup_in(rows, table, class)
         .ok_or_else(|| anyhow!("the tolerance table has no {class:?} row for {table}"))
 }
 
@@ -74,6 +84,27 @@ pub const PROMPTS: [&str; 3] = [
      one give a concrete example from a real processor:",
 ];
 
+/// How deep into its prompt a deep case's tail starts: the KV depth the deep rows
+/// ([`DEEP_TABLE`]) were measured at.
+pub const DEEP_DEPTH: usize = 16384;
+
+/// The prefill rows a deep case scores, at the end of its prompt ([`Case::tail`]).
+pub const DEEP_TAIL: usize = 128;
+
+/// The prompt length, in tokens, that makes a deep case's batched prefill run half a
+/// [`DEEP_TAIL`] past `depth`: the scored tail then reaches back across the chunk boundary at
+/// `depth` for every chunk height that divides it, and the decode reads a cache that deep. A run
+/// whose chunk height puts no boundary inside the tail is reported as not exercising one
+/// ([`evaluate_with`]).
+pub fn deep_prompt_len(depth: usize) -> usize {
+    depth + DEEP_TAIL / 2 + 1
+}
+
+/// The tokens of a deep case's prompt kept as its canary ([`Reference::cached`]): a prompt as
+/// short as the gate's own, of the same model and code, so that a gap in the reference cache's
+/// key shows without recomputing a reference that takes minutes.
+const DEEP_CANARY_TOKENS: usize = 64;
+
 /// A model to score and the token ids of its prompts.
 pub struct Case {
     pub model: SeamModel,
@@ -90,6 +121,10 @@ pub struct Case {
     /// ([`super::greedy::chat_prompt`]), for a model with a chat template. `None` for the
     /// synthetic models, whose vocabulary spells nothing.
     pub chat_prompt: Option<Vec<u32>>,
+    /// `Some(n)` for a deep case: each prompt is scored on its last `n` prefill rows
+    /// ([`PrefillHead::From`]) and its decode rows, against the deep rows ([`DEEP_TABLE`]), and
+    /// no greedy check runs. `None`: every prefill row, against [`TABLE`].
+    pub tail: Option<usize>,
 }
 
 impl Case {
@@ -103,7 +138,25 @@ impl Case {
             model,
             batched_prefill: true,
             chains: true,
+            tail: None,
         })
+    }
+
+    /// The prefill rows a run of `prompt` scores: every one, or a deep case's tail.
+    pub fn head(&self, prompt: &[u32]) -> PrefillHead {
+        match self.tail {
+            None => PrefillHead::All,
+            Some(n) => PrefillHead::From(prompt.len().saturating_sub(n + 1)),
+        }
+    }
+
+    /// The table this case is held to: [`DEEP_TABLE`] for a deep case, else [`TABLE`].
+    pub fn rows(&self) -> &'static [Entry] {
+        if self.tail.is_some() {
+            DEEP_TABLE
+        } else {
+            TABLE
+        }
     }
 }
 
@@ -120,18 +173,11 @@ pub fn argmax(row: &[f32]) -> u32 {
     (0..row.len()).fold(0, |b, i| if row[i] > row[b] { i } else { b }) as u32
 }
 
-/// The CPU reference's greedy run on `prompt`: `n` tokens, the logits at every position.
+/// The CPU reference's greedy run on `prompt`: `n` tokens, the logits at every position. Never
+/// through the reference cache.
 pub fn forced_reference(model: &SeamModel, prompt: &[u32], n: usize) -> Result<ForcedLogits> {
-    model
-        .forced_logits(
-            ForcedOn::CpuReference,
-            |_| {},
-            prompt,
-            n,
-            PrefillHead::All,
-            None,
-            |_, row| argmax(row),
-        )
+    Query::greedy(prompt, n)
+        .compute(model)
         .context("cpu reference run")
 }
 
@@ -175,9 +221,20 @@ pub fn forced_along(
             reference.seq[p + s]
         })
         .with_context(|| format!("forced run on {on:?}"))?;
+    check_along(on, head, reference, got)
+}
+
+/// `got`, a run on `on` forced along `reference`'s tokens scoring the prefill rows `head` names,
+/// or the error [`forced_along`] gives when it did not score the reference's positions.
+fn check_along(
+    on: ForcedOn,
+    head: PrefillHead,
+    reference: &ForcedLogits,
+    got: ForcedLogits,
+) -> Result<ForcedLogits> {
     // The two runs may be of models loaded apart (another configuration, a planted bug), so
     // these are answers about the caller's pair, not invariants.
-    if head != PrefillHead::All {
+    if !matches!(head, PrefillHead::All | PrefillHead::From(_)) {
         anyhow::ensure!(
             got.positions
                 .iter()
@@ -290,13 +347,14 @@ pub fn score_routing(
 /// Turn every int8-activation Vulkan kernel off: the int8 coopmat and dp4a K-quant prefill GEMMs,
 /// the dp4a `mmq` GEMMs (the coopmat tier's and the non-coopmat tier's, which wave64 and devices
 /// without coopmat take), the int8 multi-row and decode GEMVs: `i8_dot` gates every packed-int8
-/// dot kernel; the rest name the tiers it does not.
+/// dot kernel, the dp4a K-quant GEMM with them (it runs only inside the non-coopmat tier's int8
+/// arm); the rest name the tiers it does not. `mmv_mw.decode_int8` is pinned off unqualified, so
+/// every format leaves the int8 decode set, whatever a table row sets for one.
 pub fn vulkan_float(c: &mut EngineConfig) {
     let v = &mut c.kernels.vulkan;
-    v.i8cm_kq = false;
-    v.dp4a_kq = false;
+    v.tune.pin("gemm_i8cm_kq.enabled", "false");
+    v.tune.pin("mmv_mw.decode_int8", "false");
     v.mmq = false;
-    v.mmv_mw = Some(false);
     v.mrow = false;
     v.i8_dot = false;
 }
@@ -419,13 +477,15 @@ pub struct Overridden {
 /// `user` is not the shipped default and is not what the run ran with. Read by walking every
 /// path of the configuration before and after the edit, so it follows the edits as they change.
 /// A setting given at its default value is not listed: nothing distinguishes it from one not
-/// given.
+/// given. The tuning map is compared per key (`kernels.vulkan.tune.<key>`), so an edit that pins
+/// one parameter overrides only a user setting of that parameter, not every other one.
 pub fn overridden(config: &GpuConfig, user: &EngineConfig) -> Vec<Overridden> {
     let default = EngineConfig::default();
     let mut ran = user.clone();
     (config.edit)(&mut ran);
-    EngineConfig::all_paths()
+    let mut out: Vec<Overridden> = EngineConfig::all_paths()
         .into_iter()
+        .filter(|path| path != TUNE_PATH)
         .filter_map(|path| {
             let set = user.get_path(&path)?;
             let after = ran.get_path(&path)?;
@@ -435,7 +495,47 @@ pub fn overridden(config: &GpuConfig, user: &EngineConfig) -> Vec<Overridden> {
                 ran: after,
             })
         })
-        .collect()
+        .collect();
+    let (set_tune, ran_tune) = (&user.kernels.vulkan.tune, &ran.kernels.vulkan.tune);
+    for slot in tune_slots(set_tune, ran_tune) {
+        let Some(set) = set_tune.value_for(&slot).map(str::to_string) else {
+            continue;
+        };
+        // The edit only adds entries, so the run always holds a value where the user did; were
+        // it ever not to, the user's setting was still overridden.
+        let after = ran_tune
+            .value_for(&slot)
+            .map_or_else(|| "(not set)".to_string(), str::to_string);
+        if after != set {
+            out.push(Overridden {
+                path: format!("{TUNE_PATH}.{slot}"),
+                set,
+                ran: after,
+            });
+        }
+    }
+    out
+}
+
+/// The config path of the tuning map, which [`overridden`] compares slot by slot.
+const TUNE_PATH: &str = "kernels.vulkan.tune";
+
+/// The tuning slots [`overridden`] compares: every key the user set, and every qualified key the
+/// edit set on a parameter the user set, which overrides the user's setting for that qualifier.
+/// In first-set order.
+fn tune_slots(user: &infr_core::config::TuneMap, ran: &infr_core::config::TuneMap) -> Vec<String> {
+    let named: Vec<&str> = user.entries.iter().map(|e| split_key(&e.key).0).collect();
+    let mut slots: Vec<String> = Vec::new();
+    let qualified_by_edit = ran
+        .entries
+        .iter()
+        .filter(|e| split_key(&e.key).1.is_some() && named.contains(&split_key(&e.key).0));
+    for e in user.entries.iter().chain(qualified_by_edit) {
+        if !slots.contains(&e.key) {
+            slots.push(e.key.clone());
+        }
+    }
+    slots
 }
 
 use PathClass::{Float, FloatNoCoopmat, Int8, KvQ8};
@@ -501,6 +601,52 @@ pub fn runs_for(table: &str) -> Option<Vec<(&'static str, PathClass)>> {
     Some(runs)
 }
 
+/// Whether the run named `run` got the KV context it asks for: `granted`, what
+/// [`SeamModel::forced_ctx_vulkan`] reads, against `need`, [`crate::seam::forced_want_ctx`].
+/// `Err` says which run, what it asks for and what it got. A deep case skips with it before
+/// computing a reference rather than run a session that the device's room or the model's own
+/// context limit shrank.
+pub fn capacity_verdict(run: &str, granted: usize, need: usize) -> Result<(), String> {
+    if granted < need {
+        Err(format!(
+            "the {run} run asks for a KV context of {need} tokens and its session on this device \
+             holds {granted}"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// The runs of a deep case of the model named `table`, read off its [`DEEP_TABLE`] rows as
+/// [`runs_for`] reads the short prompts' rows, but fewer: the attention and decode kernels at
+/// depth are the same on the static and the replayed decode, and the same at either chunk height
+/// of the int8 prefill, and every run at depth costs a long prefill.
+///
+/// - the Int8 and Float rows every deep model has: the shipped kernels (`gpu`), and the
+///   int8-free ones at both chunk heights;
+/// - a FloatNoCoopmat row adds the int8-free run with the cooperative-matrix tier off, and a KvQ8
+///   row the int8-free run on the q8 KV cache.
+///
+/// `None` for a model without both an Int8 and a Float deep row: no float-weight model has deep
+/// rows yet, and its runs are decided when one does.
+pub fn deep_runs_for(table: &str) -> Option<Vec<(&'static str, PathClass)>> {
+    let deep = |class| lookup_in(DEEP_TABLE, table, class);
+    deep(Float)?;
+    deep(Int8)?;
+    let mut runs = vec![
+        ("gpu", Int8),
+        ("gpu-float", Float),
+        ("gpu-float-ub32", Float),
+    ];
+    if deep(FloatNoCoopmat).is_some() {
+        runs.push(("gpu-float-nocoopmat", FloatNoCoopmat));
+    }
+    if deep(KvQ8).is_some() {
+        runs.push(("gpu-kv-q8-float", KvQ8));
+    }
+    Some(runs)
+}
+
 /// What a model file says of itself, beside the name its rows were found by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileIdentity {
@@ -560,20 +706,89 @@ pub fn check_file(table: &str, file: &FileIdentity) -> Result<(), String> {
 }
 
 /// A case with its CPU reference's greedy run on each prompt, computed once for every
-/// [`evaluate_with`] that scores against it.
+/// [`evaluate_with`] that scores against it, and every other reference run of the case's model
+/// an evaluation asks for ([`Reference::oracle`]).
 pub struct Reference<'a> {
     pub case: &'a Case,
     pub runs: Vec<ForcedLogits>,
+    oracle: Oracle<'a>,
 }
 
 impl<'a> Reference<'a> {
+    /// The reference of `case`, computed, never through the reference cache.
     pub fn new(case: &'a Case) -> Result<Self> {
-        let runs = case
-            .prompts
+        Self::with_cache(case, None)
+    }
+
+    /// The reference of `case` through `cache`: the greedy runs, and every reference run an
+    /// evaluation asks of it later, are served from the cache where stored. Under
+    /// [`super::oracle::Mode::On`] the shortest prompt's run among those served is recomputed
+    /// and compared bit for bit, and a difference is the error.
+    pub fn cached(case: &'a Case, cache: &'a RefCache) -> Result<Self> {
+        Self::with_cache(case, Some(cache))
+    }
+
+    fn with_cache(case: &'a Case, cache: Option<&'a RefCache>) -> Result<Self> {
+        let oracle = Oracle::new(&case.model, cache)?;
+        let mut runs = Vec::with_capacity(case.prompts.len());
+        let mut served = Vec::new();
+        // A deep prompt's reference takes minutes, so its canary is a prefix as short as the gate's
+        // prompts, which asks the same question of the key and the code, when the cache serves
+        // that prefix. When it does not (stored now, or no cache), a served deep entry is
+        // canaried below instead.
+        let mut canaried = false;
+        if let (Some(_), Some(_), Some(ids)) = (case.tail, cache, case.prompts.first()) {
+            let q = Query::greedy(&ids[..DEEP_CANARY_TOKENS.min(ids.len())], N_DECODE);
+            let (run, hit) = oracle.lookup(&q)?;
+            if hit {
+                oracle.canary(&q, &run)?;
+                canaried = true;
+            }
+        }
+        for (pi, ids) in case.prompts.iter().enumerate() {
+            let q = Query {
+                head: case.head(ids),
+                ..Query::greedy(ids, N_DECODE)
+            };
+            let (run, hit) = oracle.lookup(&q)?;
+            if hit {
+                served.push(pi);
+            }
+            runs.push(run);
+        }
+        let shortest = served
             .iter()
-            .map(|ids| forced_reference(&case.model, ids, N_DECODE))
-            .collect::<Result<_>>()?;
-        Ok(Self { case, runs })
+            .filter(|_| !canaried)
+            .min_by_key(|&&pi| case.prompts[pi].len());
+        if let Some(&pi) = shortest {
+            let ids = &case.prompts[pi];
+            let q = Query {
+                head: case.head(ids),
+                ..Query::greedy(ids, N_DECODE)
+            };
+            oracle.canary(&q, &runs[pi])?;
+        }
+        Ok(Self { case, runs, oracle })
+    }
+
+    /// Where every other reference run of the case's model goes: through the cache when the
+    /// reference was made with one ([`Reference::cached`]).
+    pub fn oracle(&self) -> &Oracle<'a> {
+        &self.oracle
+    }
+
+    /// `run`'s tokens, and on a routed-expert model its expert selections, forced through the
+    /// reference with the KV format pair `kv`: [`forced`] on the CPU reference, through the
+    /// oracle.
+    pub fn along_kv(&self, run: &ForcedLogits, kv: (&str, &str)) -> Result<ForcedLogits> {
+        let on = ForcedOn::CpuReference;
+        let steps = run.positions.len() - run.prefill_rows;
+        let head = self.case.head(&run.seq[..run.seq.len() - steps]);
+        let got = self
+            .oracle
+            .run(&Query::along(run, head, run.routing.as_ref(), Some(kv)))
+            .with_context(|| format!("forced run on {on:?}"))?;
+        check_along(on, head, run, got)
     }
 
     /// Hold the reference's prefill rows to what the case says of its model, adding to
@@ -639,6 +854,9 @@ pub struct RunOutcome {
     pub decode: Option<RunScore>,
     /// A routed-expert model's routing comparison, merged over every prompt.
     pub routing: Option<RouteScore>,
+    /// What the run's dispatches computed in, per phase, merged over every prompt
+    /// (`docs/gpu-tolerance.md`, "The op-math report"); `None` for a run on the CPU.
+    pub op_math: Option<OpMathReport>,
 }
 
 impl RunOutcome {
@@ -761,17 +979,21 @@ pub fn evaluate_with(
         on,
     } = *cmp;
     let mut failures = Vec::new();
+    let mut not_exercised = Vec::new();
     let mut outcomes = Vec::with_capacity(runs.len());
+    // Per run: an Int8-class run that went without the packed int8 dot on some prompt.
+    let mut int8_off = vec![false; runs.len()];
     for &(name, class) in runs {
         outcomes.push(RunOutcome {
             name: name.to_string(),
             class,
-            entry: entry(table, class)?,
+            entry: entry(reference.case.rows(), table, class)?,
             overridden: overridden(gpu_config(name)?, test.model.engine_config()),
             prompts: Vec::new(),
             prefill: None,
             decode: None,
             routing: None,
+            op_math: None,
         });
     }
     for (pi, (ids, r)) in reference
@@ -788,14 +1010,23 @@ pub fn evaluate_with(
             let entry = outcomes[ri].entry;
             let reference_run = match reference_kv {
                 None => r.clone(),
-                Some((k, v)) => forced(
-                    &reference.case.model,
-                    ForcedOn::CpuReference,
-                    |c| kv_types(c, k, v),
-                    r,
-                )?,
+                Some(kv) => reference.along_kv(r, kv)?,
             };
-            let g = forced_with(&test.model, on, edit, PrefillHead::All, r)?;
+            let g = forced_with(&test.model, on, edit, reference.case.head(ids), r)?;
+            if let Some(line) = tail_without_boundary(name, pi, &g) {
+                not_exercised.push(line);
+            }
+            int8_off[ri] |= on == ForcedOn::Vulkan && class == Int8 && !g.i8_dot;
+            if let Some(om) = &g.op_math {
+                log(Event::Values(&format!(
+                    "{key} {name} ({class:?}) prompt {pi} ({} tokens), op math:\n{om}",
+                    ids.len()
+                )));
+                match &mut outcomes[ri].op_math {
+                    Some(m) => m.merge(om),
+                    slot => *slot = Some(om.clone()),
+                }
+            }
             match (entry.route_near_tie, g.routing.is_some()) {
                 (Some(near), true) => {
                     let rs = score_routing(r, &g, near)
@@ -889,11 +1120,43 @@ pub fn evaluate_with(
             }
         }
     }
+    // A device or setting that turns the packed int8 dot off runs such a configuration on the
+    // float kernels, so its Int8 row is met without one int8 kernel being scored.
+    for (o, _) in outcomes.iter().zip(&int8_off).filter(|&(_, &off)| off) {
+        not_exercised.push(format!(
+            "{}: ran without the packed int8 dot (`caps.i8_dot` off: `kernels.vulkan.i8_dot`, \
+             the `device.i8_dot` tuning parameter or the device), so its Int8 row scored the \
+             float kernels, not the int8 ones",
+            o.name
+        ));
+    }
     Ok(Evaluation {
         runs: outcomes,
         failures,
-        not_exercised: Vec::new(),
+        not_exercised,
     })
+}
+
+/// For a run `g` that scored a tail of its prompt ([`PrefillHead::From`]), the line saying it did
+/// not score a chunk's first row appended onto the cache before it, when its chunk height put no
+/// chunk boundary inside the tail; `None` when one did, or when the run scored no tail.
+fn tail_without_boundary(name: &str, pi: usize, g: &ForcedLogits) -> Option<String> {
+    let tail = &g.positions[..g.prefill_rows];
+    let (&first, &last) = (tail.first()?, tail.last()?);
+    if first == 0 || g.chunk_starts.iter().any(|&s| first <= s && s <= last) {
+        return None;
+    }
+    Some(format!(
+        "{name} prompt {pi}: no prefill chunk starts inside the scored tail (positions {first} \
+         to {last}; the last chunks start at {:?}), so no scored row is a chunk's first \
+         appended onto the cache before it",
+        g.chunk_starts
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .collect::<Vec<_>>()
+    ))
 }
 
 /// What [`check`] found: the teacher-forced evaluation and the greedy check.
@@ -948,8 +1211,24 @@ pub fn check(
     runs: &[(&str, PathClass)],
     log: Log,
 ) -> Result<Verdict> {
+    check_cached(key, table, reference, test, runs, None, log)
+}
+
+/// [`check`] with the CPU reference served through `cache` when one is given
+/// ([`Reference::cached`]), else computed. Either way the seconds the reference spent hashing the
+/// model's weights for the key, computing and reading from the cache are logged as three
+/// [`Event::Time`]s once the greedy check is done.
+pub fn check_cached(
+    key: &str,
+    table: &str,
+    reference: &Case,
+    test: &Case,
+    runs: &[(&str, PathClass)],
+    cache: Option<&RefCache>,
+    log: Log,
+) -> Result<Verdict> {
     let t0 = std::time::Instant::now();
-    let reference = Reference::new(reference)?;
+    let reference = Reference::with_cache(reference, cache)?;
     let cmp = Comparison {
         key,
         table,
@@ -970,12 +1249,30 @@ pub fn check(
         seconds: t0.elapsed().as_secs_f64(),
     });
     let t0 = std::time::Instant::now();
-    let greedy = greedy(key, table, &reference, test, runs, &mut *log)?;
+    let greedy = if test.tail.is_some() {
+        GreedyOutcome {
+            not_exercised: vec![format!(
+                "{key}: a deep case runs no greedy check, so its chained and replayed decode at \
+                 depth are not held to the per-token path"
+            )],
+            ..GreedyOutcome::default()
+        }
+    } else {
+        greedy(key, table, &reference, test, runs, &mut *log)?
+    };
     log(Event::Time {
         key,
         what: "the greedy check",
         seconds: t0.elapsed().as_secs_f64(),
     });
+    let spent = reference.oracle().seconds();
+    for (what, seconds) in [
+        ("the CPU reference's weights hashed", spent.hashed),
+        ("the CPU reference computed", spent.computed),
+        ("the CPU reference read from the cache", spent.read),
+    ] {
+        log(Event::Time { key, what, seconds });
+    }
     Ok(Verdict { forced, greedy })
 }
 
@@ -1008,8 +1305,26 @@ mod tests {
         assert_eq!(runs_for("not-in-the-table.gguf"), None);
     }
 
-    /// The lists themselves, name and class of every run, for every model the gate's tests were
-    /// written against by hand before the lists were derived.
+    /// A run fits a granted context at least as long as the one it asks for, and is refused,
+    /// by name and with both figures, below it.
+    #[test]
+    fn capacity_verdict_refuses_a_context_short_of_the_run() {
+        let need = crate::seam::forced_want_ctx(16449, 32);
+        assert_eq!(capacity_verdict("gpu", need, need), Ok(()));
+        assert_eq!(capacity_verdict("gpu", need + 1, need), Ok(()));
+        let why = capacity_verdict("gpu-kv-q8-float", 5120, need).unwrap_err();
+        assert!(
+            why.contains("gpu-kv-q8-float")
+                && why.contains("5120")
+                && why.contains(&need.to_string()),
+            "{why}"
+        );
+        assert!(capacity_verdict("gpu", need - 1, need).is_err());
+    }
+
+    /// The lists themselves, name and class of every run, for every model the gate scores: the
+    /// ones its tests were written against by hand before the lists were derived, and the two
+    /// rows added since (Llama-3.2-1B, Qwen3-1.7B).
     #[test]
     fn run_lists_of_the_gated_models() {
         let quant = vec![
@@ -1024,8 +1339,8 @@ mod tests {
             ("gpu-ub32", Float),
             ("gpu-float-static", Float),
         ];
-        let mut qwen3 = quant.clone();
-        qwen3.push(("gpu-kv-q8-float", KvQ8));
+        let mut quant_kv = quant.clone();
+        quant_kv.push(("gpu-kv-q8-float", KvQ8));
         let mut gemma = quant.clone();
         gemma.extend([
             ("gpu-float-nocoopmat", FloatNoCoopmat),
@@ -1034,7 +1349,9 @@ mod tests {
         ]);
         let moe = vec![("gpu", Float), ("gpu-float-static", Float)];
         let expected = [
-            ("Qwen3-0.6B-Q4_K_M.gguf", &qwen3),
+            ("Qwen3-0.6B-Q4_K_M.gguf", &quant_kv),
+            ("Qwen3-1.7B-Q4_K_M.gguf", &quant_kv),
+            ("Llama-3.2-1B-Instruct-Q4_K_M.gguf", &quant_kv),
             ("gemma-3-1b-it-Q4_K_M.gguf", &gemma),
             ("Qwen3.5-0.8B-Q4_K_M.gguf", &quant),
             ("LFM3-1.7B-Q4_K_M.gguf", &quant),
@@ -1056,6 +1373,93 @@ mod tests {
                 e.model
             );
         }
+    }
+
+    /// The deep runs are read off the deep rows as the short ones are off theirs: every deep row
+    /// is scored by a run, every run names a configuration and has a deep row, and the lists of
+    /// the models with deep rows are the ones written here.
+    #[test]
+    fn every_deep_row_is_scored_by_its_models_deep_runs() {
+        for e in DEEP_TABLE {
+            let runs = deep_runs_for(e.model).expect("a model with a deep row has deep runs");
+            assert!(
+                runs.iter().any(|r| r.1 == e.class),
+                "no deep run of {} is scored against its {:?} row: {runs:?}",
+                e.model,
+                e.class
+            );
+            for (name, class) in runs {
+                assert!(gpu_config(name).is_ok(), "{name} names no configuration");
+                assert!(
+                    lookup_in(DEEP_TABLE, e.model, class).is_some(),
+                    "{}: the deep run {name} has no {class:?} row",
+                    e.model
+                );
+            }
+        }
+        let quant = [
+            ("gpu", Int8),
+            ("gpu-float", Float),
+            ("gpu-float-ub32", Float),
+        ];
+        let with = |extra: (&'static str, PathClass)| {
+            let mut v = quant.to_vec();
+            v.push(extra);
+            v
+        };
+        let expected = [
+            ("Qwen3-0.6B-Q4_K_M.gguf", with(("gpu-kv-q8-float", KvQ8))),
+            (
+                "gemma-3-1b-it-Q4_K_M.gguf",
+                with(("gpu-float-nocoopmat", FloatNoCoopmat)),
+            ),
+            ("Qwen3.5-0.8B-Q4_K_M.gguf", quant.to_vec()),
+        ];
+        for (model, runs) in &expected {
+            assert_eq!(deep_runs_for(model).as_ref(), Some(runs), "{model}");
+        }
+        for e in DEEP_TABLE {
+            assert!(
+                expected.iter().any(|(m, _)| *m == e.model),
+                "{} has deep rows and no pinned run list",
+                e.model
+            );
+        }
+        assert_eq!(deep_runs_for("synthetic-f32"), None);
+    }
+
+    /// A tail with a chunk boundary inside it is exercised, one without is reported, and a run that
+    /// scored its whole prompt is never reported.
+    #[test]
+    fn a_tail_without_a_chunk_boundary_is_reported() {
+        let run = |positions: std::ops::Range<usize>, chunk_starts: Vec<usize>| ForcedLogits {
+            prefill_rows: positions.len(),
+            positions: positions.collect(),
+            logits: Vec::new(),
+            vocab: 0,
+            seq: Vec::new(),
+            kernels: Vec::new(),
+            i8_dot: false,
+            routing: None,
+            chunk_starts,
+            op_math: None,
+        };
+        let line = tail_without_boundary("gpu", 0, &run(100..120, vec![0, 64]));
+        assert!(line.is_some_and(|l| l.contains("100") && l.contains("119")));
+        assert_eq!(
+            tail_without_boundary("gpu", 0, &run(100..120, vec![0, 64, 110])),
+            None
+        );
+        // A chunk that starts at the tail's first row has its first row scored too.
+        assert_eq!(
+            tail_without_boundary("gpu", 0, &run(100..120, vec![0, 100])),
+            None
+        );
+        assert!(tail_without_boundary("gpu", 0, &run(100..120, vec![0, 120])).is_some());
+        assert_eq!(
+            tail_without_boundary("gpu", 0, &run(0..120, vec![0, 64])),
+            None
+        );
     }
 
     /// A file is held to what its name's rows say of the weights: quantized for a model with an
@@ -1083,9 +1487,86 @@ mod tests {
     fn unknown_names_are_errors() {
         assert!(gpu_config("gpu").is_ok());
         assert!(gpu_config("gpu-nope").is_err());
-        assert!(entry("synthetic-f32", Float).is_ok());
-        assert!(entry("synthetic-f32", Int8).is_err());
-        assert!(entry("not-in-the-table.gguf", Float).is_err());
+        assert!(entry(TABLE, "synthetic-f32", Float).is_ok());
+        assert!(entry(TABLE, "synthetic-f32", Int8).is_err());
+        assert!(entry(TABLE, "not-in-the-table.gguf", Float).is_err());
+    }
+
+    /// The float runs keep the int8 coopmat K-quant GEMM off whatever a user layer set: their pin
+    /// is what the resolver's order (level, then given order) picks over `INFR_TUNE` and `--set`
+    /// turning it on. `tuning::tests::a_code_pin_wins_over_every_user_level` holds the resolver
+    /// to the same order.
+    #[test]
+    fn the_float_runs_pin_the_int8_coopmat_gemm_off_over_the_user() {
+        let user = EngineConfig::load_from_layers(&[
+            infr_core::config::env::parse(&|k| {
+                (k == "INFR_TUNE").then(|| "gemm_i8cm_kq.enabled=true".to_string())
+            })
+            .expect("environment layer"),
+            infr_core::config::cli::parse_reporting(&infr_core::config::ConfigOverrides {
+                sets: vec!["kernels.vulkan.tune.gemm_i8cm_kq.enabled=true".to_string()],
+                ..Default::default()
+            })
+            .expect("command-line layer")
+            .0,
+        ]);
+        for name in ["gpu-float", "gpu-float-nocoopmat"] {
+            let mut ran = user.clone();
+            (gpu_config(name).expect("a configuration").edit)(&mut ran);
+            assert_eq!(
+                ran.kernels.vulkan.tune.value_for("gemm_i8cm_kq.enabled"),
+                Some("false"),
+                "{name}"
+            );
+        }
+    }
+
+    /// A tuning pin overrides a user setting slot by slot, by the resolver's qualifier rule: an
+    /// unqualified pin covers the user's qualified setting, a qualified pin covers only its own
+    /// qualifier of the user's unqualified one, and a pin on another qualifier leaves the user's
+    /// qualified setting alone.
+    #[test]
+    fn a_tuning_pin_overrides_by_qualifier_slot() {
+        let user = |raw: &str| {
+            EngineConfig::load_from_layers(&[infr_core::config::env::parse(&|k| {
+                (k == "INFR_TUNE").then(|| raw.to_string())
+            })
+            .expect("environment layer")])
+        };
+        let over = |edit: fn(&mut EngineConfig), user: &EngineConfig| {
+            overridden(&config("test", edit), user)
+                .into_iter()
+                .map(|o| (o.path, o.set, o.ran))
+                .collect::<Vec<_>>()
+        };
+        let row = |slot: &str, set: &str, ran: &str| {
+            (
+                format!("kernels.vulkan.tune.{slot}"),
+                set.to_string(),
+                ran.to_string(),
+            )
+        };
+        let unqualified: fn(&mut EngineConfig) =
+            |c| c.kernels.vulkan.tune.pin("mmv_mw.decode_int8", "false");
+        let on_q6k: fn(&mut EngineConfig) = |c| {
+            c.kernels
+                .vulkan
+                .tune
+                .pin("mmv_mw.decode_int8@q6_k", "false")
+        };
+        assert_eq!(
+            over(unqualified, &user("mmv_mw.decode_int8@q6_k=true")),
+            [row("mmv_mw.decode_int8@q6_k", "true", "false")]
+        );
+        assert_eq!(
+            over(on_q6k, &user("mmv_mw.decode_int8=true")),
+            [row("mmv_mw.decode_int8@q6_k", "true", "false")]
+        );
+        assert_eq!(over(on_q6k, &user("mmv_mw.decode_int8@q4_k=true")), []);
+        assert_eq!(
+            over(unqualified, &user("mmv_mw.decode_int8=true")),
+            [row("mmv_mw.decode_int8", "true", "false")]
+        );
     }
 
     /// What a configuration's edit writes over a setting is reported, with both values; a
@@ -1128,5 +1609,24 @@ mod tests {
         let mut user = EngineConfig::default();
         user.kernels.vulkan.mmq = false;
         assert_eq!(over("gpu-float", &user), []);
+        // A user's tuning value is overridden only where the edit pins that same parameter: the
+        // float runs pin `gemm_i8cm_kq.enabled` and leave `attn_flash.splits` in effect.
+        let tuned = |raw: &str| {
+            EngineConfig::load_from_layers(&[infr_core::config::env::parse(&|k| {
+                (k == "INFR_TUNE").then(|| raw.to_string())
+            })
+            .expect("environment layer")])
+        };
+        let user = tuned("attn_flash.splits=2");
+        assert_eq!(over("gpu-float", &user), []);
+        let user = tuned("attn_flash.splits=2,gemm_i8cm_kq.enabled=true");
+        assert_eq!(
+            over("gpu-float", &user),
+            [(
+                "kernels.vulkan.tune.gemm_i8cm_kq.enabled".to_string(),
+                "true".to_string(),
+                "false".to_string()
+            )]
+        );
     }
 }

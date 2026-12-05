@@ -5,8 +5,7 @@
 //! before the table did, migrated VERBATIM — the generic defaults below reproduce exactly what the
 //! code chose before, on every device. Moving a default is a later, separate step.
 
-use infr_core::config::Config;
-
+use super::ladder::Schedule;
 use super::{DeviceFacts, Tuning, MMV_MW_DTYPES};
 
 /// How a parameter acts on the kernels.
@@ -46,6 +45,8 @@ pub(crate) enum Ty {
     Names(&'static [&'static str]),
     /// Exactly one of a fixed set of words.
     Choice(&'static [&'static str]),
+    /// `auto`, a fixed number, or a ladder (`value@threshold;...`) whose step values are the set.
+    Schedule(&'static [u64]),
 }
 
 impl Ty {
@@ -57,6 +58,14 @@ impl Ty {
             Ty::Set(v) => v.iter().map(u64::to_string).collect::<Vec<_>>().join("|"),
             Ty::Names(names) => format!("{}|none", names.join("|")),
             Ty::Choice(words) => words.join("|"),
+            Ty::Schedule(values) => format!(
+                "auto|{}|<value>@<threshold>[;<value>@<threshold>]",
+                values
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            ),
         }
     }
 
@@ -112,6 +121,18 @@ impl Ty {
                     Err(format!("must be one of {} (got {raw:?})", self.describe()))
                 }
             }
+            Ty::Schedule(values) => {
+                let schedule = Schedule::parse(raw)?;
+                for v in schedule.values() {
+                    if !values.contains(&v) {
+                        return Err(format!(
+                            "a step must be one of {} (got {v})",
+                            self.describe()
+                        ));
+                    }
+                }
+                Ok(Value::Text(schedule.to_string()))
+            }
         }
     }
 
@@ -123,6 +144,7 @@ impl Ty {
             (Ty::Bool, Value::Bool(_)) => true,
             (Ty::Names(names), Value::Text(s)) => s == "none" || names.contains(&s.as_str()),
             (Ty::Choice(words), Value::Text(s)) => words.contains(&s.as_str()),
+            (Ty::Schedule(_), Value::Text(s)) => self.parse(s).is_ok(),
             _ => false,
         }
     }
@@ -245,13 +267,15 @@ const fn uint(min: u64, max: u64) -> Ty {
 const U32: u64 = u32::MAX as u64;
 const USIZE: u64 = usize::MAX as u64;
 
-/// The warps counts `native_mmv_mw.comp` is built at (`gemm::native_mmv_mw_spv`; not every
-/// format has every count, see docs/backlog.md on `linear_mmv_mw_at`).
-const MMV_MW_WARPS: &[u64] = &[1, 2, 4, 8, 16];
-
 fn fixed_set(_: &mut Tuning, _: Qual, _: &Value) {
     unreachable!("a fixed parameter is never set")
 }
+
+/// The parameters whose default stands for a figure measured on the device rather than one the
+/// facts decide (`device.llc_bytes`, see `crate::llc`). Their default is left out of the tuning
+/// hash ([`super::TuningReport::hash`]), so a measurement's run-to-run noise never makes two
+/// runs on the same card, driver and settings hash apart; a row or setting of them still counts.
+pub(crate) const MEASURED: &[&str] = &["device.llc_bytes"];
 
 /// Every parameter. `infr tune list` prints them in this order.
 pub(crate) static PARAMS: &[Param] = &[
@@ -274,6 +298,42 @@ pub(crate) static PARAMS: &[Param] = &[
         },
         get: |t, _| Value::Uint(u64::from(t.sg_pref)),
         set: |t, _, v| t.sg_pref = v.u32(),
+    },
+    Param {
+        family: "device",
+        name: "i8_dot",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the packed int8 dot kernels (the dp4a decode GEMVs and prefill GEMMs, and every \
+              other kernel choice that needs the int8 dot); false runs what a device without \
+              the int8 dot runs. caps.i8_dot requires hardware-accelerated 4x8 signed packed \
+              int8 dot (integerDotProduct4x8BitPackedSignedAccelerated), and \
+              kernels.vulkan.i8_dot = false turns them off too",
+        rule: "true wherever the device has hardware-accelerated 4x8 signed packed int8 dot \
+               (integerDotProduct4x8BitPackedSignedAccelerated); no built-in row turns it off (a \
+               class whose int8 runs fail the tolerance gate on one code takes gemm.mmq_lo \
+               instead)",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.i8_dot),
+        set: |t, _, v| t.i8_dot = v.flag(),
+    },
+    Param {
+        family: "device",
+        name: "llc_bytes",
+        kind: Kind::Host,
+        ty: uint(0, u64::MAX),
+        axis: Axis::None,
+        doc: "the GPU's last-level cache, in bytes, for the choices that size work by it; a \
+              setting of 0 means not known and turns the measurement off",
+        rule: "0 here, standing for the measured figure: a read-bandwidth sweep over growing \
+               buffers, taking the size where the rate falls halfway from the cache's to the \
+               memory's, run when the figure is first read (`infr tune show` reads it) and kept \
+               per device and driver in the infr cache directory; a device row with the card's \
+               published figure is used instead where one matches",
+        default: |_, _| Value::Uint(0),
+        get: |t, _| Value::Uint(t.llc_bytes),
+        set: |t, _, v| t.llc_bytes = v.uint(),
     },
     // ── decode GEMV ──────────────────────────────────────────────────────────
     Param {
@@ -301,10 +361,80 @@ pub(crate) static PARAMS: &[Param] = &[
               MTP verify batches), the multi-output f32 GEMV (linear_f32_mo) and the bf16 \
               reduction GEMV for one-row bf16 weights",
         rule: "true where the driver does not report the packed int8 dot as accelerated, where \
-               they were measured; else false",
+               they were measured; else false (rows turn it on for integrated Intel Xe1 under \
+               Mesa ANV and for the NVIDIA MX550)",
         default: |f, _| Value::Bool(!f.dot_accelerated),
         get: |t, _| Value::Bool(t.gemv_kq_fma),
         set: |t, _, v| t.gemv_kq_fma = v.flag(),
+    },
+    Param {
+        family: "gemv",
+        name: "kq_warp",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the 1-warp (32-lane), zero-barrier fp32 Q4_K/Q6_K decode GEMV \
+              (native_gemv_kq_warp, and its bit-identical multi-row twin for MTP verify batches)",
+        rule: "false (rows turn it on for integrated Intel Xe1 under Mesa ANV and for the NVIDIA \
+               MX550)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemv_kq_warp),
+        set: |t, _, v| t.gemv_kq_warp = v.flag(),
+    },
+    Param {
+        family: "gemv",
+        name: "kq_warp_rows",
+        kind: Kind::Variant,
+        ty: Ty::Set(&[2, 4]),
+        axis: Axis::None,
+        doc: "output rows per workgroup of native_gemv_kq_warp and its multi-row verify twin \
+              (2 or 4)",
+        rule: "2",
+        default: |_, _| Value::Uint(2),
+        get: |t, _| Value::Uint(t.gemv_kq_warp_rows as u64),
+        set: |t, _, v| t.gemv_kq_warp_rows = v.usize(),
+    },
+    Param {
+        family: "gemv",
+        name: "bf16_dot",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "opt-in native bfloat16 dot-product BF16 decode/mrow GEMV (native_bf16_dot*; \
+              requires caps.f16 && caps.bf16 && caps.bf16_dot; takes precedence over \
+              gemv.subgroup_rotate when both are enabled)",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemv_bf16_dot),
+        set: |t, _, v| t.gemv_bf16_dot = v.flag(),
+    },
+    Param {
+        family: "gemv",
+        name: "subgroup_rotate",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "opt-in subgroupRotate butterfly reduction for the BF16 decode/mrow GEMV \
+              (native_bf16_sgrot*; requires caps.subgroup_rotate; overridden by gemv.bf16_dot \
+              when both are enabled)",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemv_subgroup_rotate),
+        set: |t, _, v| t.gemv_subgroup_rotate = v.flag(),
+    },
+    Param {
+        family: "gemv",
+        name: "coopvec",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "opt-in VK_NV_cooperative_vector F16 decode (m=1) GEMV (native_f16_coopvec{,_res}; \
+              requires caps.f16 && caps.coopvec, in_f % 32 == 0 && out_f % 16 == 0, and 64-byte \
+              BDA alignment)",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemv_coopvec),
+        set: |t, _, v| t.gemv_coopvec = v.flag(),
     },
     Param {
         family: "gemv_rm",
@@ -419,16 +549,169 @@ pub(crate) static PARAMS: &[Param] = &[
     },
     Param {
         family: "mmv_mw",
-        name: "warps",
+        name: "decode_int8",
         kind: Kind::Variant,
-        ty: Ty::Set(MMV_MW_WARPS),
+        ty: Ty::Bool,
         axis: Axis::Dtype,
-        doc: "warps per workgroup of the multi-warp int8 decode GEMV (native_mmv_mw), when the \
-              decode does not take the unified rows=1 kernel",
-        rule: "1 for q4_k, 8 for every other format",
-        default: |_, q| Value::Uint(if q == Some(0) { 1 } else { 8 }),
-        get: |t, q| Value::Uint(u64::from(t.mmv_mw_warps[q.expect("qualified")])),
-        set: |t, q, v| t.mmv_mw_warps[q.expect("qualified")] = v.u32(),
+        doc: "a one-row Linear of this weight format takes the int8 decode GEMV (activations \
+              quantized to int8) on a device with an int8 dot, and an MTP verify batch the int8 \
+              multi-row GEMV, so the two streams match; false keeps both on the dequantizing \
+              float GEMVs",
+        rule: "true for all 13 formats (q4_k, q6_k, q2_k, q3_k, q5_k, q8_0, q4_0, q5_0, q4_1, \
+               q5_1, iq4_nl, iq4_xs and q2_0); a row turns q4_k off for AMD RDNA4 under RADV",
+        default: |_, q| Value::Bool(decode_int8_default(dtype_of(q.expect("qualified")))),
+        get: |t, q| Value::Bool(t.mmv_mw_decode_int8[q.expect("qualified")]),
+        set: |t, q, v| t.mmv_mw_decode_int8[q.expect("qualified")] = v.flag(),
+    },
+    Param {
+        family: "mmv_mw",
+        name: "moe_float",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "on a graph with routed experts, every one-row Linear takes the dequantizing \
+              GEMVs instead of the int8 ones, exactly as mmv_mw.decode_int8 = false does for \
+              every format on every graph",
+        rule: "true on every device: float activations keep a MoE model's routers closer to \
+               the CPU reference, at some decode speed on some devices (accuracy first)",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.mmv_mw_moe_float),
+        set: |t, _, v| t.mmv_mw_moe_float = v.flag(),
+    },
+    Param {
+        family: "mmv_mw",
+        name: "min_elems",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "fewest weight elements (in_f * out_f) that take the one-row int8 decode GEMV \
+              (0 = no floor)",
+        rule: "2097152 (2M): below that per-dispatch quant_q8 overhead dominated small k/v \
+               projections on RDNA3; rows lower it to 0 for integrated Intel Xe1 under Mesa ANV \
+               and for the NVIDIA MX550",
+        default: |_, _| Value::Uint(2 << 20),
+        get: |t, _| Value::Uint(t.mmv_mw_min_elems as u64),
+        set: |t, _, v| t.mmv_mw_min_elems = v.usize(),
+    },
+    Param {
+        family: "mmv_mw",
+        name: "q2_warp",
+        kind: Kind::Variant,
+        ty: Ty::Choice(crate::gemm::Q2WarpMode::NAMES),
+        axis: Axis::None,
+        doc: "1-warp (32-lane) int8 dp4a Q2_0 decode GEMV (native_mmv_q2_warp) and its \
+              bit-identical multi-row MTP-verify twin (native_mmv_q2_warp_mrow): nr2 (32 \
+              K-lanes, 2 outputs/WG), k16_nr1 (2x16 K-lanes, 2 outputs/WG), or k16_nr2 (2x16 \
+              K-lanes, 4 outputs/WG); off keeps native_mmv_mrow",
+        rule: "off (rows set nr2 on integrated Intel Xe1 under Mesa ANV via \
+               intel-xe-lp-anv-integrated-mmv-q2-warp and k16_nr1 on the NVIDIA MX550 via \
+               nvidia-mx550-mmv-q2-warp)",
+        default: |_, _| Value::Text(crate::gemm::Q2WarpMode::Off.name().to_string()),
+        get: |t, _| Value::Text(t.mmv_q2_warp.name().to_string()),
+        set: |t, _, v| {
+            t.mmv_q2_warp = crate::gemm::Q2WarpMode::from_name(v.text())
+                .expect("validated as a Q2WarpMode");
+        },
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "min_elems",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "fewest weight elements (in_f * out_f) that take the int8 multi-row GEMV \
+              (0 = no floor)",
+        rule: "8388608 (8M): below that the extra quant_q8 dispatch outweighed the int8 dot on \
+               RDNA3; rows lower it to 0 for integrated Intel Xe1 under Mesa ANV, integrated AMD \
+               RDNA2 under AMD_PROPRIETARY, and the NVIDIA MX550",
+        default: |_, _| Value::Uint(8 << 20),
+        get: |t, _| Value::Uint(t.mmv_mrow_min_elems as u64),
+        set: |t, _, v| t.mmv_mrow_min_elems = v.usize(),
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "min_m",
+        kind: Kind::Host,
+        ty: uint(2, 16),
+        axis: Axis::None,
+        doc: "fewest token rows m that take the int8 multi-row GEMV (2..=16; shapes below it in \
+              the 2..=8 band keep the f32 dequant multi-row GEMV, and 9..=16 fall through to \
+              the tiled GEMM)",
+        rule: "3 (rows lower it to 2 for integrated Intel Xe1 under Mesa ANV, integrated AMD RDNA2 \
+               under AMD_PROPRIETARY, and the NVIDIA MX550)",
+        default: |_, _| Value::Uint(3),
+        get: |t, _| Value::Uint(t.mmv_mrow_min_m as u64),
+        set: |t, _, v| t.mmv_mrow_min_m = v.usize(),
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "narrow_max_m",
+        kind: Kind::Host,
+        ty: uint(1, 16),
+        axis: Axis::None,
+        doc: "max token rows m taking the narrow multi-row GEMV sub-band at any output width \
+              before wide_out_f_max / m16_wide_out_f_max apply (1..=16)",
+        rule: "4 (matches the MR=4 m4 build ceiling)",
+        default: |_, _| Value::Uint(4),
+        get: |t, _| Value::Uint(t.mmv_mrow_narrow_max_m as u64),
+        set: |t, _, v| t.mmv_mrow_narrow_max_m = v.usize(),
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "max_m",
+        kind: Kind::Host,
+        ty: uint(2, 16),
+        axis: Axis::None,
+        doc: "max token rows m admitted to the multi-row GEMV bands (2..=16; setting 8 disables \
+              the 9..=16 two-slice int8 band)",
+        rule: "16",
+        default: |_, _| Value::Uint(16),
+        get: |t, _| Value::Uint(t.mmv_mrow_max_m as u64),
+        set: |t, _, v| t.mmv_mrow_max_m = v.usize(),
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "max_out_f",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "the int8 multi-row GEMV takes weights strictly below this output width \
+              (max = no ceiling, 0 = off)",
+        rule: "65536 (keeps vocab-sized lm_head projections off the int8 multi-row GEMV)",
+        default: |_, _| Value::Uint(65536),
+        get: |t, _| Value::Uint(t.mmv_mrow_max_out_f as u64),
+        set: |t, _, v| t.mmv_mrow_max_out_f = v.usize(),
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "wide_out_f_max",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "multi-row GEMV output-width ceiling (out_f <= N) for 5..=8 rows (m = 2..=4 ignores \
+              this ceiling; int8 still checks mmv_mrow.max_out_f)",
+        rule: "65536 (promoted cross-tier win across RX 7900 XTX, integrated AMD RDNA2 under \
+               AMD_PROPRIETARY, integrated Intel Xe1 under Mesa ANV, and NVIDIA MX550; keeps \
+               fused gate+up projections on multi-row GEMV at pp8)",
+        default: |_, _| Value::Uint(65536),
+        get: |t, _| Value::Uint(t.mmv_mrow_wide_out_f_max as u64),
+        set: |t, _, v| t.mmv_mrow_wide_out_f_max = v.usize(),
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "m16_wide_out_f_max",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "int8 multi-row GEMV output-width ceiling (out_f <= N) for 9..=16 rows (int8 still \
+              checks mmv_mrow.max_out_f)",
+        rule: "65536 (promoted cross-tier win across RX 7900 XTX, integrated AMD RDNA2 under \
+               AMD_PROPRIETARY, and integrated Intel Xe1 under Mesa ANV; \
+               nvidia-mx550-mrow-wide-out-f keeps 8192 on the NVIDIA MX550 where 64x64 MMQ beats \
+               m16 at out_f = 13824)",
+        default: |_, _| Value::Uint(65536),
+        get: |t, _| Value::Uint(t.mmv_mrow_m16_wide_out_f_max as u64),
+        set: |t, _, v| t.mmv_mrow_m16_wide_out_f_max = v.usize(),
     },
     Param {
         family: "mmv_mrow",
@@ -455,6 +738,21 @@ pub(crate) static PARAMS: &[Param] = &[
         get: |t, _| Value::Bool(t.mmv_o4_all_widths),
         set: |t, _, v| t.mmv_o4_all_widths = v.flag(),
     },
+    Param {
+        family: "mmv_mrow",
+        name: "q4k_packed_meta",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the Q4_K four-outputs builds read each super-block header with one 16-byte load \
+              (the output is bit-identical)",
+        rule: "true (bit-identical cross-tier win across AMD RDNA2 iGPU under AMD_PROPRIETARY and \
+               MESA_RADV, integrated Intel Xe1 under Mesa ANV, and NVIDIA MX550; flat on discrete \
+               RX 7900 XTX)",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.mmv_q4k_packed_meta),
+        set: |t, _, v| t.mmv_q4k_packed_meta = v.flag(),
+    },
     // ── attention ────────────────────────────────────────────────────────────
     Param {
         family: "attn_flash",
@@ -463,11 +761,38 @@ pub(crate) static PARAMS: &[Param] = &[
         ty: uint(0, USIZE),
         axis: Axis::None,
         doc: "fewest query rows that take flash attention (and the non-coopmat flash tier) at \
-              8192+ keys; 64+ rows always do",
-        rule: "24",
-        default: |_, _| Value::Uint(24),
+              attn_flash.min_kv_deep+ keys; 64+ rows always do",
+        rule: "8",
+        default: |_, _| Value::Uint(8),
         get: |t, _| Value::Uint(t.flash_min_rows as u64),
         set: |t, _, v| t.flash_min_rows = v.usize(),
+    },
+    Param {
+        family: "attn_flash",
+        name: "min_head_rows",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "fewest query rows * KV heads tiles that take coopmat flash attention below 64 \
+              rows (also the ceiling below which attn_mrows widens to 8 rows at hd=128)",
+        rule: "64 (measured on RX 7900 XTX at 32k depth: 8 rows x 8 KV heads wins, 8 x 4 loses)",
+        default: |_, _| Value::Uint(64),
+        get: |t, _| Value::Uint(t.flash_min_head_rows as u64),
+        set: |t, _, v| t.flash_min_head_rows = v.usize(),
+    },
+    Param {
+        family: "attn_flash",
+        name: "min_kv_deep",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "fewest cached keys for the deep-kv small-m flash tier (coopmat flash, GQA fold, \
+              and non-coopmat flash); 64+ query rows take flash at any depth",
+        rule: "8192 (rows lower it to 1024 for integrated Intel Xe1 under Mesa ANV and integrated \
+               AMD RDNA2 under AMD_PROPRIETARY)",
+        default: |_, _| Value::Uint(8192),
+        get: |t, _| Value::Uint(t.flash_min_kv_deep as u64),
+        set: |t, _, v| t.flash_min_kv_deep = v.usize(),
     },
     Param {
         family: "attn_flash",
@@ -477,10 +802,54 @@ pub(crate) static PARAMS: &[Param] = &[
         axis: Axis::None,
         doc: "always take the 32-row flash tile (else 64 rows when shared memory allows and the \
               tile is full)",
-        rule: "false",
+        rule: "false (a row turns it on for AMD RDNA4 under RADV)",
         default: |_, _| Value::Bool(false),
         get: |t, _| Value::Bool(t.flash_force_bm32),
         set: |t, _, v| t.flash_force_bm32 = v.flag(),
+    },
+    Param {
+        family: "attn_flash",
+        name: "row_own",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the flash prefill keeps O in loop-carried cooperative-matrix accumulators instead \
+              of a shared slab, through a per-subgroup rescale scratch (the output is \
+              bit-identical)",
+        rule: "false (a row turns it on where it was measured faster)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.flash_row_own),
+        set: |t, _, v| t.flash_row_own = v.flag(),
+    },
+    Param {
+        family: "attn_flash",
+        name: "sg_rows",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc:
+            "the hd=128 flash prefill over a bound f16 cache takes attn_flash_sg, in which each \
+              subgroup owns 16 query rows with O in registers and no workgroup barrier (the \
+              output is bit-identical); other head dims, BDA, staged and dequant builds keep theirs",
+        rule: "false (rows turn it on for AMD RDNA4 under RADV and discrete RDNA3 under AMD_PROPRIETARY)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.flash_sg_rows),
+        set: |t, _, v| t.flash_sg_rows = v.flag(),
+    },
+    Param {
+        family: "attn_flash",
+        name: "gqa_fold",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc:
+            "the flash prefill folds the query-head group of a KV head into the tile's rows, so a \
+              few tokens fill a 16/32/64-row tile, and raises the split count to refill the \
+              shrunken grid (output bits move)",
+        rule: "false (row turns it on for discrete RDNA3 under AMD_PROPRIETARY)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.flash_gqa_fold),
+        set: |t, _, v| t.flash_gqa_fold = v.flag(),
     },
     Param {
         family: "attn_flash",
@@ -641,6 +1010,37 @@ pub(crate) static PARAMS: &[Param] = &[
         set: |t, _, v| t.canvas_chunks = v.usize(),
     },
     Param {
+        family: "attn_nc_fa",
+        name: "pv_unroll8",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the non-coopmat flash prefill attention (attn_nc_fa) unrolls its P·V loop \
+              PV_UNROLL keys at a time, else its -DPV_FULL_UNROLL build leaves the loop whole \
+              for the driver to unroll (the same sums in the same order either way)",
+        rule: "true on every device (rows can turn it off where the full unroll is faster)",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.attn_nc_fa_pv_unroll8),
+        set: |t, _, v| t.attn_nc_fa_pv_unroll8 = v.flag(),
+    },
+    Param {
+        family: "attn_nc_fa",
+        name: "gqa_heads",
+        kind: Kind::Variant,
+        ty: Ty::Set(&[1, 2, 4]),
+        axis: Axis::None,
+        doc: "heads of one kv group a non-coopmat flash prefill (attn_nc_fa) workgroup takes, \
+              so each staged K/V block serves that many heads' query rows (the _g2/_g4 builds, \
+              bit-identical to 1); a layer whose heads per kv head it does not divide takes \
+              the largest of 2 and 1 that does",
+        rule: "2 (bit-identical cross-tier win across all measured non-coopmat hardware classes: \
+               integrated Intel Xe1 under Mesa ANV, integrated AMD RDNA2 under AMD_PROPRIETARY, \
+               and NVIDIA MX550)",
+        default: |_, _| Value::Uint(2),
+        get: |t, _| Value::Uint(t.attn_nc_fa_gqa_heads as u64),
+        set: |t, _, v| t.attn_nc_fa_gqa_heads = v.usize(),
+    },
+    Param {
         family: "attn_split",
         name: "target_chunks",
         kind: Kind::Fixed,
@@ -669,7 +1069,9 @@ pub(crate) static PARAMS: &[Param] = &[
         family: "attn_split",
         name: "decode_min_chunk",
         kind: Kind::Host,
-        ty: uint(1, crate::adapter::ATTN_SPLIT.max_chunk as u64),
+        // Decode's own ceiling: the split-K chunk the decode path prices, not the prefill
+        // policy's (which the kernel's stage bound sets).
+        ty: uint(1, crate::attn_chunk::ATTN_DECODE_MAX_CHUNK as u64),
         axis: Axis::None,
         doc: "decode split-K attention: fewest keys per chunk, for a decode row and for the MTP \
               verify rows that must match it; it sets the chunk of every span under 32 times \
@@ -688,15 +1090,78 @@ pub(crate) static PARAMS: &[Param] = &[
     },
     Param {
         family: "attn_split",
+        name: "decode_gqa_heads",
+        kind: Kind::Variant,
+        ty: Ty::Schedule(&[1, 2, 4]),
+        axis: Axis::None,
+        doc: "query heads of one kv group a decode split-K workgroup (attn_decode) takes, so \
+              each K/V row it loads serves that many heads (the _g2/_g4 builds, bit-identical \
+              to 1; hd 128 without a window only); auto: a ladder over the layer's K/V bytes \
+              against device.llc_bytes, 1@0;2@1;4@4 unless a row or setting supplies another; \
+              a layer whose heads per kv head a step does not divide takes the largest of 2 and \
+              1 that does",
+        rule: "2 (cross-tier win across discrete AMD RDNA3, integrated AMD RDNA2, integrated \
+               Intel Xe1 and NVIDIA MX550; `auto` selects the cache-aware ladder 1@0;2@1;4@4 \
+               against device.llc_bytes)",
+        default: |_, _| Value::Text("2".to_string()),
+        get: |t, _| Value::Text(t.attn_decode_gqa_heads.to_string()),
+        set: |t, _, v| {
+            t.attn_decode_gqa_heads = Schedule::parse(v.text()).expect("validated as a schedule")
+        },
+    },
+    Param {
+        family: "attn_split",
         name: "max_chunk",
         kind: Kind::Fixed,
-        ty: uint(512, 512),
+        ty: uint(64, crate::adapter::ATTN_PARTIAL_MAX_CHUNK as u64),
         axis: Axis::None,
-        doc: "decode split-K attention: most keys per chunk",
-        rule: "512 (fixed: attn_live.comp)",
+        doc: "split-K attention: most keys per chunk (the partial kernel stages one chunk's \
+              scores, so the ceiling is its own stage bound)",
+        rule: "1024 (fixed: attn_partial.comp; decode split-K stays capped at 512 in attn_decode.comp/attn_live.comp)",
         default: |_, _| Value::Uint(crate::adapter::ATTN_SPLIT.max_chunk as u64),
         get: |_, _| Value::Uint(crate::adapter::ATTN_SPLIT.max_chunk as u64),
         set: fixed_set,
+    },
+    Param {
+        family: "attn_mrows",
+        name: "enabled",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "rows-batched split-K attention tier (attn_partial_mrows_c256) for small-m deep-kv \
+              prefills; kernels.vulkan.mrows_attn = false still forces it off and = true still \
+              forces it on",
+        rule: "true",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.attn_mrows_enabled),
+        set: |t, _, v| t.attn_mrows_enabled = v.flag(),
+    },
+    Param {
+        family: "attn_mrows",
+        name: "min_rows",
+        kind: Kind::Host,
+        ty: uint(2, 64),
+        axis: Axis::None,
+        doc: "fewest query rows that take the rows-batched split-K tier at attn_mrows.min_kv+ \
+              keys (hd=128 shapes below attn_flash.min_head_rows also enter from 8 rows)",
+        rule: "12 (rows lower it to 4 for integrated Intel Xe1 under Mesa ANV and integrated AMD \
+               RDNA2 under AMD_PROPRIETARY, and to 2 for the NVIDIA MX550)",
+        default: |_, _| Value::Uint(12),
+        get: |t, _| Value::Uint(t.attn_mrows_min_rows as u64),
+        set: |t, _, v| t.attn_mrows_min_rows = v.usize(),
+    },
+    Param {
+        family: "attn_mrows",
+        name: "min_kv",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "fewest cached keys that take the rows-batched split-K attention tier",
+        rule: "8192 (rows lower it to 2048 for integrated Intel Xe1 under Mesa ANV and integrated \
+               AMD RDNA2 under AMD_PROPRIETARY, and to 1024 for the NVIDIA MX550)",
+        default: |_, _| Value::Uint(8192),
+        get: |t, _| Value::Uint(t.attn_mrows_min_kv as u64),
+        set: |t, _, v| t.attn_mrows_min_kv = v.usize(),
     },
     Param {
         family: "mla",
@@ -724,6 +1189,45 @@ pub(crate) static PARAMS: &[Param] = &[
         default: |_, _| Value::Uint(8),
         get: |t, _| Value::Uint(t.moe_small_m as u64),
         set: |t, _, v| t.moe_small_m = v.usize(),
+    },
+    Param {
+        family: "moe_mmq",
+        name: "bm32_max_avg_rows",
+        kind: Kind::Host,
+        ty: uint(0, 256),
+        axis: Axis::None,
+        doc: "max average rows per active expert (rows * n_used / n_expert) selecting the BM=32 \
+              batched MoE expert tile over BM=64 (0 disables BM=32)",
+        rule: "24",
+        default: |_, _| Value::Uint(24),
+        get: |t, _| Value::Uint(t.moe_mmq_bm32_max_avg_rows as u64),
+        set: |t, _, v| t.moe_mmq_bm32_max_avg_rows = v.usize(),
+    },
+    Param {
+        family: "moe_mmq",
+        name: "wide_bn_max_k",
+        kind: Kind::Host,
+        ty: uint(0, 65536),
+        axis: Axis::None,
+        doc: "max input width k for the BM=64 batched MoE expert tile to take the wide BN=128 \
+              kernel (_xp128) on Q4_K/Q6_K (0 disables BM=64 wide-N)",
+        rule: "1024",
+        default: |_, _| Value::Uint(1024),
+        get: |t, _| Value::Uint(t.moe_mmq_wide_bn_max_k as u64),
+        set: |t, _, v| t.moe_mmq_wide_bn_max_k = v.usize(),
+    },
+    Param {
+        family: "moe_mmq",
+        name: "wide_bn_small_tile",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "whether the BM=32 batched MoE expert tile is eligible for the wide BN=128 kernel \
+              (_xp32w) on Q4_K/Q6_K",
+        rule: "true",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.moe_mmq_wide_bn_small_tile),
+        set: |t, _, v| t.moe_mmq_wide_bn_small_tile = v.flag(),
     },
     // ── queue ────────────────────────────────────────────────────────────────
     Param {
@@ -805,6 +1309,28 @@ pub(crate) static PARAMS: &[Param] = &[
         get: |t, _| Value::Uint(u64::from(t.submit_prior_gflops)),
         set: |t, _, v| t.submit_prior_gflops = v.u32(),
     },
+    Param {
+        family: "submit",
+        name: "ubatch_rows",
+        kind: Kind::Host,
+        ty: uint(16, 4096),
+        axis: Axis::None,
+        doc: "default prefill chunk height (rows per forward) when device.ubatch / INFR_UBATCH / \
+              --ubatch is unset; adaptive VRAM placement may still clamp lower",
+        rule: "1024 on a discrete device; infr_core::integrated_ubatch_rows(compute_units) (128 \
+               at <=2 CU or unknown) on an integrated device; row \
+               intel-xe-lp-anv-integrated-submit-ubatch-rows raises integrated Intel Xe1 under \
+               Mesa ANV to 256",
+        default: |f, _| {
+            Value::Uint(if f.integrated {
+                infr_core::integrated_ubatch_rows(f.compute_units)
+            } else {
+                1024
+            } as u64)
+        },
+        get: |t, _| Value::Uint(t.submit_ubatch_rows as u64),
+        set: |t, _, v| t.submit_ubatch_rows = v.usize(),
+    },
     // ── prefill GEMM ─────────────────────────────────────────────────────────
     Param {
         family: "split_k",
@@ -844,13 +1370,216 @@ pub(crate) static PARAMS: &[Param] = &[
         set: |t, _, v| t.split_k_scale_by_cu = v.flag(),
     },
     Param {
+        family: "split_k",
+        name: "min_k",
+        kind: Kind::Host,
+        ty: uint(128, 65536),
+        axis: Axis::None,
+        doc: "smallest input width k eligible for coopmat prefill GEMM split-K",
+        rule: "1024",
+        default: |_, _| Value::Uint(1024),
+        get: |t, _| Value::Uint(t.split_k_min_k as u64),
+        set: |t, _, v| t.split_k_min_k = v.usize(),
+    },
+    Param {
+        family: "split_k",
+        name: "max_splits",
+        kind: Kind::Host,
+        ty: uint(1, 32),
+        axis: Axis::None,
+        doc: "maximum K splits for the coopmat prefill GEMM (1 disables split-K)",
+        rule: "8",
+        default: |_, _| Value::Uint(8),
+        get: |t, _| Value::Uint(t.split_k_max_splits as u64),
+        set: |t, _, v| t.split_k_max_splits = v.usize(),
+    },
+    Param {
+        family: "gemm_warp",
+        name: "bm32_max_m",
+        kind: Kind::Host,
+        ty: uint(0, 256),
+        axis: Axis::None,
+        doc: "max token rows m selecting the BM=32 coopmat warp-GEMM tile over BM=64 (0 disables \
+              BM=32; kernels.vulkan.small_bm = false also forces BM=64)",
+        rule: "24",
+        default: |_, _| Value::Uint(24),
+        get: |t, _| Value::Uint(t.gemm_warp_bm32_max_m as u64),
+        set: |t, _, v| t.gemm_warp_bm32_max_m = v.usize(),
+    },
+    Param {
+        family: "gemm_warp",
+        name: "bm16_max_m",
+        kind: Kind::Host,
+        ty: uint(0, 256),
+        axis: Axis::None,
+        doc: "max token rows m selecting the BM=16 coopmat warp-GEMM tile over BM=32 within the \
+              BM=32 band (0 disables BM=16; kernels.vulkan.bm16 = false also forces BM=32)",
+        rule: "16",
+        default: |_, _| Value::Uint(16),
+        get: |t, _| Value::Uint(t.gemm_warp_bm16_max_m as u64),
+        set: |t, _, v| t.gemm_warp_bm16_max_m = v.usize(),
+    },
+    Param {
+        family: "gemm_warp",
+        name: "wide_min_grid",
+        kind: Kind::Host,
+        ty: uint(0, 65536),
+        axis: Axis::None,
+        doc: "minimum BN=256 tile grid count before taking the wide BN=256 warp-GEMM tile \
+              instead of narrow BN=128",
+        rule: "128",
+        default: |_, _| Value::Uint(128),
+        get: |t, _| Value::Uint(t.gemm_warp_wide_min_grid as u64),
+        set: |t, _, v| t.gemm_warp_wide_min_grid = v.usize(),
+    },
+    Param {
+        family: "gemm_warp",
+        name: "wide_tile",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "enable the wide BN=256 A_GLOBAL coopmat warp-GEMM tile when its grid reaches \
+              gemm_warp.wide_min_grid (kernels.vulkan.gemm_wide_tile = true also enables it)",
+        rule: "false (BN=128 beats BN=256 on RDNA3)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemm_warp_wide_tile),
+        set: |t, _, v| t.gemm_warp_wide_tile = v.flag(),
+    },
+    Param {
+        family: "gemm_warp",
+        name: "direct_a",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "fuse the store_f16 pass into the coopmat warp-GEMM by reading f32 activations \
+              directly and casting to f16 in shared memory (kernels.vulkan.gemm_direct_a = true \
+              also enables it)",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemm_warp_direct_a),
+        set: |t, _, v| t.gemm_warp_direct_a = v.flag(),
+    },
+    Param {
+        family: "gemm",
+        name: "kq_fma",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the fp32 K-quant prefill GEMM for devices without an accelerated int8 dot: \
+              Q4_0/Q4_K/Q6_K weights dequantized in-shader (native_gemm_kq_fma), where the \
+              dp4a mmq tile emulates the int8 dot in ALU",
+        rule: "false: where int8 arms run, a prefill with only its Q4_0/Q4_K/Q6_K Linears on \
+               f32 measured further from the CPU reference than all-int8 (gemma-3, outside \
+               its Int8 row); where none run, the tile meets the float rows, but the default \
+               waits for that tier's prefill to be f32 throughout",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemm_kq_fma),
+        set: |t, _, v| t.gemm_kq_fma = v.flag(),
+    },
+    Param {
+        family: "gemm",
+        name: "kq_fma_split_k",
+        kind: Kind::Host,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "whether the fp32 K-quant prefill GEMM (gemm.kq_fma) may split its k range across \
+              workgroups to fill the compute units, the slices summed by splitk_reduce_kahan; \
+              off, every shape runs one slice",
+        rule: "true on every device: the split fills a device whose tiles alone leave compute \
+               units idle. One slice measured faster on the NVIDIA MX550 (docs/config.md), \
+               which gets no row since gemm.kq_fma itself has none there",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.gemm_kq_fma_split_k),
+        set: |t, _, v| t.gemm_kq_fma_split_k = v.flag(),
+    },
+    Param {
+        family: "gemm",
+        name: "dp4a_kq",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc:
+            "the non-coopmat tier's K-quant prefill GEMMs (Q4_K/Q5_K/Q6_K, past \
+              gemm.dp4a_kq_min_rows) on the register-blocked packed-int8-dot kernel \
+              (native_gemm_dp4a_kq), where its shape contract holds; off, they take the per-dtype \
+              native_gemm_mmq_* tile, on one code or two (gemm.mmq_lo) alike",
+        rule: "true: it ran those GEMMs faster than the mmq tile on the integrated RDNA2 GPU it \
+               was measured on; table rows turn it off where it is not (integrated Intel Xe1 \
+               under Mesa ANV and the NVIDIA MX550)",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.gemm_dp4a_kq),
+        set: |t, _, v| t.gemm_dp4a_kq = v.flag(),
+    },
+    Param {
+        family: "gemm",
+        name: "dp4a_kq_min_rows",
+        kind: Kind::Host,
+        ty: uint(1, 4096),
+        axis: Axis::None,
+        doc: "rows at or below which gemm.dp4a_kq keeps the smaller native_gemm_mmq_* tile \
+              (m > gemm.dp4a_kq_min_rows takes native_gemm_dp4a_kq)",
+        rule: "64 (one half dp4a token tile)",
+        default: |_, _| Value::Uint(64),
+        get: |t, _| Value::Uint(t.gemm_dp4a_kq_min_rows as u64),
+        set: |t, _, v| t.gemm_dp4a_kq_min_rows = v.usize(),
+    },
+    Param {
+        family: "gemm",
+        name: "mmq_lo",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the non-coopmat tier's int8 prefill GEMMs (mmq tiles, dp4a K-quant GEMM) on two \
+              int8 codes per activation: a second code for what the first leaves \
+              (quant_q8.comp's -DLO), about 16-bit activation precision for the cost of a \
+              second int8 dot",
+        rule: "false everywhere: one code is faster; a table row turns it on for a class that \
+               needs it, where one code was measured outside gemma-3's Int8 row",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemm_mmq_lo),
+        set: |t, _, v| t.gemm_mmq_lo = v.flag(),
+    },
+    Param {
+        family: "gemm",
+        name: "mmq_wide",
+        kind: Kind::Variant,
+        ty: Ty::Choice(crate::gemm::MmqWideTile::NAMES),
+        axis: Axis::None,
+        doc: "wide, low-register, barrier-amortized non-coopmat dp4a prefill MMQ GEMM tile \
+              (native_gemm_mmq_wide: Q4_K, Q6_K, Q5_0, Q8_0, Q2_0, plain and two-code); off keeps \
+              the 64x64 mmq tile",
+        rule: "off (rows set 128x64 on integrated Intel Xe1 under Mesa ANV via \
+               intel-xe-lp-anv-integrated-gemm-mmq-wide, on integrated AMD RDNA2 under \
+               AMD_PROPRIETARY via amd-proprietary-rdna2-integrated-mmq-wide, and on the NVIDIA \
+               MX550 via nvidia-mx550-gemm-mmq-wide)",
+        default: |_, _| Value::Text(crate::gemm::MmqWideTile::Off.name().to_string()),
+        get: |t, _| Value::Text(t.gemm_mmq_wide.name().to_string()),
+        set: |t, _, v| {
+            t.gemm_mmq_wide = crate::gemm::MmqWideTile::from_name(v.text())
+                .expect("validated as an MmqWideTile");
+        },
+    },
+    Param {
+        family: "gemm",
+        name: "mmq_wide_min_m",
+        kind: Kind::Host,
+        ty: uint(1, USIZE),
+        axis: Axis::None,
+        doc: "fewest rows m that take the wide mmq tile (gemm.mmq_wide); smaller batches stay on \
+              the 64x64 mmq tile",
+        rule: "65 (past one full 64-row mmq tile)",
+        default: |_, _| Value::Uint(65),
+        get: |t, _| Value::Uint(t.gemm_mmq_wide_min_m as u64),
+        set: |t, _, v| t.gemm_mmq_wide_min_m = v.usize(),
+    },
+    Param {
         family: "gemm_i8cm_kq",
         name: "enabled",
         kind: Kind::Variant,
         ty: Ty::Bool,
         axis: Axis::None,
-        doc: "int8 cooperative-matrix K-quant prefill GEMM (still needs int8 coopmat and the \
-              init-time layout check)",
+        doc: "int8 cooperative-matrix K-quant (Q2_K-Q6_K) / Q2_0 / IQ4_NL / IQ4_XS / Q8_0 / Q4_0 / \
+              Q4_1 prefill GEMM (still needs int8 coopmat and the init-time layout check)",
         rule: "false (the measured driver's row turns it on)",
         default: |_, _| Value::Bool(false),
         get: |t, _| Value::Bool(t.i8cm_kq_enabled),
@@ -867,6 +1596,46 @@ pub(crate) static PARAMS: &[Param] = &[
         default: |_, _| Value::Uint(2),
         get: |t, _| Value::Uint(t.i8cm_kq_l_fill_per_cu as u64),
         set: |t, _, v| t.i8cm_kq_l_fill_per_cu = v.usize(),
+    },
+    Param {
+        family: "gemm_bf16cm",
+        name: "enabled",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "opt-in native bfloat16 cooperative-matrix prefill GEMM (native_gemm_warp -DBF16CM; \
+              requires caps.bf16_coopmat)",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemm_bf16cm_enabled),
+        set: |t, _, v| t.gemm_bf16cm_enabled = v.flag(),
+    },
+    Param {
+        family: "gemm_f8cm",
+        name: "enabled",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "opt-in experimental FP8 (E4M3) cooperative-matrix Q8_0 prefill GEMM \
+              (native_gemm_f8cm_q8_0; requires caps.f8_coopmat)",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemm_f8cm_enabled),
+        set: |t, _, v| t.gemm_f8cm_enabled = v.flag(),
+    },
+    Param {
+        family: "gemm_f8cm",
+        name: "coopmat2",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "opt-in VK_NV_cooperative_matrix2 in-fragment descale epilogue for the FP8 \
+              cooperative-matrix Q8_0 prefill GEMM (native_gemm_f8cm_cm2_q8_0{,_n128}; requires \
+              caps.f8_coopmat && caps.coopmat2 && gemm_f8cm.enabled)",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemm_f8cm_coopmat2),
+        set: |t, _, v| t.gemm_f8cm_coopmat2 = v.flag(),
     },
     // ── norms and quantization ───────────────────────────────────────────────
     Param {
@@ -907,6 +1676,22 @@ pub(crate) static PARAMS: &[Param] = &[
         get: |_, _| Value::Uint(crate::recorder::QUANT_Q8_BLOCKS_PER_WG as u64),
         set: fixed_set,
     },
+    Param {
+        family: "quant_q8",
+        name: "experts_hi",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the routed experts' batched Q4_K/Q6_K GEMMs on the outlier quantizer, which \
+              carries a block's largest activation exactly when it stands far above the rest \
+              (quant_q8.comp's -DHI build)",
+        rule: "true on every device: plain int8 rounds a block's other activations to zero \
+               beside a massive one, which puts a MoE model's first rows far from the CPU \
+               reference (accuracy first)",
+        default: |_, _| Value::Bool(true),
+        get: |t, _| Value::Bool(t.quant_q8_experts_hi),
+        set: |t, _, v| t.quant_q8_experts_hi = v.flag(),
+    },
 ];
 
 /// The parameter named `family.param`, if there is one.
@@ -916,10 +1701,7 @@ pub(crate) fn find(key: &str) -> Option<&'static Param> {
 
 /// A setting's key split into its parameter and qualifier index.
 pub(crate) fn lookup(key: &str) -> Result<(&'static Param, Qual), String> {
-    let (name, qual) = match key.split_once('@') {
-        Some((n, q)) => (n, Some(q)),
-        None => (key, None),
-    };
+    let (name, qual) = infr_core::config::tune::split_key(key);
     let p = find(name).ok_or_else(|| {
         format!("`{name}` is not a tuning parameter (`infr tune list` names every one)")
     })?;
@@ -939,234 +1721,6 @@ pub(crate) fn lookup(key: &str) -> Result<(&'static Param, Qual), String> {
     };
     Ok((p, q))
 }
-
-/// The parameter writes an alias makes: `(parameter key, value)`.
-pub(crate) type Writes = Vec<(&'static str, Value)>;
-
-/// An older config knob that is now an alias of one or more tuning parameters.
-pub(crate) struct Alias {
-    /// Its config path (`infr_core::config::tune::TUNE_ALIASES` lists the same paths).
-    pub path: &'static str,
-    /// The parameter(s) it writes, and the values, for the knob's current setting in `cfg` —
-    /// exactly the value the old read site computed from it (its clamp, its fallback). `None`
-    /// when the setting has no effect on the parameter (unset, or a value the old site treated
-    /// as "use the default").
-    pub read: fn(&Config, bool) -> Option<Writes>,
-    /// Every parameter it can write. A layer that sets the knob to a value with no effect (its
-    /// unset spelling, or one the old read site ignored) RESETS these at its level to what the
-    /// levels below config give (default, rows, tuning file), so a higher level always wins.
-    pub params: &'static [&'static str],
-}
-
-fn one(key: &'static str, v: Value) -> Option<Writes> {
-    Some(vec![(key, v)])
-}
-
-/// A split-count knob (`Option<usize>`): a value that fits a `u32` and is not 0 is the count;
-/// 0 or a value past `u32` meant "the adaptive policy" at the old read site, which is 0 here. A
-/// count past [`super::ATTN_PREFILL_MAX_SPLITS`] is written as is and refused by the parameter's
-/// range: the old site dispatched it, writing partials past the end of the 8-split scratch.
-fn splits_alias(v: Option<usize>, key: &'static str) -> Option<Writes> {
-    let v = v?;
-    let n = u32::try_from(v).ok().filter(|&n| n > 0).unwrap_or(0);
-    one(key, Value::Uint(u64::from(n)))
-}
-
-/// Every alias. The `bool` passed to `read` says whether a config layer recorded setting the
-/// knob, so a knob set to its own default still counts as set (and keeps its level).
-pub(crate) static ALIASES: &[Alias] = &[
-    Alias {
-        path: "device.subgroup_pref",
-        params: &["device.sg_pref"],
-        read: |c, _| {
-            c.device
-                .subgroup_pref
-                .and_then(|v| one("device.sg_pref", Value::Uint(u64::from(v))))
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.no_rm",
-        params: &["gemv_rm.enabled"],
-        read: |c, _| {
-            c.kernels
-                .vulkan
-                .gemv
-                .no_rm
-                .then(|| vec![("gemv_rm.enabled", Value::Bool(false))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.rm",
-        params: &["gemv_rm.rows"],
-        read: |c, set| {
-            let v = c.kernels.vulkan.gemv.rm;
-            (set || v != 2).then(|| vec![("gemv_rm.rows", Value::Uint(u64::from(v)))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.rm_maxout",
-        params: &["gemv_rm.max_out"],
-        read: |c, set| {
-            let v = c.kernels.vulkan.gemv.rm_maxout;
-            (set || v != usize::MAX).then(|| vec![("gemv_rm.max_out", Value::Uint(v as u64))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.rm_minout",
-        params: &["gemv_rm.min_out"],
-        read: |c, set| {
-            let v = c.kernels.vulkan.gemv.rm_minout;
-            (set || v != 2048).then(|| vec![("gemv_rm.min_out", Value::Uint(v as u64))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.no_sg",
-        params: &["gemv_sg.enabled"],
-        read: |c, _| {
-            c.kernels
-                .vulkan
-                .gemv
-                .no_sg
-                .then(|| vec![("gemv_sg.enabled", Value::Bool(false))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.no_id_sg",
-        params: &["gemv_id_sg.enabled"],
-        read: |c, _| {
-            c.kernels
-                .vulkan
-                .gemv
-                .no_id_sg
-                .then(|| vec![("gemv_id_sg.enabled", Value::Bool(false))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.sg_minout",
-        params: &["gemv_sg.min_out"],
-        read: |c, set| {
-            let v = c.kernels.vulkan.gemv.sg_minout;
-            (set || v != 2048).then(|| vec![("gemv_sg.min_out", Value::Uint(v as u64))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.sg_maxout",
-        params: &["gemv_sg.max_out"],
-        read: |c, set| {
-            let v = c.kernels.vulkan.gemv.sg_maxout;
-            (set || v != 8192).then(|| vec![("gemv_sg.max_out", Value::Uint(v as u64))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.sg_nr",
-        params: &["gemv_sg.rows"],
-        read: |c, set| {
-            let v = c.kernels.vulkan.gemv.sg_nr;
-            (set || v != 2).then(|| vec![("gemv_sg.rows", Value::Uint(u64::from(v)))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gemv.variant",
-        params: &["gemv.variant"],
-        // A name with no build (an empty one included) found nothing at the old site and fell
-        // through to the RM path — exactly what `none` does.
-        read: |c, set| {
-            let v = c.kernels.vulkan.gemv.variant.as_deref();
-            let known = v.filter(|n| crate::gemm::GEMV_RM_V2_VARIANTS.contains(n));
-            (set || v != Some("reg")).then(|| {
-                vec![(
-                    "gemv.variant",
-                    Value::Text(known.unwrap_or("none").to_string()),
-                )]
-            })
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.i8cm_kq",
-        params: &["gemm_i8cm_kq.enabled"],
-        // Only OFF ever meant anything: `true` (the default) left the driver gate in charge.
-        read: |c, _| {
-            (!c.kernels.vulkan.i8cm_kq).then(|| vec![("gemm_i8cm_kq.enabled", Value::Bool(false))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.kq_fma_gemv",
-        params: &["gemv.kq_fma"],
-        read: |c, _| {
-            c.kernels
-                .vulkan
-                .kq_fma_gemv
-                .map(|v| vec![("gemv.kq_fma", Value::Bool(v))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.gfx_queue",
-        params: &["queue.family"],
-        // Only ON ever meant anything: unset leaves the device rule and the table in charge.
-        read: |c, _| {
-            c.kernels
-                .vulkan
-                .gfx_queue
-                .then(|| vec![("queue.family", Value::Text("graphics".to_string()))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.mmv_mw_warps",
-        params: &["mmv_mw.warps"],
-        // A count with no build (or past u32) never reached a dispatch: the old read site fell
-        // back to the default past u32, and the multi-warp path is unreachable today. No-op.
-        read: |c, _| {
-            let w = u64::try_from(c.kernels.vulkan.mmv_mw_warps?).ok()?;
-            MMV_MW_WARPS
-                .contains(&w)
-                .then(|| vec![("mmv_mw.warps", Value::Uint(w))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.moe_small_m",
-        params: &["moe.small_m"],
-        // The old site clamped to 0..=64 (`tier::EnvRows`); the parameter's range is that clamp.
-        read: |c, set| {
-            let v = c.kernels.vulkan.moe_small_m;
-            (set || v != 8).then(|| vec![("moe.small_m", Value::Uint(v.min(64) as u64))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.canvas_chunk_n",
-        params: &["attn_canvas.chunks"],
-        // The old site floored at 1 (`tier::EnvRows`).
-        read: |c, set| {
-            let v = c.kernels.vulkan.canvas_chunk_n;
-            (set || v != 3).then(|| vec![("attn_canvas.chunks", Value::Uint(v.max(1) as u64))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.flash_splits",
-        params: &["attn_flash.splits"],
-        read: |c, _| splits_alias(c.kernels.vulkan.flash_splits, "attn_flash.splits"),
-    },
-    Alias {
-        path: "kernels.vulkan.flash_bm32",
-        params: &["attn_flash.force_bm32"],
-        read: |c, set| {
-            let v = c.kernels.vulkan.flash_bm32;
-            (set || v).then(|| vec![("attn_flash.force_bm32", Value::Bool(v))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.flash_min_rows",
-        params: &["attn_flash.min_rows"],
-        read: |c, set| {
-            let v = c.kernels.vulkan.flash_min_rows;
-            (set || v != 24).then(|| vec![("attn_flash.min_rows", Value::Uint(v as u64))])
-        },
-    },
-    Alias {
-        path: "kernels.vulkan.pv_splits",
-        params: &["attn_pv.splits"],
-        read: |c, _| splits_alias(c.kernels.vulkan.pv_splits, "attn_pv.splits"),
-    },
-];
 
 /// The value a device can actually USE for `p` when the resolved value is `v`, if different, with
 /// the reason: a 16-wide `device.sg_pref` on a device that cannot pin 16 runs at 32 (the rule the
@@ -1188,16 +1742,6 @@ pub(crate) fn in_use(p: &Param, f: &DeviceFacts, v: &Value) -> Option<(Value, St
     None
 }
 
-/// The `INFR_*` name(s) of the alias at `path`, for a source label.
-pub(crate) fn alias_env_names(path: &str) -> String {
-    infr_core::config::manifest::KEYS
-        .iter()
-        .filter(|k| k.path == path)
-        .map(|k| k.env)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 /// The qualifier spelled for index `q` of `p`'s axis (`None` for an unqualified slot).
 pub(crate) fn qual_name(p: &Param, q: Qual) -> Option<&'static str> {
     q.map(|i| p.axis.qualifiers()[i])
@@ -1212,7 +1756,17 @@ pub(crate) fn slots(p: &Param) -> Vec<Qual> {
 }
 
 /// The `DType` a `mmv_mw` qualifier index stands for.
-#[cfg(test)]
 pub(crate) fn dtype_of(q: usize) -> infr_core::DType {
     MMV_MW_DTYPES[q].1
+}
+
+/// `mmv_mw.decode_int8`'s generic default for `dt` (its rule says why each format is on or off).
+fn decode_int8_default(dt: infr_core::DType) -> bool {
+    use infr_core::DType::{
+        Iq4Nl, Iq4Xs, Q2K, Q2_0, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0, Q5_1, Q6K, Q8_0,
+    };
+    matches!(
+        dt,
+        Q2K | Q3K | Q4K | Q5K | Q6K | Q8_0 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Iq4Nl | Iq4Xs | Q2_0
+    )
 }

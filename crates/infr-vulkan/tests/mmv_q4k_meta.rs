@@ -3,6 +3,7 @@
 use infr_core::backend::{Backend, Buffer, BufferUsage};
 use infr_core::DType;
 use infr_vulkan::{Recorder, VulkanBackend};
+use std::collections::BTreeSet;
 
 #[allow(dead_code)]
 mod bench_support;
@@ -39,6 +40,7 @@ struct Inputs {
     residual: Box<dyn Buffer>,
     y: Box<dyn Buffer>,
 }
+
 impl Inputs {
     fn new(be: &VulkanBackend, rows: usize, in_f: usize, out_f: usize) -> Self {
         // Identical prequantized operands isolate weight unpacking from the quantizer.
@@ -70,10 +72,14 @@ impl Inputs {
                 BufferUsage::Activations,
             ),
             y: be
-                .alloc(rows * out_f * 4, BufferUsage::Activations)
+                .alloc(
+                    rows * out_f * std::mem::size_of::<f32>(),
+                    BufferUsage::Activations,
+                )
                 .unwrap(),
         }
     }
+
     #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
@@ -99,6 +105,7 @@ impl Inputs {
             out_f,
         );
     }
+
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -121,60 +128,120 @@ impl Inputs {
     }
 }
 
-fn expected_kernel(
-    in_f: usize,
+/// The kernel [`Recorder::linear_mmv_mrow`] must pick, restated from the naming scheme instead of
+/// read out of the selector: rows past 8 have no four-outputs build, `_m4` is the rows<=4
+/// specialization, `_res` the fused residual, and `_packed_meta` exists only as a twin of the
+/// four-outputs build with the knob on. `o4` is the layout this run is expected to take (the
+/// fixtures pick widths where every device class agrees), not a lane heuristic restated here.
+fn expected_kernel(rows: usize, res: bool, m4: bool, o4: bool, packed: bool) -> String {
+    let mut name = String::from("native_mmv_mrow_q4k");
+    if rows > 8 {
+        name.push_str("_m16");
+        return name;
+    }
+    if o4 {
+        name.push_str("_o4");
+    }
+    if rows <= 4 && m4 {
+        name.push_str("_m4");
+    }
+    if res {
+        name.push_str("_res");
+    }
+    if o4 && packed {
+        name.push_str("_packed_meta");
+    }
+    name
+}
+
+/// The kernel a run added, which is the only evidence about that run's selection:
+/// [`VulkanBackend::built_kernel_names`] accumulates over the backend's life, so a name an earlier
+/// case built would let a silent fallback here pass.
+#[allow(clippy::too_many_arguments)]
+fn check_selection(
+    be: &VulkanBackend,
+    before: &[&'static str],
+    seen: &mut BTreeSet<String>,
     rows: usize,
     res: bool,
     m4: bool,
     o4: bool,
     packed: bool,
-) -> String {
-    let mut name = String::from("native_mmv_mrow_q4k");
-    if rows > 8 {
-        name.push_str("_m16");
-    } else {
-        let o4 = o4 && !(in_f / 32).is_multiple_of(64);
-        if o4 {
-            name.push_str("_o4");
-        }
-        if rows <= 4 && m4 {
-            name.push_str("_m4");
-        }
-        if res {
-            name.push_str("_res");
-        }
-        if packed && o4 {
-            name.push_str("_packed_meta");
-        }
+) {
+    let expected = expected_kernel(rows, res, m4, o4, packed);
+    let had: BTreeSet<&str> = before.iter().copied().collect();
+    let added: Vec<&str> = be
+        .built_kernel_names()
+        .into_iter()
+        .filter(|n| !had.contains(n))
+        .collect();
+    let ctx = format!("rows={rows} res={res} m4={m4} o4={o4} packed={packed}");
+    assert!(
+        added.is_empty() || added == [expected.as_str()],
+        "{ctx}: the run added {added:?}, expected only {expected}"
+    );
+    // The variant has to appear the first time a case needs it; afterwards a run that adds nothing
+    // is the expected reuse.
+    if seen.insert(expected.clone()) {
+        assert!(
+            added.contains(&expected.as_str()),
+            "{ctx}: the first case needing {expected} did not build it (added {added:?})"
+        );
     }
-    name
 }
 
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn packed_metadata_matches_scalar_exact() {
-    for (m4, o4) in [(true, true), (false, true), (true, false)] {
-        let old = bench_support::backend_with(|vk| {
-            vk.mmv_q4k_meta = false;
+    // `wide` takes the four-outputs layout at every width (`mmv_mrow.o4_all_widths`, an
+    // integrated GPU's default), so the packed build also runs at the widths of 2048 and over that
+    // an integrated GPU reaches by default, on either device class.
+    for (m4, o4, wide) in [
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+        (false, true, true),
+        (true, false, false),
+    ] {
+        let configure = |vk: &mut infr_core::config::VulkanCfg, packed: bool| {
+            vk.tune.pin("mmv_mrow.q4k_packed_meta", &packed.to_string());
             vk.mmv_m4 = m4;
             vk.mmv_o4 = o4;
-        });
-        let new = bench_support::backend_with(|vk| {
-            vk.mmv_q4k_meta = true;
-            vk.mmv_m4 = m4;
-            vk.mmv_o4 = o4;
-        });
-        // Nonzero element offsets retain the Q4_K 256-element block alignment. k=2048/6144
-        // exercises the unchanged two-output layout; the rest cover partial 64-lane K tiles.
-        for (in_f, out_f, base) in [
-            (256, 1, 0),
-            (1536, 3, 256),
-            (2560, 5, 768),
-            (2816, 66, 256),
-            (11008, 5, 768),
-            (2048, 3, 256),
-            (6144, 3, 0),
-        ] {
+            if wide {
+                vk.tune.pin("mmv_mrow.o4_all_widths", "true");
+            }
+        };
+        let old = bench_support::backend_with(|vk| configure(vk, false));
+        let new = bench_support::backend_with(|vk| configure(vk, true));
+        let (mut seen_old, mut seen_new) = (BTreeSet::new(), BTreeSet::new());
+        // Nonzero element offsets retain the Q4_K 256-element block alignment. The two-output leg
+        // covers every K width, including the ones whose `nsub = in_f/32` is not a multiple of 64.
+        // The plain four-outputs leg stays under 2048 wide, where both device classes take OUTS4
+        // (a discrete GPU through `o4_max_in_f`'s 2048 default, an integrated one through
+        // `o4_all_widths`); the wide leg sets `o4_all_widths`, so it takes OUTS4 at 2048 and over
+        // on either. Either way the expectation below holds on both device classes.
+        let shapes: &[(usize, usize, usize)] = if wide {
+            &[
+                (2048, 3, 256),
+                (2560, 5, 768),
+                (2816, 66, 256),
+                (6144, 3, 0),
+                (11008, 5, 768),
+            ]
+        } else if o4 {
+            &[(256, 1, 0), (1536, 3, 256), (1024, 5, 512)]
+        } else {
+            &[
+                (256, 1, 0),
+                (1536, 3, 256),
+                (2560, 5, 768),
+                (2816, 66, 256),
+                (11008, 5, 768),
+                (2048, 3, 256),
+                (6144, 3, 0),
+            ]
+        };
+        for &(in_f, out_f, base) in shapes {
             let bytes = weights(in_f, out_f, base, 17);
             let w_old = upload(&old, &bytes, BufferUsage::Weights);
             let w_new = upload(&new, &bytes, BufferUsage::Weights);
@@ -187,6 +254,7 @@ fn packed_metadata_matches_scalar_exact() {
                     if res && (rows != 1 || !m4) {
                         continue;
                     }
+                    let before = (old.built_kernel_names(), new.built_kernel_names());
                     let want = x_old.run(&old, w_old.as_ref(), base, rows, in_f, out_f, res);
                     let got = x_new.run(&new, w_new.as_ref(), base, rows, in_f, out_f, res);
                     assert_eq!(
@@ -194,13 +262,8 @@ fn packed_metadata_matches_scalar_exact() {
                         "k={in_f} n={out_f} base={base} rows={rows} res={res} m4={m4} o4={o4}"
                     );
                     // Bit parity alone is vacuous if both configurations select scalar kernels.
-                    for (be, packed) in [(&old, false), (&new, true)] {
-                        let expected = expected_kernel(in_f, rows, res, m4, o4, packed);
-                        assert!(
-                            be.built_kernel_names().contains(&expected.as_str()),
-                            "missing {expected}"
-                        );
-                    }
+                    check_selection(&old, &before.0, &mut seen_old, rows, res, m4, o4, false);
+                    check_selection(&new, &before.1, &mut seen_new, rows, res, m4, o4, true);
                     // rows>8 intentionally uses the existing two-output m16 reduction; the
                     // decode/verify bit-identity invariant applies within the OUTS4 row caps.
                     if !res && rows <= 8 {
@@ -241,17 +304,17 @@ fn packed_metadata_matches_scalar_exact() {
 fn packed_metadata_bw() {
     use std::cell::Cell;
     let old = bench_support::backend_with(|vk| {
-        vk.mmv_q4k_meta = false;
+        vk.tune.pin("mmv_mrow.q4k_packed_meta", "false");
         vk.mmv_o4 = true;
     });
     let new = bench_support::backend_with(|vk| {
-        vk.mmv_q4k_meta = true;
+        vk.tune.pin("mmv_mrow.q4k_packed_meta", "true");
         vk.mmv_o4 = true;
     });
     let shapes = if old.capabilities().integrated {
-        vec![(2560, 1024), (11008, 256)]
+        vec![(1536, 1024), (1024, 2048)]
     } else {
-        vec![(2560, 20480), (11008, 2048), (2560, 2048)]
+        vec![(1536, 2048), (1024, 8192), (1536, 1024)]
     };
     for (in_f, out_f) in shapes {
         let banks = if old.capabilities().integrated { 1 } else { 4 };
@@ -287,7 +350,11 @@ fn packed_metadata_bw() {
                 .expect("bounded submission")
                 .mean_us()
                 .expect("complete bounded samples");
-            println!("Q4K {in_f}x{out_f} {label}: {us:.2} us/op, {:.1} effective weight GB/s (prequantized, banks={banks})", wbytes as f64 / us / 1000.0);
+            println!(
+                "Q4K {in_f}x{out_f} {label}: {us:.2} us/op, {:.1} effective weight GB/s \
+                 (prequantized, banks={banks})",
+                wbytes as f64 / us / 1000.0
+            );
         }
     }
 }

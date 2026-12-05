@@ -17,7 +17,9 @@ pub mod arch;
 pub mod chat;
 mod config;
 pub mod seam;
-pub use seam::model::{BenchPlacement, EmbedBackend, PplReport, SeamModel};
+pub use seam::model::{
+    BenchPlacement, BenchWorkload, EmbedBackend, PplReport, SeamModel, BENCH_TEXT_BUILTIN,
+};
 pub mod diffusion;
 mod util;
 pub(crate) use util::*;
@@ -121,6 +123,12 @@ pub struct GenStats {
     /// submission, `spec.decode_chain`); the rest took one step each. Reported by the dense seam
     /// runner; 0 from paths that do not chain.
     pub n_chained: usize,
+    /// The longest chain the backend allowed where the runner clamped one
+    /// (`Backend::max_decode_chain`), the smallest it reported over the generation: the bound can
+    /// tighten while the generation runs, as the backend measures its forwards. `None` where the
+    /// runner never reached a chain (the chain off, a step that needs host work, a path that does
+    /// not chain).
+    pub decode_chain_allowed: Option<usize>,
 }
 
 /// Whether a generation that asked for `asked` tokens, was given only `budget` because the

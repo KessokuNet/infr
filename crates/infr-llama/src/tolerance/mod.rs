@@ -12,14 +12,16 @@
 //!
 //! [`metrics`] has the distances, [`table`] the bounds, and [`gate`] and [`greedy`] the
 //! evaluation that holds a model to them: what the GPU tolerance tests and `infr tune check` run.
+//! [`oracle`] keeps the CPU reference those tests score against in an on-disk cache.
 
 pub mod gate;
 pub mod greedy;
 pub mod metrics;
+pub mod oracle;
 pub mod table;
 
 pub use metrics::{score_row, RouteFlip, RouteScore, RowError, RowScore, RunScore, TokenScore};
 pub use table::{
-    lookup, tolerance, Check, Entry, Limit, PathClass, Tolerance, FIRST_ROWS, MIN_TOP1_SCORED,
-    TABLE,
+    lookup, lookup_in, tolerance, Check, Entry, Limit, PathClass, Tolerance, DEEP_TABLE,
+    FIRST_ROWS, MIN_TOP1_SCORED, TABLE,
 };

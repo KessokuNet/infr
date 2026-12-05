@@ -24,7 +24,7 @@ pub struct ParamReport {
     /// The value, as a setting would spell it.
     pub value: String,
     /// The level it came from: `default`, `row <id>`, `device row <id>`, `tuning file … row
-    /// <id>`, or the config / environment / command-line setting (an alias names the old knob).
+    /// <id>`, or the config / environment / command-line setting or code pin that set it.
     pub source: String,
     /// `host`, `variant`, `pin` or `fixed`.
     pub kind: &'static str,
@@ -36,6 +36,14 @@ pub struct ParamReport {
     pub rule: &'static str,
     /// What the parameter controls.
     pub doc: &'static str,
+}
+
+impl ParamReport {
+    /// The value is the parameter's generic default: its source is `default`, alone or with a
+    /// note after it (what the device made of it, or a measurement settled on it).
+    pub(crate) fn is_default(&self) -> bool {
+        self.source == "default" || self.source.starts_with("default;")
+    }
 }
 
 /// A resolved parameter set, as the tools print it.
@@ -52,7 +60,7 @@ pub struct TuningReport {
 }
 
 /// What switching the table's rows off means, for `show` and `list`.
-pub const ROWS_OFF_NOTE: &str = "the built-in table's rows are off (`kernels.vulkan.tuning.rows = false` / `INFR_TUNE_NO_ROWS`): every value is its generic default. On AMD's proprietary driver that also turns off the int8 cooperative-matrix K-quant prefill GEMM and the compute-unit-scaled split-K window those rows enable, so prefill takes the f16 coopmat GEMM (about a third slower pp512 on the RX 7900 XTX).";
+pub const ROWS_OFF_NOTE: &str = "the built-in table's rows are off (`kernels.vulkan.tuning.rows = false` / `INFR_TUNE_NO_ROWS`): every value is its generic default. On AMD's proprietary driver that also turns off the int8 cooperative-matrix K-quant prefill GEMM and the compute-unit-scaled split-K window those rows enable, so prefill takes the f16 coopmat GEMM (about a third slower pp512 on the RX 7900 XTX). On an integrated Intel Xe1 GPU (Xe-LP and Xe-LPG) under Mesa ANV it puts the prefill GEMMs back on one int8 code per activation, which fails gemma-3's tolerance rows there.";
 
 impl TuningReport {
     pub(crate) fn new(
@@ -81,6 +89,23 @@ impl TuningReport {
         p.source = format!("{}; {note}", p.source);
     }
 
+    /// Set the value of the parameter `key` that the device measured after resolution (the
+    /// last-level cache figure, `crate::llc`), with `note` on its source. The key is one of
+    /// [`super::families::MEASURED`], so the hash does not change.
+    pub(crate) fn settle(&mut self, key: &str, value: &str, note: &str) {
+        debug_assert!(
+            super::families::MEASURED.contains(&key),
+            "`{key}` is not a measured parameter"
+        );
+        self.note(key, note);
+        let p = self
+            .params
+            .iter_mut()
+            .find(|p| p.key == key)
+            .expect("noted above");
+        p.value = value.to_string();
+    }
+
     /// The facts a row can match on, as `key=value` pairs.
     pub fn match_key(&self) -> String {
         let d = &self.device;
@@ -100,11 +125,17 @@ impl TuningReport {
     }
 
     /// A short hash of the resolved values (every key and value, in table order): equal sets hash
-    /// equal on every machine, so a bug report's banner says whether two runs tuned alike. The
+    /// equal on every machine, so a bug report's banner says whether two runs tuned alike. A
+    /// measured parameter at its default (`device.llc_bytes`) is left out, so the hash covers the
+    /// defaults the facts decide, the rows and the settings, never a measurement's noise. The
     /// first 8 hex digits of FNV-1a 64.
     pub fn hash(&self) -> String {
         let mut text = String::new();
-        for p in &self.params {
+        for p in self
+            .params
+            .iter()
+            .filter(|p| !(super::families::MEASURED.contains(&p.key.as_str()) && p.is_default()))
+        {
             text.push_str(&p.key);
             text.push('=');
             text.push_str(&p.value);
@@ -153,6 +184,65 @@ impl TuningReport {
         let wv = self.params.iter().map(|p| p.value.len()).max().unwrap_or(0);
         for p in &self.params {
             out.push_str(&format!("{:<w$}  {:<wv$}  {}\n", p.key, p.value, p.source));
+        }
+        out
+    }
+
+    /// Deterministic, unpadded TOML snapshot of the resolved set for `tuning::tests`: one line per
+    /// parameter with no column-width padding so adding or editing a parameter touches only its own
+    /// line in diffs.
+    #[cfg(test)]
+    pub(crate) fn snapshot_toml(&self) -> String {
+        fn toml_str(s: &str) -> String {
+            toml::Value::String(s.to_string()).to_string()
+        }
+
+        let d = &self.device;
+        let device = format!(
+            "{} ({}, {}{}{})",
+            d.name,
+            d.arch,
+            d.driver.as_deref().unwrap_or("driver unreported"),
+            if d.integrated { ", integrated" } else { "" },
+            if d.wave64 { ", wave64 emulation" } else { "" },
+        );
+        let mut out = format!(
+            "device = {}\nmatch = {}\nhash = {}\n",
+            toml_str(&device),
+            toml_str(&self.match_key()),
+            toml_str(&self.hash()),
+        );
+        if self.rows_off {
+            out.push_str("rows_off = true\n");
+        }
+        if self.rows.is_empty() {
+            out.push_str("rows = []\n");
+        } else {
+            out.push_str("rows = [\n");
+            for r in &self.rows {
+                let entry = format!(
+                    "{} [{} row, {}] sets {}",
+                    r.id,
+                    r.level,
+                    r.verified,
+                    if r.params.is_empty() {
+                        "nothing".to_string()
+                    } else {
+                        r.params.join(", ")
+                    }
+                );
+                out.push_str(&format!("  {},\n", toml_str(&entry)));
+            }
+            out.push_str("]\n");
+        }
+        out.push_str("\n[params]\n");
+        for p in &self.params {
+            out.push_str(&format!(
+                "{} = {{ value = {}, source = {} }}\n",
+                toml_str(&p.key),
+                toml_str(&p.value),
+                toml_str(&p.source),
+            ));
         }
         out
     }

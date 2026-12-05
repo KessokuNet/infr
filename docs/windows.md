@@ -59,7 +59,7 @@ Models are cached where `huggingface_hub` and llama.cpp put them:
 
 ## Picking a GPU
 
-`infr devices` lists every Vulkan device with the index `--dev` takes. With no
+`infr devices` lists every Vulkan GPU with the index `--dev` takes. With no
 `--dev` infr binds the first **discrete** GPU; on a desktop with an APU that is
 the add-in card, not the integrated graphics. To use the iGPU:
 
@@ -76,7 +76,12 @@ a GPU or a driver can move it. A card that several driver packages claim is
 listed once. With one AMD package per GPU, each ICD enumerates every AMD GPU,
 and infr keeps the first entry per `deviceUUID`; before that, this box listed
 each card twice and `--dev Vulkan1` bound the discrete card. The
-`vulkan: selected VulkanN=...` log line names the device actually bound.
+`vulkan: selected VulkanN=...` log line names the device actually bound. CPU
+devices (llvmpipe, lavapipe) are not listed and take no index, as in llama.cpp.
+Within one run each index means the device it named in infr's first listing: if
+that GPU drops out of the enumeration, the next backend on it fails with "no
+longer enumerated" rather than binding whichever device took its place, and the
+other indices keep their devices.
 
 `--dev cpu` runs the CPU reference backend and needs no GPU at all.
 
@@ -123,12 +128,13 @@ On an integrated GPU the device's memory is the host's, and a model held
 resident there costs more host RAM than its file size: the device copy plus the
 mapped file pages the upload read, priced at `UNIFIED_RESIDENT_FACTOR` per file
 byte. The `cpu_backend` tests that hold a multi-GB model resident check this
-first (`resident_room`): where the load would leave less than
-`UNIFIED_HOST_MARGIN` of host memory available, they print a `skip:` line naming
-the device, the model size and the memory found, and do not run.
-`gpu_seam_paged_moe_matches_resident_and_cpu` skips only its resident leg and
-still holds the paged run to the CPU reference. On a discrete GPU every one of
-them runs.
+first (`resident_room`): where the load would leave less than a margin of host
+memory available, the smaller of `UNIFIED_HOST_MARGIN` and the host's total
+memory over `UNIFIED_HOST_FRACTION` (`tests/support/hostroom.rs`), they print a
+`skip:` line naming the device, the model size and the memory found, and do not
+run. `gpu_seam_paged_moe_matches_resident_and_cpu` skips only its resident leg
+and still holds the paged run to the CPU reference. On a discrete GPU every one
+of them runs.
 
 On a discrete GPU the mapped pages a resident upload read are released from the
 working set after each weight's upload (`paging.release_uploaded`), so they sit
@@ -139,9 +145,10 @@ weights through the mapping. The process's `Private Bytes` (commit) stays near
 the model's size either way without being resident; see backlog B194.
 
 On a small iGPU, do **not** enable the whole ignored suite. `bandwidth_probe`
-retains large allocations, `decode_gemv_bw` retains cache-busting workloads and
-unbounded repetition submissions, and `interconnect_probe` uses POSIX-only
-cross-process sharing (backlog B69). Name the binaries to run instead.
+retains large allocations, `decode_gemv_bw` skips an integrated device (its
+cache-busting workloads go in one submit of every rep), and `interconnect_probe`
+uses POSIX-only cross-process sharing (backlog B69). Name the binaries to run
+instead.
 
 ### Bounded iGPU benchmarks (2026-10-09)
 
@@ -204,9 +211,9 @@ file.
   file descriptors and is unavailable on Windows — see backlog B69.
 - **Built for this CPU.** `.cargo/config.toml` sets `target-cpu=native` for
   x86_64 Windows as it does for Linux, so the CPU backend uses this machine's
-  AVX2/AVX-512 — on a Ryzen 9 9950X3D that took Qwen3-0.6B on `--dev cpu` from
-  ~380 to ~580 tok/s prefill and ~48 to ~61 tok/s decode. The binary will not
-  run on an older CPU; build on the machine that runs it.
+  AVX2/AVX-512; the Ryzen 9 9950X3D figures for Qwen3-0.6B on `--dev cpu` are in
+  `perf/cpu.md`. The binary will not run on an older CPU; build on the machine
+  that runs it.
 - **CPU threads.** With no `-t`, infr runs one thread per physical core rather
   than per logical processor: the CPU backend's spin pool loses badly when two
   workers share a core's hyperthreads (about half the decode speed on the
@@ -231,16 +238,7 @@ default `ubatch=128`, `submit_cap=128`; llama-bench used `-ub 128 -fa on`. Each
 leg ran infr prefill/decode, then llama-bench prefill/decode, serially on the
 same iGPU. Prefill used `-p 128 -n 0`; decode used `-p 0 -n 64`.
 
-| Workload | Tool        | Leg | Individual repetitions (tok/s) |
-| -------- | ----------- | --- | ------------------------------ |
-| Prefill  | infr        | 1   | 356.57, 356.41, 356.23         |
-| Prefill  | llama-bench | 1   | 434.433, 433.707, 435.839      |
-| Prefill  | infr        | 2   | 355.83, 355.44, 355.47         |
-| Prefill  | llama-bench | 2   | 434.356, 434.082, 433.67       |
-| Decode   | infr        | 1   | 53.86, 53.80, 53.91            |
-| Decode   | llama-bench | 1   | 56.057, 55.7353, 56.135        |
-| Decode   | infr        | 2   | 53.82, 53.77, 53.78            |
-| Decode   | llama-bench | 2   | 55.7126, 56.6712, 56.5547      |
+Moved to [`perf/devices/raphael-amdwin.md`](perf/devices/raphael-amdwin.md).
 
 A separate `INFR_PROF_OPS=1` prefill run attributed 61.16% of device time to
 `native_gemm_mmq_q4k_streamed`, 14.48% to `native_gemm_mmq_q6k_streamed`, and

@@ -42,8 +42,8 @@ Finding no file at all is a no-op, never an error.
 ### Format
 
 TOML. The section path is the struct path, so a key's full name is exactly what
-`--set` takes: `[kernels.vulkan] flash_splits = 2` is
-`--set kernels.vulkan.flash_splits=2`.
+`--set` takes: `[kernels.vulkan] gemm_warp = false` is
+`--set kernels.vulkan.gemm_warp=false`.
 
 The file speaks the **positive** field names. Where the environment has an
 `INFR_NO_*` disable-switch, the config has the thing being enabled, defaulting
@@ -62,7 +62,6 @@ type_v = "q8_0"
 cache = "8g"         # force the paged expert cache with an 8 GiB budget
 
 [kernels.vulkan]
-flash_splits = 2
 gemm_warp = false    # NOT `no_gemm_warp` — INFR_NO_GEMM_WARP's field, inverted
 
 [multi]
@@ -85,7 +84,7 @@ stderr and ignored**, with a did-you-mean:
 
 ```
 [infr] config: unknown key `bogus` (ignored)
-[infr] config: unknown key `kernels.vulkan.flash_split` (ignored) — did you mean `kernels.vulkan.flash_splits`?
+[infr] config: unknown key `kernels.vulkan.gemm_wrap` (ignored) — did you mean `kernels.vulkan.gemm_warp`?
 ```
 
 That is deliberate: a config file written for a newer infr must not hard-fail on
@@ -100,8 +99,8 @@ Error: config `device.ctx`: expected a size/count like 8192, 256k or 50% (got "b
 
 Note the asymmetry with the environment, which is frozen at today's behaviour:
 `ctx = "banana"` in a file fails to load, while `INFR_CTX=banana` is silently
-ignored and falls back. Seven environment keys do reject a bad value loudly, at
-startup, on every subcommand: `INFR_SG`, `INFR_SUBMIT_DISPATCHES`,
+ignored and falls back. These environment keys do reject a bad value loudly, at
+startup, on every subcommand: `INFR_SUBMIT_DISPATCHES`,
 `INFR_GPU_WAIT_TIMEOUT_MS`, `INFR_PIPELINE`, `INFR_TENSOR_PARALLEL`,
 `INFR_EXPERT_PARALLEL`, and `INFR_TUNE` (see
 [Vulkan kernel tuning](#vulkan-kernel-tuning)).
@@ -124,19 +123,17 @@ Most knobs have no dedicated flag. `--set <config.path>=<value>` reaches all of
 them, using the same path grammar as the TOML file:
 
 ```bash
-infr bench "$M" -p 512 -n 0 --set kernels.vulkan.flash_splits=2
+infr bench "$M" -p 512 -n 0 --set kernels.vulkan.tune.attn_flash.splits=2
 infr run "$M" "hi" --set kv.type_k=q8_0 --set kv.type_v=q8_0
 ```
 
 - The path is the **config path**, never the `INFR_*` name. They are not 1:1:
-  `INFR_NO_GEMM_WARP` is `kernels.vulkan.gemm_warp=false`, `INFR_NO_GEMV_REG`
-  and `INFR_GEMV_VARIANT` are both `kernels.vulkan.gemv.variant`, and
-  `INFR_MMV_MW` is tri-state.
+  `INFR_NO_GEMM_WARP` is `kernels.vulkan.gemm_warp=false`.
 - An **unknown** path is a hard error with a did-you-mean (unlike the file layer
   — you typed it for this run, so silently ignoring it would give you a wrong
   answer with no second chance to notice):
   ```
-  Error: unknown config path `kernels.vulkan.flash_split` — did you mean `kernels.vulkan.flash_splits`?
+  Error: unknown config path `kernels.vulkan.gemm_wrap` — did you mean `kernels.vulkan.gemm_warp`?
   ```
 - The **same path twice** is an error, not a silent last-wins:
   ```
@@ -179,10 +176,11 @@ table that the tests check against the tree. `Config::all_paths()` is the full
 path list. What follows is the shape plus the knobs people actually reach for.
 
 **`[device]`** — which GPU (`dev`), how much context (`ctx`), the prefill
-micro-batch (`ubatch`, `ubatch_parallel`), CPU `threads`, and three low-level
+micro-batch (`ubatch`, `ubatch_parallel`), CPU `threads`, and two low-level
 device knobs (`submit_dispatches`, the submit splitter's starting cap and kill
-switch, see [Vulkan kernel tuning](#vulkan-kernel-tuning); `subgroup_pref` to
-force subgroup 16 or 32, and `gpu_wait_timeout_ms`, below).
+switch, see [Vulkan kernel tuning](#vulkan-kernel-tuning), and
+`gpu_wait_timeout_ms`, below). The subgroup width is the `device.sg_pref` tuning
+parameter.
 
 **`device.gpu_wait_timeout_ms`** (`INFR_GPU_WAIT_TIMEOUT_MS`, default 120000) is
 the longest the Vulkan backend waits for one piece of submitted GPU work. A wait
@@ -388,12 +386,17 @@ switch for it has no config key, no `--set` path and no environment variable.
 
 **`[paging]`** — the MoE expert cache and dense layer streaming: `cache` sizes
 the paged VRAM budget (and forces paging even when the weights would have fit),
-`ring` overrides the upload staging ring, `stats` prints per-pool
-hit/miss/eviction counts, and `trace` (`INFR_PAGER_TRACE`, a file path) records
-one pool's pager calls to that file, one file for the whole run, in the format
+`ring` overrides the upload staging ring, `dram` (`INFR_DRAM_CACHE`) sizes the
+host weight tier beneath it (unset: automatic, from what the host can spare;
+`0`: off; a size: kept as given), `stats` prints per-pool hit/miss/eviction
+counts, and `trace` (`INFR_PAGER_TRACE`, a file path) records every pool's pager
+calls to that file, one file for the whole run, in the format
 `infr_core::pager::trace` documents. A trace replays to exactly the counts
-`stats` prints. `release_uploaded` (`INFR_RELEASE_UPLOADED`, on by default)
-drops a mapped weight's host pages once its bytes are in VRAM, so a long-running
+`stats` prints; `infr-core`'s `pager_bench` test replays it, times it and
+compares today's eviction policy with Belady's (a lower bound for that request
+sequence when the trace has no probes). Unset, tracing costs nothing
+measurable. `release_uploaded` (`INFR_RELEASE_UPLOADED`, on by default) drops a
+mapped weight's host pages once its bytes are in VRAM, so a long-running
 `infr serve` does not hold a second copy of the model.
 
 **`[kernels]`** — two backend-independent graph-shape gates (`qkv_fuse`,
@@ -404,14 +407,12 @@ and these exist to force one off when bisecting a correctness or perf problem.
 - **`[kernels.vulkan]`** (the biggest section): capability masks (`coopmat`,
   `f16`, `i8_dot`, `coopmat_8x8`, `i8_coopmat`), the `force_wave64` testing knob
   (runs the wave64 path that AMD GCN takes on a device that can pin 32),
-  GEMM/GEMV tiers (`gemm_warp`, `mmq`, `mmv`, `mrow`, `moe_small_m`,
+  GEMM/GEMV tiers (`gemm_warp`, `mmq`, `mmv`, `mrow`,
   `kq_fma_tier` — the K-quant/Q4_0 FMA tier for GPUs without fast int8 dot,
-  auto-on), the
-  `[kernels.vulkan.gemv]` sub-table), attention (`flash_warp`, `flash_splits`,
-  `flash_min_rows`, `pv_splits`), DeltaNet (`dn_chunk_scan`, `dn_chunk`,
+  auto-on; `kq_fma_gemv` and `wave64_native` for the decode GEMV), attention
+  (`flash_warp`), DeltaNet (`dn_chunk_scan`, `dn_chunk`,
   `dn_split`), and the plumbing switches (`push_desc`, `pipeline_cache_disk`,
-  `no_replay`, `no_vram_guard`, `gfx_queue` — an alias that turns the
-  `queue.family` tuning parameter to `graphics` — the BDA chunk caps). Note
+  `no_replay`, `no_vram_guard`, the BDA chunk caps). Note
   `f16 = false` also disables coopmat regardless of `coopmat`, matching
   `INFR_NO_F16`'s effect today. The hardware-shaped numbers (split counts,
   thresholds, rows per workgroup, subgroup pins) are per-device tuning
@@ -441,34 +442,79 @@ and these exist to force one off when bisecting a correctness or perf problem.
   so one file serves both; the backend logs a warning). It is a process-wide
   debug switch: every CPU backend applies it when built, unset meaning no
   ceiling, so the last backend built decides for the whole process. A misspelt
-  name is a config error at load; see [`math.md`](math.md)).
+  name is a config error at load; see [`math.md`](math.md)). And the prefill
+  cache blocking of `Op::Linear` and of the `Op::MoeFfn` expert GEMMs:
+  `prefill_rows` (`INFR_CPU_PREFILL_ROWS`: weight rows one task holds while its
+  token blocks pass over them, rounded down to the route's eight-row group where
+  it has one), `prefill_tokens` (`INFR_CPU_PREFILL_TOKENS`: tokens a task runs
+  over those rows at a time) and `prefill_span` (`INFR_CPU_PREFILL_SPAN`: tokens
+  one pass over the whole weight takes). Each unset is sized from the caches one
+  compute thread gets, read from the OS (`infr_plat::cache`: L1d, L2 and L3 with
+  how many logical processors share each, divided among the workers on it), so
+  the defaults follow the CPU; set, it is taken as given, at least one. Unset,
+  the packed AVX-512 VNNI GEMM (Q4_K, Q5_K, Q6_K) is blocked at every level; the
+  decode-once per-row kernels (x86-64 at AVX2 and up: Q6_K, Q5_0, and Q8_0 and
+  Q4_K below AVX-512) keep eight rows a task and take the automatic token blocks
+  and spans; every other per-row kernel keeps eight rows a task and every token
+  in one call, since it decodes a row again per call. With `moe_blocking` (no
+  env twin; off by default) the MoE expert GEMMs take the same sizes on the same
+  kinds of route (the packed GEMM, the cached Q4_K pack, the decode-once
+  kernels), per bucket of the tokens routed to one expert; a bucket no larger
+  than one token block runs unblocked, and there is no span level. It is off
+  because on a Ryzen 9 9950X3D it gained on `infr bench`'s old prompt, which
+  sent nearly every token to one expert (up to +3.5% with AVX2 forced), but not
+  on real text, where the experts' buckets are smaller. On a Ryzen 5 7600 it
+  lost at the default tier on ERNIE-4.5-21B-A3B and was level on Qwen3-30B-A3B,
+  but with AVX2 forced it gained 0.9 and 2.4% on real text, so a CPU limited to
+  AVX2 may want it on. `moe_largest_first` (no env twin; off by default) has
+  those GEMMs claim their tasks largest bucket first instead of in expert order;
+  it lost about 3% on real text there, against at most +1.2% on the old bench
+  prompt. Both are kept for other CPUs to try. `packed_tile` (no env twin; `4`,
+  `6` or `8`, any other value a config error) forces the token tile of the
+  packed AVX-512 VNNI GEMM, dense and MoE alike: how many tokens one pass over a
+  packed 8-row weight group feeds. Unset, it is eight tokens; the automatic
+  token blocks are whole numbers of the tile, and a call's last few tokens run
+  as one narrower pass. On a Ryzen 9 9950X3D eight tokens ran 2.3 to 7.6% faster
+  at pp512, 2.5 to 4.8% at pp2048 and 0.2 to 2.8% on real text than the
+  four-token tile the GEMM used before, and six tokens about as fast. On a Ryzen
+  5 7600 six is level with eight on pp512 and pp2048 and ahead on real text, by
+  3.5% on a Q6_K model and 2.3% on Q4_K_M, so `6` is the faster setting there
+  (`perf/cpu.md`, "Packed GEMM token tiles"). Every blocking, order and tile
+  gives the same bits; they change only speed. `RUST_LOG=infr_cpu=debug` logs
+  each route's chosen sizes and tile once per route, format and weight shape
+  (`cpu prefill blocks: …`). See [`perf/cpu.md`](perf/cpu.md).
 
 ### Vulkan kernel tuning
 
 Every hardware-shaped number a Vulkan kernel choice depends on — a split count,
 a size threshold, rows per workgroup, a pinned subgroup width — is a **tuning
 parameter**, named `family.param` (and `family.param@qualifier` where it varies
-by quant format, e.g. `mmv_mw.warps@q4_k`). `infr tune list` names every one,
-with its range, its default rule and its value on your device; `infr tune show`
-prints the device, the key the table matched it by, the matched table rows, and
-each value with the level it came from:
+by quant format, e.g. `mmv_mw.decode_int8@q4_k`). `infr tune list` names every
+one, with its range, its default rule and its value on your device;
+`infr tune show` prints the device, the key the table matched it by, the matched
+table rows, and each value with the level it came from:
 
 ```
 $ infr tune show --dev Vulkan0
 device:  AMD Radeon RX 7900 XTX (AmdRdna3, AMD_PROPRIETARY)
 match:   vendor=amd arch=AmdRdna3 driver=AMD_PROPRIETARY integrated=false device_id=0x744c cu=96 subgroup=32-64 driver_version=0x800161
-hash:    7751091e
+hash:    0d6200b5
 rows:
   amd-proprietary-split-k [class row, maintainer] sets split_k.scale_by_cu
   amd-proprietary-i8cm-kq [class row, maintainer] sets gemm_i8cm_kq.enabled
+  amd-proprietary-rx7900xtx-llc [device row, maintainer] sets device.llc_bytes
 
-device.sg_pref              32     default
-gemv_sg.rows                2      default
+device.sg_pref               32         default
+device.i8_dot                true       default
+device.llc_bytes             100663296  device row amd-proprietary-rx7900xtx-llc
 ...
 ```
 
 `--json` prints the same as a document. The `hash` is also in the device banner
-(`tune:7751091e`), so a log says whether two runs tuned alike.
+(`tune:0d6200b5`), so a log says whether two runs tuned alike. It covers every
+value the facts, the rows and the settings decide, and leaves out a measured
+figure at its default (`device.llc_bytes`, below), so the same card, driver and
+settings hash alike however a measurement came out.
 
 `infr tune check <model>` says whether the device, with the values in effect, is
 still within tolerance of the CPU reference on that model: run it after forcing
@@ -478,16 +524,98 @@ needs a model that has rows in the tolerance table, exits 0 within tolerance and
 3 outside it, and takes `--dev` and `--json` like `show`
 ([`gpu-tolerance.md`](gpu-tolerance.md), "The command").
 
-Three parameters carry kernels and choices contributed from an RX 580 under RADV
-(PRs 105 to 107). The first two default to what was measured there on that class
-of device only, so every other device runs what it ran before them; the third is
-on wherever it applies:
+`infr tune audit` audits the built-in Vulkan tuning table (`table.toml`) offline
+against the built-in device fixtures without opening a GPU. It warns on
+redundant row entries that already equal the resolved value without the entry,
+and lists non-default `(param, value)` pairs set by two or more rows (marking
+cross-tier integrated + discrete spans) whose generic default should be reviewed
+for promotion.
+
+Four parameters carry kernels and choices contributed from an RX 580 under RADV
+(PRs 105 to 107 and 112). `gemv.kq_fma` and `attn_split.decode_min_chunk`
+default to what was measured there on that class of device only, so every other
+device runs what it ran before them (but for the NVIDIA MX550 and integrated
+Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
+`queue.family` is on wherever it applies:
 
 - `gemv.kq_fma` turns on the fp32 decode GEMVs (`native_gemv_kq_fma` for
   Q4_K/Q6_K with its MTP verify twin, `linear_f32_mo`, one-row bf16). Default:
   on where the driver does not report an accelerated packed int8 dot
-  (`dot_accelerated` in `infr tune show --json`). `kernels.vulkan.kq_fma_gemv`
-  (`INFR_KQ_FMA_GEMV=0|1`) is its alias.
+  (`dot_accelerated` in `infr tune show --json`), on the NVIDIA MX550 by a
+  device row (`nvidia-mx550-gemv-kq-fma`), and on integrated Intel Xe1 under
+  Mesa ANV by a class row (`intel-xe-lp-anv-integrated-gemv-kq-fma`).
+- `gemv.kq_warp` turns on the 1-warp (32-lane), zero-barrier fp32 Q4_K/Q6_K
+  decode GEMV (`native_gemv_kq_warp`) and its bit-identical multi-row MTP verify
+  twin (`native_gemv_kq_warp_mrow`), taking precedence over `gemv.kq_fma` for
+  Q4_K/Q6_K decode and MTP verify while leaving `linear_f32_mo` and one-row
+  `linear_bf16` under `gemv.kq_fma`. Default: off, enabled on the NVIDIA MX550
+  by a device row (`nvidia-mx550-gemv-kq-warp`) and on integrated Intel Xe1
+  under Mesa ANV by a class row (`intel-xe-lp-anv-integrated-gemv-kq-warp`).
+- `gemv.kq_warp_rows` selects the number of output rows per workgroup for
+  `native_gemv_kq_warp` and `native_gemv_kq_warp_mrow` (`2` or `4`). Default:
+  `2`.
+- `gemv.bf16_dot` turns on the opt-in native bfloat16 dot-product BF16
+  decode/multi-row GEMV (`native_bf16_dot`, `native_bf16_dot_res`,
+  `native_mrow_bf16_dot`, built from `native_gemv_bf16.comp -DUSE_BF16_DOT`),
+  gated on `caps.f16 && caps.bf16 && caps.bf16_dot`. Takes precedence over
+  `gemv.subgroup_rotate` when both are enabled. Default: `false`.
+- `gemv.subgroup_rotate` turns on the opt-in `VK_KHR_shader_subgroup_rotate`
+  butterfly reduction for the BF16 decode/multi-row GEMV (`native_bf16_sgrot`,
+  `native_bf16_sgrot_res`, `native_mrow_bf16_sgrot`, built from
+  `native_gemv_bf16.comp -DUSE_SGROT`), gated on `caps.subgroup_rotate`.
+  Overridden by `gemv.bf16_dot` when both are enabled. Default: `false`.
+- `gemv.coopvec` turns on the opt-in `VK_NV_cooperative_vector` F16 decode
+  (`m = 1`) GEMV (`native_f16_coopvec`, `native_f16_coopvec_res`, built from
+  `native_gemv_f16_coopvec.comp`, `M = 16, K = 32`), gated on
+  `caps.f16 && caps.coopvec`, `in_f % 32 == 0 && out_f % 16 == 0`, and 64-byte
+  BDA alignment (unsupported shapes fall through cleanly to `linear_f16` /
+  `linear_res`). Default: `false`.
+- `gemm_bf16cm.enabled` turns on the opt-in native bfloat16 cooperative-matrix
+  prefill GEMM (`native_gemm_warp -DBF16CM`), gated on `caps.bf16_coopmat`.
+  Default: `false`.
+- `gemm_f8cm.enabled` turns on the opt-in experimental FP8 (E4M3)
+  cooperative-matrix Q8_0 prefill GEMM (`native_gemm_f8cm_q8_0`), gated on
+  `caps.f8_coopmat`. Default: `false`.
+- `gemm_f8cm.coopmat2` turns on the opt-in `VK_NV_cooperative_matrix2`
+  in-fragment descale epilogue for the FP8 cooperative-matrix Q8_0 prefill GEMM
+  (`native_gemm_f8cm_cm2_q8_0`, `native_gemm_f8cm_cm2_q8_0_n128`, built from
+  `native_gemm_f8cm_q8_0.comp -DUSE_CM2`), gated on
+  `caps.f8_coopmat && caps.coopmat2 && gemm_f8cm.enabled`. Default: `false`.
+- `gemm.kq_fma` turns on the fp32 K-quant prefill GEMM (`native_gemm_kq_fma`:
+  Q4_0/Q4_K/Q6_K weights dequantized in-shader, f32 activations) on a device
+  without cooperative matrices, in place of the int8 GEMMs where the int8 dot is
+  live and of the per-row f32 GEMV where it is not. Default: off on every
+  device. Where int8 arms run, only those Linears move to f32, and gemma-3
+  measured further from the CPU reference with that mix than all-int8; where
+  none run, the tile put gemma-3 outside a float row that the per-row GEMV meets
+  ([`gpu-tolerance.md`](gpu-tolerance.md), "Mixing f32 and int8 prefill Linears"
+  and "The fp32 K-quant prefill GEMM in the float runs"). Set, it still leaves a
+  shape to the kernels it ran without it when the device's shared memory cannot
+  hold the tile, the tile grid would pass `maxComputeWorkGroupCount[0]`, or the
+  weight is past the 2³² addressing cap. Its split-k sum pass splits its grid in
+  two dimensions past 65,535 workgroups, Vulkan's guaranteed minimum, on every
+  device, whatever limit the device reports.
+- `gemm.kq_fma_split_k` lets that GEMM split its k range across workgroups when
+  its tiles alone would leave compute units idle; `splitk_reduce_kahan` sums the
+  slices. Off, every shape runs one slice, which changes the last bits. Default:
+  on for every device. On the NVIDIA MX550 one slice measured faster, but no row
+  sets it there, since `gemm.kq_fma` has no row on that card either
+  (B-MX550-FLOAT-FORWARD). The MX550 run used Qwen3-0.6B Q4_K_M with
+  `gemm.kq_fma` on, three alternated rounds of `infr bench -r 3` under
+  `agent-lock perf`:
+  - **pp512:** 1415.7, 1385.2 and 1373.5 t/s with one slice, against 1308.0,
+    1275.4 and 1267.6 split.
+  - **pp2048:** 1081.7 to 1093.8 t/s with one slice. Split, every round hit the
+    card's slow mode (B-MX550-SLOW-MODE) in one rep, with clean reps of 1018.7
+    to 1047.6. One slice reaches that mode too, only later: it stalled in 3 of 3
+    longer runs (`-r 6`).
+  - **Accuracy:** on Qwen3-0.6B, `infr tune check` passes every row both ways.
+    That is the only model measured with this parameter alone. gemma-3-1b fails
+    its int8 rows under `gemm.kq_fma` with one slice (B-MX550-FLOAT-FORWARD),
+    the fp32/int8 mix, not the slice count. One slice moved each configuration's
+    checks both ways, the largest moves away being decode `kl_max` 8.3e-6 to
+    1.4e-5 on `gpu-float` (bound 8.5e-5) and 5.3e-3 to 6.1e-3 on
+    `gpu-kv-q8-float` (bound 0.039).
 - `attn_split.decode_min_chunk` is the fewest keys per chunk of decode split-K
   attention. Default: 16 on a discrete device in the slow class (wave64-only, or
   neither matrix units nor an accelerated int8 dot), 64 elsewhere. It changes
@@ -498,11 +626,416 @@ on wherever it applies:
   responsive), and on an integrated GPU under the AMD Windows driver by a table
   row; described under "Which queue inference runs on" below.
 
-Three parameters are not kernel choices; they decide how a forward is cut into
-submits, so that no submit runs long enough for a driver's watchdog to reset the
-GPU and drop the work. That limit is a time, about 2 s by default on both
-systems measured: Windows' `TdrDelay`, and amdgpu's `lockup_timeout` on Linux
-(2000 ms, issue 94). Vulkan does not report either, so the defaults assume it.
+`mmv_mw.decode_int8@<format>` decides, per weight format, whether a one-row
+`Linear` takes the int8 decode GEMV (`native_mmv_mrow_*` at one row, its
+activations quantized to int8 per 32-element block) on a device with an int8
+dot, and an MTP verify batch the int8 multi-row GEMV, so that the two streams
+match; off, both take the dequantizing float GEMVs. The formats are `q4_k`,
+`q6_k`, `q2_k`, `q3_k`, `q5_k`, `q8_0`, `q4_0`, `q5_0`, `q4_1`, `q5_1`,
+`iq4_nl`, `iq4_xs` and `q2_0`. Default: on for all 13 formats, with a table row
+turning `q4_k` off on AMD RDNA4 under RADV (`radv-rdna4-q4k-decode-float`, where
+the float GEMV measured faster; `CHANGELOG.md`).
+`INFR_TUNE=mmv_mw.decode_int8=false` takes every format off the int8 decode
+GEMVs, `=true` puts every one on; `mmv_mw.decode_int8@q4_k=false` one format.
+Ordinary prefill does not read it.
+
+`mmv_mw.min_elems` is the fewest weight elements (`in_f * out_f`) that take the
+one-row int8 decode GEMV (`0` removes the floor; `max` disables it). Default:
+`2097152` (2M, keeping tiny `k`/`v` projections off the int8 decode path where
+per-dispatch `quant_q8` overhead dominated on RDNA3), lowered to `0` by built-in
+rows for integrated Intel Xe1 under Mesa ANV
+(`intel-xe-lp-anv-integrated-mmv-mw-min-elems`) and the NVIDIA MX550
+(`nvidia-mx550-mmv-mw-min-elems`).
+
+`mmv_mw.q2_warp` selects the 1-warp (32-lane) int8 dp4a `Q2_0` decode GEMV
+(`native_mmv_q2_warp`) and its bit-identical multi-row MTP-verify twin
+(`native_mmv_q2_warp_mrow`) for `Q2_0` weights with `in_f % 64 == 0` and
+`w_base % 64 == 0`, controlled by `mmv_mw.decode_int8@q2_0`, `mmv_mw.moe_float`,
+and `mmv_mw.min_elems`. Accepted values: `off` (default, keeping
+`native_mmv_mrow`), `nr2` (32 K-lanes/output, 2 outputs/WG), `k16_nr1` (2×16
+K-lanes/output, 2 outputs/WG), or `k16_nr2` (2×16 K-lanes/output, 4 outputs/WG).
+Built-in rows set `nr2` on integrated Intel Xe1 under Mesa ANV
+(`intel-xe-lp-anv-integrated-mmv-q2-warp`) and `k16_nr1` on the NVIDIA MX550
+(`nvidia-mx550-mmv-q2-warp`).
+
+`mmv_mrow.min_elems`, `mmv_mrow.min_m`, `mmv_mrow.narrow_max_m`,
+`mmv_mrow.max_m`, `mmv_mrow.max_out_f`, `mmv_mrow.wide_out_f_max` and
+`mmv_mrow.m16_wide_out_f_max` set the entry gates and band width ceilings for
+the multi-row GEMV (`native_mmv_mrow_*` for int8 on devices with an int8 dot,
+and `native_gemv_mrow` for float); a shape in the 2..=8 multi-row band that
+misses an int8 gate keeps the dequantizing float multi-row GEMV
+(`native_gemv_mrow`), while a shape outside its band (`m > narrow_max_m` with
+`out_f > wide_out_f_max` or `out_f > m16_wide_out_f_max`, or `m > max_m`) or in
+the 9..=16 band that misses an int8 gate falls through to the tiled GEMM:
+
+- `mmv_mrow.min_elems` is the fewest weight elements (`in_f * out_f`) that take
+  the int8 multi-row GEMV (`0` removes the floor). Default: `8388608` (8M),
+  lowered to `0` by built-in rows for integrated Intel Xe1 under Mesa ANV
+  (`intel-xe-lp-anv-integrated-mrow-int8-small`), integrated AMD RDNA2 under the
+  AMD Windows driver (`amd-proprietary-rdna2-integrated-mrow-int8-small`), and
+  the NVIDIA MX550 (`nvidia-mx550-mrow-int8-small`).
+- `mmv_mrow.min_m` (`2..=16`) is the fewest token rows `m` that take the int8
+  multi-row GEMV. Default: `3` (`m = 2` keeps the float multi-row GEMV), lowered
+  to `2` by `intel-xe-lp-anv-integrated-mrow-int8-small`,
+  `amd-proprietary-rdna2-integrated-mrow-int8-small`, and
+  `nvidia-mx550-mrow-int8-small`.
+- `mmv_mrow.narrow_max_m` (`1..=16`) is the max token rows `m` taking the narrow
+  multi-row GEMV sub-band at any output width before `wide_out_f_max` /
+  `m16_wide_out_f_max` apply. Default: `4`.
+- `mmv_mrow.max_m` (`2..=16`) is the max token rows `m` admitted to the
+  multi-row GEMV bands (setting `8` disables the 9..=16 two-slice int8 band).
+  Default: `16`.
+- `mmv_mrow.max_out_f` is the strict upper bound on output width
+  (`out_f < max_out_f`; `max` removes the ceiling, `0` turns the int8 multi-row
+  GEMV off). Default: `65536` (keeps vocab-sized `lm_head` projections on the
+  float multi-row GEMV).
+- `mmv_mrow.wide_out_f_max` is the inclusive output-width ceiling
+  (`out_f <= wide_out_f_max`; `max` removes the ceiling, `0` restricts
+  `MROW_BAND` to `m = 2..=4`) for 5..=8 rows (`m = 2..=4` ignores this ceiling;
+  the int8 arm still checks `mmv_mrow.max_out_f`). Default: `65536` (promoted
+  cross-tier win across RX 7900 XTX, integrated AMD RDNA2 under
+  `AMD_PROPRIETARY`, integrated Intel Xe1 under Mesa ANV, and NVIDIA MX550;
+  keeps fused `gate+up` projections on multi-row GEMV at `pp8`).
+- `mmv_mrow.m16_wide_out_f_max` is the inclusive output-width ceiling
+  (`out_f <= m16_wide_out_f_max`; `max` removes the ceiling, `0` turns the
+  9..=16-row int8 band off) for 9..=16 rows (the int8 arm still checks
+  `mmv_mrow.max_out_f`). Default: `65536` (promoted cross-tier win across RX
+  7900 XTX, integrated AMD RDNA2 under `AMD_PROPRIETARY`, and integrated Intel
+  Xe1 under Mesa ANV); built-in row `nvidia-mx550-mrow-wide-out-f` explicitly
+  opts out to `8192` on the NVIDIA MX550 where 64x64 MMQ beats `m16` at
+  `out_f = 13824`.
+
+`mmv_mrow.q4k_packed_meta` makes the Q4_K four-output int8 decode GEMV
+(`native_mmv_mrow_q4k_o4`, `_o4_m4`, `_o4_m4_res`) read each super-block header
+with one 16-byte load instead of six or eight byte reads, by sub-block; the
+output is bit-identical. Default: on across all Vulkan devices (promoted after
+proving bit-identical wins across AMD RDNA2 iGPUs under AMD Windows and RADV,
+integrated Intel Xe1 under Mesa ANV, and NVIDIA MX550, while flat on discrete RX
+7900 XTX; [`perf/vulkan-q4k-packed-meta.md`](perf/vulkan-q4k-packed-meta.md)).
+
+`attn_nc_fa.pv_unroll8` picks the P·V loop of the non-coopmat flash prefill
+attention (`attn_nc_fa_hd128`, `_hd256`, `_hd512`, the path a device without a
+usable f16 cooperative matrix takes). On, it unrolls `PV_UNROLL` keys at a time
+inside a loop the driver must not unroll, which avoids the register spill that
+the full unroll causes on RADV GCN; off, it takes the `_pvfull` twins
+(`-DPV_FULL_UNROLL`), whose plain loop over a block's keys the driver may unroll
+whole. Both sum the same products in the same order. Default: on, on every
+device; no table row turns it off yet (`CHANGELOG.md` has the measurements).
+
+`attn_nc_fa.gqa_heads` (1, 2 or 4) is how many query heads of one KV group a
+workgroup of the non-coopmat flash prefill attention takes. At 1 each workgroup
+takes one head's 32-row query tile (16 rows at head dim 512), so the heads that
+share a KV head each read the whole K/V prefix; at 2 or 4 (the `_g2` and `_g4`
+builds) it takes 16 or 8 rows of each of 2 or 4 heads, 8 or 4 at head dim 512,
+so each K/V block it stages serves that many heads. A layer whose heads per KV
+head the value does not divide takes the largest of 2 and 1 that does (MHA takes
+1). The output is bit-identical to 1. Default: 2 across all Vulkan devices
+(promoted after proving bit-identical across all three measured non-coopmat
+hardware classes: integrated Intel Xe1 under Mesa ANV, integrated AMD RDNA2
+under the AMD Windows driver, and NVIDIA MX550).
+
+`attn_flash.min_head_rows` and `attn_flash.min_kv_deep` set the small-m deep-KV
+entry floors for the flash prefill tiers (64+ query rows take flash at any
+depth):
+
+- `attn_flash.min_head_rows` is the fewest `query rows * KV heads` tiles that
+  take coopmat flash attention below 64 query rows (and also the ceiling below
+  which `attn_mrows` widens to 8 rows at `hd == 128`). Default: `64`.
+- `attn_flash.min_kv_deep` is the fewest cached keys for the small-m flash tier
+  across coopmat flash, GQA-folded flash (`flash_fold_plan`), and non-coopmat
+  flash (`attn_nc_fa`). Default: `8192`; lowered to `1024` for integrated Intel
+  Xe1 under Mesa ANV (`intel-xe-lp-anv-integrated-attn-depth-short`) and
+  integrated AMD RDNA2 under the AMD Windows driver
+  (`amd-proprietary-rdna2-integrated-attn-depth-short`).
+
+`attn_mrows.enabled`, `attn_mrows.min_rows`, and `attn_mrows.min_kv` control the
+rows-batched split-K attention tier (`attn_partial_mrows_c256`) for small-m
+deep-KV prefills:
+
+- `attn_mrows.enabled` turns the heuristic tier on or off
+  (`kernels.vulkan.mrows_attn = false` still forces it off, and `= true` still
+  forces it on as a diagnostic escape). Default: `true`.
+- `attn_mrows.min_rows` (`2..=64`) is the fewest query rows that take the
+  rows-batched split-K tier at `attn_mrows.min_kv+` keys (`hd == 128` shapes
+  with `rows * nkv < attn_flash.min_head_rows` also enter from 8 rows). Default:
+  `12`; lowered to `4` for integrated Intel Xe1 under Mesa ANV
+  (`intel-xe-lp-anv-integrated-attn-depth-short`) and integrated AMD RDNA2 under
+  the AMD Windows driver (`amd-proprietary-rdna2-integrated-attn-depth-short`),
+  and to `2` for the NVIDIA MX550 (`nvidia-mx550-attn-depth-short`).
+- `attn_mrows.min_kv` is the fewest cached keys that take the rows-batched
+  split-K tier. Default: `8192`; lowered to `2048` for integrated Intel Xe1
+  under Mesa ANV (`intel-xe-lp-anv-integrated-attn-depth-short`) and integrated
+  AMD RDNA2 under the AMD Windows driver
+  (`amd-proprietary-rdna2-integrated-attn-depth-short`), and to `1024` for the
+  NVIDIA MX550 (`nvidia-mx550-attn-depth-short`).
+
+`attn_flash.row_own` puts the cooperative-matrix flash prefill's O tile in
+loop-carried accumulators (`attn_flash_own`) instead of the shared `Os` slab.
+The online-softmax rescale goes through a 1 KB per-subgroup scratch, which drops
+the tile's shared memory from 62,208 to 37,632 bytes at 64 query rows and lets
+another workgroup fit a WGP. The output is bit-identical to `attn_flash_warp` at
+the same split boundaries. Default: off, except on discrete RDNA3, where the
+rows `radv-rdna3-flash-row-own` (RADV) and `amd-proprietary-rdna3-flash-row-own`
+(the AMD Windows driver) turn it on.
+
+`attn_flash.sg_rows` sends the coopmat flash prefill at head dim 128 over a
+bound f16 KV cache to `attn_flash_sg`, in which each of a workgroup's four
+subgroups owns 16 query rows outright: their scores and probabilities in a 4 KB
+slab of its own, their O in coopmat accumulators across the whole key loop, and
+no workgroup barrier. It sums the same products in the same order as
+`attn_flash_warp` and `attn_flash_warp_bm32`, so the output is bit-identical,
+and it takes 16 KB of shared memory where `attn_flash_warp_bm32` takes 31 KB. At
+one split and at several it replaces the warp and `attn_flash.row_own` kernels;
+every other flash build keeps the one it takes with the parameter off: another
+head dim (`attn_flash`, `attn_flash_partial`), the BDA builds
+(`INFR_KV_COOPMAT_BDA`), the staged and dequant-in-flash builds, and
+`kernels.vulkan.flash_warp = false`. A device without subgroup shuffle and vote
+in compute shaders keeps it off, and the tuning report says so. Default: off,
+and on for AMD RDNA4 under RADV (`radv-rdna4-flash-sg-rows`) and discrete AMD
+RDNA3 under the AMD Windows driver (`amd-proprietary-rdna3-flash-sg-rows`)
+([`perf/vulkan-long-context.md`](perf/vulkan-long-context.md)).
+
+`attn_flash.gqa_fold` makes a flash-prefill tile row a `(token, query head)`
+pair: the `g = nh/nkv` query heads of one KV head take the tile's consecutive
+rows, so a handful of tokens fills a 16-, 32- or 64-row tile instead of one
+token a row. On flash-admitted small-m GQA calls
+(`rows * nkv >= attn_flash.min_head_rows`, `rows < 64`,
+`kv_len >= attn_flash.min_kv_deep`, bound f16 cache at head dim 128 with
+`kernels.vulkan.flash_warp = true`), it selects the folded `attn_flash_own`
+build (`attn_flash_own_fold{,_bm32,_bm16}`), taking precedence over
+`attn_flash.sg_rows` and `attn_flash.row_own` while keeping unfolded prefill on
+those builds, and raises the split-K count up to 32 as the shrunken grid needs
+to fill the device's compute units (sizing the partials scratch for the resolved
+count). Shapes below `attn_flash.min_head_rows` stay on `attn_partial`. K/V
+reads, the online softmax and the split partial layout are unchanged; the output
+bits move (tile row mapping and, for a small grid, the raised split boundaries).
+Default: off, and on for discrete AMD RDNA3 under the AMD Windows driver
+(`amd-proprietary-rdna3-flash-gqa-fold`)
+([`perf/vulkan-long-context.md`](perf/vulkan-long-context.md)).
+
+`attn_split.decode_gqa_heads` (`auto`, 1, 2, 4, or a ladder) is how many query
+heads of one KV group a workgroup of the decode split-K attention
+(`attn_decode`) takes. At 1 each workgroup takes one head and one chunk of keys,
+so the heads that share a KV head each load that chunk's K and V rows; at 2 or 4
+(the `attn_decode_g2` and `attn_decode_g4` builds) each K and V row a workgroup
+loads serves that many heads. It applies at head dim 128 without a sliding
+window, where those builds exist; other layers take 1, and a layer whose heads
+per KV head the value does not divide takes the largest of 2 and 1 that does.
+The output is bit-identical to 1. It pays where a layer's K/V no longer fits the
+device's last-level cache: on the RX 7900 XTX, Qwen3-8B decode at depth 32768 is
+24.3% faster at 2 than at 1, on the Raphael iGPU Qwen3-1.7B at depth 8192 is
+7.0% faster, on integrated Intel Xe1 Qwen3-0.6B is 11% to 43% faster at depths
+16384 to 32768, and on the NVIDIA MX550 Qwen3-0.6B at depth 4096 is 3.5% faster
+([`perf/vulkan-long-context.md`](perf/vulkan-long-context.md)). Default: `2`
+(proven bit-identical cross-tier win across discrete AMD RDNA3, integrated AMD
+RDNA2, integrated Intel Xe1, and NVIDIA MX550). `auto` selects the built-in
+ladder `1@0;2@1;4@4` over the layer's K and V bytes together
+(`kv_len · nkv · hd · element size · 2`) against `device.llc_bytes`: one head
+while the K/V fits the cache, two from one cache's worth, four from four (two
+query heads a KV head clamp the top step to 2; an unknown cache figure keeps 1).
+An explicit `auto`, fixed value, or ladder in the tuning file, config,
+`INFR_TUNE` or `--set` replaces the default.
+
+#### Ladder values
+
+A tuning parameter may take a **ladder**: steps chosen by how far a measured
+axis has grown. The value is `value@threshold;value@threshold;…`, e.g.
+`1@0;2@1;4@4` — the value in force once the axis has reached the threshold times
+the parameter's unit. The first threshold is 0 (below every later one),
+thresholds ascend, and a threshold is a decimal with up to three places
+(`2@1.5`). Steps are separated by `;`, not `,`, because the tuning lists
+(`INFR_TUNE`, `--set kernels.vulkan.tune=<list>`) already split their entries on
+commas; the single-value form `--set kernels.vulkan.tune.<param>=<value>` takes
+its value verbatim. `auto` selects the parameter's built-in ladder; a fixed
+number is one value at every size. A ladder is a string value, so it round-trips
+through a table row, the tuning file, `INFR_TUNE` and `--set`, and the tuning
+hash sees its canonical spelling.
+
+For `attn_split.decode_gqa_heads` the axis is the layer's K/V bytes divided by
+`device.llc_bytes`, so the same ladder over another card reads:
+
+```
+INFR_TUNE=attn_split.decode_gqa_heads='1@0;2@0.5;4@2' \
+  infr bench --dev Vulkan0 Qwen3-8B-Q6_K.gguf -p 0 -n 64 -d 32768 -r 3
+```
+
+which takes 1 while the K/V is under half a cache, 2 from half to two caches,
+and 4 past two. A device row can carry its own ladder the same way
+(`params = { "attn_split.decode_gqa_heads" = "1@0;2@1;4@4" }`).
+
+The mechanism (`crates/infr-vulkan/src/tuning/ladder.rs`) is generic: a consumer
+supplies the measured scalar and the unit its thresholds are counted in, so the
+same value form can size a choice by cache ratio, by depth in tokens, or by a
+model's size. `attn_split.decode_gqa_heads` is the first adopter. The next
+natural one is `attn_nc_fa.gqa_heads`: the prefill recorder already knows the
+prefix length and the layer's dims, so it can evaluate a ladder over the
+prefix's K/V bytes against the same figure (a static forward, so no replay tape
+to re-record). The decode chunk (`attn_split.decode_min_chunk`), the prefill
+flash tile and the GEMM split-K picks can follow the same way; a parameter that
+adopts it names its axis and unit in its `rule` and `doc`.
+
+`device.i8_dot` lets the packed int8 dot kernels run: the dp4a decode GEMVs and
+prefill GEMMs, and every other kernel choice that needs the device's int8 dot.
+Off, the device runs what a device without the dot runs. `caps.i8_dot` requires
+hardware-accelerated 4x8 signed packed int8 dot
+(`integerDotProduct4x8BitPackedSignedAccelerated`), so software-emulated
+`VK_KHR_shader_integer_dot_product` paths are treated as unavailable (`i8dot:n`
+in the banner). Default: on wherever the device has hardware-accelerated int8
+dot. (An integrated Intel Xe1 GPU under Mesa ANV had it off by a table row until
+two int8 codes per activation, `gemm.mmq_lo` below, replaced that row.) It
+narrows only what the backend uses, never what the device reports:
+`kernels.vulkan.i8_dot = false` (`INFR_NO_I8DOT`) still turns the dot off on
+every device, and either one off is enough. Unlike that switch, the parameter
+leaves `VK_KHR_shader_integer_dot_product` enabled on the device. The device
+banner shows `i8dot:y(off)` where the device has hardware-accelerated int8 dot
+and either switch keeps the backend from using it.
+
+`device.llc_bytes` is the GPU's last-level cache size in bytes, for the kernel
+choices that size their work by it; 0 means not known. On an RDNA2 or later
+discrete AMD card that is the Infinity Cache. Elsewhere the sweep below finds
+whatever level the GPU's reads fall from last: on the Raphael iGPU a level below
+1 MiB; on NVIDIA and Intel GPUs which level that is has not been checked, and an
+Intel integrated GPU, which shares the CPU's last-level cache, may show that
+cache. The cache-aware decode ladder reads it: `attn_split.decode_gqa_heads`'s
+`auto` (or custom ladder) value compares a layer's K/V bytes against it, and a
+decode forward settles it before recording when `auto` or a ladder is selected
+([`plan/26-cache-aware-gpu-sizing.md`](plan/26-cache-aware-gpu-sizing.md));
+`infr tune show` reads it too. It comes from the first of:
+
+1. a setting: `INFR_TUNE=device.llc_bytes=<bytes>`,
+   `--set kernels.vulkan.tune.device.llc_bytes=<bytes>` or
+   `[kernels.vulkan.tune]` (0 says not known and turns the measurement off);
+2. a device row holding the card's published figure: the RX 7900 XTX's 96 MiB
+   and the RX 9060 XT's 32 MiB, under the AMD Windows driver and RADV, from
+   AMD's product specifications (each row cites its page);
+3. a measurement: a read-bandwidth sweep over buffers from 64 KiB to 1 GiB (or
+   less: a quarter of the largest device-local heap, the device's largest
+   storage buffer and allocation, and a quarter of the device memory free to the
+   process after `kernels.vulkan.vram_limit`), four sizes to a doubling, each
+   read until 256 MiB have gone by, the fastest of three reads counting. The
+   figure is the size where the rate crosses halfway from the last cache level's
+   to the memory's; 0 when the rates show no such drop inside the sweep. A sweep
+   whose buffer does not land in device-local memory is refused (0 for that
+   process).
+
+A setting or row resolves when the device opens, with every other parameter. The
+measurement does not: it is settled the first time something reads the figure,
+so opening a device costs nothing for it. `infr tune show` reads it, and so does
+a decode forward of a graph with a one-row attention when
+`attn_split.decode_gqa_heads` is `auto` or a ladder: the grouped ladder is
+chosen from it, so the first such forward (`adapter::settle_llc_for_decode`)
+settles it before recording, running the sweep then when no figure is kept yet.
+`infr devices` prints a row, a setting or the kept figure without settling. A
+figure is kept in `~/.cache/infr/vk-llc-<vendor>-<device>-<name-hash>.bin`
+(beside the pipeline cache, keyed by the driver version and the device name)
+only when the sweep found a positive drop and read up to its fixed limits, the
+ones that do not move with load: a sweep the free memory cut short, or one that
+found no drop, holds for that process only, and the next process to read the
+figure measures again. Once a figure is kept, a later read takes it from there
+until a new driver version, or until the file is deleted, which measures again.
+`kernels.vulkan.pipeline_cache_disk = false` (`INFR_NO_PIPELINE_CACHE`) turns
+the file off too: every process that reads the figure then sweeps.
+
+`infr tune show` prints the figure and where it came from: the row, the setting,
+or `default; measured by the bandwidth sweep` with the file it is kept in (or,
+when that run measured it, the knee and the two rates). `infr devices` prints it
+without opening the device, from a setting, a row or the kept file, and says
+`not measured yet` otherwise, or `not known: the tuning does not resolve (…)`
+when the tuning file does. It resolves the tuning per device as an open does: a
+conflicting tuning-file row and an unmatched `disable` id are a property of the
+file and the config, so it warns about each once for the whole listing, and a
+dropped row value or a contributed row in use once per device, where it applies.
+To measure a card that has a row, bypass the row
+(`--set kernels.vulkan.tuning.disable=<row id>`). The tuning hash leaves the
+measured figure out (see above). The sweep reads the whole device's cache while
+nothing else runs, so on a card shared with other work the cache a model can
+count on is smaller; a fixed value is the override for that.
+
+`gemm.mmq_lo` runs the non-coopmat tier's int8 prefill GEMMs (the dense `mmq`
+tiles and the dp4a K-quant GEMM) on two int8 codes per activation: the quantizer
+also writes a second code for what the first leaves, and the GEMMs dot both, for
+about 16-bit activation precision at the cost of a second int8 dot. A format
+with a `-DACT_LO` build reads both codes in one dispatch; any other format
+without a block-sum term runs its plain GEMM once per code. Default: off, since
+one code is faster, except on an integrated Intel Xe1 GPU (Xe-LP and Xe-LPG)
+under Mesa ANV, where a class row turns it on because one code fails gemma-3's
+Int8 row there (`CHANGELOG.md`). Cooperative-matrix devices, the decode GEMVs
+and the routed experts' GEMMs do not read it. The accuracy and the prefill cost
+measured are in [`gpu-tolerance.md`](gpu-tolerance.md), "Two int8 codes per
+activation".
+
+`gemm.dp4a_kq` and `gemm.dp4a_kq_min_rows` control the non-coopmat tier's Q4_K,
+Q5_K and Q6_K prefill GEMMs on the register-blocked int8-dot GEMM
+(`native_gemm_dp4a_kq`) wherever its shape contract holds and
+`m > gemm.dp4a_kq_min_rows` (`1..=4096`, default `64`); at or below that row
+floor, or with `gemm.dp4a_kq = false`, they take the per-dtype
+`native_gemm_mmq_*` tile instead, on one int8 code or on two (`gemm.mmq_lo`)
+alike. Default: `gemm.dp4a_kq = true` (except on integrated Intel Xe1 under Mesa
+ANV via `intel-xe-lp-anv-integrated-no-dp4a-kq` and on the NVIDIA MX550 via
+`nvidia-mx550-no-dp4a-kq`, where table rows turn it off) and
+`gemm.dp4a_kq_min_rows = 64`. `INFR_TUNE=gemm.dp4a_kq=false` turns it off
+everywhere; it has no older spelling.
+
+`gemm_warp.bm32_max_m`, `gemm_warp.bm16_max_m`, `gemm_warp.wide_min_grid`,
+`gemm_warp.wide_tile`, and `gemm_warp.direct_a` control tile selection for the
+cooperative-matrix warp prefill GEMM (`native_gemm_warp`):
+
+- `gemm_warp.bm32_max_m` (`0..=256`, default `24`) is the max token rows `m`
+  selecting the `BM=32` tile over `BM=64` (`0` disables `BM=32`;
+  `kernels.vulkan.small_bm = false` also forces `BM=64`).
+- `gemm_warp.bm16_max_m` (`0..=256`, default `16`) is the max token rows `m`
+  selecting the `BM=16` tile over `BM=32` within the `BM=32` band (`0` disables
+  `BM=16`; `kernels.vulkan.bm16 = false` also forces `BM=32`).
+- `gemm_warp.wide_min_grid` (`0..=65536`, default `128`) is the minimum `BN=256`
+  tile grid count before taking the wide `BN=256` tile instead of narrow
+  `BN=128`.
+- `gemm_warp.wide_tile` (default `false`) enables the wide `BN=256` `A_GLOBAL`
+  tile when its grid reaches `gemm_warp.wide_min_grid`
+  (`kernels.vulkan.gemm_wide_tile = true` also enables it).
+- `gemm_warp.direct_a` (default `false`) fuses the `store_f16` pass into the
+  warp GEMM by reading f32 activations directly and casting to f16 in shared
+  memory (`kernels.vulkan.gemm_direct_a = true` also enables it).
+
+`split_k.min_k` (`128..=65536`, default `1024`) and `split_k.max_splits`
+(`1..=32`, default `8`) set the minimum input width `k` eligible for coopmat
+prefill GEMM split-K and the maximum K split count (`1` disables split-K),
+alongside `split_k.fixed_grid`, `split_k.fill_per_cu`, and
+`split_k.scale_by_cu`.
+
+`moe_mmq.bm32_max_avg_rows`, `moe_mmq.wide_bn_max_k`, and
+`moe_mmq.wide_bn_small_tile` control tile selection for batched MoE expert MMQ
+GEMMs (`native_gemm_mmq_*_xp*`):
+
+- `moe_mmq.bm32_max_avg_rows` (`0..=256`, default `24`) is the max average rows
+  per active expert (`rows * n_used / n_expert`) selecting `BM=32` over `BM=64`
+  (`0` disables `BM=32`).
+- `moe_mmq.wide_bn_max_k` (`0..=65536`, default `1024`) is the max input width
+  `k` for the `BM=64` expert tile to take the wide `BN=128` kernel (`_xp128`) on
+  `Q4_K`/`Q6_K` (`0` disables `BM=64` wide-N).
+- `moe_mmq.wide_bn_small_tile` (default `true`) controls whether the `BM=32`
+  expert tile is eligible for the wide `BN=128` kernel (`_xp32w`) on
+  `Q4_K`/`Q6_K`.
+
+`gemm.mmq_wide` and `gemm.mmq_wide_min_m` select the wide, register-cached,
+bank-conflict-free non-coopmat dp4a prefill MMQ GEMM (`native_gemm_mmq_wide`:
+`Q4_K`, `Q6_K`, `Q5_0`, `Q8_0`, and `Q2_0`, plain and `-DACT_LO` two-code alike)
+when `gemm.dp4a_kq` does not take the shape. `gemm.mmq_wide` accepts `off`,
+`128x64`, or `128x128` (default `off`; built-in rows set `128x64` on integrated
+Intel Xe1 under Mesa ANV via `intel-xe-lp-anv-integrated-gemm-mmq-wide`, on
+integrated AMD RDNA2 under `AMD_PROPRIETARY` via
+`amd-proprietary-rdna2-integrated-mmq-wide`, and on the NVIDIA MX550 via
+`nvidia-mx550-gemm-mmq-wide`). `gemm.mmq_wide_min_m` (`1..=max`, default `65`)
+is the fewest rows `m` that take the wide tile; smaller batches stay on the
+64×64 `mmq` tile. Requires `in_f % 64 == 0`, `out_f % bn == 0`, block-aligned
+weight offsets (`256` for `Q4_K`/`Q6_K`, `64` for `Q2_0`, `32` for
+`Q5_0`/`Q8_0`), and shared memory within the device's limit.
+
+Four parameters are not kernel choices; they decide a forward's default prefill
+chunk height and how a forward is cut into submits, so that no submit runs long
+enough for a driver's watchdog to reset the GPU and drop the work. That limit is
+a time, about 2 s by default on both systems measured: Windows' `TdrDelay`, and
+amdgpu's `lockup_timeout` on Linux (2000 ms, issue 94). Vulkan does not report
+either, so the defaults assume it.
 
 `submit.initial_dispatches` is the submit splitter's dispatch cap before any
 forward has been measured (`0` = no cap). Its default is 128 on an integrated
@@ -596,6 +1129,19 @@ mid-sized model's forward at the default batch takes no cut. SmolLM3-3B at
 pass: one is owed, the other comes from its estimate standing above the real
 time.
 
+`submit.ubatch_rows` (range `16..=4096`) is the default prefill chunk height
+(rows per forward) when `device.ubatch` / `INFR_UBATCH` / `--ubatch` is unset.
+Its generic default is `1024` on a discrete GPU and
+`infr_core::integrated_ubatch_rows(compute_units)` on an integrated GPU (`128`
+at `<= 2` compute units or unknown, scaling up with compute units to at most
+`1024`). Table row `intel-xe-lp-anv-integrated-submit-ubatch-rows` raises
+integrated Intel Xe1 under Mesa ANV to `256`, where larger chunks amortize
+dispatch and weight-streaming overhead across prefill (`+3.1%` to `+19.2%`
+across `Qwen3-0.6B`, `Qwen3-1.7B`, and `gemma-3-1b-it`). Explicit
+`device.ubatch` / `INFR_UBATCH` / `--ubatch` still takes precedence over
+`submit.ubatch_rows`, and adaptive VRAM placement and multi-GPU conservative
+capability merging may still clamp the chunk lower.
+
 **Which queue inference runs on.** A GPU takes work on queues, and most devices
 have at least two kinds: a universal one that does graphics and compute, which
 is the one your desktop's compositor draws its frames on, and often a
@@ -643,8 +1189,7 @@ infr bench model.gguf --set kernels.vulkan.tune.queue.family=graphics
 ```
 
 `--set` is accepted by `infr run`, `infr bench`, `infr serve` and
-`infr tune show`. Any other word is an error that lists the three. The older
-`kernels.vulkan.gfx_queue = true` (`INFR_GFX_QUEUE`) is an alias of `graphics`.
+`infr tune show`. Any other word is an error that lists the three.
 `infr tune show` prints the value, where it came from and the family that was
 picked, and the startup log has the same line:
 
@@ -678,7 +1223,7 @@ the last one that sets a parameter wins, per parameter:
 ```toml
 [kernels.vulkan.tune]
 "gemv_sg.rows" = 4
-"mmv_mw.warps@q4_k" = 2
+"mmv_mw.decode_int8@q4_k" = false
 
 [kernels.vulkan.tuning]
 rows = false              # INFR_TUNE_NO_ROWS: generic defaults only, no table rows
@@ -698,11 +1243,16 @@ otherwise match nothing); `name` is a free substring and cannot be checked.
 
 **`rows = false` means generic defaults only, everywhere.** It drops every
 built-in row, including the two the AMD proprietary driver's GEMM choices come
-from: on that driver it turns off the int8 cooperative-matrix K-quant prefill
-GEMM and the compute-unit-scaled split-K window, so prefill takes the f16
-coopmat GEMM — about a third slower pp512 on the RX 7900 XTX (11.9k against 7.5k
-t/s on Qwen3-1.7B Q4_K_M when that GEMM landed). `infr tune show` says
-`rows: off` when it is set. To drop just one row, use `disable` with its id.
+from: on that driver it turns off the int8 cooperative-matrix K-quant
+(`Q2_K`–`Q6_K`) / `Q2_0` / `IQ4_NL` / `IQ4_XS` / legacy (`Q8_0`, `Q4_0`, `Q4_1`)
+prefill GEMM and the compute-unit-scaled split-K window, so prefill takes the
+f16 coopmat GEMM — about a third slower pp512 on the RX 7900 XTX (11.9k against
+7.5k t/s on Qwen3-1.7B Q4_K_M when that GEMM landed). On an integrated Intel Xe1
+GPU (Xe-LP and Xe-LPG) under ANV it puts the non-coopmat prefill GEMMs back on
+one int8 code, which fails gemma-3's tolerance rows there, and the K-quant ones
+back on the dp4a tile, which ran pp512 about 3.8x slower there on Qwen3-1.7B
+Q4_K_M. `infr tune show` says `rows: off` when it is set. To drop just one row,
+use `disable` with its id.
 
 **`tuning.file` paths.** A relative path in a config file is relative to that
 config file's folder; from `INFR_TUNE_FILE` or `--set` it is relative to the
@@ -712,29 +1262,6 @@ working directory.
 on a device that cannot pin a 16-wide subgroup runs at 32, as it always has;
 `infr tune show` reports 32 with the reason, and the banner hash is of 32.
 
-**The older knobs are aliases.** `device.subgroup_pref` (`INFR_SG`),
-`kernels.vulkan.flash_splits`, `pv_splits`, `flash_min_rows`, `flash_bm32`,
-`mmv_mw_warps`, `moe_small_m`, `canvas_chunk_n`, `i8cm_kq` (`INFR_NO_I8CM_KQ`),
-`kq_fma_gemv` (`INFR_KQ_FMA_GEMV`), `gfx_queue` (`INFR_GFX_QUEUE`) and the whole
-`[kernels.vulkan.gemv]` group keep their names, grammars and meanings —
-including their old clamps and fallbacks — and write the matching parameter at
-the level that set them (`infr tune show` labels it, e.g.
-`env alias INFR_FLASH_SPLITS`). At the same level the new `tune` key wins over
-the alias; across levels the higher level wins whichever spelling it uses. An
-alias set to a value that has no effect — its unset spelling
-(`--set kernels.vulkan.mmv_mw_warps=none`), `i8cm_kq = true`, `no_rm = false`, a
-`gemv.variant` name with no build — resets the parameter at its level to what
-the defaults, rows and tuning file give, so it still beats a lower level's
-`tune` key. Two changes to old spellings, both where the old value was unsafe or
-meaningless: `INFR_FLASH_SPLITS` / `INFR_PV_SPLITS` above 8 are now refused
-(they wrote split partials past the end of an 8-split scratch buffer); 0, an
-unparseable value and one past 2³²−1 still mean "the policy", as before. And an
-`INFR_GEMV_VARIANT` naming no build, the empty value included, still takes the
-RM path, now shown as `none`. A `Config` built in code (no layers) cannot say
-whether an alias field equal to its default was set, so such a field counts as
-unset; through the file, environment or command line, setting a knob to its
-default value counts as set.
-
 **`[spec]`** — MTP / speculative decode: `mtp`, `k`, `decode_chain`, `draft` (a
 draft-model path), the GPU-side sampling steps (`gpu_argmax`, `gpu_sample`,
 `gpu_embed`, …). MTP is currently parked; see the README.
@@ -742,7 +1269,8 @@ draft-model path), the GPU-side sampling steps (`gpu_argmax`, `gpu_sample`,
 **`[multi]`** — multi-GPU splits: `pipeline`, `tensor_parallel` (both need ≥ 2
 devices) and `expert_parallel` (≥ 1); too few devices is a hard error. The three
 `*_p2p` flags choose GPU-to-GPU transport (`true`, the default) over staging
-through host RAM.
+through host RAM. Two GPUs on different Vulkan drivers always stage through host
+RAM: sharing memory across drivers is refused.
 
 **`[prof]`** — every key is `INFR_PROF_*`, and every one is settable three ways
 (env, `--set prof.<name>=…`, or a `[prof]` section in the file):
@@ -757,6 +1285,18 @@ through host RAM.
 | `diffusion_trace`   | per-step schedule/entropy trace for diffusion models                                                                    |
 | `metal_device_time` | `off` / `flush` / `counters` — how Metal obtains per-op device time                                                     |
 | `metal_debug`       | extra Metal profiler output                                                                                             |
+
+`ops` prints its process-exit aggregate under `== per-op device report: …`.
+Vulkan decode replays a recording that carries no timestamps, so a decode run
+needs `kernels.vulkan.no_replay` (`INFR_SEAM_NO_REPLAY=1`) to be timed. A decode
+the replay could serve then lowers as the replay does, so it times the replay's
+kernels, less the replay's own position advance. Without `no_replay` the run
+logs one line saying so and the report says how many replayed forwards (decode
+steps and MTP draft-head forwards) it is missing. With `ops` on, a command that
+runs a model (`run`, `serve`, `multi`, `bench`, `tune check`, and `compare` for
+a diffusion-gemma model, the one it measures in its own process) always prints a
+device section, and says why when it is empty (Metal times the device only with
+`metal_device_time`).
 
 Two consolidations are worth knowing if you have old scripts. Per-op profiling
 answered to a different knob on each backend (`INFR_PROF2` on vulkan,

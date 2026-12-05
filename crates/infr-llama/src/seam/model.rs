@@ -37,19 +37,23 @@ impl PplReport {
         (var > 0.0).then(|| self.ppl() * (var / (n - 1.0)).sqrt())
     }
 }
+mod bench;
+pub use bench::{BenchWorkload, BENCH_TEXT_BUILTIN};
 
 /// The placement/dispatch choices a Vulkan bench run actually settled on — reported next to the
 /// throughput figure by [`SeamModel::bench_vulkan`]'s caller.
 ///
-/// **Why a throughput number is not interpretable without this.** Two of the inputs are decided at
-/// RUN time rather than by the shape being measured: the prefill chunk comes off the placement
+/// **Why a throughput number is not interpretable without this.** Three of the inputs are decided
+/// at RUN time rather than by the shape being measured: the prefill chunk comes off the placement
 /// ladder (`crate::seam::ubatch_rows`, which the VRAM residency sweep may pin below the default),
-/// and the submit cap is latched from a wall-clock sample of the first slow forward
-/// (`VulkanBackend::observe_forward`). Both change how the same graph is executed while leaving the
-/// dispatched KERNELS byte-identical, so neither is visible in `INFR_PROF_OPS` and a run that
-/// differs in either looks like unexplained variance. Printing them makes an old number
-/// attributable and an A/B checkable — if the two legs disagree here, they did not measure the
-/// same thing.
+/// the submit cap is latched from a wall-clock sample of the first slow forward
+/// (`VulkanBackend::observe_forward`), and the expert placement is decided once from the first
+/// load's VRAM reading (a run that pages its experts is several times slower — B-PP-SLOW-RUNS).
+/// The first two change how the same graph is executed while leaving the dispatched KERNELS
+/// byte-identical, so neither is visible in `INFR_PROF_OPS`; the expert placement changes the
+/// kernels too. A run that differs in any of them looks like unexplained variance. Printing them
+/// makes an old number attributable and an A/B checkable — if the two legs disagree here, they did
+/// not measure the same thing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BenchPlacement {
     /// Prefill chunk height in rows, as the prefill loop and the activation reserve saw it.
@@ -61,6 +65,13 @@ pub struct BenchPlacement {
     /// Dispatches per submit; `0` = unlimited, one command buffer per forward (every healthy
     /// discrete GPU). Anything else means the submit splitter armed during this run.
     pub submit_cap: usize,
+    /// Expert layers this run pages through the VRAM pager; `0` = every expert layer resident.
+    /// Read off the backend's live pager session, not from a fresh placement decision: a warm load
+    /// makes no new decision, and a fresh `0` there would label a paged run "all resident".
+    pub experts_paged: usize,
+    /// Expert layers the model has (`0` for a dense model) — the denominator of
+    /// `experts paged N/M`, from `crate::seam::moe_expert_layers`.
+    pub expert_layers: usize,
 }
 
 /// Which backend an embedding pass runs on (`docs/plan/22-embedding-models.md`): all of them reach
@@ -105,10 +116,6 @@ pub struct SeamModel {
     token_embd: std::sync::OnceLock<Vec<f32>>,
     per_layer_embd: Option<PerLayerEmbd>,
     tokenizer: Tokenizer,
-    /// Memoized resident weight footprint (a full tensor-metadata scan). The session-open clamp
-    /// path recomputes this 2-3× (`kv_fit_ctx` → `kv_fit_ctx_fmt`, the auto-q8 re-probe, then the
-    /// clamp log line) — cache it so the scan runs once per model. See [`SeamModel::footprint`].
-    footprint: std::sync::OnceLock<crate::weights::WeightFootprint>,
     /// The CPU backend and the weights bound for it, kept between CPU generations (see
     /// [`crate::seam::CpuResident`] and [`SeamModel::with_cpu`]).
     cpu: std::sync::Mutex<CpuSlot>,
@@ -245,8 +252,55 @@ fn explicit_ctx_q8_fit(
     let need = want.saturating_mul(n_slots);
     if fit >= need || !may_auto_q8 {
         return None;
+) -> crate::seam::CtxRung {
+    let n_slots = n_slots.max(1);
+    crate::seam::preload_ctx(want, true, overflow, fit / n_slots, || {
+        may_auto_q8.then(fit_q8).flatten().map(|f| f / n_slots)
+    })
+}
+
+/// What a Vulkan device will hold beside a session's KV cache and activation reserve once its
+/// weights are loaded, priced before the load (`SeamModel::preload_held`).
+#[derive(Clone, Copy, Debug)]
+struct PreloadHeld {
+    /// The weights as the resident arena commits them, plus the pre-load arena-tail and driver
+    /// memory allowance (`with_preload_weight_overhead`).
+    weights: u64,
+    /// The upload staging still allocated when the post-load re-clamp reads the room.
+    staging: u64,
+    /// What the re-clamp holds back for the driver's own later allocations.
+    reserve: u64,
+}
+
+impl PreloadHeld {
+    fn total(&self) -> u64 {
+        self.weights + self.staging + self.reserve
     }
     fit_q8().filter(|&f| f >= need)
+}
+
+/// What [`SeamModel::clamp_default_ctx`]'s refusal retake priced, for the messages and the refusal
+/// detail: a model that can keep its experts in a host tier and one that streams its dense layers
+/// hold back different bytes, and a refusal has to say which was priced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreloadRetake {
+    /// Every weight, as the resident arena commits them.
+    Resident,
+    /// The always-resident weights, plus the pager's expert arenas and upload ring.
+    PagedExperts,
+    /// The always-resident weights, plus the dense streaming arenas and upload ring.
+    StreamedLayers,
+}
+
+impl PreloadRetake {
+    /// Whether the layers STREAM: placement then runs the dense pager
+    /// (`Backend::dense_paged`), whose prefill is layer-major unless the user turned it off, so the
+    /// spill reserve a load of this branch leaves prices the residual stream — the same figure the
+    /// post-load re-clamp prices. A paged MoE keeps its dense half chunk-major and prices the
+    /// reserve as a resident load does.
+    fn streams(self) -> bool {
+        matches!(self, Self::StreamedLayers)
+    }
 }
 
 /// Open a Vulkan backend on physical device `dev`: `Some(idx)` pins `VulkanN`
@@ -373,6 +427,13 @@ impl DenseVulkanSession {
     /// ([`infr_vulkan::VulkanBackend::moe_pager_totals`]); `None` when no layer is paged.
     pub fn moe_pager_totals(&self) -> Option<(infr_core::pager::PagerStats, u64)> {
         self.be.moe_pager_totals()
+    }
+
+    /// How many expert layers this session still serves through the pager — the live `N` of the
+    /// bench's `experts paged N/M`. A safe point promotes a layer out of it (plan 14 Q), so it
+    /// shrinks across generate calls when the device frees room.
+    pub fn paged_expert_layers(&self) -> usize {
+        self.be.paged_moe_layers().len()
     }
 
     /// The dense layer-streaming cache's counters
@@ -639,7 +700,6 @@ impl SeamModel {
             token_embd: std::sync::OnceLock::new(),
             per_layer_embd,
             tokenizer,
-            footprint: std::sync::OnceLock::new(),
             cpu: std::sync::Mutex::new(CpuSlot::default()),
             vision: std::sync::OnceLock::new(),
         })
@@ -874,6 +934,26 @@ impl SeamModel {
     ///     weights leave no room for a usable cache on this device, so refusing with the numbers
     ///     beats a session that errors at its first activation alloc.
     ///  4. Otherwise **clamp and log**, exactly as before.
+    ///     rescue pins q8 here; a partial one keeps the predictable f16 cache, because auto-q8
+    ///     exists to avoid losing capability, not to trade decode speed for a still-clamped window.
+    ///  3. **f16 serves at least [`MIN_SESSION_CTX`](crate::seam::MIN_SESSION_CTX)** → clamp and
+    ///     log, whether or not `kv.overflow` is on: the clamp comes before the spill (B62).
+    ///  4. **q8_0 serves the minimum where f16 does not** → pin auto-q8 and clamp to what q8_0
+    ///     holds: the choice is "slower cache vs no session at all".
+    ///  5. **`kv.overflow`** (not on a unified-memory device, where a spill frees nothing) → keep
+    ///     the minimum with the part of the cache that does not fit VRAM in system RAM, refused
+    ///     here when that part does not fit the host
+    ///     ([`refuse_unhostable_ctx`](Self::refuse_unhostable_ctx)).
+    ///  6. **Nothing else** → `Err`. The weights leave no room for a usable cache on this device,
+    ///     so refusing with the numbers beats a session that errors at its first activation alloc.
+    ///     Before refusing, the fit is retaken twice: for a model whose expert banks can page
+    ///     ([`paged_preload_fit`](Self::paged_preload_fit)), with only the always-resident
+    ///     weights, the pager's arena floor and upload ring, the staging and the reserve held
+    ///     back; then, for a dense model, with only its always-resident weights, the dense
+    ///     streaming arenas and their upload ring, the staging and the reserve held back
+    ///     ([`streamed_preload_fit`](Self::streamed_preload_fit)). Either way a context placement
+    ///     can serve — experts in their host tier, or the per-layer weights streamed — replaces
+    ///     the refusal. A model placement can neither page nor stream keeps it.
     ///
     /// A `host` window is priced exactly by the fit, so it needs no rung of its own: the window
     /// the fit returns already counts the host bytes.
@@ -886,8 +966,8 @@ impl SeamModel {
     /// [`auto_q8_for_explicit_ctx`](Self::auto_q8_for_explicit_ctx) when only that fits, and
     /// refused by `refuse_unallocatable_kv` when their KV cache cannot fit at all.
     ///
-    /// Extra KV slots (INFR_KV_SLOTS forks) and MoE expert host-offload aren't modeled — the
-    /// alloc-time budget guard remains the backstop for those.
+    /// Extra KV slots (INFR_KV_SLOTS forks) aren't modeled — the alloc-time budget guard remains
+    /// the backstop for those.
     fn clamp_default_ctx(&self, vk: &infr_vulkan::VulkanBackend, want: usize) -> Result<usize> {
         let Some(fit) = self.kv_fit_ctx(vk) else {
             return Ok(want); // pure recurrent-state arch: no per-token KV to size.
@@ -980,6 +1060,196 @@ impl SeamModel {
                 gib(fp.total()),
                 tier_note,
             ));
+        use crate::seam::CtxRung;
+        crate::seam::debug_assert_scope_for(vk);
+        let Some(mut fit) = self.kv_fit_ctx(vk) else {
+            return Ok(want); // pure recurrent-state arch: no per-token KV to size.
+        };
+        // The q8_0 fit, priced only when f16 falls short of `want` and kept for the messages.
+        let mut fit_q8 = None;
+        // The SAME flag the backend's own KV placement reads (`kv.overflow`, off the `Config` the
+        // backend was built with), so the ladder and the allocator agree on whether the spill is
+        // armed; never on a unified-memory device, where it frees nothing.
+        let spill = infr_core::backend::Backend::kv_spill_armed(vk);
+        let mut rung = crate::seam::preload_ctx(want, false, spill, fit, || {
+            fit_q8 = self
+                .may_auto_q8()
+                .then(|| self.kv_fit_ctx_fmt(vk, true))
+                .flatten();
+            fit_q8
+        });
+        let mut held = self.preload_held(vk);
+        let mut retake = PreloadRetake::Resident;
+        // A default context the whole footprint leaves no cache for is still servable when
+        // placement can stream the weights — expert banks into their host tier, or a dense model's
+        // per-layer weights through the streaming arenas. Fit again holding back only what stays
+        // resident plus those arenas' floor and upload ring. A model that can do neither keeps the
+        // refusal it had.
+        if matches!(rung, CtxRung::Refuse) {
+            if let Some((p_fit, p_held)) = self.paged_preload_fit(vk) {
+                let p_rung = crate::seam::preload_ctx(want, false, spill, p_fit, || None);
+                if !matches!(p_rung, CtxRung::Refuse) {
+                    tracing::warn!(
+                        requested_ctx = want,
+                        fit_ctx = p_fit,
+                        resident_weights_bytes = p_held.weights,
+                        "ctx fit: the resident weights leave no usable KV cache at this model's \
+                         default context {want}, but its expert banks can page — fitting the \
+                         context as streamed (a paged fit of {p_fit} tokens) so placement keeps \
+                         them in their host tier instead of refusing the model"
+                    );
+                }
+                // Also on a paged fit that still refuses: the refusal should say what a run
+                // with the experts paged would have had, not price them resident again.
+                fit = p_fit;
+                rung = p_rung;
+                held = p_held;
+                retake = PreloadRetake::PagedExperts;
+            } else if let Some((s_fit, s_held)) = self.streamed_preload_fit(vk, want) {
+                let s_rung = crate::seam::preload_ctx(want, false, spill, s_fit, || None);
+                if !matches!(s_rung, CtxRung::Refuse) {
+                    tracing::warn!(
+                        requested_ctx = want,
+                        fit_ctx = s_fit,
+                        resident_weights_bytes = s_held.weights,
+                        "ctx fit: the resident weights leave no usable KV cache at this model's \
+                         default context {want}, but its layer weights can stream — fitting the \
+                         context as streamed (a {s_fit}-token fit) so placement keeps the \
+                         resident half in VRAM and streams the rest instead of refusing the model"
+                    );
+                }
+                // Also on a streamed fit that still refuses: the refusal should say what a run
+                // with the layer weights streamed would have had.
+                fit = s_fit;
+                rung = s_rung;
+                held = s_held;
+                retake = PreloadRetake::StreamedLayers;
+            }
+        }
+        let min = crate::seam::MIN_SESSION_CTX;
+        let vram = vk.vram();
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        match rung {
+            CtxRung::Serve(ctx) if ctx == want => Ok(want),
+            CtxRung::ServeQ8(ctx) if ctx == want => {
+                crate::seam::pin_kv_auto_q8();
+                tracing::warn!(
+                    requested_ctx = want,
+                    f16_fit_ctx = fit,
+                    kv_dtype = "q8_0",
+                    "kv auto-quant: q8_0 KV cache — an f16 cache would clamp the default context \
+                     {want} -> {fit}; set INFR_KV_TYPE_K/V=f16 to force f16 (decode is ~10-16% \
+                     slower on q8), or --ctx to pick the window yourself"
+                );
+                Ok(want)
+            }
+            CtxRung::ServeQ8(ctx) => {
+                crate::seam::pin_kv_auto_q8();
+                tracing::warn!(
+                    requested_ctx = want,
+                    f16_fit_ctx = fit,
+                    q8_fit_ctx = ctx,
+                    kv_dtype = "q8_0",
+                    "kv auto-quant: q8_0 KV cache — an f16 cache leaves only {fit} tokens of \
+                     context, below the {min} usable minimum; clamping the default context {want} \
+                     -> {ctx}"
+                );
+                Ok(ctx)
+            }
+            CtxRung::Spill(ctx) => {
+                // The footprint the retake took, so a paged/streamed model is checked against the
+                // room placement will actually leave it.
+                self.refuse_unhostable_ctx(vk, ctx, 1, held, retake.streams())?;
+                let (k_fmt, v_fmt) = self.kv_fit_fmts(crate::seam::kv_auto_q8());
+                tracing::warn!(
+                    requested_ctx = want,
+                    fit_ctx = fit,
+                    "ctx overflow: no usable context fits VRAM (a {k_fmt:?}/{v_fmt:?} cache holds \
+                     {fit} tokens, below the {min} minimum); keeping a {ctx}-token default context \
+                     with the part of its KV cache that does not fit placed in system RAM \
+                     (INFR_KV_OVERFLOW), read over PCIe"
+                );
+                Ok(ctx)
+            }
+            CtxRung::Serve(ctx) => {
+                tracing::warn!(
+                    "ctx clamp: default context {want} -> {ctx} to fit VRAM (weights {:.2} GiB {} \
+                     vs {:.2} GiB available{}{}); set INFR_CTX to override",
+                    gib(held.weights),
+                    match retake {
+                        PreloadRetake::Resident => "as loaded",
+                        PreloadRetake::PagedExperts => "resident, with the expert banks paged",
+                        PreloadRetake::StreamedLayers => {
+                            "resident, with the layer weights streamed"
+                        }
+                    },
+                    gib(vram.available),
+                    if vram.live { ", live" } else { ", total heap" },
+                    vram.limit_note(),
+                );
+                Ok(ctx)
+            }
+            // The BEST cache this model may pick on its own (q8_0 when the user set no format,
+            // else the format they did set) cannot serve even a minimally-useful window. The fit
+            // prices what the post-load re-clamp will measure, so this is where a session the
+            // re-clamp would refuse is refused — before a single weight is loaded. The retakes
+            // above have already ruled out the case this model's expert banks could page and the
+            // case its dense layers could stream, so reaching here means even they cannot leave a
+            // usable window.
+            CtxRung::Refuse => {
+                let free = vram.alloc_room().saturating_sub(held.total());
+                let (k_fmt, v_fmt) = self.kv_fit_fmts(false);
+                let need = crate::seam::kv_bytes_estimate_fmt(
+                    &self.cfg,
+                    want,
+                    crate::seam::kv_ring_wanted(&self.cfg, &self.ecfg),
+                    crate::seam::ubatch_rows(&self.ecfg),
+                    crate::seam::KvAlign::of(vk),
+                    k_fmt,
+                    v_fmt,
+                );
+                let q8 = match fit_q8 {
+                    Some(f) => format!("{f} tokens"),
+                    None => match crate::seam::auto_q8_unavailable(&self.cfg, &self.ecfg) {
+                        Some(why) => format!("not available ({why})"),
+                        None => "not priced".to_string(),
+                    },
+                };
+                let (retake_note, weights_label) = match retake {
+                    PreloadRetake::Resident => ("", "weights as loaded"),
+                    PreloadRetake::PagedExperts => (
+                        "\n  expert banks       : paged (only the resident weights above, the \
+                         pager's arena floor and its upload ring were held back)",
+                        "resident weights",
+                    ),
+                    PreloadRetake::StreamedLayers => (
+                        "\n  layer weights      : streamed (only the resident weights above, the \
+                         streaming arenas' floor and their upload ring were held back)",
+                        "resident weights",
+                    ),
+                };
+                Err(anyhow!(
+                    "this model cannot be served on this device: no usable KV cache fits.\n  \
+                     requested context   : {want} tokens\n  \
+                     fits at {k_fmt:?}/{v_fmt:?} KV : {fit} tokens\n  \
+                     fits at q8_0 KV     : {q8}\n  \
+                     KV cache needed     : {:.2} GiB at {want} tokens in {k_fmt:?}/{v_fmt:?}\n  \
+                     free after weights  : {:.2} GiB ({:.2} GiB allocatable{}{} - {:.2} GiB \
+                     {weights_label} - {:.2} GiB upload staging - {:.2} GiB held for the \
+                     driver's own later allocations){retake_note}\n\
+                     Try a smaller window (--ctx N / INFR_CTX=N), an explicitly quantized cache \
+                     (INFR_KV_TYPE_K=q8_0 INFR_KV_TYPE_V=q8_0), INFR_KV_OVERFLOW=1 to place the \
+                     cache in system RAM, or a smaller quant of the model.",
+                    gib(need),
+                    gib(free),
+                    gib(vram.alloc_room()),
+                    if vram.live { ", live" } else { ", heap" },
+                    vram.limit_note(),
+                    gib(held.weights),
+                    gib(held.staging),
+                    gib(held.reserve),
+                ))
+            }
         }
         tracing::warn!(
             "ctx clamp: default context {want} -> {fit} to fit VRAM (weights {:.2} GiB vs \
@@ -1070,6 +1340,12 @@ impl SeamModel {
         want: usize,
         n_slots: usize,
     ) -> Result<()> {
+        crate::seam::debug_assert_scope_for(vk);
+        if let Some(crate::seam::CtxRung::Spill(ctx)) = rung {
+            // The explicit path never retakes the fit: it prices the resident footprint, and
+            // placement re-checks the spill beside the host tier it sizes.
+            self.refuse_unhostable_ctx(vk, ctx, n_slots, self.preload_held(vk), false)?;
+        }
         let (k_fmt, v_fmt) = self.kv_fit_fmts(crate::seam::kv_auto_q8());
         let sizes =
             crate::seam::kv_floor_alloc_bytes(&self.cfg, &self.ecfg, want, n_slots, k_fmt, v_fmt);
@@ -1090,7 +1366,7 @@ impl SeamModel {
     /// device's AVAILABLE memory after the full weight footprint (live free bytes when
     /// VK_EXT_memory_budget is present, so call this BEFORE the weights upload while `available`
     /// still includes their space). Honors the per-layer KV geometry, the SWA ring, and the
-    /// runner's KV-dtype env overrides (INFR_KV_TYPE_K/V, INFR_KV_Q8).
+    /// runner's KV-dtype env overrides (INFR_KV_TYPE_K/V).
     ///
     /// RAW: may return a value below [`crate::seam::MIN_SESSION_CTX`] (down to `0`) when the
     /// weights leave no usable room — [`clamp_default_ctx`](Self::clamp_default_ctx)'s refuse
@@ -1111,6 +1387,22 @@ impl SeamModel {
     /// All the arithmetic lives in [`crate::seam::kv_fit_ctx_for`] (GPU-free, unit-tested); this
     /// only collects the device's VRAM figures and this model's weight footprint and dtypes.
     fn kv_fit_ctx_fmt(&self, vk: &infr_vulkan::VulkanBackend, auto_q8: bool) -> Option<usize> {
+        self.kv_fit_ctx_held(vk, auto_q8, self.preload_held(vk).total())
+    }
+
+    /// [`kv_fit_ctx_fmt`](Self::kv_fit_ctx_fmt) with the device memory held beside the cache given
+    /// as `held` rather than always priced resident ([`preload_held`](Self::preload_held)): the fit
+    /// at a footprint the caller has already priced. Its only caller passes the resident footprint;
+    /// the paged and streamed retakes price their own footprints with [`crate::seam::paged_fit_ctx`]
+    /// and [`crate::seam::dense_stream_fit_ctx`] instead.
+    fn kv_fit_ctx_held(
+        &self,
+        vk: &infr_vulkan::VulkanBackend,
+        auto_q8: bool,
+        held: u64,
+    ) -> Option<usize> {
+        // The fit walks the prefill chunk heights placement could settle on, read from the pins.
+        crate::seam::debug_assert_scope_for(vk);
         let vram = vk.vram();
         let fp = self.footprint();
         let (k_fmt, v_fmt) = self.kv_fit_fmts(auto_q8);
@@ -1140,6 +1432,204 @@ impl SeamModel {
         (
             k,
             crate::seam::kv_v_fmt(&self.cfg, k, side(self.ecfg.kv.type_v)),
+        crate::seam::kv_fit_ctx_for(
+            &self.cfg,
+            &self.ecfg,
+            held,
+            &vram,
+            crate::seam::KvAlign::of(vk),
+            k_fmt,
+            v_fmt,
+        )
+    }
+
+    /// What the device will hold beside the KV cache and the activation reserve once the weights
+    /// are loaded, priced before the load as the post-load re-clamp
+    /// (`crate::seam::reclamp_ctx_to_live_room`) will measure it: the weights as the resident
+    /// arena commits them at the least ([`crate::seam::weight_arena_floor`]) plus the pre-load
+    /// allowance for first-fit arena tails and driver memory
+    /// ([`crate::seam::with_preload_weight_overhead`]), the upload staging still live when the
+    /// re-clamp reads the room, and the reserve the re-clamp holds back for the driver's later
+    /// allocations. So the context sized here is one the re-clamp keeps without systematically
+    /// over-committing near-ceiling loads.
+    ///
+    /// An MoE model is priced the same way, experts included: the fit assumes its experts
+    /// resident, and the binder uploads resident expert banks into the same arena through the same
+    /// staging ring.
+    fn preload_held(&self, vk: &infr_vulkan::VulkanBackend) -> PreloadHeld {
+        let (weights, staging) =
+            crate::seam::resident_load_held(vk, &self.gguf, &self.cfg, &self.ecfg);
+        PreloadHeld {
+            weights,
+            staging,
+            reserve: crate::seam::POST_KV_DEVICE_RESERVE,
+        }
+    }
+
+    /// The fit a default context gets when the whole footprint leaves no usable cache on this
+    /// device but the model's expert banks can page: the device holds only what stays resident
+    /// (every non-expert weight, plus the pager's arena floor and upload ring), the upload staging
+    /// and the re-clamp's reserve, and the experts stream through their host tier — which is what
+    /// placement does at any context when the banks do not fit. `None` when no expert bank can
+    /// page, so a dense model, a dense half that does not fit, or a model with no probe still
+    /// refuses.
+    ///
+    /// Returns the fit and the held bytes it was priced with.
+    fn paged_preload_fit(&self, vk: &infr_vulkan::VulkanBackend) -> Option<(usize, PreloadHeld)> {
+        let (weights, staging) =
+            crate::seam::paged_load_held(vk, &self.gguf, &self.cfg, &self.ecfg)?;
+        let held = PreloadHeld {
+            weights,
+            staging,
+            reserve: crate::seam::POST_KV_DEVICE_RESERVE,
+        };
+        // At the session's chunk only: the paged placement prices `moe_kv_and_act_at` there and
+        // never walks the ladder, so a fit admitted at a shorter rung would be one the grant
+        // cannot host (`paged_fit_ctx`).
+        let (k_fmt, v_fmt) = self.kv_fit_fmts(false);
+        let fit = crate::seam::paged_fit_ctx(
+            &self.cfg,
+            &self.ecfg,
+            held.total(),
+            &vk.vram(),
+            crate::seam::KvAlign::of(vk),
+            k_fmt,
+            v_fmt,
+        )?;
+        Some((fit, held))
+    }
+
+    /// The fit a default context gets when the whole footprint leaves no usable cache on this
+    /// device but the model's dense layers can stream: the device holds only what stays resident
+    /// (every tensor no streamable group covers, at its arena floor, plus the streaming arenas'
+    /// slot floor and upload ring), the upload staging and the re-clamp's reserve, and the
+    /// per-layer weights stream through those arenas — which is what placement does at any context
+    /// when the resident footprint does not fit. Priced by [`crate::seam::dense_stream_fit_ctx`],
+    /// which adds the layer-major prefill's residual stream the streamed session holds beside the
+    /// arenas. The rung the SERVED window (`fit.min(want)` — the fit holds `want` whole when it is
+    /// above it, and a shorter window is always admissible) was admitted at is pinned
+    /// ([`crate::seam::pin_streamed_fit_rung`]), so placement's streaming budget
+    /// ([`crate::seam::dense_stream_budget_at`]) prices the chunk the session runs rather than a
+    /// taller one it would leave without the arenas' floor. `None` when no dense group can stream,
+    /// and for an MoE model: placement's dense streaming tier runs only when the model has no MoE,
+    /// so a streamed fit would price a session placement never opens.
+    ///
+    /// Returns the fit and the held bytes it was priced with.
+    fn streamed_preload_fit(
+        &self,
+        vk: &infr_vulkan::VulkanBackend,
+        want: usize,
+    ) -> Option<(usize, PreloadHeld)> {
+        if self.cfg.moe.is_some() {
+            return None;
+        }
+        let (weights, staging) =
+            crate::seam::dense_stream_load_held(vk, &self.gguf, &self.cfg, &self.ecfg)?;
+        let held = PreloadHeld {
+            weights,
+            staging,
+            reserve: crate::seam::POST_KV_DEVICE_RESERVE,
+        };
+        let (k_fmt, v_fmt) = self.kv_fit_fmts(false);
+        let align = crate::seam::KvAlign::of(vk);
+        let vram = vk.vram();
+        let fit = crate::seam::dense_stream_fit_ctx(
+            &self.cfg,
+            &self.ecfg,
+            held.total(),
+            &vram,
+            align,
+            k_fmt,
+            v_fmt,
+        )?;
+        // Pin the rung the SERVED window was admitted at: `preload_ctx` serves `want` when the
+        // fit holds it whole, so a fit above `want` must pin the rung `want` admits, not the
+        // shorter one the raw fit would. Placement's streaming sweep prices whatever
+        // `ubatch_rows` answers and may only lower it (`repin_ubatch_lower`), so this is what makes
+        // the fit and its grant one decision. A refused fit (below the minimum) pins nothing: the
+        // spill rung repins to its own chunk at placement.
+        let _ = crate::seam::pin_streamed_fit_rung(
+            &self.cfg,
+            &self.ecfg,
+            held.total(),
+            fit,
+            want,
+            &vram,
+            align,
+            k_fmt,
+            v_fmt,
+        );
+        Some((fit, held))
+    }
+
+    /// The per-side KV dtypes a fit/footprint estimate must price ([`crate::seam::kv_fit_fmts`]).
+    fn kv_fit_fmts(&self, auto_q8: bool) -> (DType, DType) {
+        crate::seam::kv_fit_fmts(&self.cfg, &self.ecfg, auto_q8)
+    }
+
+    /// How `n_slots` caches of `ctx` tokens would divide between device memory and system RAM
+    /// under `kv.overflow`, priced before the load: the room `held` leaves — the footprint the
+    /// refusal retake took, never a heavier one — less the spill reserve
+    /// ([`crate::seam::spill_split_held`]), in the formats the runner will allocate.
+    fn preload_spill_split(
+        &self,
+        vk: &infr_vulkan::VulkanBackend,
+        ctx: usize,
+        n_slots: usize,
+        held: PreloadHeld,
+        streamed: bool,
+    ) -> (crate::seam::KvSplit, DType, DType) {
+        crate::seam::debug_assert_scope_for(vk);
+        let (k_fmt, v_fmt) = self.kv_fit_fmts(crate::seam::kv_auto_q8());
+        let split = crate::seam::spill_split_held(
+            &self.cfg,
+            &self.ecfg,
+            ctx,
+            n_slots,
+            crate::seam::KvAlign::of(vk),
+            k_fmt,
+            v_fmt,
+            vk.alloc_room(),
+            held.weights,
+            held.staging,
+            streamed,
+        );
+        (split, k_fmt, v_fmt)
+    }
+
+    /// The spill rung's refusal before the load: `Err` when the part of `n_slots` caches of `ctx`
+    /// tokens that would spill ([`preload_spill_split`](Self::preload_spill_split)) does not fit
+    /// what a run may take of the memory the host reports free
+    /// ([`crate::seam::refuse_unhostable_kv`]). Priced from the footprint the load will hold —
+    /// `held`, `streamed` — so a model whose experts page or whose layers stream is refused only
+    /// when its own footprint's spill does not fit the host. Placement checks it again beside a
+    /// host tier it sizes, and the re-clamp after the load against the measured room.
+    fn refuse_unhostable_ctx(
+        &self,
+        vk: &infr_vulkan::VulkanBackend,
+        ctx: usize,
+        n_slots: usize,
+        held: PreloadHeld,
+        streamed: bool,
+    ) -> Result<()> {
+        let (split, k_fmt, v_fmt) = self.preload_spill_split(vk, ctx, n_slots, held, streamed);
+        tracing::debug!(
+            ctx,
+            n_slots,
+            kv_vram_bytes = split.vram,
+            kv_host_bytes = split.host,
+            streamed,
+            "kv overflow: the spilled cache priced before the load"
+        );
+        // No host tier is sized yet (placement sizes one only for weights that stream, and
+        // re-checks the spill against it then), so nothing is committed beside the spill here.
+        crate::seam::refuse_unhostable_kv(
+            ctx,
+            split,
+            infr_core::hostmem::available_bytes(),
+            0,
+            k_fmt,
+            v_fmt,
         )
     }
 
@@ -1155,6 +1645,45 @@ impl SeamModel {
         on_piece: impl FnMut(&str),
     ) -> Result<crate::GenStats> {
         self.generate_vulkan_session_constrained(session, prompt, max_new, None, req, on_piece)
+    }
+
+    /// Token-id twin of [`generate_vulkan_session`](Self::generate_vulkan_session): the same
+    /// persistent-session call (warm prefix reuse, per-session placement scope, the post-cold-init
+    /// context refresh), returning the raw ids a caller must compare token for token — plan 14 Q's
+    /// promotion check compares a session before and after a layer is promoted, and both with the
+    /// all-resident run.
+    pub fn generate_vulkan_session_ids(
+        &self,
+        session: &mut DenseVulkanSession,
+        prompt_tokens: &[u32],
+        max_new: usize,
+        on_id: impl FnMut(u32),
+    ) -> Result<Vec<u32>> {
+        let slot = session
+            .pool
+            .pick(&session.be, &self.cfg, &session.cfg, prompt_tokens)?;
+        let max_ctx = session.max_ctx;
+        let budget = reply_budget(max_new, max_ctx, prompt_tokens.len());
+        let _scope = crate::seam::PlacementScope::enter(session.pins().clone());
+        let (generated, _stats) = crate::seam::generate_dense_vulkan_session(
+            &session.be,
+            &self.gguf,
+            &self.cfg,
+            &session.cfg,
+            self.embd(),
+            self.per_layer_embd.as_ref(),
+            prompt_tokens,
+            budget,
+            on_id,
+            &mut session.pool.slots[slot],
+            max_ctx,
+            None,
+            None,
+        )?;
+        if let Some(kv) = session.pool.slots[slot].as_ref() {
+            session.max_ctx = kv.max_ctx();
+        }
+        Ok(generated)
     }
 
     /// [`generate_vulkan_session`](Self::generate_vulkan_session) with an optional llguidance
@@ -1496,6 +2025,9 @@ impl SeamModel {
         n_slots: usize,
         want: Option<infr_core::SizeSpec>,
     ) -> Result<usize> {
+        // The fit below prices the prefill chunk this model's sessions will run: capped when its
+        // expert widths need it (`seam::moe_small_m_chunk_cap`), in the caller's scope.
+        crate::seam::pin_model_chunk_cap(&self.cfg, &vk.capabilities());
         let n_slots = n_slots.max(1);
         // A paged session prices ONE window: the pool is shared, so N slots do not each own a copy.
         let paged = crate::seam::session_pages(
@@ -1871,6 +2403,30 @@ impl SeamModel {
         )
     }
 
+    /// The KV context a [`forced_logits`](Self::forced_logits) run on Vulkan asking for
+    /// `want_ctx` ([`crate::seam::forced_want_ctx`]) gets on this machine's device, with `edit`
+    /// applied as that run would apply it. It costs a model load, not the run: the session is
+    /// sized on a one-token prompt (`first`, any token of the vocabulary) and nothing runs. Less
+    /// than `want_ctx`: the device's room or the model's own context limit shrank the session.
+    pub fn forced_ctx_vulkan(
+        &self,
+        edit: impl FnOnce(&mut crate::EngineConfig),
+        first: u32,
+        want_ctx: usize,
+    ) -> Result<usize> {
+        let mut ec = (*self.ecfg).clone();
+        edit(&mut ec);
+        crate::seam::forced_ctx_vulkan(
+            &self.gguf,
+            &self.cfg,
+            &std::sync::Arc::new(ec),
+            self.embd(),
+            self.per_layer_embd.as_ref(),
+            first,
+            want_ctx,
+        )
+    }
+
     /// Teacher-forced logits (see `crate::tolerance`): `prompt` through a fresh backend `on`,
     /// then `n_steps` decode steps, each feeding the token `next(step, row)` picks from the row
     /// just produced, with the logits captured at every position — the batched prefill's rows
@@ -2011,12 +2567,36 @@ impl SeamModel {
         })
     }
 
-    /// Token-level bench on the CPU reference backend (no GPU): prefill `n_prompt` dummy tokens, then
-    /// decode `n_gen`, returning the timing ([`crate::GenStats`] has `prompt_secs`/`decode_secs`). Lets
-    /// `infr bench -ngl 0` measure prefill (pp = n_prompt/prompt_secs) and decode (tg = n_gen/decode_secs)
-    /// directly comparable to `llama-bench -ngl 0`. Dummy tokens — timing is data-independent.
-    pub fn bench(&self, n_prompt: usize, n_gen: usize) -> Result<crate::GenStats> {
-        let prompt: Vec<u32> = (0..n_prompt.max(1)).map(|i| (i % 100) as u32).collect();
+    /// The `n` token ids [`BenchWorkload::LlamaBench`] feeds as a prompt: drawn uniformly from
+    /// this model's whole vocabulary by a fixed-seed generator, so a run is reproducible and a
+    /// shorter prompt is always a prefix of a longer one.
+    pub fn bench_prompt(&self, n: usize) -> Vec<u32> {
+        bench_prompt_ids(n, self.cfg.vocab)
+    }
+
+    /// Tokenize `text` as a [`BenchWorkload::Text`] reported as `label`.
+    pub fn bench_text(&self, label: impl Into<String>, text: &str) -> Result<BenchWorkload> {
+        let label = label.into();
+        let ids = self.encode(text)?;
+        if ids.is_empty() {
+            return Err(anyhow!("the bench text ({label}) holds no tokens"));
+        }
+        Ok(BenchWorkload::Text { label, ids })
+    }
+
+    /// Token-level bench on the CPU reference backend (no GPU): prefill `n_prompt` tokens of
+    /// `workload`, then decode `n_gen` as it says, returning the timing ([`crate::GenStats`] has
+    /// `prompt_secs`/`decode_secs`). Lets `infr bench -ngl 0` measure prefill
+    /// (pp = n_prompt/prompt_secs) and decode (tg = n_gen/decode_secs) directly comparable to
+    /// `llama-bench -ngl 0`.
+    pub fn bench(
+        &self,
+        workload: &BenchWorkload,
+        n_prompt: usize,
+        n_gen: usize,
+    ) -> Result<crate::GenStats> {
+        let prompt = workload.prompt(n_prompt.max(1), self.cfg.vocab)?;
+        let req = workload.decode_req(prompt.len(), n_gen, self.cfg.vocab);
         let (_, stats) = self.with_cpu(|res| {
             crate::seam::generate_dense_cpu(
                 res,
@@ -2027,7 +2607,8 @@ impl SeamModel {
                 self.per_layer_embd.as_ref(),
                 &prompt,
                 n_gen,
-                None, // req: bench is a sole sequence — env sampling, no abort latch, no gate
+                // A sole sequence: env sampling, no abort latch, no gate; only the decode feed.
+                req.as_ref(),
                 |_| {},
             )
         })?;
@@ -2252,11 +2833,13 @@ impl SeamModel {
     /// Token-level bench on the Vulkan seam, llama-bench-comparable: ONE weight upload (a
     /// persistent session) + an untimed pipeline warmup, then per rep — reset the KV, warm it to
     /// `depth` (untimed), and time ONE metric: `pg` = a whole (P prefill + G decode) turn,
-    /// `n_gen > 0` = decode at depth, else prefill of `n_prompt` at depth. Returns the per-rep
-    /// tokens/sec samples AND the [`BenchPlacement`] the run actually used, so the number can be
-    /// attributed after the fact instead of being an unlabelled throughput figure.
+    /// `n_gen > 0` = decode at depth, else prefill of `n_prompt` at depth. Every step, warm or
+    /// timed, feeds what `workload` says. Returns the per-rep tokens/sec samples AND the
+    /// [`BenchPlacement`] the run actually used, so the number can be attributed after the fact
+    /// instead of being an unlabelled throughput figure.
     pub fn bench_vulkan(
         &self,
+        workload: &BenchWorkload,
         n_prompt: usize,
         n_gen: usize,
         depth: usize,
@@ -2271,12 +2854,16 @@ impl SeamModel {
         // KV must fit it even when the measured shape is tiny (pp2 with +8 sized the cache to 10
         // and the warmup itself overflowed it).
         let want = depth + p_eff.max(1) + g_eff + 16;
-        let dummy = |n: usize| -> Vec<u32> { (0..n.max(1)).map(|i| (i % 100) as u32).collect() };
+        // The depth warm's ids must be a prefix of the timed run's, so the session reuses the warm
+        // KV and times only the suffix; every workload's prompts are prefixes of its longer ones.
+        let vocab = self.cfg.vocab;
         let mut state: Option<crate::seam::SeamKv> = None;
         let run = |prompt_len: usize,
                    gen: usize,
                    state: &mut Option<crate::seam::SeamKv>|
          -> Result<crate::GenStats> {
+            let prompt = workload.prompt(prompt_len.max(1), vocab)?;
+            let req = workload.decode_req(prompt.len(), gen, vocab);
             let (_, stats) = crate::seam::generate_dense_vulkan_session(
                 &vk,
                 &*self.weights,
@@ -2284,7 +2871,7 @@ impl SeamModel {
                 &self.ecfg,
                 self.embd(),
                 self.per_layer_embd.as_ref(),
-                &dummy(prompt_len),
+                &prompt,
                 gen,
                 |_| {},
                 state,
@@ -2293,6 +2880,8 @@ impl SeamModel {
                 None, // req: bench is a sole sequence — env sampling, no gate
                 None, // paged_blocks
                 1,    // slot_copies
+                // A sole sequence: env sampling, no gate; only the decode feed.
+                req.as_ref(),
             )?;
             Ok(stats)
         };
@@ -2374,6 +2963,12 @@ impl SeamModel {
         // (a discarded warmup iteration per shape). It removes a cold-start cost from the
         // average; it does not make any kernel faster.
         crate::with_profiling_suppressed(|| one_rep(&mut state))?;
+        // Plan 14 Q's second safe point: the paged placement is settled here, between the warm-up
+        // and the timed reps. If the device freed room since the load, promote a layer now (one per
+        // safe point, two readings confirmed) so a timed rep is not the first to pay for it.
+        if let Some(kv) = state.as_mut() {
+            crate::seam::promote_moe_expert_layer(&vk, &mut kv.moe_promotion, None);
+        }
         infr_prof_rt::gpu_reset();
         let mut samples = Vec::with_capacity(reps);
         for _ in 0..reps.max(1) {
@@ -2382,6 +2977,13 @@ impl SeamModel {
         // Read the placement AFTER the reps: the pins are set by the binder on the first load, and
         // the submit cap can only have moved during the runs. `bench_vulkan` holds no
         // `PlacementScope`, so these read the process-wide fallback pins this session wrote.
+        // the submit cap can only have moved during the runs. These read the scope entered above
+        // (or the caller's), the one this session's placement wrote.
+        let expert_layers = crate::seam::moe_expert_layers(&self.gguf, &self.cfg);
+        // The live paged set is the ground truth for the expert placement: a layer leaves it when
+        // a safe point promotes it (plan 14 Q), so a resumed paged run reports what it actually
+        // still pages rather than "every expert layer pages".
+        let experts_paged = vk.paged_moe_layers().len();
         Ok((
             samples,
             BenchPlacement {
@@ -2389,6 +2991,8 @@ impl SeamModel {
                 ubatch_pinned: self.ecfg.device.ubatch_specified,
                 kv_q8: crate::seam::kv_auto_q8(),
                 submit_cap: vk.submit_cap_now(),
+                experts_paged,
+                expert_layers,
             },
         ))
     }
@@ -2708,11 +3312,13 @@ impl SeamModel {
             ctx_full: false,
             natural_stop: false,
             n_chained: 0,
+            decode_chain_allowed: None,
         })
     }
 
     /// Token-level bench on the **Metal** backend through the agnostic seam (the Apple-GPU twin of
-    /// [`bench`](Self::bench)): prefill `n_prompt` dummy tokens, decode `n_gen`, return the timing.
+    /// [`bench`](Self::bench)): prefill `n_prompt` tokens of `workload`, decode `n_gen` as it
+    /// says, return the timing.
     /// Lets `infr bench` (with `INFR_METAL=1`) measure pp/tg directly comparable to `llama-bench`
     /// on the Metal build.
     /// Runs through a persistent [`DenseMetalSession`] so backend, uploaded weights, compiled
@@ -2725,12 +3331,14 @@ impl SeamModel {
     pub fn bench_metal(
         &self,
         session: &mut DenseMetalSession,
+        workload: &BenchWorkload,
         n_prompt: usize,
         n_gen: usize,
         reset_tokens: bool,
         profile: bool,
     ) -> Result<crate::GenStats> {
-        let prompt: Vec<u32> = (0..n_prompt.max(1)).map(|i| (i % 100) as u32).collect();
+        let prompt = workload.prompt(n_prompt.max(1), self.cfg.vocab)?;
+        let req = workload.decode_req(prompt.len(), n_gen, self.cfg.vocab);
         if reset_tokens {
             if let Some(s) = session.pool.single().as_mut() {
                 s.reset_tokens();
@@ -2750,7 +3358,7 @@ impl SeamModel {
             session.pool.single(),
             session.max_ctx,
             None,
-            None,
+            req.as_ref(),
         )?;
         Ok(stats)
     }
@@ -3376,6 +3984,77 @@ fn warn_ctx_cap(cfg: &Config, ecfg: &crate::EngineConfig) {
 /// errors cleanly in the runner (its `prompt + gen + 1 > max_ctx` guard stays).
 pub(crate) fn reply_budget(max_new: usize, max_ctx: usize, prompt_len: usize) -> usize {
     max_new.min(max_ctx.saturating_sub(prompt_len + 1))
+}
+
+/// Seed of [`bench_prompt_ids`]'s stream. Any fixed value does; changing it changes every MoE
+/// bench figure, so it stays put.
+const BENCH_PROMPT_SEED: u64 = 0x1B3D_5EED;
+
+/// `n` token ids drawn uniformly from `[0, vocab)`: random ids, as `llama-bench` feeds to its
+/// prefill, its depth fill and its decode ([`BenchWorkload::LlamaBench`] feeds this one stream to
+/// all three).
+///
+/// Why random ids and not a short repeating run such as `0..100`: an MoE router sends every copy
+/// of one token to the same experts, so a handful of distinct ids is a load shaped by those few
+/// ids alone, and not the load `llama-bench` measures. Random ids reach more experts, though a
+/// random sequence is not text either and its routing is not real text's (`docs/perf/cpu.md`,
+/// "The bench prompt's routing"); [`BenchWorkload::Text`] measures that.
+///
+/// The same distribution as `llama-bench`'s, not the same ids, which nothing here could
+/// reproduce:
+/// - `llama-bench` draws `rand() % n_vocab` from the C library's generator, which it never
+///   seeds, so its ids are that library's default sequence and differ between C libraries; this
+///   is a fixed-seed xorshift, the same on every platform, restarted for every rep, so each rep
+///   feeds the same ids (`llama-bench`'s stream runs on across its warmup and its reps).
+/// - `vocab` is the model's embedding rows; `llama-bench`'s `n_vocab` is the tokenizer's token
+///   count, which a padded embedding exceeds by the padding.
+/// - `rand()` is bounded by `RAND_MAX`, which is 32767 under MSVC, so a Windows `llama-bench`
+///   feeds only ids below 32768 to a model with a larger vocabulary; this stream is not bounded.
+/// - On a model that asks for BOS, `llama-bench` puts one at the start of every prefill it runs
+///   (the depth fill, and the timed prompt after it, so a prefill at depth has a BOS in the
+///   middle of the sequence) and feeds one as its decode's first token; this stream adds none,
+///   as one token does not move a timing.
+///
+/// Special and control ids are not excluded: `llama-bench` draws from the whole vocabulary too,
+/// and those ids are a negligible share of a large vocabulary.
+pub(crate) fn bench_prompt_ids(n: usize, vocab: usize) -> Vec<u32> {
+    let mut rng = crate::diffusion::Rng::new(BENCH_PROMPT_SEED);
+    (0..n).map(|_| rng.next_token(vocab)).collect()
+}
+
+#[cfg(test)]
+mod bench_prompt_tests {
+    use super::bench_prompt_ids;
+
+    /// The prompt is reproducible, prefix-stable (the depth warm relies on it), in range, and
+    /// spread over the vocabulary rather than confined to a short run of ids.
+    #[test]
+    fn bench_prompt_spans_the_vocabulary() {
+        let vocab = 151_936;
+        let ids = bench_prompt_ids(2048, vocab);
+        assert_eq!(ids.len(), 2048);
+        assert_eq!(ids, bench_prompt_ids(2048, vocab));
+        assert_eq!(ids[..512], bench_prompt_ids(512, vocab)[..]);
+        assert!(ids.iter().all(|&t| (t as usize) < vocab));
+        let distinct: std::collections::BTreeSet<u32> = ids.iter().copied().collect();
+        assert!(
+            distinct.len() > 1900,
+            "{} distinct ids of 2048",
+            distinct.len()
+        );
+        // Every eighth of the vocabulary gets a share.
+        for b in 0..8 {
+            let lo = vocab * b / 8;
+            let hi = vocab * (b + 1) / 8;
+            let k = ids
+                .iter()
+                .filter(|&&t| (lo..hi).contains(&(t as usize)))
+                .count();
+            assert!(k > 128, "ids in [{lo}, {hi}): {k} of 2048");
+        }
+        // A vocabulary smaller than the prompt still stays in range.
+        assert!(bench_prompt_ids(64, 3).iter().all(|&t| t < 3));
+    }
 }
 
 #[cfg(test)]

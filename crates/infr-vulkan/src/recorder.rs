@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use ash::vk;
 
+use infr_core::op_math::{Int8Act, Math};
 use infr_core::{backend::Buffer, error::Result};
 
 use super::gpu_wait::SubmitDesc;
@@ -45,13 +46,30 @@ pub enum FlashStage {
 /// 4x traffic cut from NCOL=1→4 bought only ~6%, which is what ruled the bandwidth theory out.
 pub(crate) const DN_SEQ_NCOL: usize = 2;
 
-/// `matmul_mmq_experts`' BM=64 → BM=32 row-tile crossover, in average rows-per-expert
-/// (`rows·n_used/n_expert`). Below this, the BM=32 `_xp32` kernel wins (less masked-tile waste);
-/// at/above it BM=64 (default) wins. Picked from `moe_expert_grid_bound_bench`'s tile sweep —
-/// bumped past qwen3.6-MoE's pp512 avg (~16/expert) but below qwen3-30B-A3B's (~32/expert), so a
-/// deeper-context prefill that pushes avg rows/expert up for either model naturally slides back to
-/// BM=64 as the segments fill in.
-const MOE_EXPERT_SMALL_TILE_AVG_ROWS: usize = 24;
+/// `matmul_mmq_experts`' BM=64 → BM=32 row-tile and BN=64 → BN=128 column-tile selection,
+/// governed by `moe_mmq.{bm32_max_avg_rows, wide_bn_max_k, wide_bn_small_tile}` (defaults 24,
+/// 1024, true). Returns `(small_tile, wide_bn)`.
+fn moe_mmq_tile_choice(
+    t: &crate::tuning::Tuning,
+    dtype: infr_core::DType,
+    rows: usize,
+    k: usize,
+    n: usize,
+    n_expert: usize,
+    n_used: usize,
+) -> (bool, bool) {
+    let avg_rows = rows.saturating_mul(n_used) / n_expert.max(1);
+    let small_tile = t.moe_mmq_bm32_max_avg_rows > 0 && avg_rows <= t.moe_mmq_bm32_max_avg_rows;
+    let wide_bn_ok = if small_tile {
+        t.moe_mmq_wide_bn_small_tile
+    } else {
+        t.moe_mmq_wide_bn_max_k > 0 && k <= t.moe_mmq_wide_bn_max_k
+    };
+    let wide_bn = n.is_multiple_of(2 * MOE_EXPERT_BN)
+        && wide_bn_ok
+        && matches!(dtype, infr_core::DType::Q4K | infr_core::DType::Q6K);
+    (small_tile, wide_bn)
+}
 
 /// The batched-MoE expert GEMMs' default column tile ([`infr_core::tensor::MOE_EXPERT_GEMM_TILE_N`],
 /// `BN` in the `native_gemm_mmq_*` EXPERT_GRID builds; the wide `_xp128`/`_xp32w` builds double
@@ -62,65 +80,32 @@ const MOE_EXPERT_SMALL_TILE_AVG_ROWS: usize = 24;
 /// ([`infr_core::tensor::moe_expert_gemm_widths_ok`]).
 pub(crate) const MOE_EXPERT_BN: usize = infr_core::tensor::MOE_EXPERT_GEMM_TILE_N;
 
-/// Max K for which the DEFAULT (BM=64) expert tile takes the BN=128 wide-N kernel (`_xp128`).
-///
-/// Wide-N halves the per-workgroup activation (As) staging and the workgroup count, but costs
-/// occupancy (THREADS = (64/4)·(128/4) = 512 vs 256). Which way that trades depends on K, because
-/// K sets how many k-block iterations the one-time staging is amortized over:
-///
-/// * SHALLOW k (the MoE `down` proj — k = n_ff_exp, 768 on qwen3-30B-A3B): the k-loop is short
-///   (nblk = 24), staging is a large share of the kernel, and halving As traffic WINS —
-///   expert_down 56.7ms → 50.0ms (−11.8%) at pp512.
-/// * DEEP k (the `gate`/`up` projs — k = n_embd, 2048): nblk = 64 already amortizes staging, so
-///   the As saving is small and the 512-thread occupancy hit dominates — expert_gateup
-///   65.0ms → 69.2ms (+6.5%, a LOSS).
-///
-/// 1024 sits between the two (768 vs 2048) with room on both sides. The `small_tile` (BM=32)
-/// path keeps its own unconditional n%128 wide-N rule — at 256 threads it has no occupancy
-/// penalty to trade against, so it wants wide-N at every K.
-const MOE_EXPERT_WIDE_BN_MAX_K: usize = 1024;
+/// Whether `matmul_native_off` takes the wide BN=256 warp tile instead of narrow BN=128,
+/// governed by `gemm_warp.wide_min_grid` (default 128).
+fn gemm_warp_use_wide_off(t: &crate::tuning::Tuning, m: usize, n: usize) -> bool {
+    let wide_grid = m.div_ceil(64) * (n / 256).max(1);
+    n.is_multiple_of(256) && wide_grid >= t.gemm_warp_wide_min_grid
+}
 
-/// Dense A_GLOBAL warp-GEMM `matmul_native_f16a` (n128_ag, non-split-K family) BM=64 → BM=32
-/// row-tile crossover, in real batched-prefill rows `m`. MTP verify's draft window runs a batched
-/// prefill of the drafted suffix (m≈6-8 steady-state, growing up to ~m30-50 under the no-rewind
-/// fallback's carried-forward unaccepted prefix) through every dense projection GEMM on the SAME
-/// BM=64 tile prefill uses at m=512+ — at m=8 that's 87.5% masked waste (56 of 64 rows discarded
-/// at the store). Below this threshold the BM=32 `_bm32` kernel variant wins (halves the waste,
-/// same per-thread math as `matmul_mmq_experts`' `_xp32`); at/above it BM=64 (default, unchanged)
-/// wins — picked from `dense_small_m_row_tile_bench`'s crossover sweep (BM=32 wins clearly through
-/// m=24, a wash by m=32, a loss by m=64). `INFR_NO_SMALL_BM` forces BM=64 (A/B escape). Same
-/// K-accumulation order either way — tile GRANULARITY only, bit-identical to the BM=64 path.
-///
-/// NOT applied to `matmul_native_splitk`'s sk_ag family (o/down/kv-proj at these same m — the
-/// OTHER half of verify's dense GEMM traffic): the same bench shows a net LOSS there across the
-/// whole m≈4-64 sweep — split-K's own `splits` dimension already fans the GEMM across enough
-/// workgroups to fill the device, so a smaller row tile only adds fixed per-workgroup cost with
-/// no occupancy win to pay for it (see `matmul_native_splitk`'s doc).
-const DENSE_SMALL_TILE_MAX_M: usize = 24;
-
-/// Dense A_GLOBAL warp-GEMM `matmul_native_f16a` (n128_ag family) BM=32 → BM=16 row-tile
-/// crossover, in real batched-prefill rows `m`. BM=16 is one coopmat M-frag — the tiling floor —
-/// so it halves BM=32's masked waste again (m=8 on BM=32 is 75% masked; on BM=16 it's 50%), but it
-/// ALSO halves WN (doubling WARPS_N to keep all 8 launched warps mapped to a valid tile), so it's
-/// a genuinely different, thinner-frag tile shape, not just "BM=32 again but smaller" — worth
-/// measuring rather than assuming.
-///
-/// `bm16_crossover_bench` (gemm_bench.rs) swept m ∈ {4,6,8,12,16,24,32} on the real qwen35-4B-
-/// UD-Q4_K_XL n128_ag verify shapes (gate_up: Q4_K k=2560 n=18432; vocab_head: Q6_K k=2560
-/// n=248320) on the 7900 XTX (RADV). BM=16 wins clearly and by a growing margin through m=16 (the
-/// single-M-tile regime: ceil(m/16)==1) — e.g. gate_up m=8: 70.3us vs BM=32's 89.5us (+27%); m=16:
-/// 75.3us vs 90.8us (+21%). At m=24 (ceil(24/16)==2 — a SECOND M-tile appears) it falls off a
-/// cliff: the weight-decode work (independent of M-tile, redone once per M-tile per column-tile)
-/// now happens twice, and on the wide vocab_head weight (n=248320, decode-heavy) that alone makes
-/// BM=16 77% SLOWER than BM=32 (2771us vs 1564us) despite the smaller per-tile masked waste. m=32
-/// is a wash on both shapes (~same µs ± noise). So the crossover is exactly the BM=16 tiling floor
-/// itself: profitable only while m stays within a single M-tile.
-///
-/// Capped at 16 (not `DENSE_SMALL_TILE_MAX_M`'s 24) for that reason: above the single-M-tile
-/// regime (ceil(m/16) > 1) BM=16 redoes the weight-decode per extra M-tile and loses. Default-ON
-/// (`INFR_NO_BM16` A/B escape → BM=32); a win on both 4B and 9B MTP (see the gate's comment). Only
-/// applies within the small-tile band and never disturbs `INFR_NO_SMALL_BM`'s BM=64 override.
-const DENSE_SMALL_TILE_MAX_M16: usize = 16;
+/// Dense warp-GEMM (`matmul_native_f16a` / `matmul_native_f32a`) tile selection, governed by
+/// `gemm_warp.{wide_tile, wide_min_grid, bm32_max_m, bm16_max_m}` (defaults false, 128, 24, 16)
+/// and the `VulkanCfg` escape hatches (`gemm_wide_tile`, `small_bm`, `bm16`).
+/// Returns `(use_wide, small_bm, bm16)`.
+fn gemm_warp_tile_choice(
+    t: &crate::tuning::Tuning,
+    vk: &infr_core::config::VulkanCfg,
+    m: usize,
+    n: usize,
+) -> (bool, bool, bool) {
+    let wide_grid = m.div_ceil(64) * (n / 256).max(1);
+    let use_wide = n.is_multiple_of(256)
+        && wide_grid >= t.gemm_warp_wide_min_grid
+        && (t.gemm_warp_wide_tile || vk.gemm_wide_tile);
+    let small_bm =
+        !use_wide && t.gemm_warp_bm32_max_m > 0 && m <= t.gemm_warp_bm32_max_m && vk.small_bm;
+    let bm16 = small_bm && t.gemm_warp_bm16_max_m > 0 && m <= t.gemm_warp_bm16_max_m && vk.bm16;
+    (use_wide, small_bm, bm16)
+}
 
 /// Ceiling on `n_expert` for the GPU MoE top-k router. It is the host's copy of `moe_topk.comp`'s
 /// `ssel_adj` capacity, which that shader sizes from its own chunked-scan headroom; the selection
@@ -146,8 +131,7 @@ const MAX_DISPATCH_BINDINGS: usize = 16;
 /// to hide DRAM latency — the big GEMVs (lm_head/gate+up, out_f ≥ ~16k) already saturate on RM=1
 /// so they stay there. Only Q4_K/Q6_K have RM builds ([`crate::gemm::native_rm_streamed_build_spv`]).
 /// Tunable for A/B through the `gemv_rm.*` tuning parameters (`gemv_rm.enabled = false` forces
-/// the RM=1 path, `gemv_rm.rows` = 2|4 the factor, `gemv_rm.min_out`/`max_out` the out_f gate;
-/// `INFR_NO_GEMV_RM`, `INFR_GEMV_RM`, `INFR_GEMV_RM_MINOUT`/`_MAXOUT` are their aliases).
+/// the RM=1 path, `gemv_rm.rows` = 2|4 the factor, `gemv_rm.min_out`/`max_out` the out_f gate).
 ///
 /// `t` is the backend's resolved tuning set, borrowed — a field read per GEMV, never a lookup.
 fn native_rm_choice(
@@ -178,8 +162,7 @@ fn native_rm_choice(
 /// gate+up GEMVs (out_f ≥ ~16k) already saturate on the tree kernel and subgroupAdd measured a ~20%
 /// occupancy regression there. Q6_K ONLY (see below) — no Q4_K SG build exists.
 /// Tuning: `gemv_sg.enabled = false` forces the tree/RM path; `gemv_sg.rows`=2|4|8 sets NR;
-/// `gemv_sg.min_out`/`max_out` set the band (aliases `INFR_NO_GEMV_SG`, `INFR_GEMV_SG_NR`,
-/// `INFR_GEMV_SG_MINOUT`/`_MAXOUT`).
+/// `gemv_sg.min_out`/`max_out` set the band.
 fn native_sg_choice(
     dtype: infr_core::DType,
     in_f: usize,
@@ -188,11 +171,12 @@ fn native_sg_choice(
 ) -> Option<u32> {
     use infr_core::DType::*;
     // Q6_K ONLY: the heavier Q6_K decode (210-byte super-blocks, more unpack ALU) is where wave32 +
-    // subgroupAdd's lower register/barrier overhead nets out. On Q4_K the tree/RM kernel already
-    // saturates and SG regressed at every measured shape (decode_gemv_bw A/B). Q6_K also loses below
-    // out_f≈2048 (attn_v, out_f=1024: grid too shallow) and above the band (lm_head, out_f=151936:
-    // already peak on the tree kernel + subgroupAdd occupancy regression) — so the band is the
-    // out_f≈4096 Q6_K projections (ffn_down / o). Default NR=2 (best at every winning shape).
+    // subgroupAdd's lower register/barrier overhead nets out. SG regressed against the tree/RM
+    // kernel on Q4_K; it has not been measured against the `gemv.variant` builds (no Q4_K SG build
+    // ships, though the shader takes any `FMT_*`). Q6_K also loses below out_f≈2048 (attn_v,
+    // out_f=1024: grid too shallow) and above the band (lm_head, out_f=151936: already peak on the
+    // tree kernel + subgroupAdd occupancy regression) — so the band is the out_f≈4096 Q6_K
+    // projections (ffn_down / o). Default NR=2 (best at every winning shape).
     if !matches!(dtype, Q6K) || !t.gemv_sg_enabled {
         return None;
     }
@@ -225,6 +209,13 @@ fn rope_groups(t: usize, n_heads: usize, hd: usize) -> u32 {
     (t * n_heads * hd.div_ceil(2)).div_ceil(64).clamp(1, 65535) as u32
 }
 
+/// discipline as [`native_sg_choice`], but covers BOTH Q6_K (Qwen3-30B expert down, out_f≈2048 —
+/// the largest SG win of all decode shapes) AND Q5_K (Qwen3.6-A3B UD-quant stores most expert downs
+/// as Q5_K at the same out_f≈2048 shape; A/B-confirmed a win — Q4_K idm already saturates and stays
+/// on the tree). Kept independent of `native_sg_choice` so the byte-identical dense SG path is
+/// untouched. Tuning: `gemv_id_sg.enabled = false` forces the tree id path (id-only escape);
+/// `gemv_sg.enabled = false` disables BOTH the dense and id SG routes;
+/// `gemv_sg.min_out`/`max_out`/`rows` are the shared knobs.
 fn native_id_sg_choice(
     dtype: infr_core::DType,
     in_f: usize,
@@ -334,9 +325,36 @@ fn assert_native_k(kernel: &str, in_f: usize) {
     );
 }
 
+/// Threads per `rope.comp` workgroup, one per (token, head): a rope grid is this many times fewer
+/// workgroups than the (token, head) pairs it covers. MIRRORS the shader's `local_size_x`;
+/// `rope_wg_matches_shader` fails on a drift.
+pub(crate) const ROPE_WG: usize = 64;
+
+/// Threads per `attn.comp` workgroup, one per (token, head), as [`ROPE_WG`] is for rope.
+/// MIRRORS the shader's `local_size_x`; `attention_wg_matches_shader` fails on a drift.
+pub(crate) const ATTENTION_WG: usize = 64;
+
+/// Threads per `splitk_reduce.comp` workgroup, one per output element.
+/// MIRRORS the shader's `local_size_x`; `splitk_reduce_wg_matches_shader` fails on a drift.
+pub(crate) const SPLITK_REDUCE_WG: usize = 64;
+
+/// Threads per `moe_ep_band_remap.comp` workgroup, one per packed (token, slot) assignment.
+/// MIRRORS the shader's `local_size_x`; `moe_ep_band_remap_wg_matches_shader` fails on a drift.
+pub(crate) const MOE_EP_BAND_REMAP_WG: usize = 64;
+
 /// 32-element blocks `quant_q8.comp` quantizes per workgroup, one subgroup each. MIRRORS the
 /// shader's `QUANT_Q8_BLOCKS_PER_WG`; `quant_q8_blocks_per_wg_matches_shader` fails on a drift.
 pub(crate) const QUANT_Q8_BLOCKS_PER_WG: usize = 8;
+
+/// How far a block's largest activation must stand above every other one for `quant_q8.comp`'s
+/// `-DHI` build to carry it apart (the CPU's `HI_RATIO`, at one outlier per 32-element block).
+/// MIRRORS the shader's `QUANT_Q8_HI_RATIO`; `quant_q8_hi_ratio_matches_shader` fails on a drift.
+pub(crate) const QUANT_Q8_HI_RATIO: f32 = 16.0;
+
+/// The second code of the two-code activations (`quant_q8.comp`'s `-DLO`) counts in steps of a
+/// block's `dact / QUANT_Q8_LO_DIV`; its consumers scale its term by the reciprocal. MIRRORS the
+/// shaders' `quant_lo.glsl`; `quant_q8_lo_div_matches_shader` fails on a drift.
+pub(crate) const QUANT_Q8_LO_DIV: f32 = 254.0;
 
 /// A batched-MoE expert-GEMM kernel variant: `(kernel name, SPIR-V)`.
 type MmqKern = (&'static str, &'static [u32]);
@@ -348,8 +366,9 @@ type MmqKern = (&'static str, &'static [u32]);
 /// one but not the other would silently `unreachable!` at runtime. Here the two share this single
 /// `match dtype`, so the set can't drift; the callers pick the variant (tile/wide) and apply the
 /// paged +1 LUT binding. `resident_nb` is the resident binding count; paged is always
-/// `resident_nb + 1`. `moe_mmq_kernels_match` (in `#[cfg(test)]`) freezes the whole mapping so a
-/// refactor can't change any `(name, nb)` the two old tables produced.
+/// `resident_nb + 1`, and the outlier-reading resident builds (`xp_hi`) also `+ 1`, for the
+/// remainders. `moe_mmq_table_matches_frozen_names` (in `#[cfg(test)]`) freezes the whole
+/// mapping so a refactor can't change any `(name, nb)` the two old tables produced.
 struct MoeMmqDesc {
     /// Resident (`_xp`) STORAGE_BUFFER binding count; the paged (`_xpg`) build adds one for the LUT.
     resident_nb: usize,
@@ -362,6 +381,23 @@ struct MoeMmqDesc {
     /// Paged: `_xpg` (big-tile) / `_xpg32` (small-tile).
     xpg: MmqKern,
     xpg32: MmqKern,
+    /// Resident builds reading the outlier quantizer's remainders (`-DACT_HI`, the tuning
+    /// parameter `quant_q8.experts_hi`) — Q4_K/Q6_K only, else `None`.
+    xp_hi: Option<MoeMmqHi>,
+}
+
+/// The `-DACT_HI` twins of a resident row's four tiles ([`MoeMmqDesc::xp_hi`]).
+struct MoeMmqHi {
+    xp: MmqKern,
+    xp32: MmqKern,
+    xp128: MmqKern,
+    xp32w: MmqKern,
+}
+
+/// Whether the batched expert GEMM of `dtype` has a build reading the outlier quantizer's
+/// remainders ([`Recorder::matmul_mmq_experts_with`]).
+pub(crate) fn moe_mmq_hi_ok(dtype: infr_core::DType) -> bool {
+    moe_mmq_desc(dtype).is_some_and(|d| d.xp_hi.is_some())
 }
 
 /// The single dtype→kernel table (see [`MoeMmqDesc`]). `None` for any dtype outside the mmq set.
@@ -391,6 +427,24 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q4k_xpg32",
                 g::native_gemm_mmq_q4k_xpg32_spv(),
             ),
+            xp_hi: Some(MoeMmqHi {
+                xp: (
+                    "native_gemm_mmq_q4k_xp_hi",
+                    g::native_gemm_mmq_q4k_xp_hi_spv(),
+                ),
+                xp32: (
+                    "native_gemm_mmq_q4k_xp32_hi",
+                    g::native_gemm_mmq_q4k_xp32_hi_spv(),
+                ),
+                xp128: (
+                    "native_gemm_mmq_q4k_xp128_hi",
+                    g::native_gemm_mmq_q4k_xp128_hi_spv(),
+                ),
+                xp32w: (
+                    "native_gemm_mmq_q4k_xp32w_hi",
+                    g::native_gemm_mmq_q4k_xp32w_hi_spv(),
+                ),
+            }),
         },
         D::Q6K => MoeMmqDesc {
             resident_nb: 6,
@@ -414,6 +468,24 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q6k_xpg32",
                 g::native_gemm_mmq_q6k_xpg32_spv(),
             ),
+            xp_hi: Some(MoeMmqHi {
+                xp: (
+                    "native_gemm_mmq_q6k_xp_hi",
+                    g::native_gemm_mmq_q6k_xp_hi_spv(),
+                ),
+                xp32: (
+                    "native_gemm_mmq_q6k_xp32_hi",
+                    g::native_gemm_mmq_q6k_xp32_hi_spv(),
+                ),
+                xp128: (
+                    "native_gemm_mmq_q6k_xp128_hi",
+                    g::native_gemm_mmq_q6k_xp128_hi_spv(),
+                ),
+                xp32w: (
+                    "native_gemm_mmq_q6k_xp32w_hi",
+                    g::native_gemm_mmq_q6k_xp32w_hi_spv(),
+                ),
+            }),
         },
         D::Q8_0 => MoeMmqDesc {
             resident_nb: 6,
@@ -423,6 +495,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q8_0_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_q8_0_xpg",
                 g::native_gemm_mmq_q8_0_xpg_spv(),
@@ -440,6 +513,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q5_0_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_q5_0_xpg",
                 g::native_gemm_mmq_q5_0_xpg_spv(),
@@ -457,6 +531,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q5k_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: ("native_gemm_mmq_q5k_xpg", g::native_gemm_mmq_q5k_xpg_spv()),
             xpg32: (
                 "native_gemm_mmq_q5k_xpg32",
@@ -471,6 +546,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q5_1_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_q5_1_xpg",
                 g::native_gemm_mmq_q5_1_xpg_spv(),
@@ -488,6 +564,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q2_k_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_q2_k_xpg",
                 g::native_gemm_mmq_q2_k_xpg_spv(),
@@ -505,6 +582,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q3_k_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_q3_k_xpg",
                 g::native_gemm_mmq_q3_k_xpg_spv(),
@@ -522,6 +600,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q4_0_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_q4_0_xpg",
                 g::native_gemm_mmq_q4_0_xpg_spv(),
@@ -539,6 +618,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q4_1_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_q4_1_xpg",
                 g::native_gemm_mmq_q4_1_xpg_spv(),
@@ -559,6 +639,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_iq4_nl_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_iq4_nl_xpg",
                 g::native_gemm_mmq_iq4_nl_xpg_spv(),
@@ -579,6 +660,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_iq4_xs_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_iq4_xs_xpg",
                 g::native_gemm_mmq_iq4_xs_xpg_spv(),
@@ -599,6 +681,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_iq2_s_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_iq2_s_xpg",
                 g::native_gemm_mmq_iq2_s_xpg_spv(),
@@ -619,6 +702,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_iq3_s_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_iq3_s_xpg",
                 g::native_gemm_mmq_iq3_s_xpg_spv(),
@@ -639,6 +723,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_mxfp4_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_mxfp4_xpg",
                 g::native_gemm_mmq_mxfp4_xpg_spv(),
@@ -659,6 +744,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_nvfp4_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_nvfp4_xpg",
                 g::native_gemm_mmq_nvfp4_xpg_spv(),
@@ -676,6 +762,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_q2_0_xp32_spv(),
             ),
             xp_wide: None,
+            xp_hi: None,
             xpg: (
                 "native_gemm_mmq_q2_0_xpg",
                 g::native_gemm_mmq_q2_0_xpg_spv(),
@@ -725,13 +812,16 @@ fn mmv_o4(vk: &infr_core::config::VulkanCfg, in_f: usize, o4: MmvO4) -> bool {
 }
 
 /// When [`mmv_o4`] takes the four-outputs build: the `mmv_mrow.o4_max_in_f` and
-/// `mmv_mrow.o4_all_widths` tuning parameters (the latter on by default on an integrated GPU).
+/// `mmv_mrow.o4_all_widths` tuning parameters (the latter on by default on an integrated GPU),
+/// and whether its Q4_K builds take their packed-metadata twin (`mmv_mrow.q4k_packed_meta`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MmvO4 {
     /// Below this input width.
     pub max_in_f: usize,
     /// At every width.
     pub all_widths: bool,
+    /// The Q4_K builds read each super-block header with one 16-byte load.
+    pub q4k_packed_meta: bool,
 }
 
 impl MmvO4 {
@@ -739,6 +829,7 @@ impl MmvO4 {
         Self {
             max_in_f: t.mmv_o4_max_in_f,
             all_widths: t.mmv_o4_all_widths,
+            q4k_packed_meta: t.mmv_q4k_packed_meta,
         }
     }
 }
@@ -764,10 +855,15 @@ pub(crate) fn mmv_mrow_variant(
         }
         return crate::gemm::native_mmv_mrow_m16_spv(dtype).map(|(n, s)| (n, s, 2));
     }
+    let packed_meta = o4.q4k_packed_meta;
     let o4 = mmv_o4(vk, in_f, o4);
     let m4 = rows <= 4 && vk.mmv_m4;
     // Q4_K has a packed-metadata build for the OUTS4 layout: same dots, cheaper header unpacks.
     if o4 && dtype == infr_core::DType::Q4K && vk.mmv_q4k_meta {
+    // Q4_K's OUTS4 builds have a packed-metadata twin: same dots, same lanes, one 16-byte header
+    // load instead of the six or eight byte reads of `d`, `dmin` and the sub-block's scale bytes.
+    // `mmv_mrow.q4k_packed_meta` A/Bs the pair.
+    if o4 && dtype == infr_core::DType::Q4K && packed_meta {
         if let Some((n, s)) = crate::gemm::native_mmv_mrow_q4k_meta_spv(m4, res) {
             return Some((n, s, 4));
         }
@@ -855,6 +951,33 @@ pub(crate) fn bda_chunk_caps(vk: &infr_core::config::VulkanCfg) -> (u64, u64) {
 thread_local! {
     static TEST_CHUNK_CAP: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
+// The grids dispatched on this test thread while a capture is open, each with its kernel: what
+// `Recorder::dispatch3` and the eager `VulkanBackend::run_kernel` asked for, so a test can pin the
+// workgroup count a dispatch site computes. Thread-scoped like `TEST_CHUNK_CAP`, and off (`None`)
+// until a test opens a capture. Compiled only under `cfg(test)`.
+#[cfg(test)]
+pub(crate) type TestGrids = Vec<(&'static str, [u32; 3])>;
+#[cfg(test)]
+thread_local! {
+    static TEST_GRIDS: std::cell::RefCell<Option<TestGrids>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn note_test_grid(kernel: &'static str, grid: [u32; 3]) {
+    TEST_GRIDS.with(|g| {
+        if let Some(v) = g.borrow_mut().as_mut() {
+            v.push((kernel, grid));
+        }
+    });
+}
+/// Run `f` and return what it returned with every grid it dispatched on this thread, in order.
+#[cfg(test)]
+pub(crate) fn capture_test_grids<R>(f: impl FnOnce() -> R) -> (R, TestGrids) {
+    let prev = TEST_GRIDS.with(|g| g.replace(Some(Vec::new())));
+    let r = f();
+    let grids = TEST_GRIDS.with(|g| g.replace(prev)).unwrap_or_default();
+    (r, grids)
+}
 #[cfg(test)]
 fn test_chunk_cap_override() -> Option<(u64, u64)> {
     TEST_CHUNK_CAP.with(|c| c.get())
@@ -913,6 +1036,27 @@ pub(crate) fn bda_weight_breaches(
 
 /// The maximum output-row count of a `[out_f, in_f]` weight per addressing unit. See [`OutRowChunk`].
 const BDA_CHUNK_ROW_ALIGN: usize = 64;
+
+/// Workgroups one `native_gemm_kq_fma` dispatch records — row tiles × column tiles × k slices —
+/// or, as the error, that count when it is past `max_x`. The kernel recovers the flat id from
+/// `gl_WorkGroupID.x` alone (the k slice is the top of it), so this grid records through plain
+/// `Recorder::dispatch`, NOT `dispatch_wide`'s 2-D split: a wider one must be refused rather than
+/// truncated by a driver that enforces the limit. The adapter's plan (`kq_fma_plan`) asks this
+/// first and takes another kernel instead. Same shape as [`expert_grid_x`].
+pub(crate) fn kq_fma_grid_x(
+    m: usize,
+    n: usize,
+    bn: usize,
+    splits: usize,
+    max_x: u32,
+) -> std::result::Result<u32, usize> {
+    let gx = m.div_ceil(crate::gemm::KQ_FMA_BM) * (n / bn).max(1) * splits;
+    if gx <= max_x as usize {
+        Ok(gx as u32)
+    } else {
+        Err(gx)
+    }
+}
 
 /// One contiguous run of output rows (weight rows / vocab logits) that a chunked dense GEMV
 /// dispatches together, plus the BYTE offset of its first row from the tensor's base address (added
@@ -1047,6 +1191,10 @@ pub struct Recorder<'a> {
     ts_labels: RefCell<Vec<&'static str>>,
     /// Dispatches past the query-pool capacity: counted (and reported) instead of stamped.
     ts_dropped: std::cell::Cell<usize>,
+    /// Every decode attention group decision this recording made
+    /// ([`Self::attn_decode_replay_kernel`]), which the recorded decode tape keeps to tell when
+    /// the live depth has moved a layer into another ladder band.
+    gqa: RefCell<Vec<crate::gemm::DecodeGqa>>,
     /// One-shot prof_ops label override: the NEXT dispatch's timestamp uses this instead of the
     /// kernel name, then clears it. Lets a caller attribute a generic kernel (e.g. the lm_head
     /// GEMM vs a projection, expert gate_up vs down) to a distinct bucket without per-op API
@@ -1101,6 +1249,9 @@ pub struct Recorder<'a> {
     /// Dispatches in every command buffer this recorder submitted itself, whether still in
     /// `flushed` or already waited for.
     flushed_dispatches: std::cell::Cell<usize>,
+    /// The backend records what each dispatch computes in (`op_math`): read once here, so a
+    /// recorder of a backend that does not pays one bool per dispatch.
+    math_on: bool,
 }
 
 /// Intern a profiling shape label, leaking each DISTINCT string at most ONCE and handing back the
@@ -1136,10 +1287,138 @@ fn intern_label(s: String) -> &'static str {
     leaked
 }
 
-/// K/V rows per tile the flash prefill kernels load (their BN): they read up to `kv_len` rounded
-/// up to this.
+/// K/V rows per tile the flash prefill kernels load (their BN): they read K up to `kv_len`
+/// rounded up to this (V past `kv_len` they stage as zeros instead).
 pub(crate) const FLASH_KV_TILE: usize = 64;
-/// K/V rows the non-FA prefill pads `kv_len` to (the 8-warp `attn_qk`'s BN).
+
+/// The shared-memory slab the `-DSTAGE` flash builds hold in place of the masked V tiles
+/// (`KVstg[BN*32]` f16).
+const FLASH_STAGE_SLAB_BYTES: u32 = 64 * 32 * 2;
+
+/// Shared memory `attn_flash_sg` takes: a 1024-float slab for each of its 4 subgroups. It fits
+/// every Vulkan device (16 KB is the guaranteed minimum), so the recorder does not check it.
+#[cfg(test)]
+const FLASH_SG_SHARED_BYTES: u32 = 4 * 1024 * 4;
+
+/// Shared memory a `bm`-row coopmat flash prefill tile needs: the default builds' bound
+/// ([`crate::FLASH_SHARED_PER_ROW`] a row), or the `-DSTAGE` builds' 908 a row plus their slab.
+pub(crate) fn flash_tile_shared_bytes(bm: u32, staged: bool) -> u32 {
+    if staged {
+        908 * bm + FLASH_STAGE_SLAB_BYTES
+    } else {
+        bm * crate::FLASH_SHARED_PER_ROW
+    }
+}
+
+/// Shared memory a `bm`-row `attn_flash_own` tile needs ([`crate::FLASH_OWN_SHARED_PER_ROW`] a
+/// row): the loop-carried O accumulators hold no `Os` slab.
+pub(crate) fn flash_own_tile_shared_bytes(bm: u32) -> u32 {
+    bm * crate::FLASH_OWN_SHARED_PER_ROW
+}
+
+/// Shared memory a `br`-row register-O flash tile (`attn_flash_reg`) needs.
+pub(crate) fn flash_reg_tile_shared_bytes(br: u32) -> u32 {
+    br * crate::FLASH_REG_SHARED_PER_ROW
+}
+
+/// The query-row tile `attention_prefill_flash` takes for `n` rows on a device with `shared`
+/// bytes of shared memory: 16 for small `attn_flash_own` (`row_own`) prefills (`n <= 16`), 64
+/// where the 64-row tile fits, the rows fill it and `attn_flash.force_bm32` is off, else 32 (with
+/// no check that 32 fits: docs/backlog.md B-FLASH-STAGE-32K). `row_own` is the `attn_flash_own`
+/// build's smaller tile (no `Os` slab, and the only unfolded family with a 16-row build).
+pub(crate) fn flash_bm(shared: u32, n: usize, force_bm32: bool, row_own: bool) -> u32 {
+    if row_own && n <= 16 {
+        return 16;
+    }
+    let need = if row_own {
+        flash_own_tile_shared_bytes(64)
+    } else {
+        flash_tile_shared_bytes(64, false)
+    };
+    if !force_bm32 && shared >= need && n >= 64 {
+        64
+    } else {
+        32
+    }
+}
+
+/// Shared memory a `bm`-row GQA-folded `attn_flash_own` tile needs
+/// ([`crate::FLASH_OWN_FOLD_SHARED_PER_ROW`] a row): identical to the unfolded accumulator-O
+/// build because Q is staged through `Ps` in `BN`-column passes before the KV loop.
+pub(crate) fn flash_fold_tile_shared_bytes(bm: u32) -> u32 {
+    bm * crate::FLASH_OWN_FOLD_SHARED_PER_ROW
+}
+
+/// The GQA-folded flash prefill's tile and split count for a prefill of `rows` query rows over
+/// `nh`/`nkv` heads at `kv_len` keys, on a device with `shared` bytes of shared memory and
+/// `compute_units` compute units (0 = unknown), or `None` where the fold does not apply: the
+/// switch off, 64+ rows (a full unfolded tile already), a span under the flash floor, a head
+/// group the tile cannot hold, insufficient shared memory, or a grid too small to cover the device
+/// even at the fold's split ceiling.
+///
+/// The tile is the build the folded rows fill: `rows * g` (with `g = nh/nkv`) reaching 64 takes
+/// the 64-row build unless `attn_flash.force_bm32` or the shared-memory limit holds it to 32;
+/// 32 and 8+ folded rows take the 32- and 16-row builds when they fit shared memory. The split
+/// count comes from [`crate::tuning::AttnSplit::fold_count`], because the fold shrinks the plain
+/// grid to one workgroup a (query tile, KV head).
+pub(crate) fn flash_fold_plan(
+    tuning: &crate::tuning::Tuning,
+    shared: u32,
+    compute_units: u32,
+    rows: usize,
+    nh: usize,
+    nkv: usize,
+    kv_len: usize,
+) -> Option<(u32, u32)> {
+    if !tuning.flash_gqa_fold
+        || !(2..64).contains(&rows)
+        || kv_len < tuning.flash_min_kv_deep
+        || nkv == 0
+    {
+        return None;
+    }
+    let g = nh.checked_div(nkv)?;
+    // A tile row alternates heads of one token only when the group divides the tile; and a
+    // single-head group has nothing to fold.
+    if g < 2 || !nh.is_multiple_of(nkv) {
+        return None;
+    }
+    let folded = rows.checked_mul(g)?;
+    let bm =
+        if folded >= 64 && !tuning.flash_force_bm32 && shared >= flash_fold_tile_shared_bytes(64) {
+            64
+        } else if folded >= 32 && shared >= flash_fold_tile_shared_bytes(32) {
+            32
+        } else if folded >= 8 && shared >= flash_fold_tile_shared_bytes(16) {
+            16
+        } else {
+            return None;
+        };
+    if g > bm as usize || !(bm as usize).is_multiple_of(g) {
+        return None;
+    }
+    let tpt = bm / g as u32;
+    let base_wg = (rows as u32).div_ceil(tpt) * nkv as u32;
+    let n_splits = tuning
+        .flash
+        .fold_count(base_wg, kv_len as u32, compute_units);
+    if compute_units > 0 && base_wg * n_splits < compute_units {
+        return None;
+    }
+    Some((bm, n_splits))
+}
+
+/// The query-row tile `attention_prefill_flash_reg` takes on a device with `shared` bytes of
+/// shared memory: 128 where it fits, else 64 (with no check that 64 fits).
+pub(crate) fn flash_reg_br(shared: u32) -> u32 {
+    if shared >= flash_reg_tile_shared_bytes(128) {
+        128
+    } else {
+        64
+    }
+}
+/// K/V rows the non-FA prefill pads `kv_len` to (the 8-warp `attn_qk`'s BN). `attn_qk` reads K up
+/// to it; `attn_pv` reads no V row at or past `kv_len`.
 pub(crate) const NONFA_KV_TILE: usize = 256;
 
 /// Source of [`Recorder::serial`].
@@ -1161,6 +1440,8 @@ impl<'a> Recorder<'a> {
     fn new_inner(backend: &'a VulkanBackend, persistent: bool) -> Result<Self> {
         // A poisoned backend records nothing (see `gpu_wait`).
         backend.shared.live()?;
+        // Nothing recorded here may run before a weight upload still being copied in.
+        backend.shared.settle_staging_ring()?;
         let device = &backend.shared.device;
         let cmd_pool = *backend.shared.cmd_pool.lock().unwrap();
         let cmd = unsafe {
@@ -1253,6 +1534,7 @@ impl<'a> Recorder<'a> {
             seg_query_pool: std::cell::Cell::new(seg_query_pool),
             ts_labels: RefCell::new(Vec::new()),
             ts_dropped: std::cell::Cell::new(0),
+            gqa: RefCell::new(Vec::new()),
             next_label: std::cell::Cell::new(None),
             persistent,
             t0: std::time::Instant::now(),
@@ -1271,6 +1553,7 @@ impl<'a> Recorder<'a> {
             failed: RefCell::new(None),
             flushed: RefCell::new(std::collections::VecDeque::new()),
             flushed_dispatches: std::cell::Cell::new(0),
+            math_on: backend.op_math_log().on(),
         })
     }
 
@@ -1293,6 +1576,12 @@ impl<'a> Recorder<'a> {
     #[inline]
     fn tuning(&self) -> &crate::tuning::Tuning {
         self.be.tuning()
+    }
+
+    /// The decode attention group decisions made into this recording, drained: a recorded decode
+    /// tape keeps them so it can re-record when the live depth changes a band.
+    pub(crate) fn take_gqa_decisions(&self) -> Vec<crate::gemm::DecodeGqa> {
+        self.gqa.borrow_mut().drain(..).collect()
     }
 
     /// The `(elem, byte)` u32 addressing caps for chunked dense GEMV dispatch — the two values
@@ -1379,6 +1668,28 @@ impl<'a> Recorder<'a> {
     /// next normal dispatch then fences the whole batch with ONE barrier).
     pub fn suppress_sync(&self, on: bool) {
         self.suppress.set(on);
+    }
+
+    /// The next dispatch computes in `m` (the op-math report, `crate::op_math`). Each dispatch of
+    /// matrix or attention arithmetic is preceded by it where its kernel is chosen; the mark is
+    /// taken by the one dispatch after it.
+    pub(crate) fn math(&self, m: Math) {
+        if self.math_on {
+            self.be
+                .op_math_log()
+                .mark_next(crate::op_math::Mark::Math(m));
+        }
+    }
+
+    /// The next dispatch does no matrix or attention arithmetic of its own (an activation
+    /// quantize, a reduce or combine, plumbing): [`Self::math`]'s counterpart, so a dispatch with
+    /// neither mark shows as untagged in the op-math report.
+    pub(crate) fn neutral(&self) {
+        if self.math_on {
+            self.be
+                .op_math_log()
+                .mark_next(crate::op_math::Mark::Neutral);
+        }
     }
 
     /// Override the label of the NEXT dispatch's timestamp (INFR_PROF_OPS). Consumed once — a
@@ -1473,8 +1784,11 @@ impl<'a> Recorder<'a> {
     fn stamp(&self, label: &'static str) {
         // Every dispatch funnels through here, so this is also where the recorder counts them —
         // the submit splitter (`Recorder::dispatches`) needs the count whether or not INFR_PROF_OPS
-        // is on.
+        // is on — and where the op-math log files them.
         self.dispatches.set(self.dispatches.get() + 1);
+        if self.math_on {
+            self.be.op_math_log().dispatched(label);
+        }
         if self.first_op.get().is_none() {
             self.first_op.set(Some(label));
         }
@@ -1808,6 +2122,8 @@ impl<'a> Recorder<'a> {
                 );
             }
         }
+        #[cfg(test)]
+        note_test_grid(k.name, [gx, gy, gz]);
         self.record_dispatch(k, buffers, push, [gx, gy, gz]);
     }
 
@@ -1956,9 +2272,18 @@ impl<'a> Recorder<'a> {
                 chunks.len(),
             );
         }
-        push[0..4].copy_from_slice(&1u32.to_ne_bytes()); // each sub-dispatch is a single input row
+        // Each sub-dispatch is a single input row.
+        push[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        // Every sub-dispatch runs the one kernel the caller marked (the op-math report).
+        let mark = self
+            .math_on
+            .then(|| self.be.op_math_log().pending())
+            .flatten();
         for r in 0..rows {
             for c in &chunks {
+                if let Some(m) = mark {
+                    self.be.op_math_log().mark_next(m);
+                }
                 let base = arena_addr + c.byte_off;
                 push[8..12].copy_from_slice(&(c.n as u32).to_ne_bytes());
                 push[16..20].copy_from_slice(&(base as u32).to_ne_bytes());
@@ -2234,6 +2559,33 @@ impl<'a> Recorder<'a> {
         in_f: usize,
         out_f: usize,
     ) {
+        if crate::gemm::f16_coopvec_gemv_ok(
+            self.be.caps(),
+            self.tuning(),
+            rows,
+            in_f,
+            out_f,
+            arena_addr,
+        ) {
+            let (name, spv) = crate::gemm::native_f16_coopvec_spv(false);
+            self.label_gemv(name, rows, in_f, out_f);
+            let k = self.be.kernel(name, spv, 3, 20);
+            let mut push = [0u8; 20];
+            push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+            push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
+            push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
+            push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+            push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+            self.math(Math::F16Operand);
+            self.dispatch_wide(
+                k,
+                &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
+                1,
+                &push,
+                (out_f / 16).div_ceil(64) as u32,
+            );
+            return;
+        }
         self.label_gemv("lin_f16", rows, in_f, out_f);
         let k = self
             .be
@@ -2244,6 +2596,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -2276,6 +2629,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -2324,6 +2678,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -2391,6 +2746,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         let per_wg = 256usize >> tpo_log2;
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -2448,6 +2804,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -2471,6 +2828,38 @@ impl<'a> Recorder<'a> {
         in_f: usize,
         out_f: usize,
     ) {
+        if crate::gemm::f16_coopvec_gemv_ok(
+            self.be.caps(),
+            self.tuning(),
+            rows,
+            in_f,
+            out_f,
+            arena_addr,
+        ) {
+            let (name, spv) = crate::gemm::native_f16_coopvec_spv(true);
+            self.label_gemv(name, rows, in_f, out_f);
+            let k = self.be.kernel(name, spv, 4, 20);
+            let mut push = [0u8; 20];
+            push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+            push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
+            push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
+            push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+            push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+            self.math(Math::F16Operand);
+            self.dispatch_wide(
+                k,
+                &[
+                    Self::vkb(x),
+                    Self::vkb(x),
+                    Self::vkb(residual),
+                    Self::vkb(y),
+                ],
+                1,
+                &push,
+                (out_f / 16).div_ceil(64) as u32,
+            );
+            return;
+        }
         let k = self
             .be
             .kernel("linear_res", crate::gemm::linear_res_spv(), 4, 20);
@@ -2480,6 +2869,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[
@@ -2546,6 +2936,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[24..28].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         let groups = out_f as u32 * (m as u32).div_ceil(4);
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(up), Self::vkb(y)],
@@ -2603,6 +2994,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         let groups = (m.div_ceil(64) * tiles_n) as u32; // both kernels use BM=64
+        self.math(Math::F16Operand);
         self.dispatch(
             kern,
             &[Self::vkb(a), Self::vkb(a), Self::vkb(c)],
@@ -2619,6 +3011,60 @@ impl<'a> Recorder<'a> {
         let kern = self.be.kernel("bw_scan", crate::gemm::bw_scan_spv(), 2, 4);
         let mut push = [0u8; 4];
         push[0..4].copy_from_slice(&(n_vec4 as u32).to_ne_bytes());
+        self.neutral();
+        self.dispatch(
+            kern,
+            &[Self::vkb(src), Self::vkb(dst)],
+            1,
+            &push,
+            groups as u32,
+        );
+    }
+
+    /// Probe-only checksum read (`bw_check.comp`): [`Self::bw_scan_at`]'s linear read, folded into
+    /// a position-dependent integer checksum per thread, so the placement probe (`uma_probe.rs`)
+    /// can check what the device read while it times the read. Nothing in production dispatches
+    /// it.
+    #[cfg(test)]
+    pub(crate) fn bw_check_at(
+        &self,
+        src: &dyn Buffer,
+        dst: &dyn Buffer,
+        n_vec4: usize,
+        groups: usize,
+    ) {
+        let kern = self
+            .be
+            .kernel("bw_check", crate::gemm::bw_check_spv(), 2, 4);
+        let mut push = [0u8; 4];
+        push[0..4].copy_from_slice(&(n_vec4 as u32).to_ne_bytes());
+        self.neutral();
+        self.dispatch(
+            kern,
+            &[Self::vkb(src), Self::vkb(dst)],
+            1,
+            &push,
+            groups as u32,
+        );
+    }
+
+    /// The last-level cache sweep's read (`bw_check.comp` built with `-DSWEEP`): `passes` reads of
+    /// the first `n_vec4` words of `src` in one dispatch (see `crate::llc`).
+    pub(crate) fn bw_sweep_at(
+        &self,
+        src: &dyn Buffer,
+        dst: &dyn Buffer,
+        n_vec4: usize,
+        passes: usize,
+        groups: usize,
+    ) {
+        let kern = self
+            .be
+            .kernel("bw_sweep", crate::gemm::bw_sweep_spv(), 2, 8);
+        let mut push = [0u8; 8];
+        push[0..4].copy_from_slice(&(n_vec4 as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(passes as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             kern,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -2673,9 +3119,7 @@ impl<'a> Recorder<'a> {
         // tile (same per-thread math, 2× the workgroups) — n=1024/2048 GEMMs underfilled a 96-wg
         // part at 5-9 TFLOPS with the wide tile. INFR_NO_GEMM_WARP forces the 64×64 tile (A/B).
         // Empirically the wide tile only wins once its own grid saturates (~2× device capacity).
-        const WIDE_GRID_MIN: usize = 128;
-        let wide_grid = m.div_ceil(64) * (n / 256).max(1);
-        let use_wide = n.is_multiple_of(256) && wide_grid >= WIDE_GRID_MIN;
+        let use_wide = gemm_warp_use_wide_off(self.tuning(), m, n);
         // `Some(bn)` selects a warptile (BN=256 wide or BN=128 narrow) for `dtype`; `None` falls
         // back to the 64×64 kernel. The getters report tile availability only — weights are read by
         // 64-bit address via the `_streamed` twin below, so no resident SPV is loaded here.
@@ -2740,6 +3184,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&((w_addr >> 32) as u32).to_ne_bytes());
         let groups = (m.div_ceil(64) * groups_n) as u32;
         self.tag_gemm(crate::work::Family::Matrix, m, k, n);
+        self.math(Math::F16Operand);
         self.dispatch(
             kern,
             &[Self::vkb(a), Self::vkb(a), Self::vkb(c)],
@@ -2781,6 +3226,7 @@ impl<'a> Recorder<'a> {
         // warptiles).
         let groups = (m.div_ceil(32) * (n / 128)) as u32;
         self.tag_gemm(crate::work::Family::Matrix, m, k, n);
+        self.math(Math::F16Operand);
         self.dispatch(
             kern,
             &[Self::vkb(a), Self::vkb(w), Self::vkb(c)],
@@ -2827,21 +3273,7 @@ impl<'a> Recorder<'a> {
         // gemma-4-E2B +10%; gemma-3-1b/qwen3-0.6b flat (their hot GEMMs are Q5_0 off this path /
         // split-K). Bit-identical to the wide tile (both BK=64, same k-accumulation order).
         // INFR_GEMM_WIDE_TILE restores the old BN=256 tile for A/B.
-        let wide_grid = m.div_ceil(64) * (n / 256).max(1);
-        let use_wide = n.is_multiple_of(256) && wide_grid >= 128 && self.vk().gemm_wide_tile;
-        // Small-m batched prefill (MTP verify's draft window, m≈6-24): the default BM=64 row tile
-        // is mostly masked waste (see DENSE_SMALL_TILE_MAX_M's doc) — switch to the BM=32 `_bm32`
-        // n128_ag variant when it exists for `dtype` (only the K-quant formats verify actually
-        // hits: Q4_K/Q5_K/Q6_K/Q8_0) and the wide tile wasn't explicitly requested (wide_grid>=128
-        // never fires at these m anyway, short of the vocab-head GEMM under INFR_GEMM_WIDE_TILE).
-        let small_bm = !use_wide && m <= DENSE_SMALL_TILE_MAX_M && self.vk().small_bm;
-        // Sub-band of small_bm: at the very smallest m, the BM=32 tile itself is still ~half
-        // masked — BM=16 (one coopmat M-frag, the tiling floor) halves that again. It also HALVES
-        // WN (doubling WARPS_N), a thinner-frag shape, so both model sizes were measured interleaved
-        // rather than trusting one run: MTP +3.5% on qwen35-4B (k=2560) AND +2.8% on qwen35-9B
-        // (k=4096), consistent across passes — a real win on both. `INFR_NO_BM16` is a standalone A/B
-        // escape (falls back to BM=32, not BM=64).
-        let bm16 = small_bm && m <= DENSE_SMALL_TILE_MAX_M16 && self.vk().bm16;
+        let (use_wide, small_bm, bm16) = gemm_warp_tile_choice(self.tuning(), self.vk(), m, n);
         let bm16 = bm16
             .then(|| crate::gemm::native_gemm_warp_n128_ag_bm16_kernel_name(dtype))
             .flatten();
@@ -2886,6 +3318,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&((w_addr >> 32) as u32).to_ne_bytes());
         let groups = (m.div_ceil(bm) * (n / bn)) as u32;
         self.tag_gemm(crate::work::Family::Matrix, m, k, n);
+        self.math(Math::F16Operand);
         self.dispatch(
             kern,
             &[Self::vkb(a16), Self::vkb(a16), Self::vkb(c)],
@@ -2916,11 +3349,7 @@ impl<'a> Recorder<'a> {
     ) {
         // Same tile-selection as the A_GLOBAL path: n128 always (wide_grid gate irrelevant here —
         // the _direct variants are only n128, and wide_grid≥128 never fires at the m these hit).
-        let wide_grid = m.div_ceil(64) * (n / 256).max(1);
-        let use_wide = n.is_multiple_of(256) && wide_grid >= 128 && self.vk().gemm_wide_tile;
-        // Small-m batched prefill: same crossover constants as the A_GLOBAL path.
-        let small_bm = !use_wide && m <= DENSE_SMALL_TILE_MAX_M && self.vk().small_bm;
-        let bm16 = small_bm && m <= DENSE_SMALL_TILE_MAX_M16 && self.vk().bm16;
+        let (_use_wide, small_bm, bm16) = gemm_warp_tile_choice(self.tuning(), self.vk(), m, n);
         let bm16 = bm16
             .then(|| crate::gemm::native_gemm_warp_n128_direct_bm16_kernel_name(dtype))
             .flatten();
@@ -2955,6 +3384,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&((w_addr >> 32) as u32).to_ne_bytes());
         let groups = (m.div_ceil(bm) * (n / 128)) as u32;
         self.tag_gemm(crate::work::Family::Matrix, m, k, n);
+        self.math(Math::F16Operand);
         self.dispatch(
             kern,
             // Binding 0 is the f32 activation buffer; binding 1 filler bound to a (inert, the
@@ -3025,6 +3455,7 @@ impl<'a> Recorder<'a> {
         push[28..32].copy_from_slice(&((w_addr >> 32) as u32).to_ne_bytes());
         let groups = ((mpad / 64) * (n / 128) * splits) as u32;
         self.tag_gemm(crate::work::Family::Matrix, m, k, n);
+        self.math(Math::F16Operand);
         self.dispatch(
             kern,
             &[Self::vkb(a), Self::vkb(a), Self::vkb(partials)],
@@ -3042,12 +3473,13 @@ impl<'a> Recorder<'a> {
         rp[0..4].copy_from_slice(&(n_elems as u32).to_ne_bytes());
         rp[4..8].copy_from_slice(&(splits as u32).to_ne_bytes());
         rp[8..12].copy_from_slice(&(n_elems as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             rk,
             &[Self::vkb(partials), Self::vkb(c)],
             1,
             &rp,
-            (n_elems as u32).div_ceil(64),
+            (n_elems as u32).div_ceil(SPLITK_REDUCE_WG as u32),
         );
     }
 
@@ -3082,6 +3514,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         let groups = nc_gemm_groups(m, n) as u32;
         self.tag_gemm_wide(crate::work::Family::Int8, m, k, n);
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch_wide(
             kern,
             &[
@@ -3115,8 +3548,46 @@ impl<'a> Recorder<'a> {
         k: usize,
         n: usize,
     ) {
-        let (name, spv) = crate::gemm::native_gemm_dp4a_kq_spv(dtype)
-            .unwrap_or_else(|| panic!("matmul_dp4a_kq: no dp4a K-quant build for {dtype:?}"));
+        self.matmul_dp4a_kq_codes(dtype, [qa, dact, sact], None, w_addr, w_base, c, m, k, n);
+    }
+
+    /// [`Self::matmul_dp4a_kq`] on the two-code activations (`quant_q8_lo`): `lo` is the second
+    /// code and its sum (`[qlo, slo]`), dotted in the same dispatch against the same staged weight
+    /// blocks (`-DACT_LO`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_dp4a_kq_lo(
+        &self,
+        dtype: infr_core::DType,
+        codes: [&dyn Buffer; 3],
+        lo: [&dyn Buffer; 2],
+        w_addr: u64,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        self.matmul_dp4a_kq_codes(dtype, codes, Some(lo), w_addr, w_base, c, m, k, n);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_dp4a_kq_codes(
+        &self,
+        dtype: infr_core::DType,
+        codes: [&dyn Buffer; 3],
+        lo: Option<[&dyn Buffer; 2]>,
+        w_addr: u64,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let (name, spv) = match lo {
+            None => crate::gemm::native_gemm_dp4a_kq_spv(dtype),
+            Some(_) => crate::gemm::native_gemm_dp4a_kq_lo_spv(dtype),
+        }
+        .unwrap_or_else(|| panic!("matmul_dp4a_kq: no dp4a K-quant build for {dtype:?}"));
         let tile = crate::gemm::DP4A_KQ_TILE;
         assert!(
             k.is_multiple_of(256) && w_base.is_multiple_of(256),
@@ -3128,7 +3599,12 @@ impl<'a> Recorder<'a> {
         );
         self.label_gemm(name, m, k, n);
         self.be.note_linear_tier(crate::LinearTierEvent::Dp4aKq);
-        let kern = self.be.kernel(name, spv, 4, 24);
+        let mut bufs: Vec<vk::DescriptorBufferInfo> = codes.iter().map(|b| Self::vkb(*b)).collect();
+        if let Some(lo) = lo {
+            bufs.extend(lo.iter().map(|b| Self::vkb(*b)));
+        }
+        bufs.push(Self::vkb(c));
+        let kern = self.be.kernel(name, spv, bufs.len(), 24);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
@@ -3138,25 +3614,22 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&((w_addr >> 32) as u32).to_ne_bytes());
         let groups = (m.div_ceil(tile.tokens) * (n / tile.rows)) as u32;
         self.tag_gemm(crate::work::Family::Int8, m, k, n);
-        self.dispatch(
-            kern,
-            &[
-                Self::vkb(qa),
-                Self::vkb(dact),
-                Self::vkb(sact),
-                Self::vkb(c),
-            ],
-            1,
-            &push,
-            groups,
-        );
+        self.math(Math::Int8(if lo.is_some() {
+            Int8Act::Block32TwoCode
+        } else {
+            Int8Act::Block32
+        }));
+        self.dispatch(kern, &bufs, 1, &push, groups);
     }
 
-    /// int8 cooperative-matrix prefill GEMM for a K-quant weight (`native_gemm_i8cm_kq.comp`):
-    /// `c[m, n] = qa·Wᵀ` with `qa`/`dact`/`sact` from [`Self::quant_q8`] and the weight read by
-    /// its 64-bit device address `w_addr` from element `w_base`. Writes only the `m` real rows of
-    /// `c`. The adapter dispatches it only once the accumulator-layout probe has passed
-    /// (`VulkanBackend::i8cm_kq_ready`); the shape contract is asserted here.
+    /// int8 cooperative-matrix prefill GEMM for a K-quant (`Q2_K`–`Q6_K`), `Q2_0`, `IQ4_NL`,
+    /// `IQ4_XS`, `Q8_0`, `Q4_0` or `Q4_1` weight
+    /// (`native_gemm_i8cm_kq.comp`): `c[m, n] = qa·Wᵀ` with `qa`/`dact`/`sact` from
+    /// [`Self::quant_q8`] and the weight read by its 64-bit device address `w_addr` from element
+    /// `w_base`. Writes only the `m` real rows of `c`. The adapter dispatches it only once the
+    /// accumulator-layout probe has recognised this device's layout
+    /// (`VulkanBackend::i8cm_kq_ready`), which picks the build; the shape contract is asserted
+    /// here.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn matmul_i8cm_kq(
         &self,
@@ -3172,11 +3645,20 @@ impl<'a> Recorder<'a> {
         k: usize,
         n: usize,
     ) {
-        let (name, spv) = crate::gemm::native_gemm_i8cm_kq_spv(dtype, tile)
-            .unwrap_or_else(|| panic!("matmul_i8cm_kq: no int8 coopmat build for {dtype:?}"));
+        let (name, spv) =
+            crate::gemm::native_gemm_i8cm_kq_spv(dtype, tile, self.be.i8cm_build_layout())
+                .unwrap_or_else(|| panic!("matmul_i8cm_kq: no int8 coopmat build for {dtype:?}"));
+        let block_align = match dtype {
+            infr_core::DType::Q8_0
+            | infr_core::DType::Q4_0
+            | infr_core::DType::Q4_1
+            | infr_core::DType::Iq4Nl => 32,
+            infr_core::DType::Q2_0 => 64,
+            _ => 256,
+        };
         assert!(
-            k.is_multiple_of(256) && w_base.is_multiple_of(256),
-            "{name}: k ({k}) and w_base ({w_base}) must be whole K-quant superblocks"
+            k.is_multiple_of(block_align) && w_base.is_multiple_of(block_align),
+            "{name}: k ({k}) and w_base ({w_base}) must be whole weight blocks ({block_align})"
         );
         assert!(
             n.is_multiple_of(tile.rows()) && (k / 32).is_multiple_of(tile.k_blocks()),
@@ -3197,6 +3679,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&((w_addr >> 32) as u32).to_ne_bytes());
         let groups = (m.div_ceil(tile.tokens()) * (n / tile.rows())) as u32;
         self.tag_gemm(crate::work::Family::Matrix, m, k, n);
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch(
             kern,
             &[
@@ -3213,7 +3696,7 @@ impl<'a> Recorder<'a> {
 
     /// int8 cooperative-matrix (WMMA) prefill GEMM for Q8_0 weights — MEASUREMENT kernel, gated by
     /// the adapter behind `VulkanBackend::i8_coopmat_ready` (`INFR_I8_COOPMAT=1` +
-    /// `caps.i8_coopmat` + this driver having PASSED the accumulator-layout probe; see
+    /// `caps.i8_coopmat` + the accumulator-layout probe having RECOGNISED this driver's layout; see
     /// `native_gemm_i8cm_q8_0.comp` for the design doc: 16x16 tile per workgroup, per-Q8_0-block
     /// int32 WMMA dot + in-fragment scale epilogue). The layout gate is the ADAPTER's, not this
     /// method's — a direct caller (the `parity`-feature resident-vs-streamed test) dispatches the
@@ -3234,14 +3717,9 @@ impl<'a> Recorder<'a> {
         n: usize,
     ) {
         assert_native_k("matmul_i8cm_q8_0", k);
-        self.label_gemm("native_gemm_i8cm_q8_0", m, k, n);
-        let kern = self.be.kernel_sg(
-            "native_gemm_i8cm_q8_0",
-            crate::gemm::native_gemm_i8cm_q8_0_spv(),
-            4,
-            16,
-            32,
-        );
+        let (name, spv) = crate::gemm::native_gemm_i8cm_q8_0_spv(self.be.i8cm_build_layout());
+        self.label_gemm(name, m, k, n);
+        let kern = self.be.kernel_sg(name, spv, 4, 16, 32);
         let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
@@ -3249,6 +3727,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         // BM=128 (see the shader header): one workgroup covers 128 rows x 16 cols.
         let groups = (m.div_ceil(128) * (n / 16)) as u32;
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch(
             kern,
             &[Self::vkb(qa), Self::vkb(dact), Self::vkb(w), Self::vkb(c)],
@@ -3281,14 +3760,10 @@ impl<'a> Recorder<'a> {
         n: usize,
     ) {
         assert_native_k("matmul_i8cm_q8_0_at", k);
-        self.label_gemm("native_gemm_i8cm_q8_0_streamed", m, k, n);
-        let kern = self.be.kernel_sg(
-            "native_gemm_i8cm_q8_0_streamed",
-            crate::gemm::native_gemm_i8cm_q8_0_streamed_spv(),
-            4,
-            24,
-            32,
-        );
+        let (name, spv) =
+            crate::gemm::native_gemm_i8cm_q8_0_streamed_spv(self.be.i8cm_build_layout());
+        self.label_gemm(name, m, k, n);
+        let kern = self.be.kernel_sg(name, spv, 4, 24, 32);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
@@ -3298,6 +3773,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         // BM=128 (see the shader header): one workgroup covers 128 rows x 16 cols.
         let groups = (m.div_ceil(128) * (n / 16)) as u32;
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch(
             kern,
             &[Self::vkb(qa), Self::vkb(dact), Self::vkb(qa), Self::vkb(c)],
@@ -3324,20 +3800,17 @@ impl<'a> Recorder<'a> {
         n: usize,
     ) {
         assert_native_k("matmul_i8cm_q8_0_rowscale", k);
-        self.label_gemm("native_gemm_i8cm_q8_0_rowscale", m, k, n);
-        let kern = self.be.kernel_sg(
-            "native_gemm_i8cm_q8_0_rowscale",
-            crate::gemm::native_gemm_i8cm_q8_0_rowscale_spv(),
-            4,
-            16,
-            32,
-        );
+        let (name, spv) =
+            crate::gemm::native_gemm_i8cm_q8_0_rowscale_spv(self.be.i8cm_build_layout());
+        self.label_gemm(name, m, k, n);
+        let kern = self.be.kernel_sg(name, spv, 4, 16, 32);
         let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(k as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         let groups = (m.div_ceil(128) * (n / 16)) as u32;
+        self.math(Math::Int8(Int8Act::Row));
         self.dispatch(
             kern,
             &[
@@ -3353,7 +3826,7 @@ impl<'a> Recorder<'a> {
     }
 
     /// fp8 (E4M3) cooperative-matrix (WMMA) prefill GEMM for Q8_0 weights — gated by the adapter
-    /// behind `INFR_F8_COOPMAT=1` + `caps.f8_coopmat` (see `native_gemm_f8cm_q8_0.comp` for the
+    /// behind `gemm_f8cm.enabled=true` + `caps.f8_coopmat` (see `native_gemm_f8cm_q8_0.comp` for the
     /// design doc: this is the SAME 256-thread/8-warp warptile as `native_gemm_warp`'s f16 GEMM,
     /// fp8-typed — a DIRECT matmul, no per-block int rescale like `matmul_i8cm_q8_0` needs). `qa`
     /// is the PRE-SCALED fp8 activation buffer from `quant_f8_row` (E4M3's range is tiny — raw f32
@@ -3375,20 +3848,30 @@ impl<'a> Recorder<'a> {
         m: usize,
         k: usize,
         n: usize,
+        use_cm2: bool,
     ) {
         let wide = n.is_multiple_of(256);
-        let (name, spv, bn) = if wide {
-            (
+        let (name, spv, bn) = match (use_cm2, wide) {
+            (true, true) => (
+                "native_gemm_f8cm_cm2_q8_0",
+                crate::gemm::native_gemm_f8cm_cm2_q8_0_spv(),
+                256,
+            ),
+            (true, false) => (
+                "native_gemm_f8cm_cm2_q8_0_n128",
+                crate::gemm::native_gemm_f8cm_cm2_q8_0_n128_spv(),
+                128,
+            ),
+            (false, true) => (
                 "native_gemm_f8cm_q8_0",
                 crate::gemm::native_gemm_f8cm_q8_0_spv(),
                 256,
-            )
-        } else {
-            (
+            ),
+            (false, false) => (
                 "native_gemm_f8cm_q8_0_n128",
                 crate::gemm::native_gemm_f8cm_q8_0_n128_spv(),
                 128,
-            )
+            ),
         };
         self.label_gemm(name, m, k, n);
         let kern = self.be.kernel_sg(name, spv, 4, 16, 32);
@@ -3399,6 +3882,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         // BM=64 (both tiles): one workgroup covers 64 rows x `bn` cols.
         let groups = (m.div_ceil(64) * (n / bn)) as u32;
+        self.math(Math::Fp8);
         self.dispatch(
             kern,
             &[Self::vkb(qa), Self::vkb(w), Self::vkb(srow), Self::vkb(c)],
@@ -3410,11 +3894,11 @@ impl<'a> Recorder<'a> {
 
     /// NATIVE bf16 cooperative-matrix (WMMA) prefill GEMM: `c = a · Wᵀ`, `a` f32 activations, `w`
     /// raw bf16 weight (native_decode.glsl FMT_BF16), gated by the adapter behind
-    /// `INFR_BF16_COOPMAT=1` + `caps.bf16_coopmat`. This is the `-DBF16CM` build of the SAME
-    /// production `native_gemm_warp.comp` kernel `native_gemm_warp_bf16` (the f16-clamped path)
-    /// uses — only the coopmat A/B operand type differs (bfloat16_t, no f16 clamp on FMT_BF16
-    /// weights); staging/tiling/epilogue are byte-for-byte the same tuned warptile, so this should
-    /// match `native_gemm_warp_bf16`'s speed while keeping bf16's full exponent range (see
+    /// `gemm_bf16cm.enabled=true` + `caps.bf16_coopmat`. This is the `-DBF16CM` build of the SAME
+    /// production `native_gemm_warp.comp` kernel `native_gemm_warp_bf16` (the f16-operand path)
+    /// uses — only the coopmat A/B operand type differs (bfloat16_t, so FMT_BF16 weights are not
+    /// narrowed to f16); staging/tiling/epilogue are byte-for-byte the same tuned warptile, so this
+    /// should match `native_gemm_warp_bf16`'s speed while keeping bf16's full exponent range (see
     /// `native_gemm_warp.comp`'s BF16CM doc). `c` is `ceil(m/64)*64` rows (same padding convention
     /// as `matmul_native`). Picks the WIDE (BN=256, BK=32) tile when `n%256==0`, else the NARROW_N
     /// (BN=128, BK=64) tile — mirrors `matmul_f8cm_q8_0`'s wide/narrow pick; the caller
@@ -3456,6 +3940,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         // BM=64 (both tiles): one workgroup covers 64 rows x `bn` cols.
         let groups = (m.div_ceil(64) * (n / bn)) as u32;
+        self.math(Math::Bf16Operand);
         self.dispatch(
             kern,
             &[Self::vkb(a), Self::vkb(w), Self::vkb(c)],
@@ -3476,7 +3961,7 @@ impl<'a> Recorder<'a> {
     /// `f8cm_ok`'s INFR_F8_PREPACK arm), so no `w_base` parameter is needed (the push constant's
     /// `w_base` field is unused under `-DPREPACK`, kept at 0 only to share the push-const layout).
     /// `c` is `ceil(m/64)*64` rows, same convention as `matmul_f8cm_q8_0`. Gated by
-    /// `INFR_F8_COOPMAT=1` + `INFR_F8_PREPACK=1`. Correctness UNVALIDATED on hardware without fp8
+    /// `gemm_f8cm.enabled=true` + `INFR_F8_PREPACK=1`. Correctness UNVALIDATED on hardware without fp8
     /// coopmat.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_f8cm_q8_0_prepacked(
@@ -3512,6 +3997,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&0u32.to_ne_bytes()); // w_base: unused under -DPREPACK
                                                            // BM=64 (both tiles): one workgroup covers 64 rows x `bn` cols.
         let groups = (m.div_ceil(64) * (n / bn)) as u32;
+        self.math(Math::Fp8);
         self.dispatch(
             kern,
             &[Self::vkb(qa), Self::vkb(w8), Self::vkb(srow), Self::vkb(c)],
@@ -3527,7 +4013,7 @@ impl<'a> Recorder<'a> {
     /// the usual element-offset convention into it (fused-QKV slices / stacked-MoE expert offset);
     /// `w8` is written starting at element 0 (the caller's pooled per-shape scratch — see
     /// adapter.rs `f8cm_ok`'s INFR_F8_PREPACK arm). `w8` is `[n, k]` E4M3, 1 byte/elem. Gated by
-    /// `INFR_F8_COOPMAT=1` + `INFR_F8_PREPACK=1`. Repacks EVERY call (no cross-call weight cache)
+    /// `gemm_f8cm.enabled=true` + `INFR_F8_PREPACK=1`. Repacks EVERY call (no cross-call weight cache)
     /// — a real deployment would cache the repack at load time; this is a per-op profiling
     /// isolation path.
     pub fn repack_q8_to_f8(
@@ -3547,6 +4033,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(w_base as u32).to_ne_bytes());
         let total_blocks = ((n * k) / 32) as u32;
         let groups = total_blocks.div_ceil(256);
+        self.neutral();
         self.dispatch_wide(kern, &[Self::vkb(w), Self::vkb(w8)], 1, &push, groups);
     }
 
@@ -3583,6 +4070,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         let total_blocks = ((n * k) / 32) as u32;
         let groups = total_blocks.div_ceil(256);
+        self.neutral();
         self.dispatch_wide(kern, &[Self::vkb(w8), Self::vkb(w8)], 1, &push, groups);
     }
 
@@ -3605,6 +4093,7 @@ impl<'a> Recorder<'a> {
         let mut p = [0u8; 8];
         p[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         p[4..8].copy_from_slice(&(k as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             kq,
             &[Self::vkb(a), Self::vkb(qa), Self::vkb(srow)],
@@ -3632,6 +4121,7 @@ impl<'a> Recorder<'a> {
         let mut p = [0u8; 8];
         p[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         p[4..8].copy_from_slice(&(k as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             kq,
             &[Self::vkb(a), Self::vkb(qa), Self::vkb(dact_row)],
@@ -3674,6 +4164,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         let groups = nc_gemm_groups(m, n) as u32;
         self.tag_gemm_wide(crate::work::Family::Int8, m, k, n);
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch_wide(
             kern,
             &[Self::vkb(qa), Self::vkb(dact), Self::vkb(w), Self::vkb(c)],
@@ -3681,6 +4172,48 @@ impl<'a> Recorder<'a> {
             &push,
             groups,
         );
+    }
+
+    /// [`Self::matmul_mmq_at`] on the two-code activations (`quant_q8_lo`): one dispatch of the
+    /// dtype's `-DACT_LO` tile (`crate::gemm::native_gemm_mmq_lo_spv`), which dots both codes
+    /// against each staged weight tile and adds the second code's term after the first's. `lo` is
+    /// `[qa, dact, sact, qlo, slo]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_mmq_lo_at(
+        &self,
+        dtype: infr_core::DType,
+        lo: [&dyn Buffer; 5],
+        arena_addr: u64,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        assert_native_k("matmul_mmq_lo_at", k);
+        let (name, spv) = crate::gemm::native_gemm_mmq_lo_spv(dtype)
+            .expect("matmul_mmq_lo_at: dtype gated by native_gemm_mmq_lo_spv");
+        let [qa, dact, sact, qlo, slo] = lo;
+        let needs_sact = infr_core::tensor::moe_mmq_needs_sact(dtype);
+        self.label_gemm(name, m, k, n);
+        // The weight slot takes a filler (`qa`), as in `matmul_mmq_at`.
+        let bufs: Vec<vk::DescriptorBufferInfo> = if needs_sact {
+            [qa, dact, sact, qa, qlo, slo, c].map(Self::vkb).to_vec()
+        } else {
+            [qa, dact, qa, qlo, c].map(Self::vkb).to_vec()
+        };
+        let kern = self.be.kernel(name, spv, bufs.len(), 24);
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(k as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        let groups = nc_gemm_groups(m, n) as u32;
+        self.tag_gemm_wide(crate::work::Family::Int8, m, k, n);
+        self.math(Math::Int8(Int8Act::Block32TwoCode));
+        self.dispatch_wide(kern, &bufs, 1, &push, groups);
     }
 
     /// [`Self::matmul_mmq_at`] reading a bound weight buffer `w` at its own BDA address. No
@@ -3755,6 +4288,140 @@ impl<'a> Recorder<'a> {
             bufs.push(Self::vkb(sact));
         }
         bufs.extend_from_slice(&[Self::vkb(qa), Self::vkb(c)]);
+        self.math(Math::Int8(Int8Act::Block32));
+        self.dispatch_wide(kern, &bufs, 1, &push, groups);
+    }
+
+    /// Wide, low-register non-coopmat dp4a prefill MMQ GEMM (`native_gemm_mmq_wide.comp`):
+    /// `c[m, n] = qa·W[w_base]ᵀ` with `tile` in `{Tile128x64, Tile128x128}` and weights read by
+    /// 64-bit BDA address `arena_addr`. Writes only the `m` real rows of `c`; activation reads
+    /// clamp to `m - 1` so 64-row-padded `mmq_*` scratch stays in bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_mmq_wide_at(
+        &self,
+        dtype: infr_core::DType,
+        tile: crate::gemm::MmqWideTile,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        arena_addr: u64,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        self.matmul_mmq_wide_codes(
+            dtype,
+            tile,
+            [qa, dact, sact],
+            None,
+            arena_addr,
+            w_base,
+            c,
+            m,
+            k,
+            n,
+        );
+    }
+
+    /// [`Self::matmul_mmq_wide_at`] on two-code activations (`quant_q8_lo`, `-DACT_LO`): `lo` is
+    /// `[qa, dact, sact, qlo, slo]`, dotted in one dispatch against each staged weight tile.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_mmq_wide_lo_at(
+        &self,
+        dtype: infr_core::DType,
+        tile: crate::gemm::MmqWideTile,
+        lo: [&dyn Buffer; 5],
+        arena_addr: u64,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let [qa, dact, sact, qlo, slo] = lo;
+        self.matmul_mmq_wide_codes(
+            dtype,
+            tile,
+            [qa, dact, sact],
+            Some([qlo, slo]),
+            arena_addr,
+            w_base,
+            c,
+            m,
+            k,
+            n,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_mmq_wide_codes(
+        &self,
+        dtype: infr_core::DType,
+        tile: crate::gemm::MmqWideTile,
+        codes: [&dyn Buffer; 3],
+        lo: Option<[&dyn Buffer; 2]>,
+        arena_addr: u64,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let (name, spv) = crate::gemm::native_gemm_mmq_wide_spv(dtype, tile, lo.is_some())
+            .unwrap_or_else(|| {
+                panic!(
+                    "matmul_mmq_wide: no build for ({dtype:?}, {tile:?}, lo={})",
+                    lo.is_some()
+                )
+            });
+        let bm = tile.bm().expect("enabled tile has bm");
+        let bn = tile.bn().expect("enabled tile has bn");
+        let w_align = match dtype {
+            infr_core::DType::Q4K | infr_core::DType::Q6K => 256,
+            infr_core::DType::Q2_0 => 64,
+            _ => 32,
+        };
+        assert!(
+            m > 0 && k != 0 && k.is_multiple_of(64) && n != 0 && n.is_multiple_of(bn),
+            "{name}: invalid shape (m={m}, k={k}, n={n}, bn={bn})"
+        );
+        assert!(
+            w_base.is_multiple_of(w_align),
+            "{name}: w_base ({w_base}) must be a multiple of {w_align}"
+        );
+        let [qa, dact, sact] = codes;
+        let is_q4k = dtype == infr_core::DType::Q4K;
+        let mut bufs = Vec::with_capacity(6);
+        bufs.push(Self::vkb(qa));
+        bufs.push(Self::vkb(dact));
+        if is_q4k {
+            bufs.push(Self::vkb(sact));
+        }
+        if let Some([qlo, slo]) = lo {
+            bufs.push(Self::vkb(qlo));
+            if is_q4k {
+                bufs.push(Self::vkb(slo));
+            }
+        }
+        bufs.push(Self::vkb(c));
+        self.label_gemm(name, m, k, n);
+        let kern = self.be.kernel(name, spv, bufs.len(), 24);
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(k as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        let groups = (m.div_ceil(bm) * (n / bn)) as u32;
+        self.tag_gemm_wide(crate::work::Family::Int8, m, k, n);
+        self.math(Math::Int8(if lo.is_some() {
+            Int8Act::Block32TwoCode
+        } else {
+            Int8Act::Block32
+        }));
         self.dispatch_wide(kern, &bufs, 1, &push, groups);
     }
 
@@ -3762,6 +4429,13 @@ impl<'a> Recorder<'a> {
     /// `ceil(m/64)*64 x n` tile into `dst` (the same buffer bound 3×; the shader reads the slice
     /// bounds from its push constants). `splits == 1` is the direct tile: a single dispatch into
     /// `dst`, no partials.
+    /// One dispatch of the fp32 K-quant tile over all `splits` k slices: row tiles × column tiles
+    /// × slices workgroups, the slice in the top of the workgroup id. Slice `s` writes its
+    /// `ceil(m/64)*64 x n` plane at offset `s * ceil(m/64)*64 * n` of `dst`; with `splits == 1`
+    /// that is the direct tile, written straight into `dst`. Bindings: `a` at 0, `a` again at 1
+    /// as a filler (the weight is read by its 64-bit address from the push constants), `dst` at 2.
+    /// Returns whether the dispatch was recorded: `false` once the grid is past the device's x
+    /// limit, which fails the recording by name.
     #[allow(clippy::too_many_arguments)]
     fn kq_fma_slices_at(
         &self,
@@ -3776,6 +4450,7 @@ impl<'a> Recorder<'a> {
         n: usize,
         splits: usize,
     ) {
+    ) -> bool {
         let (name, spv) = crate::gemm::native_gemm_kq_fma_spv(dtype, bn)
             .expect("kq_fma_slices_at: dtype/tile gated by native_gemm_kq_fma_spv");
         debug_assert!(n.is_multiple_of(bn) && k.is_multiple_of(256) && w_base.is_multiple_of(256));
@@ -3783,6 +4458,22 @@ impl<'a> Recorder<'a> {
         self.label_gemm(name, m, k, n);
         let kern = self.be.kernel(name, spv, 3, 32);
         let groups = (m.div_ceil(128) * (n / bn) * splits) as u32;
+        let max_x = self.be.kernel_limits().workgroup_count_x;
+        let groups = match kq_fma_grid_x(m, n, bn, splits, max_x) {
+            Ok(gx) => gx,
+            Err(gx) => {
+                self.fail(be(format!(
+                    "vulkan recorder: fp32 K-quant prefill GEMM {name} (m={m}, k={k}, n={n}, \
+                     t{bn}, {splits} k-slice(s)) needs {gx} workgroups in one grid dimension, past \
+                     this device's maxComputeWorkGroupCount[0] of {max_x} — run prefill in smaller \
+                     batches (a smaller INFR_UBATCH)"
+                )));
+                return false;
+            }
+        };
+        self.label_gemm(name, m, k, n);
+        self.tag_gemm(crate::work::Family::FloatTile, m, k, n);
+        let kern = self.be.kernel(name, spv, 3, 32);
         let mut push = [0u8; 32];
         push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
@@ -3791,6 +4482,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&(splits as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch(
             kern,
             &[Self::vkb(a), Self::vkb(a), Self::vkb(dst)],
@@ -3798,6 +4490,7 @@ impl<'a> Recorder<'a> {
             &push,
             groups,
         );
+        true
     }
 
     /// Arena-addressed body of [`Self::matmul_kq_fma`]: the direct tile, one dispatch, no
@@ -3823,6 +4516,10 @@ impl<'a> Recorder<'a> {
     /// slices into `partials`, then one `splitk_reduce` pass summing the planes. All slices ride
     /// one dispatch (the slice index is the top of the workgroup id), so they stay co-resident and
     /// overlap; a grid that underfills the device therefore still fills it.
+    /// slices into `partials`, then one `splitk_reduce_kahan` pass summing the planes with
+    /// compensation. All slices ride one dispatch (the slice index is the top of the workgroup
+    /// id), so they stay co-resident and overlap; a grid that underfills the device therefore
+    /// still fills it.
     /// Requires `k % (256*splits)` so every slice stays K-block aligned, and `splits > 1`.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_kq_fma_splitk_at(
@@ -3846,17 +4543,36 @@ impl<'a> Recorder<'a> {
         let rk = self
             .be
             .kernel("splitk_reduce", crate::gemm::splitk_reduce_spv(), 2, 12);
+        if !self.kq_fma_slices_at(dtype, bn, a, arena_addr, w_base, partials, m, k, n, splits) {
+            return;
+        }
+        let mpad = m.div_ceil(64) * 64;
+        // The compensated build: a plain f32 sum of the slice planes would round against the
+        // running total at every plane, the error the tile compensates within each slice
+        // (docs/gpu-tolerance.md, "The fp32 K-quant prefill GEMM in the float runs").
+        self.label_gemm("splitk_reduce_kahan", m, k, n);
+        let rk = self.be.kernel(
+            "splitk_reduce_kahan",
+            crate::gemm::splitk_reduce_kahan_spv(),
+            2,
+            12,
+        );
         let n_elems = mpad * n;
         let mut rp = [0u8; 12];
         rp[0..4].copy_from_slice(&(n_elems as u32).to_ne_bytes());
         rp[4..8].copy_from_slice(&(splits as u32).to_ne_bytes());
         rp[8..12].copy_from_slice(&(n_elems as u32).to_ne_bytes());
         self.dispatch(
+        // One thread per output element: a tall chunk of a wide output passes the guaranteed
+        // `maxComputeWorkGroupCount[0]` even where the GEMM's own tile grid stays inside it.
+        self.neutral();
+        self.dispatch_wide(
             rk,
             &[Self::vkb(partials), Self::vkb(c)],
             1,
             &rp,
             (n_elems as u32).div_ceil(64),
+            (n_elems as u32).div_ceil(SPLITK_REDUCE_WG as u32),
         );
     }
 
@@ -3890,6 +4606,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         let groups = nc_gemm_groups(m, n) as u32;
         self.tag_gemm_wide(crate::work::Family::FloatTile, m, k, n);
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[Self::vkb(a), Self::vkb(a), Self::vkb(c)],
@@ -3983,6 +4700,10 @@ impl<'a> Recorder<'a> {
         debug_assert!(in_f.is_multiple_of(256) && w_base.is_multiple_of(256));
         self.label_gemv(name, 1, in_f, out_f);
         let kern = self.be.kernel(name, spv, if ssbo { 4 } else { 3 }, 20);
+        // Pin `sg_pref` (16 on Intel, 32 elsewhere; wave64 overrides to 64/VW_HALVES) so the
+        // decode kernel and its multi-row verify twin always compile at the same subgroup width
+        // and execute the exact same reduction tree (bit-identical row for row).
+        let kern = self.be.kernel_sg(name, spv, 3, 20, self.sgp());
         let mut push = [0u8; 20];
         push[0..4].copy_from_slice(&(in_f as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(out_f as u32).to_ne_bytes());
@@ -3995,6 +4716,14 @@ impl<'a> Recorder<'a> {
             binds.push(Self::vkb(w));
         }
         self.dispatch_wide(kern, &binds, 1, &push, out_f.div_ceil(nr) as u32);
+        self.math(Math::F32);
+        self.dispatch_wide(
+            kern,
+            &[Self::vkb(x), Self::vkb(r), Self::vkb(y)],
+            1,
+            &push,
+            out_f.div_ceil(nr) as u32,
+        );
     }
 
     /// Multi-row K-quant GEMV on f32 activations (`native_gemv_kq_fma_mrow.comp`): `y = x·Wᵀ`
@@ -4040,7 +4769,9 @@ impl<'a> Recorder<'a> {
             .expect("linear_kq_fma_mrow: dtype/nr gated by native_gemv_kq_fma_mrow_spv");
         debug_assert!(in_f.is_multiple_of(256) && w_base.is_multiple_of(256));
         self.label_gemv(name, rows, in_f, out_f);
-        let kern = self.be.kernel(name, spv, 2, 24);
+        // Match `linear_kq_fma_nr`'s subgroup pin so verify and decode always share the same
+        // subgroup width and reduction tree.
+        let kern = self.be.kernel_sg(name, spv, 2, 24, self.sgp());
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
@@ -4059,6 +4790,199 @@ impl<'a> Recorder<'a> {
                 crate::work::Split::WideGrid,
             );
         }
+        self.math(Math::F32);
+        self.dispatch_wide(
+            kern,
+            &[Self::vkb(x), Self::vkb(y)],
+            1,
+            &push,
+            tiles * groups,
+        );
+    }
+
+    /// 1-warp (32-lane) decode (m=1) K-quant GEMV on f32 activations (`native_gemv_kq_warp.comp`):
+    /// `y = x·Wᵀ`, or `y = residual + x·Wᵀ` with `residual`. Q4_K/Q6_K, `in_f % 256 == 0`,
+    /// `w_base % 256 == 0`. Uses `gemv.kq_warp_rows` (2 or 4) output rows per workgroup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_kq_warp(
+        &self,
+        dtype: infr_core::DType,
+        w: &dyn Buffer,
+        w_base: usize,
+        x: &dyn Buffer,
+        residual: Option<&dyn Buffer>,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        let nr = self.tuning().gemv_kq_warp_rows;
+        self.linear_kq_warp_nr(dtype, w, w_base, x, residual, y, in_f, out_f, nr);
+    }
+
+    /// fp32 K-quant prefill GEMM for GPUs without fast int8 dot (`native_gemm_kq_fma.comp`):
+    /// `c = a·W[w_base]ᵀ`, Q4_K/Q6_K/Q4_0 weights dequantized in-shader, `c` padded to
+    /// `ceil(m/64)*64` rows. Requires `n % bn == 0` and `k % 256 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_kq_fma(
+        &self,
+        dtype: infr_core::DType,
+        bn: usize,
+        a: &dyn Buffer,
+        w: &dyn Buffer,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let arena_addr = w
+            .device_addr()
+            .expect("resident-BDA weight: matmul_kq_fma requires a u64 BDA device address");
+        self.kq_fma_slices_at(dtype, bn, a, arena_addr, w_base, c, m, k, n, 1);
+    }
+
+    /// [`Self::matmul_kq_fma`] over `splits` k slices with a reduce pass — see
+    /// [`Self::matmul_kq_fma_splitk_at`] for the shape requirements and the reason it exists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_kq_fma_splitk(
+        &self,
+        dtype: infr_core::DType,
+        bn: usize,
+        a: &dyn Buffer,
+        w: &dyn Buffer,
+        w_base: usize,
+        partials: &dyn Buffer,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+        splits: usize,
+    ) {
+        let arena_addr = w
+            .device_addr()
+            .expect("resident-BDA weight: matmul_kq_fma_splitk requires a u64 BDA device address");
+        self.matmul_kq_fma_splitk_at(
+            dtype, bn, a, arena_addr, w_base, partials, c, m, k, n, splits,
+        );
+    }
+
+    /// Native-block dequant GEMV `y = x·Wᵀ`. Raw GGUF block bytes in `w` (padded to u32); format
+    /// identified by `dtype`. Dispatch `rows*out_f` workgroups. Reads the weight from element offset
+    /// `w_base` (pass `0` for the whole tensor) — lets one stacked MoE expert tensor serve all
+    /// experts (`w_base = expert_id * out_f * in_f`).
+    ///
+    /// Resident-BDA route (`w.device_addr()` is `Some`): no single `_streamed` twin mirrors this
+    /// dispatcher's own SG → variant → RM → plain precedence the way [`Self::linear_add_native`]'s
+    /// twin ([`Self::linear_add_native_at`]) does — each branch's kernel has its OWN
+    /// `_streamed` twin instead (see [`Self::linear_native_sg_at`],
+    /// [`Self::linear_native_rm_v2_at`], [`Self::linear_native_rm_at`],
+    /// [`Self::linear_native_at`]), built per-kernel in slice A1. This fork replicates the
+    /// SAME precedence by hand, calling each streamed twin at the exact point its resident
+    /// counterpart would fire — the build tables are 1:1 mirrored (verified against `gemm.rs`), so
+    /// every branch reachable here has a streamed kernel to route to.
+    /// [`Self::linear_kq_warp`] at an explicit `nr` (2 or 4) rows per workgroup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_kq_warp_nr(
+        &self,
+        dtype: infr_core::DType,
+        w: &dyn Buffer,
+        w_base: usize,
+        x: &dyn Buffer,
+        residual: Option<&dyn Buffer>,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+        nr: usize,
+    ) {
+        let arena_addr = w
+            .device_addr()
+            .expect("resident-BDA weight: linear_kq_warp requires a u64 BDA device address");
+        let (name, spv) = crate::gemm::native_gemv_kq_warp_spv(dtype, residual.is_some(), nr)
+            .expect("linear_kq_warp: dtype/nr gated by native_gemv_kq_warp_spv");
+        debug_assert!(in_f.is_multiple_of(256) && w_base.is_multiple_of(256));
+        self.label_gemv(name, 1, in_f, out_f);
+        // Pin `sg_pref` (16 on Intel, 32 elsewhere; wave64 overrides to 64/VW_WHOLE) so the
+        // decode kernel and its multi-row verify twin always compile at the same subgroup width
+        // and execute the exact same reduction tree (bit-identical row for row).
+        let kern = self.be.kernel_sg(name, spv, 3, 20, self.sgp());
+        let mut push = [0u8; 20];
+        push[0..4].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        let r = residual.unwrap_or(x);
+        self.math(Math::F32);
+        self.dispatch_wide(
+            kern,
+            &[Self::vkb(x), Self::vkb(r), Self::vkb(y)],
+            1,
+            &push,
+            out_f.div_ceil(nr) as u32,
+        );
+    }
+
+    /// Multi-row MTP-verify twin of [`Self::linear_kq_warp`] (`native_gemv_kq_warp_mrow.comp`):
+    /// `y = x·Wᵀ` for `rows` input rows, MR=4 rows per workgroup sharing each superblock's
+    /// weight-word load. Bit-identical row-for-row to [`Self::linear_kq_warp`] at the same `nr`.
+    /// Q4_K/Q6_K, `in_f % 256 == 0`, `w_base % 256 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_kq_warp_mrow(
+        &self,
+        dtype: infr_core::DType,
+        w: &dyn Buffer,
+        w_base: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        let nr = self.tuning().gemv_kq_warp_rows;
+        self.linear_kq_warp_mrow_nr(dtype, w, w_base, x, y, rows, in_f, out_f, nr);
+    }
+
+    /// [`Self::linear_kq_warp_mrow`] at an explicit `nr` (2 or 4) output columns per workgroup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_kq_warp_mrow_nr(
+        &self,
+        dtype: infr_core::DType,
+        w: &dyn Buffer,
+        w_base: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+        nr: usize,
+    ) {
+        let arena_addr = w
+            .device_addr()
+            .expect("resident-BDA weight: linear_kq_warp_mrow requires a u64 BDA device address");
+        let (name, spv) = crate::gemm::native_gemv_kq_warp_mrow_spv(dtype, nr)
+            .expect("linear_kq_warp_mrow: dtype/nr gated by native_gemv_kq_warp_mrow_spv");
+        debug_assert!(in_f.is_multiple_of(256) && w_base.is_multiple_of(256));
+        self.label_gemv(name, rows, in_f, out_f);
+        // Match `linear_kq_warp_nr`'s subgroup pin so verify and decode always share the same
+        // subgroup width and reduction tree.
+        let kern = self.be.kernel_sg(name, spv, 2, 24, self.sgp());
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        let tiles = out_f.div_ceil(nr) as u32;
+        let groups = rows.div_ceil(4) as u32;
+        if rows > 1 {
+            self.work_next(
+                crate::work::Family::Gemv,
+                crate::work::gemm_flops(rows, in_f, out_f),
+                crate::work::Split::WideGrid,
+            );
+        }
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[Self::vkb(x), Self::vkb(y)],
@@ -4069,8 +4993,8 @@ impl<'a> Recorder<'a> {
     }
     /// Non-coopmat float-weight prefill GEMM (the "fma-warp" tier): `c = a·W[w_base]ᵀ`, `a` f32
     /// activations, `w` raw f16/bf16/f32 words read NATIVELY (bf16 keeps its full exponent
-    /// range — bits shifted `<<16` into f32 registers, no f16 clamp and no upconverted weight
-    /// copy). Shared-memory fma warptile (BM=64×BN=64×BK=32, 256 threads, TM=TN=4 register
+    /// range — bits shifted `<<16` into f32 registers, never narrowed to f16, and no upconverted
+    /// weight copy). Shared-memory fma warptile (BM=64×BN=64×BK=32, 256 threads, TM=TN=4 register
     /// block — see `native_gemm_fma.comp` for the Intel Arc design constraints: no subgroup
     /// ops, no f16 extensions, 16.5 KB LDS, modest registers). Beats the per-row scalar GEMVs by
     /// amortizing each weight element across the 64-row tile, does NOT need to beat coopmat.
@@ -4194,9 +5118,13 @@ impl<'a> Recorder<'a> {
     ) {
         // bf16 decode where `gemv.kq_fma` is on: the dedicated reduction GEMV measured about 5x
         // the generic dequant GEMV's bandwidth on the device that parameter defaults on for.
+        // Skip this shortcut when an opt-in native_gemv_bf16 variant (`gemv.bf16_dot` or
+        // `gemv.subgroup_rotate`) is active so the opt-in kernel is actually dispatched.
         if rows == 1
             && self.tuning().gemv_kq_fma
             && dtype == infr_core::DType::Bf16
+            && crate::gemm::bf16_gemv_variant(self.be.caps(), self.tuning())
+                == crate::gemm::Bf16GemvVariant::Default
             && w_base.is_multiple_of(2)
             && out_f <= Self::MAX_GROUP_COUNT_X as usize
         {
@@ -4268,6 +5196,20 @@ impl<'a> Recorder<'a> {
         let per_wg = native_gemv_outs_per_wg(in_f);
         let (name, spv) =
             crate::gemm::native_streamed_build_spv(dtype, false).expect("native streamed GEMV spv");
+        let (name, spv, math) = if dtype == infr_core::DType::Bf16 {
+            let v = crate::gemm::bf16_gemv_variant(self.be.caps(), self.tuning());
+            let (name, spv) = crate::gemm::native_bf16_build_spv(v, false);
+            let math = if v == crate::gemm::Bf16GemvVariant::Bf16Dot {
+                Math::Bf16Operand
+            } else {
+                Math::F32
+            };
+            (name, spv, math)
+        } else {
+            let (name, spv) = crate::gemm::native_streamed_build_spv(dtype, false)
+                .expect("native streamed GEMV spv");
+            (name, spv, Math::F32)
+        };
         let k = self.be.kernel(name, spv, 3, 24);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
@@ -4282,6 +5224,7 @@ impl<'a> Recorder<'a> {
         // lm_head/embed); the always-on check is `false` for every current model, taking the
         // literal single dispatch below unchanged.
         if bda_gemv_needs_chunk(dtype, in_f, out_f, w_base, self.chunk_caps()) {
+            self.math(math);
             self.dispatch_gemv_chunked(
                 k,
                 dtype,
@@ -4307,6 +5250,7 @@ impl<'a> Recorder<'a> {
         }
         // Binding 0 = `x` (small filler, unread by the STREAMED shader); 1 = x; 2 = y (the sole
         // write, kept LAST so `dispatch_wide`'s tail-n_out split marks it the write).
+        self.math(math);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -4363,7 +5307,20 @@ impl<'a> Recorder<'a> {
         self.label_gemv("mrow_streamed", rows, in_f, out_f);
         self.be
             .note_linear_tier(crate::LinearTierEvent::MrowDequant);
-        let (name, spv) = crate::gemm::native_mrow_spv(dtype).expect("native mrow streamed spv");
+        let (name, spv, math) = if dtype == infr_core::DType::Bf16 {
+            let v = crate::gemm::bf16_gemv_variant(self.be.caps(), self.tuning());
+            let (name, spv) = crate::gemm::native_mrow_bf16_spv(v);
+            let math = if v == crate::gemm::Bf16GemvVariant::Bf16Dot {
+                Math::Bf16Operand
+            } else {
+                Math::F32
+            };
+            (name, spv, math)
+        } else {
+            let (name, spv) =
+                crate::gemm::native_mrow_spv(dtype).expect("native mrow streamed spv");
+            (name, spv, Math::F32)
+        };
         let k = self.be.kernel(name, spv, 3, 24);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
@@ -4372,6 +5329,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(math);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -4419,6 +5377,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         if bda_gemv_needs_chunk(dtype, in_f, out_f, w_base, self.chunk_caps()) {
+            self.math(Math::F32);
             self.dispatch_gemv_chunked(
                 k,
                 dtype,
@@ -4435,6 +5394,7 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -4473,6 +5433,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         if bda_gemv_needs_chunk(dtype, in_f, out_f, w_base, self.chunk_caps()) {
+            self.math(Math::F32);
             self.dispatch_gemv_chunked(
                 k,
                 dtype,
@@ -4489,6 +5450,7 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -4527,6 +5489,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         if bda_gemv_needs_chunk(dtype, in_f, out_f, w_base, self.chunk_caps()) {
+            self.math(Math::F32);
             self.dispatch_gemv_chunked(
                 k,
                 dtype,
@@ -4543,6 +5506,7 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
@@ -4583,6 +5547,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch_wide(
             k,
             &[
@@ -4667,7 +5632,145 @@ impl<'a> Recorder<'a> {
             bufs.push(Self::vkb(r));
         }
         bufs.push(Self::vkb(y));
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch_wide(k, &bufs, 1, &push, groups);
+    }
+
+    /// 1-warp (32-lane) int8 dp4a `Q2_0` decode GEMV (`native_mmv_q2_warp.comp`): `y = x·Wᵀ`, or
+    /// `y = residual + x·Wᵀ` with `residual`. Uses `mmv_mw.q2_warp` (`nr2`, `k16_nr1`, or
+    /// `k16_nr2`). Requires `in_f % 64 == 0` and `w_base % 64 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_mmv_q2_warp_at(
+        &self,
+        arena_addr: u64,
+        w_base: usize,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        residual: Option<&dyn Buffer>,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        let mode = self.tuning().mmv_q2_warp;
+        self.linear_mmv_q2_warp_mode_at(
+            arena_addr, w_base, qa, dact, residual, y, in_f, out_f, mode,
+        );
+    }
+
+    /// [`Self::linear_mmv_q2_warp_at`] at an explicit [`crate::gemm::Q2WarpMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_mmv_q2_warp_mode_at(
+        &self,
+        arena_addr: u64,
+        w_base: usize,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        residual: Option<&dyn Buffer>,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+        mode: crate::gemm::Q2WarpMode,
+    ) {
+        let outs = mode
+            .outputs_per_wg()
+            .expect("linear_mmv_q2_warp_mode_at: Q2WarpMode::Off cannot be dispatched");
+        let (name, spv) = crate::gemm::native_mmv_q2_warp_spv(mode, residual.is_some())
+            .expect("linear_mmv_q2_warp_mode_at: mode gated by native_mmv_q2_warp_spv");
+        debug_assert!(in_f.is_multiple_of(64) && w_base.is_multiple_of(64));
+        self.label_gemv(name, 1, in_f, out_f);
+        // Pin `sg_pref` so decode and its multi-row MTP-verify twin always compile at the same
+        // subgroup width and execute the exact same reduction tree (bit-identical row for row).
+        let kern = self.be.kernel_sg(name, spv, 4, 20, self.sgp());
+        let mut push = [0u8; 20];
+        push[0..4].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        let r = residual.unwrap_or(qa);
+        self.math(Math::Int8(Int8Act::Block32));
+        self.dispatch_wide(
+            kern,
+            &[Self::vkb(qa), Self::vkb(dact), Self::vkb(r), Self::vkb(y)],
+            1,
+            &push,
+            out_f.div_ceil(outs) as u32,
+        );
+    }
+
+    /// Multi-row MTP-verify twin of [`Self::linear_mmv_q2_warp_at`]
+    /// (`native_mmv_q2_warp_mrow.comp`): `y = x·Wᵀ` for `rows` input rows, MR=4 input rows per
+    /// workgroup sharing each `Q2_0` half-block's load and unpack. Bit-identical row-for-row to
+    /// [`Self::linear_mmv_q2_warp_at`] at the same [`crate::gemm::Q2WarpMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_mmv_q2_warp_mrow_at(
+        &self,
+        arena_addr: u64,
+        w_base: usize,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        let mode = self.tuning().mmv_q2_warp;
+        self.linear_mmv_q2_warp_mrow_mode_at(
+            arena_addr, w_base, qa, dact, y, rows, in_f, out_f, mode,
+        );
+    }
+
+    /// [`Self::linear_mmv_q2_warp_mrow_at`] at an explicit [`crate::gemm::Q2WarpMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_mmv_q2_warp_mrow_mode_at(
+        &self,
+        arena_addr: u64,
+        w_base: usize,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+        mode: crate::gemm::Q2WarpMode,
+    ) {
+        let outs = mode
+            .outputs_per_wg()
+            .expect("linear_mmv_q2_warp_mrow_mode_at: Q2WarpMode::Off cannot be dispatched");
+        let (name, spv) = crate::gemm::native_mmv_q2_warp_mrow_spv(mode)
+            .expect("linear_mmv_q2_warp_mrow_mode_at: mode gated by native_mmv_q2_warp_mrow_spv");
+        debug_assert!(in_f.is_multiple_of(64) && w_base.is_multiple_of(64));
+        self.label_gemv(name, rows, in_f, out_f);
+        if rows > 1 {
+            self.be.note_linear_tier(crate::LinearTierEvent::MrowInt8);
+        }
+        // Match `linear_mmv_q2_warp_mode_at`'s subgroup pin so verify and decode always share the
+        // same subgroup width and reduction tree.
+        let kern = self.be.kernel_sg(name, spv, 3, 24, self.sgp());
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        let tiles = out_f.div_ceil(outs) as u32;
+        let groups = rows.div_ceil(4) as u32;
+        if rows > 1 {
+            self.work_next(
+                crate::work::Family::Gemv,
+                crate::work::gemm_flops(rows, in_f, out_f),
+                crate::work::Split::WideGrid,
+            );
+        }
+        self.math(Math::Int8(Int8Act::Block32));
+        self.dispatch_wide(
+            kern,
+            &[Self::vkb(qa), Self::vkb(dact), Self::vkb(y)],
+            1,
+            &push,
+            tiles * groups,
+        );
     }
 
     /// `-DSTREAMED` twin of [`Self::linear_mmv_mw`] (slice A2 build-variant: see
@@ -4716,6 +5819,7 @@ impl<'a> Recorder<'a> {
             bufs.push(Self::vkb(r));
         }
         bufs.push(Self::vkb(y));
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch_wide(k, &bufs, 1, &push, (out_f as u32).div_ceil(warps));
     }
 
@@ -4832,6 +5936,7 @@ impl<'a> Recorder<'a> {
         bufs.push(Self::vkb(y));
         // FILLER: the fused kernel has only 2-3 bindings but the BDA-read weight's SSBO slot
         // (binding 0) must still be a legal descriptor. x is already at binding 0 — ok.
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch_wide(k, &bufs, 1, &push, groups);
     }
 
@@ -4904,6 +6009,9 @@ impl<'a> Recorder<'a> {
                     } else {
                         self.be.kernel_sg(name, spv, 4, 24, self.sgp())
                     };
+                {
+                    let k = self.be.kernel_sg(name, spv, 4, 24, self.sgp());
+                    self.math(Math::F32);
                     self.dispatch_wide(k, &bufs, 1, &push, (out_f as u32).div_ceil(nr));
                     return;
                 }
@@ -4917,6 +6025,7 @@ impl<'a> Recorder<'a> {
                 {
                     let rm: u32 = 2;
                     let k = self.be.kernel(name, spv, 4, 24);
+                    self.math(Math::F32);
                     self.dispatch_wide(k, &bufs, 1, &push, (out_f as u32).div_ceil(rm));
                     return;
                 }
@@ -4926,6 +6035,7 @@ impl<'a> Recorder<'a> {
                     crate::gemm::native_rm_streamed_build_spv(dtype, true, rm)
                 {
                     let k = self.be.kernel(name, spv, 4, 24);
+                    self.math(Math::F32);
                     self.dispatch_wide(k, &bufs, 1, &push, (out_f as u32).div_ceil(rm));
                     return;
                 }
@@ -4936,6 +6046,23 @@ impl<'a> Recorder<'a> {
         let k = self.be.kernel(name, spv, 4, 24);
         let per_wg = native_gemv_outs_per_wg(in_f);
         self.dispatch_wide(k, &bufs, 1, &push, ((rows * out_f) as u32).div_ceil(per_wg));
+        let (name, spv, math) = if dtype == infr_core::DType::Bf16 {
+            let v = crate::gemm::bf16_gemv_variant(self.be.caps(), self.tuning());
+            let (name, spv) = crate::gemm::native_bf16_build_spv(v, true);
+            let math = if v == crate::gemm::Bf16GemvVariant::Bf16Dot {
+                Math::Bf16Operand
+            } else {
+                Math::F32
+            };
+            (name, spv, math)
+        } else {
+            let (name, spv) = crate::gemm::native_streamed_build_spv(dtype, true)
+                .expect("native streamed GEMV res spv");
+            (name, spv, Math::F32)
+        };
+        let k = self.be.kernel(name, spv, 4, 24);
+        self.math(math);
+        self.dispatch_wide(k, &bufs, 1, &push, (rows * out_f) as u32);
     }
 
     /// Gather + dequantize embedding rows (`Op::EmbedGather`): `dst[r,:] = table[ids[r],:] *
@@ -5035,6 +6162,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&row_bytes.to_ne_bytes());
         // Saturating: a table of 2^32 rows or more is never out of range by this test.
         push[24..28].copy_from_slice(&u32::try_from(n_rows).unwrap_or(u32::MAX).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k,
             &[Self::vkb(ids), Self::vkb(ids), Self::vkb(dst)],
@@ -5068,6 +6196,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(ne as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&u32::try_from(n_rows).unwrap_or(u32::MAX).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(table), Self::vkb(ids), Self::vkb(dst)],
@@ -5153,6 +6282,7 @@ impl<'a> Recorder<'a> {
         // push[12..16] = w_base, 0 (the residual GEMV never reads stacked experts).
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch_wide(
             k,
             &[
@@ -5230,6 +6360,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(w), Self::vkb(dst)],
@@ -5267,6 +6398,9 @@ impl<'a> Recorder<'a> {
         mask_type: u32,
         window: u32,
         theta: f32,
+        // The internal q_pe rope's per-pair frequencies (`qk_rope_dim/2` floats):
+        // `VulkanBackend::rope_freq_table` for `theta` and `qk_rope_dim`.
+        freqs: &dyn Buffer,
         cache_cap_rows: u32,
         // `AttnMask::Canvas { lo }`'s lower bound. Read by the shader on `mask_type == 2` only;
         // pass 0 for the causal and sliding-window masks, which derive their own `lo`.
@@ -5305,6 +6439,7 @@ impl<'a> Recorder<'a> {
             Self::vkb(k_cache),
             Self::vkb(wk_b),
             Self::vkb(wv_b),
+            Self::vkb(freqs),
         ];
         bufs.extend(freq_factors.map(Self::vkb));
         bufs.extend(key_bias.map(Self::vkb));
@@ -5321,6 +6456,7 @@ impl<'a> Recorder<'a> {
         } else {
             self.be.kernel(name, spv, bufs.len(), 60)
         };
+        self.math(Math::F32);
         self.dispatch_wide(k, &bufs, 1, &push, rows * n_head);
     }
 
@@ -5342,6 +6478,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&rows.to_ne_bytes());
         push[4..8].copy_from_slice(&kv_len.to_ne_bytes());
         push[8..12].copy_from_slice(&top_k.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(k, &[Self::vkb(idx), Self::vkb(dst)], 1, &push, rows);
     }
 
@@ -5389,6 +6526,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&n_iter.to_ne_bytes());
         // `pre` and (with gates) `post` + `comb` are the writes — the trailing bindings.
         let n_out = if gates.is_some() { 3 } else { 1 };
+        self.neutral();
         self.dispatch(k, &bufs, n_out, &push, rows.div_ceil(64));
     }
 
@@ -5411,6 +6549,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&hc.to_ne_bytes());
         push[4..8].copy_from_slice(&n_embd.to_ne_bytes());
         push[8..12].copy_from_slice(&total.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(w), Self::vkb(dst)],
@@ -5443,6 +6582,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&hc.to_ne_bytes());
         push[4..8].copy_from_slice(&n_embd.to_ne_bytes());
         push[8..12].copy_from_slice(&total.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[
@@ -5501,6 +6641,7 @@ impl<'a> Recorder<'a> {
         {
             push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
         }
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(idx), Self::vkb(dst)],
@@ -5533,6 +6674,7 @@ impl<'a> Recorder<'a> {
         // `dispatch_wide`, not `dispatch`: one thread per output element puts `blocks*n_embd`
         // over `MAX_GROUP_COUNT_X` on a real V4 context (a CSA layer's block count is
         // `ceil(n_ctx/4)`), and the shader recovers the flat index across the 2-D split.
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(values), Self::vkb(scores), Self::vkb(dst)],
@@ -5582,6 +6724,7 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&scale.to_ne_bytes());
         push[24..28].copy_from_slice(&pos.to_ne_bytes());
         push[28..32].copy_from_slice(&block_ratio.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[
@@ -5640,6 +6783,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(w), Self::vkb(y)],
@@ -5660,6 +6804,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(y)],
@@ -5690,6 +6835,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k,
             &[Self::vkb(x), Self::vkb(w), Self::vkb(b), Self::vkb(y)],
@@ -5718,6 +6864,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(w), Self::vkb(y)],
@@ -5753,6 +6900,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&eps.to_ne_bytes());
         // Binding order MUST be x, w, z, y (matches the shader's -DGATE layout) — `y` last so the
         // hazard tracker's `n_out=1` marks only the true output as written (see the shader's doc).
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(w), Self::vkb(z), Self::vkb(y)],
@@ -5774,6 +6922,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&scale.to_ne_bytes());
+        self.neutral();
         self.dispatch(k, &[Self::vkb(x), Self::vkb(y)], 1, &push, rows as u32);
     }
 
@@ -5796,6 +6945,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k,
             &[Self::vkb(x), Self::vkb(scale_buf), Self::vkb(y)],
@@ -5817,9 +6967,13 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        // The per-pair frequencies (`rope_dim/2` floats): `VulkanBackend::rope_freq_table`
+        // for `theta` and `rope_dim`, the CPU reference's own table.
+        freqs: &dyn Buffer,
         pos_offset: usize,
-        // YaRN per-pair frequency divisors (`rope_dim/2` floats) — binds at 2 and selects the
-        // `rope_ff` kernel build (compile-time presence; the plain `rope` build has no ff binding).
+        // YaRN per-pair frequency divisors (`rope_dim/2` floats) — binds at 2, after `freqs`, and
+        // selects the `rope_ff` kernel build (compile-time presence; the plain `rope` build has no
+        // ff binding).
         freq_factors: Option<&dyn Buffer>,
         // NEOX split-half pairing instead of the interleaved NORM one (`Op::Rope::neox`) — a
         // second compile-time build rather than a push-constant branch, so the existing NORM
@@ -5842,40 +6996,44 @@ impl<'a> Recorder<'a> {
             Some(ff) => {
                 let k = if neox {
                     self.be
-                        .kernel("rope_ff_neox", crate::gemm::rope_ff_neox_spv(), 3, 28)
+                        .kernel("rope_ff_neox", crate::gemm::rope_ff_neox_spv(), 4, 28)
                 } else if backward {
                     self.be
-                        .kernel("rope_ff_back", crate::gemm::rope_ff_back_spv(), 3, 28)
+                        .kernel("rope_ff_back", crate::gemm::rope_ff_back_spv(), 4, 28)
                 } else {
-                    self.be.kernel("rope_ff", crate::gemm::rope_ff_spv(), 3, 28)
+                    self.be.kernel("rope_ff", crate::gemm::rope_ff_spv(), 4, 28)
                 };
+                self.neutral();
                 self.dispatch_wide(
                     k,
                     // ff BEFORE y: the trailing `n_out` bindings are the hazard-tracked writes,
-                    // and `y` (index 2) must be that write — binding ff last would mark the
+                    // and `y` (index 3) must be that write — binding ff last would mark the
                     // read-only divisors as written and leave `y` untracked (same race as mla_ff).
-                    &[Self::vkb(x), Self::vkb(ff), Self::vkb(y)],
+                    &[Self::vkb(x), Self::vkb(freqs), Self::vkb(ff), Self::vkb(y)],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
             None => {
                 let k = if neox {
                     self.be
-                        .kernel("rope_neox", crate::gemm::rope_neox_spv(), 2, 28)
+                        .kernel("rope_neox", crate::gemm::rope_neox_spv(), 3, 28)
                 } else if backward {
                     self.be
-                        .kernel("rope_back", crate::gemm::rope_back_spv(), 2, 28)
+                        .kernel("rope_back", crate::gemm::rope_back_spv(), 3, 28)
                 } else {
-                    self.be.kernel("rope", crate::gemm::rope_spv(), 2, 28)
+                    self.be.kernel("rope", crate::gemm::rope_spv(), 3, 28)
                 };
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(y)],
+                    &[Self::vkb(x), Self::vkb(freqs), Self::vkb(y)],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
         }
@@ -5896,6 +7054,9 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        // The per-pair frequencies (`rope_dim/2` floats): `VulkanBackend::rope_freq_table`
+        // for `theta` and `rope_dim`, the CPU reference's own table.
+        freqs: &dyn Buffer,
         pos_offset: usize,
         out_base: usize,
         freq_factors: Option<&dyn Buffer>,
@@ -5912,25 +7073,29 @@ impl<'a> Recorder<'a> {
             Some(ff) => {
                 let k = self
                     .be
-                    .kernel("rope_f16_ff", crate::gemm::rope_f16_ff_spv(), 3, 28);
+                    .kernel("rope_f16_ff", crate::gemm::rope_f16_ff_spv(), 4, 28);
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(ff), Self::vkb(y)],
+                    &[Self::vkb(x), Self::vkb(freqs), Self::vkb(ff), Self::vkb(y)],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
             None => {
                 let k = self
                     .be
-                    .kernel("rope_f16", crate::gemm::rope_f16_spv(), 2, 28);
+                    .kernel("rope_f16", crate::gemm::rope_f16_spv(), 3, 28);
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(y)],
+                    &[Self::vkb(x), Self::vkb(freqs), Self::vkb(y)],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
         }
@@ -5950,6 +7115,9 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        // The per-pair frequencies (`rope_dim/2` floats): `VulkanBackend::rope_freq_table`
+        // for `theta` and `rope_dim`, the CPU reference's own table.
+        freqs: &dyn Buffer,
         out_base_mul: usize,
         freq_factors: Option<&dyn Buffer>,
     ) {
@@ -5965,25 +7133,40 @@ impl<'a> Recorder<'a> {
             Some(ff) => {
                 let k =
                     self.be
-                        .kernel("rope_f16_dyn_ff", crate::gemm::rope_f16_dyn_ff_spv(), 4, 28);
+                        .kernel("rope_f16_dyn_ff", crate::gemm::rope_f16_dyn_ff_spv(), 5, 28);
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(params), Self::vkb(ff), Self::vkb(y)],
+                    &[
+                        Self::vkb(x),
+                        Self::vkb(params),
+                        Self::vkb(freqs),
+                        Self::vkb(ff),
+                        Self::vkb(y),
+                    ],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
             None => {
                 let k = self
                     .be
-                    .kernel("rope_f16_dyn", crate::gemm::rope_f16_dyn_spv(), 3, 28);
+                    .kernel("rope_f16_dyn", crate::gemm::rope_f16_dyn_spv(), 4, 28);
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(params), Self::vkb(y)],
+                    &[
+                        Self::vkb(x),
+                        Self::vkb(params),
+                        Self::vkb(freqs),
+                        Self::vkb(y),
+                    ],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
         }
@@ -5992,7 +7175,7 @@ impl<'a> Recorder<'a> {
     /// Cached attention: q `[q_len,nh,hd]` (abs positions `pos_offset..`) over the K/V cache
     /// `[kv_len,nkv,hd]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv(
+    pub fn attn_kv(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -6016,10 +7199,10 @@ impl<'a> Recorder<'a> {
         cap: usize,
     ) {
         let (name, spv) = match (k_q8, v_q8) {
-            (false, false) => ("attention_kv", crate::gemm::attention_kv_spv()),
-            (true, false) => ("attention_kv_kq8", crate::gemm::attention_kv_kq8_spv()),
-            (false, true) => ("attention_kv_vq8", crate::gemm::attention_kv_vq8_spv()),
-            (true, true) => ("attention_kv_q8", crate::gemm::attention_kv_q8_spv()),
+            (false, false) => ("attn_kv", crate::gemm::attn_kv_spv()),
+            (true, false) => ("attn_kv_kq8", crate::gemm::attn_kv_kq8_spv()),
+            (false, true) => ("attn_kv_vq8", crate::gemm::attn_kv_vq8_spv()),
+            (true, true) => ("attn_kv_q8", crate::gemm::attn_kv_q8_spv()),
         };
         let kern = self.be.kernel(name, spv, 4, 36);
         let mut push = [0u8; 36];
@@ -6032,6 +7215,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(window as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&scale.to_ne_bytes());
         push[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[Self::vkb(q), Self::vkb(kc), Self::vkb(vc), Self::vkb(o)],
@@ -6041,7 +7225,7 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// [`Self::attention_kv`] plus per-head ATTENTION SINKS (`attention_kv.comp`'s -DSINKS build,
+    /// [`Self::attn_kv`] plus per-head ATTENTION SINKS (`attn_kv.comp`'s -DSINKS build,
     /// `Op::Attention::sinks`): `sinks[nh]` f32 binds at slot 3 (output last at 4), and each head's
     /// sink logit joins the softmax max and denominator without contributing a value row.
     ///
@@ -6049,7 +7233,7 @@ impl<'a> Recorder<'a> {
     /// those shapes. Doing it that way (rather than adding SINKS to every tier) keeps the sinks
     /// arithmetic in ONE kernel; deepseek4's wiring slice can widen it if the perf demands.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_sinks(
+    pub fn attn_kv_sinks(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -6066,12 +7250,9 @@ impl<'a> Recorder<'a> {
         scale: f32,
         cap: usize,
     ) {
-        let kern = self.be.kernel(
-            "attention_kv_sinks",
-            crate::gemm::attention_kv_sinks_spv(),
-            5,
-            36,
-        );
+        let kern = self
+            .be
+            .kernel("attn_kv_sinks", crate::gemm::attn_kv_sinks_spv(), 5, 36);
         let mut push = [0u8; 36];
         push[0..4].copy_from_slice(&(q_len as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(kv_len as u32).to_ne_bytes());
@@ -6082,6 +7263,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(window as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&scale.to_ne_bytes());
         push[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             // `o` LAST: the trailing `n_out` bindings are the hazard-tracked writes, so the sinks
@@ -6099,12 +7281,12 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// [`Self::attention_kv`] plus an additive per-(row, key) score BIAS (`attention_kv.comp`'s
+    /// [`Self::attn_kv`] plus an additive per-(row, key) score BIAS (`attn_kv.comp`'s
     /// -DBIAS build, `Op::Attention::key_bias`): `bias[q_len, kv_len]` f32 binds at slot 3 (output
     /// last at 4), added to each key's scaled score before the softmax max — deepseek4 CSA's top-k
-    /// mask. Same f16-KV-only, static, bound restriction as [`Self::attention_kv_sinks`].
+    /// mask. Same f16-KV-only, static, bound restriction as [`Self::attn_kv_sinks`].
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_bias(
+    pub fn attn_kv_bias(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -6121,12 +7303,9 @@ impl<'a> Recorder<'a> {
         scale: f32,
         cap: usize,
     ) {
-        let kern = self.be.kernel(
-            "attention_kv_bias",
-            crate::gemm::attention_kv_bias_spv(),
-            5,
-            36,
-        );
+        let kern = self
+            .be
+            .kernel("attn_kv_bias", crate::gemm::attn_kv_bias_spv(), 5, 36);
         let mut push = [0u8; 36];
         push[0..4].copy_from_slice(&(q_len as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(kv_len as u32).to_ne_bytes());
@@ -6137,6 +7316,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(window as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&scale.to_ne_bytes());
         push[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[
@@ -6152,12 +7332,12 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// [`Self::attention_kv_sinks`] plus [`Self::attention_kv_bias`]'s score bias, both at once
-    /// (`attention_kv.comp`'s `-DSINKS -DBIAS` build) — DeepSeek V4's CSA layers, which carry
+    /// [`Self::attn_kv_sinks`] plus [`Self::attn_kv_bias`]'s score bias, both at once
+    /// (`attn_kv.comp`'s `-DSINKS -DBIAS` build) — DeepSeek V4's CSA layers, which carry
     /// `attn_sinks` AND the lightning indexer's top-k mask on the SAME attention. `sinks[nh]` binds
     /// at slot 3, `bias[q_len, kv_len]` at slot 4, output last at 5.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_sinks_bias(
+    pub fn attn_kv_sinks_bias(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -6176,8 +7356,8 @@ impl<'a> Recorder<'a> {
         cap: usize,
     ) {
         let kern = self.be.kernel(
-            "attention_kv_sinks_bias",
-            crate::gemm::attention_kv_sinks_bias_spv(),
+            "attn_kv_sinks_bias",
+            crate::gemm::attn_kv_sinks_bias_spv(),
             6,
             36,
         );
@@ -6191,6 +7371,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(window as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&scale.to_ne_bytes());
         push[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[
@@ -6207,16 +7388,16 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// [`Self::attention_kv`] plus DeepSeek V4's COMPRESSED key segment (`attention_kv.comp`'s
+    /// [`Self::attn_kv`] plus DeepSeek V4's COMPRESSED key segment (`attn_kv.comp`'s
     /// `-DCOMP` builds, `Op::Attention::comp`): `comp[comp_len, nkv*hd]` f16 is attended after the
     /// raw keys in the same online softmax, block `j` visible to the row at `p` iff
     /// `j < (p + 1) / comp_ratio`, and serves as its own values. `sinks[nh]` (optional) binds at
     /// slot 3, then `comp`, then the optional `comp_bias[q_len, comp_len]` f32, output last.
     ///
-    /// Same f16-KV-only, static, bound restriction as [`Self::attention_kv_sinks`]; the raw-side
-    /// bias of [`Self::attention_kv_bias`] has no `-DCOMP` twin.
+    /// Same f16-KV-only, static, bound restriction as [`Self::attn_kv_sinks`]; the raw-side
+    /// bias of [`Self::attn_kv_bias`] has no `-DCOMP` twin.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_comp(
+    pub fn attn_kv_comp(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -6238,18 +7419,12 @@ impl<'a> Recorder<'a> {
         comp_ratio: u32,
     ) {
         let (name, spv) = match (sinks.is_some(), comp_bias.is_some()) {
-            (false, false) => ("attention_kv_comp", crate::gemm::attention_kv_comp_spv()),
-            (false, true) => (
-                "attention_kv_comp_bias",
-                crate::gemm::attention_kv_comp_bias_spv(),
-            ),
-            (true, false) => (
-                "attention_kv_comp_sinks",
-                crate::gemm::attention_kv_comp_sinks_spv(),
-            ),
+            (false, false) => ("attn_kv_comp", crate::gemm::attn_kv_comp_spv()),
+            (false, true) => ("attn_kv_comp_bias", crate::gemm::attn_kv_comp_bias_spv()),
+            (true, false) => ("attn_kv_comp_sinks", crate::gemm::attn_kv_comp_sinks_spv()),
             (true, true) => (
-                "attention_kv_comp_sinks_bias",
-                crate::gemm::attention_kv_comp_sinks_bias_spv(),
+                "attn_kv_comp_sinks_bias",
+                crate::gemm::attn_kv_comp_sinks_bias_spv(),
             ),
         };
         let mut bufs = vec![Self::vkb(q), Self::vkb(kc), Self::vkb(vc)];
@@ -6271,13 +7446,14 @@ impl<'a> Recorder<'a> {
         push[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
         push[36..40].copy_from_slice(&comp_len.to_ne_bytes());
         push[40..44].copy_from_slice(&comp_ratio.to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(kern, &bufs, 1, &push, (q_len * nh) as u32);
     }
 
-    /// `-DKV_BDA` twin of [`Self::attention_kv`] (#74 slice 1): reads the K/V cache by 64-bit device
+    /// `-DKV_BDA` twin of [`Self::attn_kv`] (#74 slice 1): reads the K/V cache by 64-bit device
     /// address (`k_addr`/`v_addr`, kv_addr.glsl) instead of the bound SSBOs at slots 1/2. Bit-
     /// identical to the bound build (proven by kv_addr_parity.rs); production forks here from
-    /// adapter.rs when both KV buffers report a `device_addr` (attention_kv stays dual-arm: the
+    /// adapter.rs when both KV buffers report a `device_addr` (attn_kv stays dual-arm: the
     /// quantized-KV-prefill scalar read off the Activations dequant scratch has none → bound). Push
     /// grows by k_lo/k_hi/v_lo/v_hi (uvec2 splits, avoiding 8-byte push alignment).
     ///
@@ -6288,7 +7464,7 @@ impl<'a> Recorder<'a> {
     /// `kc`/`vc`.device_addr(): the parity test parks the SAME cache behind a non-zero prefix and
     /// passes base+prefix, while binding the prefixed buffer for the hazard edge.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_at(
+    pub fn attn_kv_at(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -6309,19 +7485,10 @@ impl<'a> Recorder<'a> {
         cap: usize,
     ) {
         let (name, spv) = match (k_q8, v_q8) {
-            (false, false) => ("attention_kv_bda", crate::gemm::attention_kv_bda_spv()),
-            (true, false) => (
-                "attention_kv_kq8_bda",
-                crate::gemm::attention_kv_kq8_bda_spv(),
-            ),
-            (false, true) => (
-                "attention_kv_vq8_bda",
-                crate::gemm::attention_kv_vq8_bda_spv(),
-            ),
-            (true, true) => (
-                "attention_kv_q8_bda",
-                crate::gemm::attention_kv_q8_bda_spv(),
-            ),
+            (false, false) => ("attn_kv_bda", crate::gemm::attn_kv_bda_spv()),
+            (true, false) => ("attn_kv_kq8_bda", crate::gemm::attn_kv_kq8_bda_spv()),
+            (false, true) => ("attn_kv_vq8_bda", crate::gemm::attn_kv_vq8_bda_spv()),
+            (true, true) => ("attn_kv_q8_bda", crate::gemm::attn_kv_q8_bda_spv()),
         };
         // n_buf stays 4 (q, K, V, o): slots 1/2 keep the KV binds the -DKV_BDA shader ignores — see
         // the doc above (hazard-tracking only), mirroring the weight side's linear_f16 filler bind.
@@ -6340,6 +7507,7 @@ impl<'a> Recorder<'a> {
         push[40..44].copy_from_slice(&((k_addr >> 32) as u32).to_ne_bytes());
         push[44..48].copy_from_slice(&(v_addr as u32).to_ne_bytes());
         push[48..52].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[Self::vkb(q), Self::vkb(kc), Self::vkb(vc), Self::vkb(o)],
@@ -6372,18 +7540,17 @@ impl<'a> Recorder<'a> {
         scale: f32,
     ) {
         let mpad = (n.div_ceil(64) * 64) as u32;
-        // kv padded to NONFA_KV_TILE; extra cols are masked in softmax. Still %64 so the 4-warp
-        // fallback + softmax + attn_pv are unaffected.
+        // kv padded to NONFA_KV_TILE; extra cols are masked in softmax (and their V is not read by
+        // attn_pv). Still %64 so the 4-warp fallback + softmax + attn_pv are unaffected.
         let kv_pad = (kv_len.div_ceil(NONFA_KV_TILE) * NONFA_KV_TILE) as u32;
-        // attn_qk and attn_pv load every K/V row up to kv_pad unguarded. Past the buffer that is
-        // undefined, and inside it a non-finite V row still poisons the PV product (0 × NaN).
+        // attn_qk loads every K row up to kv_pad unguarded (softmax masks the scores past kv_len);
+        // past the buffer that is undefined. attn_pv reads no V row at or past kv_len.
         let kv_bytes = kv_pad as usize * nkv * hd * 2;
         debug_assert!(
-            kc.len_bytes() >= kv_bytes && vc.len_bytes() >= kv_bytes,
-            "attention_prefill_nonfa: K/V ({} / {} B) must cover the {kv_pad}-row padded read \
+            kc.len_bytes() >= kv_bytes,
+            "attention_prefill_nonfa: K ({} B) must cover the {kv_pad}-row padded read \
              ({kv_bytes} B)",
             kc.len_bytes(),
-            vc.len_bytes()
         );
         let hdu = hd as u32;
         // scale override: >0 uses the caller's value (gemma4 = 1.0, QK-norm controls magnitude);
@@ -6411,6 +7578,7 @@ impl<'a> Recorder<'a> {
         p[16..20].copy_from_slice(&(nkv as u32).to_ne_bytes());
         p[20..24].copy_from_slice(&scale.to_ne_bytes());
         let qk_tiles = (mpad / 64) * (kv_pad / qk_bn);
+        self.math(Math::F16Operand);
         self.dispatch3(
             kqk,
             &[Self::vkb(q), Self::vkb(kc), Self::vkb(s)],
@@ -6431,6 +7599,7 @@ impl<'a> Recorder<'a> {
         ps[8..12].copy_from_slice(&(kv_len as u32).to_ne_bytes());
         ps[12..16].copy_from_slice(&(pos_offset as u32).to_ne_bytes());
         ps[16..20].copy_from_slice(&(window as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch3(ksm, &[Self::vkb(s)], 1, &ps, mpad, 1, nh as u32);
 
         // stage 3: O = P·V  (one coopmat GEMM per head). Split-K when under-occupied: at high ctx
@@ -6438,9 +7607,8 @@ impl<'a> Recorder<'a> {
         // capacity while each grinds a huge kv reduction → split the kv dim across gl_WorkGroupID.y
         // into partials, then sum them.
         let pv_base_wg = (mpad / 64) * (hdu / 64) * nh as u32;
-        // The `attn_pv.*` tuning parameters: a fixed count (`attn_pv.splits`, alias
-        // `INFR_PV_SPLITS`, never 0 here — 0 selects the policy, and the `pv_splits` alias maps
-        // 0 and a value past u32 to it, as the old env read did), else the adaptive policy.
+        // The `attn_pv.*` tuning parameters: a fixed count (`attn_pv.splits`, never 0 here — 0
+        // selects the policy), else the adaptive policy.
         let n_splits = self.be.tuning().pv.count(pv_base_wg, kv_pad);
         let ksplit = kv_pad.div_ceil(n_splits).div_ceil(32) * 32;
         // 8-warp/256-thread PV warptile (BN=128=hd, matches ollama's mul_mm) when hd%128; else the
@@ -6458,8 +7626,8 @@ impl<'a> Recorder<'a> {
             hdu.is_multiple_of(pv_bn),
             "attn_pv: hd ({hdu}) must be a multiple of BN ({pv_bn}); tilesN=hd/BN would truncate dims / div-by-zero"
         );
-        let kpv = self.be.kernel_sg(pv_name, pv_spv, 3, 28, 32);
-        let mut pp = [0u8; 28];
+        let kpv = self.be.kernel_sg(pv_name, pv_spv, 3, 40, 32);
+        let mut pp = [0u8; 40];
         pp[0..4].copy_from_slice(&mpad.to_ne_bytes());
         pp[4..8].copy_from_slice(&kv_pad.to_ne_bytes());
         pp[8..12].copy_from_slice(&hdu.to_ne_bytes());
@@ -6467,8 +7635,12 @@ impl<'a> Recorder<'a> {
         pp[16..20].copy_from_slice(&(nkv as u32).to_ne_bytes());
         pp[20..24].copy_from_slice(&n_splits.to_ne_bytes());
         pp[24..28].copy_from_slice(&ksplit.to_ne_bytes());
+        pp[28..32].copy_from_slice(&(kv_len as u32).to_ne_bytes());
+        pp[32..36].copy_from_slice(&(pos_offset as u32).to_ne_bytes());
+        pp[36..40].copy_from_slice(&(window as u32).to_ne_bytes());
         let pv_tiles = (mpad / 64) * (hdu / pv_bn);
         let pv_out = if n_splits == 1 { attn } else { pv_part };
+        self.math(Math::F16Operand);
         self.dispatch3(
             kpv,
             &[Self::vkb(s), Self::vkb(vc), Self::vkb(pv_out)],
@@ -6487,6 +7659,7 @@ impl<'a> Recorder<'a> {
             let mut pr = [0u8; 8];
             pr[0..4].copy_from_slice(&total.to_ne_bytes());
             pr[4..8].copy_from_slice(&n_splits.to_ne_bytes());
+            self.neutral();
             self.dispatch_wide(
                 kr,
                 &[Self::vkb(pv_part), Self::vkb(attn)],
@@ -6511,6 +7684,19 @@ impl<'a> Recorder<'a> {
     /// the fast kernel), else the `attn_flash_partial` staged build. `Stage` (Lever 5, f16) has builds
     /// only for `attn_flash_partial`, so it alone forces the split-K partial+combine path (no fused
     /// `attn_flash`, no `attn_flash_warp`). Both staged modes still use partial+combine at n_splits==1.
+    ///
+    /// `attn_flash.gqa_fold` sends eligible small-m GQA calls (bound `Off` path at hd 128 with
+    /// warp enabled, where `flash_fold_plan` activates) to the folded `attn_flash_own` build
+    /// (`attn_flash_own_fold{,_bm32,_bm16}`), taking precedence over `attn_flash.sg_rows` and
+    /// `attn_flash.row_own` while keeping unfolded prefill on those builds. Scratch must be sized
+    /// for the resolved split count (up to `FLASH_FOLD_MAX_SPLITS` when folded, else
+    /// `ATTN_PREFILL_MAX_SPLITS`).
+    ///
+    /// `attn_flash.sg_rows` sends the bound `Off` path at hd 128 with the warp kernel enabled to
+    /// `attn_flash_sg` (64 rows a workgroup, each subgroup owning 16, bit-identical to
+    /// `attn_flash_warp{,_bm32}` and `attn_flash_own`), taking precedence over `attn_flash.row_own`
+    /// and `attn_flash_warp`; every other path (another head dim, `kv_addr`, `Stage`, `Dequant`,
+    /// `kernels.vulkan.flash_warp = false`) keeps the build it takes with the parameter off.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_prefill_flash(
         &self,
@@ -6537,48 +7723,36 @@ impl<'a> Recorder<'a> {
         kv_addr: Option<(u64, u64)>,
     ) {
         let mpad = (n.div_ceil(64) * 64) as u32;
-        // The `Off` builds load whole K/V tiles straight from the bound buffers with no kv_len
-        // guard (the staged builds guard theirs), so those buffers must cover the padded rows.
+        // The `Off` builds load whole K tiles straight from the bound buffer with no kv_len guard
+        // (their V tiles past kv_len are staged as zeros, attn_flash_vtile.glsl; the staged builds
+        // guard both), so K must cover the padded rows.
         if matches!(stage, FlashStage::Off) {
             let kv_bytes = kv_len.div_ceil(FLASH_KV_TILE) * FLASH_KV_TILE * nkv * hd * 2;
             debug_assert!(
-                kc.len_bytes() >= kv_bytes && vc.len_bytes() >= kv_bytes,
-                "attention_prefill_flash: K/V ({} / {} B) must cover the tile-padded read \
-                 ({kv_bytes} B)",
+                kc.len_bytes() >= kv_bytes,
+                "attention_prefill_flash: K ({} B) must cover the tile-padded read ({kv_bytes} B)",
                 kc.len_bytes(),
-                vc.len_bytes()
             );
         }
         let base_wg = (mpad / 64) * nh as u32;
-        // `attn_flash.splits` (alias `INFR_FLASH_SPLITS`), else the `attn_flash.*` policy.
-        let n_splits = self.be.tuning().flash.count(base_wg, kv_len as u32);
+        // `attn_flash.splits`, else the `attn_flash.*` policy.
+        let unfolded_splits = self.be.tuning().flash.count(base_wg, kv_len as u32);
         // hd=128 → register-blocked partial (always via partial+combine). Other hd → the
         // 4-subgroup path: single fused kernel for n_splits==1, else the scalar partial.
         //
-        // The warp partial's shared scratch is bm*908 B (Ss+Ps+Os+mrow/lrow/corr, BN=64/HD=128).
-        // Pick the largest tile the device's maxComputeSharedMemorySize allows: bm=64 → 58112 B (needs
-        // 64 KB, e.g. RADV); bm=32 → 29056 B (fits NVIDIA 48 KB / MoltenVK 32 KB). The transformer
-        // skips flash entirely when even bm=32 won't fit, so one of these always fits here.
-        let shared_limit = self.be.max_shared_memory_bytes();
-        let bm64_shared = 64 * crate::FLASH_SHARED_PER_ROW; // 58112 B
-                                                            // `INFR_FLASH_BM=32` (`kernels.vulkan.flash_bm32` — compared to the LITERAL "32")
-                                                            // forces the small (29056 B) tile even on a 64 KB device, so the bm=32 shaders get
-                                                            // numeric-parity coverage on any GPU (they otherwise only run on sub-64 KB ones).
+        // The warp partial's shared scratch is bm*972 B (Ss+Ps+Os+mrow/lrow/corr and the masked
+        // V tiles, BN=64/HD=128): bm=64 → 62208 B (needs 64 KB, e.g. RADV); bm=32 → 31104 B (fits
+        // NVIDIA 48 KB / MoltenVK 32 KB). A full tile takes bm=64 when the device's
+        // maxComputeSharedMemorySize allows it, unless `attn_flash.force_bm32` holds it to bm=32;
+        // anything else takes bm=32, with no check that it fits (the `-DSTAGE` bm=32 builds need
+        // 33152 B: docs/backlog.md B-FLASH-STAGE-32K).
+        // `attn_flash.force_bm32` forces the small (31104 B) tile even on a 64 KB device: a tuning
+        // row sets it where the small tile is the faster one (bit-identical output), and a test
+        // pins it so the bm=32 shaders run on any GPU.
         let force_bm32 = self.be.tuning().flash_force_bm32;
-        // Partial tiles (rows < 64, the small-m deep-kv tier) take BM=32: half the padded-row
-        // waste and half the shared scratch (2x resident workgroups). Measured @d16384 on a
-        // 7900 XTX: pp24 1122 -> 1312 t/s, pp32 1510 -> 1734 (llama.cpp: 1313/1933). Full
-        // tiles (rows >= 64) keep the device-based pick — BM=64 wins there when shared fits.
-        let bm: u32 = if !force_bm32 && shared_limit >= bm64_shared && n >= 64 {
-            64
-        } else {
-            32
-        };
-        // Each workgroup covers `bm` query rows → mpad/bm×nh groups (mpad is 64-aligned → /32 exact).
-        let tile_wg = (mpad / bm) * nh as u32;
         // INFR_NO_FLASH_WARP routes to the non-warp partial. Both warp and non-warp paths have a
-        // bm=32 build (29056 B) that fits sub-64 KB devices, so the knob is honored everywhere —
-        // no longer forced back to warp on NVIDIA / MoltenVK.
+        // bm=32 build (at most 31104 B) that fits sub-64 KB devices, so the knob is honored
+        // everywhere — no longer forced back to warp on NVIDIA / MoltenVK.
         // Dequant-in-flash (Lever 2) now has a WARP build (attn_flash_warp_deq_*), so `Dequant` also
         // keeps the fast register-tiled warp path here — it no longer forfeits warp to the ~2x-slower
         // `attn_flash_partial` (kv-decode-perf-levers). `Stage` (Lever 5, f16) still has builds only
@@ -6586,6 +7760,41 @@ impl<'a> Recorder<'a> {
         let warp = matches!(stage, FlashStage::Off | FlashStage::Dequant(_))
             && hd == 128
             && self.vk().flash_warp;
+        let bound_off_warp = warp && matches!(stage, FlashStage::Off) && kv_addr.is_none();
+        // Plan 27 S1: `attn_flash.row_own` takes the accumulator-O build, which has no BDA twin —
+        // an address-read KV cache keeps the shared-O `_bda` build.
+        let row_own = bound_off_warp && self.be.tuning().flash_row_own;
+        // Plan 27 S5: the GQA fold picks its own tile (the build the folded rows fill) and split
+        // count (raised to refill the grid the fold shrank). When it activates it takes precedence
+        // over `attn_flash.sg_rows` and `attn_flash.row_own`; unfolded calls keep their own route.
+        let fold = if bound_off_warp {
+            flash_fold_plan(
+                self.be.tuning(),
+                self.be.max_shared_memory_bytes(),
+                self.be.caps().compute_units,
+                n,
+                nh,
+                nkv,
+                kv_len,
+            )
+        } else {
+            None
+        };
+        let n_splits = fold.map_or(unfolded_splits, |(_, splits)| splits);
+        // Partial tiles (rows < 64, the small-m deep-kv tier) take BM=32 (or BM=16 for row_own at
+        // n <= 16): less padded-row waste and less shared scratch. Full tiles (rows >= 64) keep
+        // the device-based pick — BM=64 wins there when shared fits.
+        let bm = match fold {
+            Some((bm, _)) => bm,
+            None => flash_bm(self.be.max_shared_memory_bytes(), n, force_bm32, row_own),
+        };
+        // Each workgroup covers `bm` query rows → mpad/bm×nh groups (mpad is 64-aligned → /16, /32
+        // exact). Folded, a workgroup covers bm/g tokens of one KV head: ceil(rows/(bm/g))×nkv
+        // groups, so the padding tokens do not dispatch.
+        let tile_wg = match fold {
+            Some((bm, _)) => (n as u32).div_ceil(bm / (nh / nkv) as u32) * nkv as u32,
+            None => (mpad / bm) * nh as u32,
+        };
         if n_splits == 1 && !warp && matches!(stage, FlashStage::Off) {
             let (fname, fspv): (&'static str, &[u32]) = if bm == 32 {
                 ("attn_flash_bm32", crate::gemm::attn_flash_bm32_spv())
@@ -6600,6 +7809,7 @@ impl<'a> Recorder<'a> {
             p[12..16].copy_from_slice(&(nkv as u32).to_ne_bytes());
             p[16..20].copy_from_slice(&(hd as u32).to_ne_bytes());
             p[20..24].copy_from_slice(&(pos_offset as u32).to_ne_bytes());
+            self.math(Math::F16Operand);
             self.dispatch(
                 k,
                 &[Self::vkb(q), Self::vkb(kc), Self::vkb(vc), Self::vkb(attn)],
@@ -6610,13 +7820,41 @@ impl<'a> Recorder<'a> {
             return;
         }
         // split-K partials
+        debug_assert!(
+            po.len_bytes() >= n_splits as usize * mpad as usize * nh * hd * 4
+                && pm.len_bytes() >= n_splits as usize * mpad as usize * nh * 4
+                && pl.len_bytes() >= n_splits as usize * mpad as usize * nh * 4,
+            "attention_prefill_flash: partials scratch too small for {n_splits} splits \
+             (po={} B, pm={} B, pl={} B)",
+            po.len_bytes(),
+            pm.len_bytes(),
+            pl.len_bytes(),
+        );
         let ksplit = (kv_len as u32).div_ceil(n_splits).div_ceil(64) * 64;
         // BDA is only wired for the Off (f16) split-K path — the Stage/Dequant experimental builds have
         // no `_bda` twin (a separate, mutually-exclusive flag family). So opt into BDA only when Off.
         let bda = kv_addr.is_some() && matches!(stage, FlashStage::Off);
         // hd=128 → register-blocked warp partial; else the 4-subgroup partial. Each picks its
-        // bm-sized shared build (warp/partial share the bm*908 B footprint) and covers tile_wg groups.
+        // bm-sized shared build (at most bm*972 B, FLASH_SHARED_PER_ROW) and covers tile_wg groups.
+        // `attn_flash.sg_rows`: the bound f16 warp path takes the build whose subgroups each own
+        // 16 rows, 64 rows a workgroup whatever the tile pick (bit-identical to either tile),
+        // taking precedence over `attn_flash.row_own` and `attn_flash_warp` — except when
+        // `attn_flash.gqa_fold` activates for a small-m GQA call, which takes the folded build.
+        let sg_rows = fold.is_none()
+            && warp
+            && !bda
+            && matches!(stage, FlashStage::Off)
+            && self.be.tuning().flash_sg_rows;
+        let tile_wg = if sg_rows {
+            (mpad / 64) * nh as u32
+        } else {
+            tile_wg
+        };
         let (pname, pspv): (&'static str, &[u32]) = match stage {
+            FlashStage::Off if fold.is_some() => {
+                crate::gemm::attn_flash_own_fold_spv(fold.expect("checked").0)
+            }
+            FlashStage::Off if sg_rows => ("attn_flash_sg", crate::gemm::attn_flash_sg_spv()),
             FlashStage::Stage => crate::gemm::attn_flash_partial_stage_spv(bm == 32),
             // Dequant on the warp-eligible geometry keeps the register-tiled warp path; otherwise
             // (hd!=128 impossible here, or INFR_NO_FLASH_WARP) falls to the split-K partial build.
@@ -6624,34 +7862,42 @@ impl<'a> Recorder<'a> {
                 .expect("attention_prefill_flash: no warp dequant-in-flash build for KV dtype"),
             FlashStage::Dequant(dt) => crate::gemm::attn_flash_partial_deq_spv(dt, bm == 32)
                 .expect("attention_prefill_flash: no dequant-in-flash build for KV dtype"),
-            FlashStage::Off => match (warp, bm, bda) {
-                (true, 32, true) => (
-                    "attn_flash_warp_bm32_bda",
-                    crate::gemm::attn_flash_warp_bm32_bda_spv(),
-                ),
-                (true, 32, false) => (
-                    "attn_flash_warp_bm32",
-                    crate::gemm::attn_flash_warp_bm32_spv(),
-                ),
-                (true, _, true) => (
-                    "attn_flash_warp_bda",
-                    crate::gemm::attn_flash_warp_bda_spv(),
-                ),
-                (true, _, false) => ("attn_flash_warp", crate::gemm::attn_flash_warp_spv()),
-                (false, 32, true) => (
-                    "attn_flash_partial_bm32_bda",
-                    crate::gemm::attn_flash_partial_bm32_bda_spv(),
-                ),
-                (false, 32, false) => (
-                    "attn_flash_partial_bm32",
-                    crate::gemm::attn_flash_partial_bm32_spv(),
-                ),
-                (false, _, true) => (
-                    "attn_flash_partial_bda",
-                    crate::gemm::attn_flash_partial_bda_spv(),
-                ),
-                (false, _, false) => ("attn_flash_partial", crate::gemm::attn_flash_partial_spv()),
-            },
+            FlashStage::Off => {
+                if row_own {
+                    crate::gemm::attn_flash_own_spv(bm)
+                } else {
+                    match (warp, bm, bda) {
+                        (true, 32, true) => (
+                            "attn_flash_warp_bm32_bda",
+                            crate::gemm::attn_flash_warp_bm32_bda_spv(),
+                        ),
+                        (true, 32, false) => (
+                            "attn_flash_warp_bm32",
+                            crate::gemm::attn_flash_warp_bm32_spv(),
+                        ),
+                        (true, _, true) => (
+                            "attn_flash_warp_bda",
+                            crate::gemm::attn_flash_warp_bda_spv(),
+                        ),
+                        (true, _, false) => ("attn_flash_warp", crate::gemm::attn_flash_warp_spv()),
+                        (false, 32, true) => (
+                            "attn_flash_partial_bm32_bda",
+                            crate::gemm::attn_flash_partial_bm32_bda_spv(),
+                        ),
+                        (false, 32, false) => (
+                            "attn_flash_partial_bm32",
+                            crate::gemm::attn_flash_partial_bm32_spv(),
+                        ),
+                        (false, _, true) => (
+                            "attn_flash_partial_bda",
+                            crate::gemm::attn_flash_partial_bda_spv(),
+                        ),
+                        (false, _, false) => {
+                            ("attn_flash_partial", crate::gemm::attn_flash_partial_spv())
+                        }
+                    }
+                }
+            }
         };
         // BDA grows the push by four u32 (k_lo/k_hi/v_lo/v_hi) after the 8 base fields; bound keeps 32.
         let plen: usize = if bda { 48 } else { 32 };
@@ -6671,6 +7917,7 @@ impl<'a> Recorder<'a> {
             pp[40..44].copy_from_slice(&(v_addr as u32).to_ne_bytes());
             pp[44..48].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
         }
+        self.math(Math::F16Operand);
         self.dispatch3(
             kp,
             &[
@@ -6700,6 +7947,7 @@ impl<'a> Recorder<'a> {
         pc2[4..8].copy_from_slice(&(nh as u32).to_ne_bytes());
         pc2[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
         pc2[12..16].copy_from_slice(&n_splits.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             kc2,
             &[Self::vkb(po), Self::vkb(pm), Self::vkb(pl), Self::vkb(attn)],
@@ -6716,7 +7964,10 @@ impl<'a> Recorder<'a> {
     /// Handles causal + sliding-window masks, ring KV caches (position → row via the `cap` push
     /// constant, attn_partial's mapping), caller scale (0 → 1/√hd) and GQA. f16 KV only (the
     /// adapter dequants quantized KV to the f16 ring-layout scratch before rows>1 attention).
-    /// `q`/`attn` rows need NOT be tile-padded: pad rows stage zeros / are never written.
+    /// `q`/`attn` rows need NOT be tile-padded: pad rows stage zeros / are never written. The
+    /// P·V loop's shape is the backend's `attn_nc_fa.pv_unroll8`; `attn_nc_fa.gqa_heads` lets a
+    /// workgroup take 2 or 4 heads of one kv group (narrowed by `gemm::attn_gqa_heads`),
+    /// bit-identical to the one-head tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_prefill_nc_fa(
         &self,
@@ -6742,6 +7993,11 @@ impl<'a> Recorder<'a> {
         } else {
             self.be.kernel(name, spv, 4, 36)
         };
+        let gqa = crate::gemm::attn_gqa_heads(self.tuning().attn_nc_fa_gqa_heads, nh, nkv);
+        let (name, spv, bm) =
+            crate::gemm::attn_nc_fa_spv(hd, self.tuning().attn_nc_fa_pv_unroll8, gqa)
+                .expect("attention_prefill_nc_fa: hd gated <= 512");
+        let k = self.be.kernel(name, spv, 4, 36);
         let mut p = [0u8; 36];
         p[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         p[4..8].copy_from_slice(&(kv_len as u32).to_ne_bytes());
@@ -6752,9 +8008,10 @@ impl<'a> Recorder<'a> {
         p[24..28].copy_from_slice(&(window as u32).to_ne_bytes());
         p[28..32].copy_from_slice(&scale.to_ne_bytes());
         p[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
-        let groups = (rows.div_ceil(bm) * nh) as u32;
-        // One workgroup per (query tile, head), reading only `gl_WorkGroupID`: QK^T and PV over
-        // at most `kv_len` keys, two FLOPs per multiply-add.
+        // One workgroup per (query tile of bm / gqa rows, group of gqa heads; gqa divides nh),
+        // reading only `gl_WorkGroupID`.
+        let groups = (rows.div_ceil(bm / gqa) * (nh / gqa)) as u32;
+        // QK^T and PV over at most `kv_len` keys, two FLOPs per multiply-add.
         if rows > 1 {
             self.work_next(
                 crate::work::Family::FloatTile,
@@ -6762,6 +8019,7 @@ impl<'a> Recorder<'a> {
                 crate::work::Split::Flat,
             );
         }
+        self.math(Math::F32);
         self.dispatch(
             k,
             &[Self::vkb(q), Self::vkb(kc), Self::vkb(vc), Self::vkb(attn)],
@@ -6794,18 +8052,40 @@ impl<'a> Recorder<'a> {
         // builds (kc/vc stay bound inert for the store→read hazard edge); None → bound, as before.
         kv_addr: Option<(u64, u64)>,
     ) {
+        // Register-O shared = BR*FLASH_REG_SHARED_PER_ROW: BR=128 → 62976 B (needs 64 KB); BR=64 →
+        // 31488 B (NVIDIA 48 KB / MoltenVK 32 KB). BR=128 where it fits, else BR=64, with no
+        // check that BR=64 fits.
+        let br = flash_reg_br(self.be.max_shared_memory_bytes());
+        self.attention_prefill_flash_reg_br(
+            q, kc, vc, attn, po, pm, pl, n, kv_len, nh, nkv, hd, pos_offset, kv_addr, br,
+        );
+    }
+
+    /// [`Self::attention_prefill_flash_reg`] with the row tile `br` (128 or 64) given, so a test
+    /// can run the BR=64 build on a device whose shared memory would pick 128.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_prefill_flash_reg_br(
+        &self,
+        q: &dyn Buffer,
+        kc: &dyn Buffer,
+        vc: &dyn Buffer,
+        attn: &dyn Buffer,
+        po: &dyn Buffer,
+        pm: &dyn Buffer,
+        pl: &dyn Buffer,
+        n: usize,
+        kv_len: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        pos_offset: usize,
+        kv_addr: Option<(u64, u64)>,
+        br: u32,
+    ) {
         // mpad is 128-aligned → divisible by both BR tiles.
         let mpad = (n.div_ceil(128) * 128) as u32;
-        // Register-O shared = BR*FLASH_REG_SHARED_PER_ROW: BR=128 → 58880 B (needs 64 KB); BR=64 →
-        // 29440 B (NVIDIA 48 KB / MoltenVK 32 KB). Largest that fits; transformer skips reg if neither.
-        let br: u32 = if self.be.max_shared_memory_bytes() >= 128 * crate::FLASH_REG_SHARED_PER_ROW
-        {
-            128
-        } else {
-            64
-        };
         let base_wg = (mpad / br) * nh as u32;
-        // `attn_flash.splits` (alias `INFR_FLASH_SPLITS`), else the `attn_flash.*` policy.
+        // `attn_flash.splits`, else the `attn_flash.*` policy.
         let n_splits = self.be.tuning().flash.count(base_wg, kv_len as u32);
         let ksplit = (kv_len as u32).div_ceil(n_splits).div_ceil(64) * 64;
         let bda = kv_addr.is_some();
@@ -6838,6 +8118,7 @@ impl<'a> Recorder<'a> {
             pp[40..44].copy_from_slice(&(v_addr as u32).to_ne_bytes());
             pp[44..48].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
         }
+        self.math(Math::F16Operand);
         self.dispatch3(
             kp,
             &[
@@ -6866,6 +8147,7 @@ impl<'a> Recorder<'a> {
         pc2[4..8].copy_from_slice(&(nh as u32).to_ne_bytes());
         pc2[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
         pc2[12..16].copy_from_slice(&n_splits.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             kc2,
             &[Self::vkb(po), Self::vkb(pm), Self::vkb(pl), Self::vkb(attn)],
@@ -6898,6 +8180,7 @@ impl<'a> Recorder<'a> {
         push[4..8].copy_from_slice(&(off as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(src_off as u32).to_ne_bytes());
         // [12..16] cap: dyn-only (ring row modulo), zero here.
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -6995,6 +8278,7 @@ impl<'a> Recorder<'a> {
         push[32..36].copy_from_slice(&page_rows.to_ne_bytes());
         push[36..40].copy_from_slice(&(table as u32).to_ne_bytes());
         push[40..44].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -7056,6 +8340,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&(dst_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((dst_addr >> 32) as u32).to_ne_bytes());
         push[32..36].copy_from_slice(&page_rows.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(params), Self::vkb(dst)],
@@ -7078,6 +8363,7 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        freqs: &dyn Buffer,
         pos_offset: usize,
         out_base: usize,
         freq_factors: Option<&dyn Buffer>,
@@ -7102,24 +8388,30 @@ impl<'a> Recorder<'a> {
                 let k =
                     self.be
                         .kernel("rope_f16_ff_bda", crate::gemm::rope_f16_ff_bda_spv(), 3, 48);
+                        .kernel("rope_f16_ff_bda", crate::gemm::rope_f16_ff_bda_spv(), 4, 36);
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(ff), Self::vkb(y)],
+                    &[Self::vkb(x), Self::vkb(freqs), Self::vkb(ff), Self::vkb(y)],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
             None => {
                 let k = self
                     .be
                     .kernel("rope_f16_bda", crate::gemm::rope_f16_bda_spv(), 2, 48);
+                    .kernel("rope_f16_bda", crate::gemm::rope_f16_bda_spv(), 3, 36);
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(y)],
+                    &[Self::vkb(x), Self::vkb(freqs), Self::vkb(y)],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
         }
@@ -7139,6 +8431,7 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        freqs: &dyn Buffer,
         out_base_mul: usize,
         freq_factors: Option<&dyn Buffer>,
         pages: Option<(u64, u32)>,
@@ -7164,13 +8457,23 @@ impl<'a> Recorder<'a> {
                     crate::gemm::rope_f16_dyn_ff_bda_spv(),
                     4,
                     48,
+                    5,
+                    36,
                 );
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(params), Self::vkb(ff), Self::vkb(y)],
+                    &[
+                        Self::vkb(x),
+                        Self::vkb(params),
+                        Self::vkb(freqs),
+                        Self::vkb(ff),
+                        Self::vkb(y),
+                    ],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
             None => {
@@ -7179,13 +8482,22 @@ impl<'a> Recorder<'a> {
                     crate::gemm::rope_f16_dyn_bda_spv(),
                     3,
                     48,
+                    4,
+                    36,
                 );
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(params), Self::vkb(y)],
+                    &[
+                        Self::vkb(x),
+                        Self::vkb(params),
+                        Self::vkb(freqs),
+                        Self::vkb(y),
+                    ],
                     1,
                     &push,
                     rope_groups(t, n_heads, hd),
+                    (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
         }
@@ -7205,6 +8517,7 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        freqs: &dyn Buffer,
         rope_pos: usize,
         out_base: usize,
         eps: f32,
@@ -7234,10 +8547,19 @@ impl<'a> Recorder<'a> {
                     crate::gemm::qk_norm_rope_ff_bda_spv(),
                     4,
                     56,
+                    5,
+                    44,
                 );
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(nw), Self::vkb(ff), Self::vkb(y)],
+                    &[
+                        Self::vkb(x),
+                        Self::vkb(nw),
+                        Self::vkb(freqs),
+                        Self::vkb(ff),
+                        Self::vkb(y),
+                    ],
                     1,
                     &push,
                     (rows * nheads) as u32,
@@ -7249,10 +8571,13 @@ impl<'a> Recorder<'a> {
                     crate::gemm::qk_norm_rope_bda_spv(),
                     3,
                     56,
+                    4,
+                    44,
                 );
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(nw), Self::vkb(y)],
+                    &[Self::vkb(x), Self::vkb(nw), Self::vkb(freqs), Self::vkb(y)],
                     1,
                     &push,
                     (rows * nheads) as u32,
@@ -7275,6 +8600,7 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        freqs: &dyn Buffer,
         rope_pos: usize,
         out_base: usize,
         eps: f32,
@@ -7287,6 +8613,8 @@ impl<'a> Recorder<'a> {
             crate::gemm::qk_norm_rope_interleaved_bda_spv(),
             3,
             56,
+            4,
+            44,
         );
         let mut push = [0u8; 56];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
@@ -7303,9 +8631,10 @@ impl<'a> Recorder<'a> {
         push[44..48].copy_from_slice(&page_rows.to_ne_bytes());
         push[48..52].copy_from_slice(&(table as u32).to_ne_bytes());
         push[52..56].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
-            &[Self::vkb(qg), Self::vkb(nw), Self::vkb(y)],
+            &[Self::vkb(qg), Self::vkb(nw), Self::vkb(freqs), Self::vkb(y)],
             1,
             &push,
             (rows * nheads) as u32,
@@ -7328,6 +8657,7 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        freqs: &dyn Buffer,
         out_base_mul: usize,
         eps: f32,
         kcap: usize,
@@ -7340,12 +8670,16 @@ impl<'a> Recorder<'a> {
                 crate::gemm::qk_norm_rope_dyn_ff_bda_spv(),
                 5,
                 56,
+                6,
+                44,
             ),
             None => self.be.kernel(
                 "qk_norm_rope_dyn_bda",
                 crate::gemm::qk_norm_rope_dyn_bda_spv(),
                 4,
                 56,
+                5,
+                44,
             ),
         };
         let mut push = [0u8; 56];
@@ -7363,6 +8697,7 @@ impl<'a> Recorder<'a> {
         push[44..48].copy_from_slice(&page_rows.to_ne_bytes());
         push[48..52].copy_from_slice(&(table as u32).to_ne_bytes());
         push[52..56].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
+        self.neutral();
         match ff {
             Some(f) => self.dispatch_wide(
                 k,
@@ -7370,6 +8705,7 @@ impl<'a> Recorder<'a> {
                     Self::vkb(x),
                     Self::vkb(nw),
                     Self::vkb(params),
+                    Self::vkb(freqs),
                     Self::vkb(f),
                     Self::vkb(y),
                 ],
@@ -7379,7 +8715,13 @@ impl<'a> Recorder<'a> {
             ),
             None => self.dispatch_wide(
                 k,
-                &[Self::vkb(x), Self::vkb(nw), Self::vkb(params), Self::vkb(y)],
+                &[
+                    Self::vkb(x),
+                    Self::vkb(nw),
+                    Self::vkb(params),
+                    Self::vkb(freqs),
+                    Self::vkb(y),
+                ],
                 1,
                 &push,
                 (rows * nheads) as u32,
@@ -7402,6 +8744,7 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        freqs: &dyn Buffer,
         out_base_mul: usize,
         eps: f32,
         src_stride: usize,
@@ -7413,6 +8756,8 @@ impl<'a> Recorder<'a> {
             crate::gemm::qk_norm_rope_interleaved_dyn_bda_spv(),
             4,
             56,
+            5,
+            44,
         );
         let mut push = [0u8; 56];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
@@ -7429,12 +8774,14 @@ impl<'a> Recorder<'a> {
         push[44..48].copy_from_slice(&page_rows.to_ne_bytes());
         push[48..52].copy_from_slice(&(table as u32).to_ne_bytes());
         push[52..56].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[
                 Self::vkb(qg),
                 Self::vkb(nw),
                 Self::vkb(params),
+                Self::vkb(freqs),
                 Self::vkb(y),
             ],
             1,
@@ -7531,6 +8878,7 @@ impl<'a> Recorder<'a> {
         push[36..40].copy_from_slice(&(table as u32).to_ne_bytes());
         push[40..44].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         // One workgroup (32 lanes) per 32-element block.
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -7597,6 +8945,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&(dst_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((dst_addr >> 32) as u32).to_ne_bytes());
         push[32..36].copy_from_slice(&page_rows.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(params), Self::vkb(dst)],
@@ -7623,6 +8972,7 @@ impl<'a> Recorder<'a> {
         push[4..8].copy_from_slice(&(cap as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(src_addr as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&((src_addr >> 32) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -7704,6 +9054,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&page_rows.to_ne_bytes());
         push[28..32].copy_from_slice(&(table as u32).to_ne_bytes());
         push[32..36].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -7729,6 +9080,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(off as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -7751,6 +9103,7 @@ impl<'a> Recorder<'a> {
         let k = self.be.kernel(name, spv, 2, 4);
         let mut push = [0u8; 4];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -7832,6 +9185,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&page_rows.to_ne_bytes());
         push[28..32].copy_from_slice(&(table as u32).to_ne_bytes());
         push[32..36].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -7861,6 +9215,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(src_addr as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&((src_addr >> 32) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -7883,6 +9238,9 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        // The per-pair frequencies (`rope_dim/2` floats): `VulkanBackend::rope_freq_table`
+        // for `theta` and `rope_dim`, the CPU reference's own table.
+        freqs: &dyn Buffer,
         rope_pos: usize,
         out_base: usize,
         eps: f32,
@@ -7905,10 +9263,17 @@ impl<'a> Recorder<'a> {
             Some(ff) => {
                 let k =
                     self.be
-                        .kernel("qk_norm_rope_ff", crate::gemm::qk_norm_rope_ff_spv(), 4, 36);
+                        .kernel("qk_norm_rope_ff", crate::gemm::qk_norm_rope_ff_spv(), 5, 36);
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(nw), Self::vkb(ff), Self::vkb(y)],
+                    &[
+                        Self::vkb(x),
+                        Self::vkb(nw),
+                        Self::vkb(freqs),
+                        Self::vkb(ff),
+                        Self::vkb(y),
+                    ],
                     1,
                     &push,
                     (rows * nheads) as u32,
@@ -7917,10 +9282,11 @@ impl<'a> Recorder<'a> {
             None => {
                 let k = self
                     .be
-                    .kernel("qk_norm_rope", crate::gemm::qk_norm_rope_spv(), 3, 36);
+                    .kernel("qk_norm_rope", crate::gemm::qk_norm_rope_spv(), 4, 36);
+                self.neutral();
                 self.dispatch_wide(
                     k,
-                    &[Self::vkb(x), Self::vkb(nw), Self::vkb(y)],
+                    &[Self::vkb(x), Self::vkb(nw), Self::vkb(freqs), Self::vkb(y)],
                     1,
                     &push,
                     (rows * nheads) as u32,
@@ -7942,6 +9308,9 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        // The per-pair frequencies (`rope_dim/2` floats): `VulkanBackend::rope_freq_table`
+        // for `theta` and `rope_dim`, the CPU reference's own table.
+        freqs: &dyn Buffer,
         rope_pos: usize,
         out_base: usize,
         eps: f32,
@@ -7950,7 +9319,7 @@ impl<'a> Recorder<'a> {
         let k = self.be.kernel(
             "qk_norm_rope_interleaved",
             crate::gemm::qk_norm_rope_interleaved_spv(),
-            3,
+            4,
             36,
         );
         let mut push = [0u8; 36];
@@ -7963,9 +9332,10 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(out_base as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&eps.to_ne_bytes());
         push[32..36].copy_from_slice(&(src_stride as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
-            &[Self::vkb(qg), Self::vkb(nw), Self::vkb(y)],
+            &[Self::vkb(qg), Self::vkb(nw), Self::vkb(freqs), Self::vkb(y)],
             1,
             &push,
             (rows * nheads) as u32,
@@ -7986,6 +9356,7 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        freqs: &dyn Buffer,
         out_base_mul: usize,
         eps: f32,
         src_stride: usize,
@@ -7993,7 +9364,7 @@ impl<'a> Recorder<'a> {
         let k = self.be.kernel(
             "qk_norm_rope_interleaved_dyn",
             crate::gemm::qk_norm_rope_interleaved_dyn_spv(),
-            4,
+            5,
             36,
         );
         let mut push = [0u8; 36];
@@ -8006,12 +9377,14 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(out_base_mul as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&eps.to_ne_bytes());
         push[32..36].copy_from_slice(&(src_stride as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[
                 Self::vkb(qg),
                 Self::vkb(nw),
                 Self::vkb(params),
+                Self::vkb(freqs),
                 Self::vkb(y),
             ],
             1,
@@ -8023,10 +9396,10 @@ impl<'a> Recorder<'a> {
     /// Flash-decoding attention (q_len==1): split the KV range into `n_chunks` chunks of `chunk`,
     /// compute per-chunk softmax partials in parallel (`pm`/`pl`/`pacc`), then combine into `o`.
     /// Parallelizes attention across `nh*n_chunks` workgroups so it stays fast at long context.
-    /// Bound-SSBO K/V reads (bindings 1/2). See [`Self::attention_kv_split_at`] for the #74-slice-2
+    /// Bound-SSBO K/V reads (bindings 1/2). See [`Self::attn_kv_split_at`] for the #74-slice-2
     /// pointer-read twin.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_split(
+    pub fn attn_kv_split(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8051,20 +9424,20 @@ impl<'a> Recorder<'a> {
         cap: usize,
         batched: bool,
     ) {
-        self.attention_kv_split_impl(
+        self.attn_kv_split_impl(
             q, kc, vc, o, pm, pl, pacc, rows, pos, kv_len, nh, nkv, hd, chunk, n_chunks, scale,
             window, canvas_lo, k_q8, v_q8, cap, batched, None, None, None,
         );
     }
 
-    /// `-DKV_BDA` twin of [`Self::attention_kv_split`] (#74 slice 2): the flash-decoding partial pass
+    /// `-DKV_BDA` twin of [`Self::attn_kv_split`] (#74 slice 2): the flash-decoding partial pass
     /// reads the K/V cache by 64-bit device address (`k_addr`/`v_addr`, kv_addr.glsl) instead of the
     /// bound SSBOs at slots 1/2. Bit-identical to the bound build (proven by kv_addr_parity.rs). `kc`/
     /// `vc` stay BOUND at 1/2 as INERT descriptors the `-DKV_BDA` shader never reads — solely so
     /// `Recorder::sync`'s hazard tracker still orders this read after the KV store's write (a BDA read
     /// is invisible to the descriptor tracker). The combine pass (pass 2) reads no KV and is unchanged.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_split_at(
+    pub fn attn_kv_split_at(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8099,7 +9472,7 @@ impl<'a> Recorder<'a> {
         // only; `page_rows == 0` on the wire is the identity, and pass 2 never touches KV).
         pages: Option<(u64, u32)>,
     ) {
-        self.attention_kv_split_impl(
+        self.attn_kv_split_impl(
             q,
             kc,
             vc,
@@ -8129,7 +9502,7 @@ impl<'a> Recorder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attention_kv_split_impl(
+    fn attn_kv_split_impl(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8249,12 +9622,14 @@ impl<'a> Recorder<'a> {
         } else {
             (p1name, p1spv)
         };
-        // B7 slice 3a — DECODE-ONLY pass 1 (`attn_decode.comp`). Same grid, same chunk policy, same
-        // pm/pl/pacc layout, same 60-byte BDA push, same 6 bindings, so this is a pure kernel swap;
-        // pass 2 below is untouched. It is `attn_partial_bda`'s hd=128 f16 inner loop with every
-        // other arm deleted, which is worth 120 → 96 VGPRs and 4.75 → 2.75 KB LDS (occupancy 12 →
-        // 16 waves/SIMD). The reduction is the same plain `subgroupAdd`, so the output is
-        // BIT-identical — `tests/attn_decode_parity.rs` asserts that on raw bits.
+        // B7 slice 3a — DECODE-ONLY pass 1 (`attn_decode.comp`). Same chunk policy, same pm/pl/pacc
+        // layout, same 60-byte BDA push, same 6 bindings, so this is a kernel swap; pass 2 below is
+        // untouched. The grid is attn_partial's unless a `-DGQA_G` build takes several heads per
+        // workgroup (`gqa` below), which divides its head count. It is `attn_partial_bda`'s hd=128
+        // f16 inner loop with every other arm deleted, which is worth 120 → 96 VGPRs and 4.75 →
+        // 2.75 KB LDS (occupancy 12 → 16 waves/SIMD). The reduction is the same plain
+        // `subgroupAdd`, so the output is BIT-identical — `tests/attn_decode_parity.rs` asserts
+        // that on raw bits.
         //
         // Every condition below is an arm no member of the specialized family has. Two axes ARE
         // covered (slice 3b): the head dim, via the `hd` argument to `attn_decode_kernel` (128 /
@@ -8269,7 +9644,7 @@ impl<'a> Recorder<'a> {
         // garbage rather than a crash. `window > 0` needs no such check: those builds carry the
         // modulo, which is the identity when the cache happens to be full-context.
         let ring_safe = window > 0 || cap == 0 || pos < cap / (nkv * hd);
-        let fast = if !batched
+        let decode_only = !batched
             && !crate::gemm::attn_decode_disabled(self.vk())
             && bda
             && kv_ml.is_none()
@@ -8277,15 +9652,32 @@ impl<'a> Recorder<'a> {
             && !v_q8
             && rows == 1
             && canvas_lo.is_none()
-            && chunk <= 512
+            && chunk <= crate::attn_chunk::ATTN_DECODE_MAX_CHUNK
             && ring_safe
             // INFR_NO_ATTN_HD=1 exists to A/B the hd 256/512 specialization against the general
             // runtime-hd4 loops; the family's hd256/hd512 builds ARE that specialization, so honor
             // the knob by falling back to `attn_partial_nohd_bda` for those dims. hd == 128 is
             // unaffected by NO_HD_SPEC either way.
-            && (hd == 128 || !crate::gemm::attn_hd_spec_disabled(self.vk()))
-        {
-            crate::gemm::attn_decode_kernel(hd, window > 0, false)
+            && (hd == 128 || !crate::gemm::attn_hd_spec_disabled(self.vk()));
+        // Query heads per workgroup: the `-DGQA_G` builds take several heads of one kv head, so
+        // the grid below has nh/gqa workgroups per chunk.
+        let gqa = if decode_only {
+            let schedule = &self.tuning().attn_decode_gqa_heads;
+            let size =
+                crate::gemm::decode_kv_bytes(kv_len, nkv, hd, if k_q8 || v_q8 { 1 } else { 2 });
+            // A fixed value needs no figure; reading it here is what can run the cache sweep, so
+            // `execute` settles it before recording (plan 26's quiet point).
+            let llc = if schedule.is_fixed() {
+                0
+            } else {
+                self.be.llc().bytes.unwrap_or(0)
+            };
+            crate::gemm::attn_decode_gqa_heads(schedule, nh, nkv, hd, window, size, llc)
+        } else {
+            1
+        };
+        let fast = if decode_only {
+            crate::gemm::attn_decode_kernel(hd, window > 0, false, gqa)
         } else {
             None
         };
@@ -8305,6 +9697,13 @@ impl<'a> Recorder<'a> {
             self.be.kernel_sg(p1name, p1spv, 6, plen as u32, 32)
         };
         let mut p1 = [0u8; 72];
+        let gqa = if fast.is_some() { gqa } else { 1 };
+        let (p1name, p1spv) = fast.unwrap_or((p1name, p1spv));
+        // The -DKV_BDA push grows by k_lo/k_hi/v_lo/v_hi (uvec2 splits) → 60 bytes; the bound push is
+        // the base 44. n_buf stays 6 (q, kc, vc, pm, pl, pacc): kc/vc are inert-but-bound under BDA.
+        let plen: usize = if bda { 60 } else { 44 };
+        let k1 = self.be.kernel_sg(p1name, p1spv, 6, plen as u32, 32);
+        let mut p1 = [0u8; 60];
         p1[0..4].copy_from_slice(&(kv_len as u32).to_ne_bytes());
         p1[4..8].copy_from_slice(&(nh as u32).to_ne_bytes());
         p1[8..12].copy_from_slice(&(nkv as u32).to_ne_bytes());
@@ -8340,6 +9739,7 @@ impl<'a> Recorder<'a> {
         }
         // Batched: workgroup y = 4-row group; per-row: y = row.
         let gy = if batched { rows.div_ceil(4) } else { rows };
+        self.math(Math::F32);
         self.dispatch3(
             k1,
             &[
@@ -8352,7 +9752,7 @@ impl<'a> Recorder<'a> {
             ],
             3,
             &p1[..plen],
-            (nh * n_chunks) as u32,
+            (nh / gqa * n_chunks) as u32,
             gy as u32,
             1,
         );
@@ -8374,6 +9774,7 @@ impl<'a> Recorder<'a> {
         p2[4..8].copy_from_slice(&(hd as u32).to_ne_bytes());
         p2[8..12].copy_from_slice(&(n_chunks as u32).to_ne_bytes());
         p2[12..16].copy_from_slice(&ntile.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k2,
             &[Self::vkb(pm), Self::vkb(pl), Self::vkb(pacc), Self::vkb(o)],
@@ -8385,7 +9786,7 @@ impl<'a> Recorder<'a> {
 
     /// PROBE (B7 slice 1) — LDS-staged **K-tile** flash-decoding pass 1 + the stock `attn_combine`.
     ///
-    /// Measurement-only alternative to [`Self::attention_kv_split_at`]'s pass 1: `attn_ktile.comp`
+    /// Measurement-only alternative to [`Self::attn_kv_split_at`]'s pass 1: `attn_ktile.comp`
     /// stages a tile of K in shared memory with coalesced global reads and gives each THREAD a
     /// whole 128-dim dot, so `attn_partial`'s per-key cross-lane `subgroupAdd` — 59% of decode GPU
     /// time at d32768 — disappears. It writes `pm`/`pl`/`pacc` in exactly `attn_partial`'s layout,
@@ -8396,11 +9797,11 @@ impl<'a> Recorder<'a> {
     /// tile, 1 = 64-key unpadded LDS rows [bank-conflict A/B], 2 = 128-key tile, 3 = 64-key tile
     /// staging half the head dim per pass).
     ///
-    /// Specialization asserted below (the kernel handles nothing else — `attention_kv_split_at`
+    /// Specialization asserted below (the kernel handles nothing else — `attn_kv_split_at`
     /// remains the general path): `hd == 128`, `rows == 1`, f16 K/V by device address, causal,
     /// `window == 0`, no canvas, no Q8, no ring cache, `chunk <= 512`.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_split_ktile_at(
+    pub fn attn_kv_split_ktile_at(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8453,6 +9854,7 @@ impl<'a> Recorder<'a> {
         p1[48..52].copy_from_slice(&((k_addr >> 32) as u32).to_ne_bytes());
         p1[52..56].copy_from_slice(&(v_addr as u32).to_ne_bytes());
         p1[56..60].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch3(
             k1,
             &[
@@ -8479,6 +9881,7 @@ impl<'a> Recorder<'a> {
         p2[4..8].copy_from_slice(&(hd as u32).to_ne_bytes());
         p2[8..12].copy_from_slice(&(n_chunks as u32).to_ne_bytes());
         p2[12..16].copy_from_slice(&ntile.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k2,
             &[Self::vkb(pm), Self::vkb(pl), Self::vkb(pacc), Self::vkb(o)],
@@ -8497,7 +9900,7 @@ impl<'a> Recorder<'a> {
     /// `width` lanes cooperate on one key (`subgroupClusteredAdd(., width)`) and `32/width` keys
     /// are in flight. Grid, chunk policy and the pm/pl/pacc layout are `attn_partial`'s exactly —
     /// pass 2 is the same `attn_combine` dispatch — so this A/Bs directly against
-    /// [`Self::attention_kv_split_at`]. `wg` picks the workgroup size (64 = shipped 2 waves,
+    /// [`Self::attn_kv_split_at`]. `wg` picks the workgroup size (64 = shipped 2 waves,
     /// 128 = llama.cpp's 4).
     ///
     /// **Nothing in production calls this**, and nothing should until the probe shows a win: the
@@ -8507,7 +9910,7 @@ impl<'a> Recorder<'a> {
     /// f16 K/V by device address, causal, `window == 0`, no canvas, no Q8, no ring cache,
     /// `chunk <= 512`.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_split_dsplit_at(
+    pub fn attn_kv_split_dsplit_at(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8581,6 +9984,7 @@ impl<'a> Recorder<'a> {
         p1[48..52].copy_from_slice(&((k_addr >> 32) as u32).to_ne_bytes());
         p1[52..56].copy_from_slice(&(v_addr as u32).to_ne_bytes());
         p1[56..60].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch3(
             k1,
             &[
@@ -8607,6 +10011,7 @@ impl<'a> Recorder<'a> {
         p2[4..8].copy_from_slice(&(hd as u32).to_ne_bytes());
         p2[8..12].copy_from_slice(&(n_chunks as u32).to_ne_bytes());
         p2[12..16].copy_from_slice(&ntile.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k2,
             &[Self::vkb(pm), Self::vkb(pl), Self::vkb(pacc), Self::vkb(o)],
@@ -8638,25 +10043,28 @@ impl<'a> Recorder<'a> {
         hd: usize,
         rope_dim: usize,
         theta: f32,
+        // The per-pair frequencies (`rope_dim/2` floats): `VulkanBackend::rope_freq_table`
+        // for `theta` and `rope_dim`, the CPU reference's own table.
+        freqs: &dyn Buffer,
         out_base_mul: usize,
         eps: f32,
         // Fused-K cache write only: the cache's ROW capacity — an SWA ring cache writes row
         // `pos % kcap` (identity on a full-context cache). 0 (no modulo) for the Q write.
         kcap: usize,
     ) {
-        // With freq_factors (gemma4 full-attention layers) `ff` binds at 3 and the output shifts
-        // to 4 — same PC layout either way.
+        // With freq_factors (gemma4 full-attention layers) `ff` binds at 4, after `freqs`, and the
+        // output shifts to 5 — same PC layout either way.
         let k = match ff {
             Some(_) => self.be.kernel(
                 "qk_norm_rope_dyn_ff",
                 crate::gemm::qk_norm_rope_dyn_ff_spv(),
-                5,
+                6,
                 36,
             ),
             None => self.be.kernel(
                 "qk_norm_rope_dyn",
                 crate::gemm::qk_norm_rope_dyn_spv(),
-                4,
+                5,
                 36,
             ),
         };
@@ -8670,6 +10078,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(out_base_mul as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&eps.to_ne_bytes());
         push[32..36].copy_from_slice(&(kcap as u32).to_ne_bytes());
+        self.neutral();
         match ff {
             Some(f) => self.dispatch_wide(
                 k,
@@ -8677,6 +10086,7 @@ impl<'a> Recorder<'a> {
                     Self::vkb(x),
                     Self::vkb(nw),
                     Self::vkb(params),
+                    Self::vkb(freqs),
                     Self::vkb(f),
                     Self::vkb(y),
                 ],
@@ -8686,7 +10096,13 @@ impl<'a> Recorder<'a> {
             ),
             None => self.dispatch_wide(
                 k,
-                &[Self::vkb(x), Self::vkb(nw), Self::vkb(params), Self::vkb(y)],
+                &[
+                    Self::vkb(x),
+                    Self::vkb(nw),
+                    Self::vkb(params),
+                    Self::vkb(freqs),
+                    Self::vkb(y),
+                ],
                 1,
                 &push,
                 (rows * nheads) as u32,
@@ -8712,6 +10128,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         // [4..8] off: unused (computed as (pos % cap)*n from params). [8..12] src_off: 0.
         push[12..16].copy_from_slice(&(cap_rows as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(src), Self::vkb(params), Self::vkb(dst)],
@@ -8723,7 +10140,7 @@ impl<'a> Recorder<'a> {
 
     /// Causal GQA over the KV cache (q_len==1), pos_offset from `params`.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_dyn(
+    pub fn attn_kv_dyn(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8742,12 +10159,9 @@ impl<'a> Recorder<'a> {
         cap: usize,
     ) {
         let (name, spv) = if q8 {
-            (
-                "attention_kv_dyn_q8",
-                crate::gemm::attention_kv_dyn_q8_spv(),
-            )
+            ("attn_kv_dyn_q8", crate::gemm::attn_kv_dyn_q8_spv())
         } else {
-            ("attention_kv_dyn", crate::gemm::attention_kv_dyn_spv())
+            ("attn_kv_dyn", crate::gemm::attn_kv_dyn_spv())
         };
         let kern = self.be.kernel(name, spv, 5, 36);
         let mut push = [0u8; 36];
@@ -8760,6 +10174,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(window as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&scale.to_ne_bytes());
         push[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[
@@ -8775,13 +10190,13 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// `-DKV_BDA` twin of [`Self::attention_kv_dyn`] (#74 slice 1): record-once decode attention that
+    /// `-DKV_BDA` twin of [`Self::attn_kv_dyn`] (#74 slice 1): record-once decode attention that
     /// reads the K/V cache by 64-bit device address (`k_addr`/`v_addr`). The KV cache buffers are
     /// persistent across the replay, so their addresses are stable — baked into the recorded push
     /// constants, replay-safe. `kc`/`vc` stay bound at slots 1/2 as inert descriptors purely for the
-    /// hazard edge (see [`Self::attention_kv_at`]). Push grows by k_lo/k_hi/v_lo/v_hi.
+    /// hazard edge (see [`Self::attn_kv_at`]). Push grows by k_lo/k_hi/v_lo/v_hi.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_dyn_at(
+    pub fn attn_kv_dyn_at(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8800,15 +10215,9 @@ impl<'a> Recorder<'a> {
         cap: usize,
     ) {
         let (name, spv) = if q8 {
-            (
-                "attention_kv_dyn_q8_bda",
-                crate::gemm::attention_kv_dyn_q8_bda_spv(),
-            )
+            ("attn_kv_dyn_q8_bda", crate::gemm::attn_kv_dyn_q8_bda_spv())
         } else {
-            (
-                "attention_kv_dyn_bda",
-                crate::gemm::attention_kv_dyn_bda_spv(),
-            )
+            ("attn_kv_dyn_bda", crate::gemm::attn_kv_dyn_bda_spv())
         };
         let kern = self.be.kernel(name, spv, 5, 52);
         let mut push = [0u8; 52];
@@ -8825,6 +10234,7 @@ impl<'a> Recorder<'a> {
         push[40..44].copy_from_slice(&((k_addr >> 32) as u32).to_ne_bytes());
         push[44..48].copy_from_slice(&(v_addr as u32).to_ne_bytes());
         push[48..52].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[
@@ -8843,7 +10253,7 @@ impl<'a> Recorder<'a> {
     /// Split-K decode attention, kv_len from `params`. `chunk`/`n_chunks` stay push constants (they
     /// define the dispatch structure; the caller re-records when they change).
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_split_dyn(
+    pub fn attn_kv_split_dyn(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8861,16 +10271,16 @@ impl<'a> Recorder<'a> {
         scale: f32,
         window: usize,
     ) {
-        self.attention_kv_split_dyn_inner(
+        self.attn_kv_split_dyn_inner(
             q, kc, vc, o, pm, pl, pacc, params, nh, nkv, hd, chunk, n_chunks, scale, window, None,
         )
     }
 
-    /// `-DKV_BDA` twin of [`Self::attention_kv_split_dyn`] (#74 slice 2): the plain record-once
+    /// `-DKV_BDA` twin of [`Self::attn_kv_split_dyn`] (#74 slice 2): the plain record-once
     /// split-K partial pass reading K/V by 64-bit device address. Bit-identical to the bound build;
     /// `kc`/`vc` stay bound at slots 1/2 as inert descriptors for the store→read hazard edge.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_split_dyn_at(
+    pub fn attn_kv_split_dyn_at(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8890,7 +10300,7 @@ impl<'a> Recorder<'a> {
         scale: f32,
         window: usize,
     ) {
-        self.attention_kv_split_dyn_inner(
+        self.attn_kv_split_dyn_inner(
             q,
             kc,
             vc,
@@ -8911,14 +10321,16 @@ impl<'a> Recorder<'a> {
     }
 
     /// Record the split-K replay prologue ONCE per execute: derives the live chunk count from the
-    /// params SSBO's kv_len and writes `args = [nh·live, 1, 1, live]` — the indirect dispatch args
-    /// and combine loop bound that every subsequent [`Self::attention_kv_split_dynac`] in the same
-    /// execute shares (kv_len is the same for every layer of a token).
+    /// params SSBO's kv_len and writes `args = [wg_per_chunk·live, 1, 1, live]` — the indirect
+    /// dispatch args and combine loop bound that every subsequent
+    /// [`Self::attn_kv_split_dynac`] in the same execute shares (kv_len is the same for every
+    /// layer of a token). `wg_per_chunk` is the pass-1 workgroups per chunk: the query heads
+    /// divided by [`Self::attn_split_replay_gqa_heads`] for those passes.
     pub fn attn_live_prologue(
         &self,
         params: &dyn Buffer,
         args: &dyn Buffer,
-        nh: usize,
+        wg_per_chunk: usize,
         chunk: usize,
         window: usize,
     ) {
@@ -8926,21 +10338,23 @@ impl<'a> Recorder<'a> {
             .be
             .kernel("attn_live", crate::gemm::attn_live_spv(), 2, 12);
         let mut p0 = [0u8; 12];
-        p0[0..4].copy_from_slice(&(nh as u32).to_ne_bytes());
+        p0[0..4].copy_from_slice(&(wg_per_chunk as u32).to_ne_bytes());
         p0[4..8].copy_from_slice(&(chunk as u32).to_ne_bytes());
         p0[8..12].copy_from_slice(&(window as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(kl, &[Self::vkb(params), Self::vkb(args)], 1, &p0, 1);
     }
 
     /// SELF-CHUNKING variant for record-once REPLAY over a growing kv_len. A one-thread prologue
     /// (`attn_live`) derives the adaptive chunk (~32 chunks/head, 64..512, floored by the baked
     /// minimum `chunk`) from the LIVE kv_len and writes the partial pass's INDIRECT dispatch args
-    /// (`args`, ≥16 bytes: \[gx,gy,gz,live\]) — so one recorded plan launches exactly nh·live
-    /// workgroups at every depth (no dead workgroups shallow, no re-record deep). The combine
+    /// (`args`, ≥16 bytes: \[gx,gy,gz,live\]) — so one recorded plan launches exactly one
+    /// workgroup per live chunk and per pass-1 head group at every depth (no dead workgroups
+    /// shallow, no re-record deep). The combine
     /// loops the prologue's live count. `n_chunks` is only the pm/pl/pacc scratch STRIDE/capacity
     /// (cap.div_ceil(chunk), ≤1024).
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_split_dynac(
+    pub fn attn_kv_split_dynac(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8951,6 +10365,7 @@ impl<'a> Recorder<'a> {
         pacc: &dyn Buffer,
         params: &dyn Buffer,
         args: &dyn Buffer,
+        kv_len: usize,
         nh: usize,
         nkv: usize,
         hd: usize,
@@ -8964,16 +10379,19 @@ impl<'a> Recorder<'a> {
         self.attention_kv_split_dynac_impl(
             q, kc, vc, o, pm, pl, pacc, params, args, nh, nkv, hd, chunk, n_chunks, scale, window,
             q8, cap, None, 0,
+        self.attn_kv_split_dynac_impl(
+            q, kc, vc, o, pm, pl, pacc, params, args, kv_len, nh, nkv, hd, chunk, n_chunks, scale,
+            window, q8, cap, None,
         );
     }
 
-    /// `-DKV_BDA` twin of [`Self::attention_kv_split_dynac`] (#74 slice 2) — the HOTTEST decode read
+    /// `-DKV_BDA` twin of [`Self::attn_kv_split_dynac`] (#74 slice 2) — the HOTTEST decode read
     /// path (record-once replay). Pass 1 reads K/V by 64-bit device address (`k_addr`/`v_addr`);
     /// `kc`/`vc` stay bound at slots 1/2 as inert descriptors purely for the store→read hazard edge.
     /// Bit-identical to the bound build. The caches persist across replay, so their addresses are
     /// stable in the baked push.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_kv_split_dynac_at(
+    pub fn attn_kv_split_dynac_at(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -8986,6 +10404,7 @@ impl<'a> Recorder<'a> {
         pacc: &dyn Buffer,
         params: &dyn Buffer,
         args: &dyn Buffer,
+        kv_len: usize,
         nh: usize,
         nkv: usize,
         hd: usize,
@@ -8999,7 +10418,7 @@ impl<'a> Recorder<'a> {
         // linear cache). Pushed only; the address itself is a per-slot constant of the replay.
         page_rows: usize,
     ) {
-        self.attention_kv_split_dynac_impl(
+        self.attn_kv_split_dynac_impl(
             q,
             kc,
             vc,
@@ -9009,6 +10428,7 @@ impl<'a> Recorder<'a> {
             pacc,
             params,
             args,
+            kv_len,
             nh,
             nkv,
             hd,
@@ -9024,7 +10444,7 @@ impl<'a> Recorder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attention_kv_split_dynac_impl(
+    fn attn_kv_split_dynac_impl(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -9035,6 +10455,9 @@ impl<'a> Recorder<'a> {
         pacc: &dyn Buffer,
         params: &dyn Buffer,
         args: &dyn Buffer,
+        // The layer's live depth, for a ladder-valued `attn_split.decode_gqa_heads`; 0 when the
+        // caller does not know it (auto then keeps one head).
+        kv_len: usize,
         nh: usize,
         nkv: usize,
         hd: usize,
@@ -9054,8 +10477,8 @@ impl<'a> Recorder<'a> {
     ) {
         let bda = kv_addr.is_some();
         // pass 1: self-chunking partials, workgroup count from `args` (the caller records ONE
-        // `attn_live_prologue` per (nh, chunk, window) key — kv_len is identical for every layer
-        // of a token, so the args buffer is shared across same-key attention ops instead of
+        // `attn_live_prologue` per (nh, chunk, window, gqa) key — kv_len is identical for every
+        // layer of a token, so the args buffer is shared across same-key attention ops instead of
         // re-derived per layer). Each f16 variant has a `_bda` device-address twin.
         let (p1name, p1spv) = match (q8, crate::gemm::attn_hd_spec_disabled(self.vk()), bda) {
             (true, _, false) => (
@@ -9085,9 +10508,10 @@ impl<'a> Recorder<'a> {
         // tape, so a specialization wired only into the static path above measures as zero gain.
         // Its SELF_CHUNK arm re-derives the identical adaptive chunk (`max(pc.chunk,
         // min(max(span/32,64),512))`) from the live kv_len, so the `attn_live` prologue's indirect
-        // grid — nh·live workgroups, one per (query head, chunk) — is unchanged and the prologue
-        // needs no edit. `chunk <= 512` keeps the derived chunk inside the kernel's `sc[512]` slab
-        // (the policy's own `min(.., 512)` only binds above the baked floor).
+        // grid — one workgroup per (query head, chunk), or per (GQA_G heads, chunk) for the
+        // `-DGQA_G` builds, whose prologue gets nh/GQA_G — matches the kernel's decomposition.
+        // `chunk <= 512` keeps the derived chunk inside the kernel's `sc[512]` slab (the policy's
+        // own `min(.., 512)` only binds above the baked floor).
         //
         // Slice 3b widens this to `window > 0` (the `-DSWA -DRING` builds: the window mask floor
         // AND the ring row modulo an SWA layer's `window + ubatch`-row cache needs — this path
@@ -9108,6 +10532,8 @@ impl<'a> Recorder<'a> {
         };
         let gqa = fast.and_then(|_| self.gqa_pass1(hd, nh, nkv, window, true));
         let (p1name, p1spv) = gqa.or(fast).unwrap_or((p1name, p1spv));
+        let fast = self.attn_decode_replay_kernel(kv_len, nh, nkv, hd, chunk, window, q8, bda);
+        let (p1name, p1spv) = fast.map_or((p1name, p1spv), |(name, spv, _)| (name, spv));
         // attn_partial.comp's `layout(push_constant) uniform PC {...}` block is declared
         // UNCONDITIONALLY (11 x 4-byte members = 44 bytes) — `pos`/`rows` (offsets 36..44) are
         // dead code under `-DUSE_PARAMS` (never read in the compiled SPIR-V for this variant, see
@@ -9143,6 +10569,7 @@ impl<'a> Recorder<'a> {
             p1[56..60].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
             p1[68..72].copy_from_slice(&(page_rows as u32).to_ne_bytes());
         }
+        self.math(Math::F32);
         self.dispatch_indirect(
             k1,
             &[
@@ -9180,6 +10607,7 @@ impl<'a> Recorder<'a> {
         p2[4..8].copy_from_slice(&(hd as u32).to_ne_bytes());
         p2[8..12].copy_from_slice(&(n_chunks as u32).to_ne_bytes());
         p2[12..16].copy_from_slice(&ntile.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k2,
             &[
@@ -9195,8 +10623,100 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// The replay pass 1's decode-only `attn_decode` build and the query heads each of its
+    /// workgroups takes, or `None` when the shape keeps the general `attn_partial` builds. The one
+    /// place that decision is made, so the kernel [`Self::attn_kv_split_dynac_impl`] records
+    /// and the grid [`Self::attn_live_prologue`] writes for it cannot disagree. It records nothing
+    /// itself: [`Self::attn_decode_replay_kernel`] wraps it for the lowering call.
     #[allow(clippy::too_many_arguments)]
-    fn attention_kv_split_dyn_inner(
+    fn attn_decode_replay_decision(
+        &self,
+        kv_len: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        chunk: usize,
+        window: usize,
+        q8: bool,
+        bda: bool,
+    ) -> Option<(&'static str, &'static [u32], usize)> {
+        if crate::gemm::attn_decode_disabled(self.vk())
+            || !bda
+            || q8
+            || chunk > crate::attn_chunk::ATTN_DECODE_MAX_CHUNK
+            // INFR_NO_ATTN_HD=1 A/Bs the hd 256/512 specialization; the family's hd256/hd512
+            // builds ARE it, so leave those dims on `attn_partial_dynac_nohd_bda` when it is set.
+            || (hd != 128 && crate::gemm::attn_hd_spec_disabled(self.vk()))
+        {
+            return None;
+        }
+        let schedule = &self.tuning().attn_decode_gqa_heads;
+        let size = crate::gemm::decode_kv_bytes(kv_len, nkv, hd, if q8 { 1 } else { 2 });
+        // A fixed value needs no figure; a ladder without one keeps one head. `execute` settles
+        // the figure before recording (plan 26's quiet point).
+        let llc = if schedule.is_fixed() {
+            0
+        } else {
+            self.be.llc().bytes.unwrap_or(0)
+        };
+        let gqa = crate::gemm::attn_decode_gqa_heads(schedule, nh, nkv, hd, window, size, llc);
+
+        let build = crate::gemm::attn_decode_kernel(hd, window > 0, true, gqa);
+        build.map(|(n, s)| (n, s, gqa))
+    }
+
+    /// [`Self::attn_decode_replay_decision`], recording the group decision this decode tape keeps
+    /// ([`Self::take_gqa_decisions`]). Only the lowering call records, so each grouped decode op
+    /// adds one entry: [`Self::attn_split_replay_gqa_heads`] asks for the decision without it.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_decode_replay_kernel(
+        &self,
+        kv_len: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        chunk: usize,
+        window: usize,
+        q8: bool,
+        bda: bool,
+    ) -> Option<(&'static str, &'static [u32], usize)> {
+        let decision =
+            self.attn_decode_replay_decision(kv_len, nh, nkv, hd, chunk, window, q8, bda);
+        if let Some((_, _, gqa)) = decision {
+            self.gqa.borrow_mut().push(crate::gemm::DecodeGqa {
+                nh,
+                nkv,
+                hd,
+                window,
+                element: if q8 { 1 } else { 2 },
+                heads: gqa,
+            });
+        }
+        decision
+    }
+
+    /// The query heads one replay split-K pass-1 workgroup takes for this shape (1 unless the
+    /// `attn_split.decode_gqa_heads` builds serve it): the prologue recorded for those passes
+    /// ([`Self::attn_live_prologue`]) gets `nh` divided by it. `q8` is a Q8_0 KV cache, `bda`
+    /// whether the pass reads K/V by device address ([`Self::attn_kv_split_dynac_at`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_split_replay_gqa_heads(
+        &self,
+        kv_len: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        chunk: usize,
+        window: usize,
+        q8: bool,
+        bda: bool,
+    ) -> usize {
+        self.attn_decode_replay_decision(kv_len, nh, nkv, hd, chunk, window, q8, bda)
+            .map_or(1, |(_, _, gqa)| gqa)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_kv_split_dyn_inner(
         &self,
         q: &dyn Buffer,
         kc: &dyn Buffer,
@@ -9232,7 +10752,7 @@ impl<'a> Recorder<'a> {
                 crate::gemm::attn_partial_dyn_bda_spv(),
             ),
         };
-        // Same fix as `attention_kv_split_dynac` above: attn_partial.comp's PC block is always 44
+        // Same fix as `attn_kv_split_dynac` above: attn_partial.comp's PC block is always 44
         // bytes (60 under -DKV_BDA); a shorter declared range fails
         // VUID-VkComputePipelineCreateInfo-layout-10069 even though `cap`/`pos`/`rows` are dead
         // code in this (`-DUSE_PARAMS`, no `-DSELF_CHUNK`) variant.
@@ -9253,6 +10773,7 @@ impl<'a> Recorder<'a> {
             p1[52..56].copy_from_slice(&(v_addr as u32).to_ne_bytes());
             p1[56..60].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
         }
+        self.math(Math::F32);
         self.dispatch(
             k1,
             &[
@@ -9285,6 +10806,7 @@ impl<'a> Recorder<'a> {
         p2[4..8].copy_from_slice(&(hd as u32).to_ne_bytes());
         p2[8..12].copy_from_slice(&(n_chunks as u32).to_ne_bytes());
         p2[12..16].copy_from_slice(&ntile.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k2,
             &[Self::vkb(pm), Self::vkb(pl), Self::vkb(pacc), Self::vkb(o)],
@@ -9305,6 +10827,7 @@ impl<'a> Recorder<'a> {
     ) {
         // Transfer chokepoint: previously un-stamped, so copy time silently landed in the
         // preceding label's bucket. Distinct from the `copy_strided` compute kernel.
+        self.neutral();
         self.stamp("copy_buffer");
         let device = &self.be.shared.device;
         // `cmd_copy_buffer` takes raw handles + explicit byte offsets, not a descriptor — go
@@ -9351,12 +10874,13 @@ impl<'a> Recorder<'a> {
         push[4..8].copy_from_slice(&(nh as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(nkv as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(hd as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             kern,
             &[Self::vkb(q), Self::vkb(k), Self::vkb(v), Self::vkb(o)],
             1,
             &push,
-            (t * nh) as u32,
+            (t * nh).div_ceil(ATTENTION_WG) as u32,
         );
     }
 
@@ -9379,6 +10903,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(u32::from(clamp.is_some())).to_ne_bytes());
         push[12..16].copy_from_slice(&clamp.unwrap_or(0.0).to_ne_bytes());
         // Thread-per-element kernel (local_size 64) — dispatch element-count/64 workgroups.
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(gu), Self::vkb(y)],
@@ -9407,6 +10932,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(u32::from(clamp.is_some())).to_ne_bytes());
         push[12..16].copy_from_slice(&clamp.unwrap_or(0.0).to_ne_bytes());
         // Thread-per-element kernel (local_size 64) — dispatch element-count/64 workgroups.
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(gu), Self::vkb(y)],
@@ -9433,6 +10959,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&(u32::from(clamp.is_some())).to_ne_bytes());
         push[32..36].copy_from_slice(&clamp.unwrap_or(0.0).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(gate), Self::vkb(up), Self::vkb(y)],
@@ -9484,6 +11011,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(1.0f32 / (kd as f32).sqrt()).to_ne_bytes());
         // One workgroup per (value head, block of 32 state columns); local_size_x=32.
         let n_blk = vd.div_ceil(32);
+        self.neutral();
         self.dispatch(
             kern,
             &[
@@ -9542,6 +11070,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(1.0f32 / (kd as f32).sqrt()).to_ne_bytes());
         push[28..32].copy_from_slice(&(src_stride as u32).to_ne_bytes());
         let n_blk = vd.div_ceil(32);
+        self.neutral();
         self.dispatch(
             kern,
             &[
@@ -9609,6 +11138,7 @@ impl<'a> Recorder<'a> {
         // (COLS=16 was tried for occupancy and REGRESSED 2670→3668µs — the per-block duplicated
         // A/Wq dots dominate; that's what the split prep+scan variant hoists out.)
         let n_blk = vd.div_ceil(32);
+        self.neutral();
         self.dispatch(
             kern,
             &[
@@ -9677,6 +11207,7 @@ impl<'a> Recorder<'a> {
         p1[8..12].copy_from_slice(&(kd as u32).to_ne_bytes());
         p1[12..16].copy_from_slice(&eps.to_ne_bytes());
         p1[16..20].copy_from_slice(&(1.0f32 / (kd as f32).sqrt()).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             kp,
             &[
@@ -9704,6 +11235,7 @@ impl<'a> Recorder<'a> {
         let mut p2 = [0u8; 8];
         p2[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         p2[4..8].copy_from_slice(&(nv as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             kg,
             &[
@@ -9729,6 +11261,7 @@ impl<'a> Recorder<'a> {
         p3[12..16].copy_from_slice(&(kd as u32).to_ne_bytes());
         p3[16..20].copy_from_slice(&(vd as u32).to_ne_bytes());
         let n_blk = vd.div_ceil(8); // COLS=8, keep in sync with deltanet_scan.comp
+        self.neutral();
         self.dispatch(
             ks,
             &[
@@ -9803,6 +11336,7 @@ impl<'a> Recorder<'a> {
         p1[8..12].copy_from_slice(&(kd as u32).to_ne_bytes());
         p1[12..16].copy_from_slice(&eps.to_ne_bytes());
         p1[16..20].copy_from_slice(&(1.0f32 / (kd as f32).sqrt()).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             kn_k,
             &[Self::vkb(q), Self::vkb(k), Self::vkb(kn), Self::vkb(qn)],
@@ -9820,6 +11354,7 @@ impl<'a> Recorder<'a> {
         let mut p2 = [0u8; 8];
         p2[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         p2[4..8].copy_from_slice(&(nv as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             kg,
             &[
@@ -9844,6 +11379,7 @@ impl<'a> Recorder<'a> {
         p3[8..12].copy_from_slice(&(nk as u32).to_ne_bytes());
         p3[12..16].copy_from_slice(&(kd as u32).to_ne_bytes());
         p3[16..20].copy_from_slice(&(vd as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             ks,
             &[
@@ -10007,6 +11543,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&(kconv as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             kern,
             &[
@@ -10071,6 +11608,7 @@ impl<'a> Recorder<'a> {
                     .kernel("shortconv_par", crate::gemm::shortconv_par_spv(), 4, 20)
             }
         };
+        self.neutral();
         self.dispatch_wide(
             k1,
             &[
@@ -10097,6 +11635,7 @@ impl<'a> Recorder<'a> {
                     .kernel("shortconv_shift", crate::gemm::shortconv_shift_spv(), 2, 12)
             }
         };
+        self.neutral();
         self.dispatch_wide(
             k2,
             &[Self::vkb(qkv), Self::vkb(state)],
@@ -10132,6 +11671,7 @@ impl<'a> Recorder<'a> {
         {
             push[i * 4..i * 4 + 4].copy_from_slice(&(*v as u32).to_ne_bytes());
         }
+        self.neutral();
         self.dispatch_wide(
             kern,
             &[Self::vkb(src), Self::vkb(dst)],
@@ -10162,6 +11702,7 @@ impl<'a> Recorder<'a> {
         push[4..8].copy_from_slice(&(gate_stride_el as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(gate_row_width as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(gate_block_width as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             kern,
             &[Self::vkb(a), Self::vkb(b), Self::vkb(y)],
@@ -10187,6 +11728,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(head_dim as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             kern,
             &[Self::vkb(x), Self::vkb(g), Self::vkb(y)],
@@ -10229,6 +11771,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&((gate_stride_bytes / 4) as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&(gate_row_width as u32).to_ne_bytes());
         push[24..28].copy_from_slice(&((gate_block_width / 4) as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(gate), Self::vkb(up), Self::vkb(y)],
@@ -10316,6 +11859,7 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&n_expert_groups.to_ne_bytes());
         push[28..32].copy_from_slice(&n_expert_groups_used.to_ne_bytes());
         push[32..36].copy_from_slice(&(hash as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k,
             &[
@@ -10358,7 +11902,14 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&hi.to_ne_bytes());
         // ids + wts are both read-modify-write — bind both in the WRITE slots (n_out = 2) so the
         // downstream expert GEMVs get a RAW barrier against this rewrite.
-        self.dispatch(k, &[Self::vkb(ids), Self::vkb(wts)], 2, &push, n as u32);
+        self.neutral();
+        self.dispatch(
+            k,
+            &[Self::vkb(ids), Self::vkb(wts)],
+            2,
+            &push,
+            n.div_ceil(MOE_EP_BAND_REMAP_WG) as u32,
+        );
     }
 
     /// llama4 weight-before-FFN: in-place per-row scale `y[row*width+i] *= w[row]` — applied to the
@@ -10379,6 +11930,7 @@ impl<'a> Recorder<'a> {
         // w first, y LAST: dispatch3 hazard-tracks the last n_out buffers as writes — y is the
         // read-modify-write target, so it must sit in the write slot or the downstream activation
         // kernel races the in-place scale (shader bindings match this order).
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(w), Self::vkb(y)],
@@ -10413,10 +11965,12 @@ impl<'a> Recorder<'a> {
             let mut p1 = [0u8; 8];
             p1[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
             p1[4..8].copy_from_slice(&((row * n) as u32).to_ne_bytes());
+            self.neutral();
             self.dispatch(k1, &[Self::vkb(logits), Self::vkb(part)], 1, &p1, 256);
             let mut p2 = [0u8; 8];
             p2[0..4].copy_from_slice(&256u32.to_ne_bytes());
             p2[4..8].copy_from_slice(&(row as u32).to_ne_bytes());
+            self.neutral();
             self.dispatch(k2, &[Self::vkb(part), Self::vkb(out_id)], 1, &p2, 1);
         }
     }
@@ -10447,6 +12001,7 @@ impl<'a> Recorder<'a> {
             .be
             .kernel("argmax_prob", crate::gemm::argmax_prob_spv(), 3, 4);
         let p1 = (n as u32).to_ne_bytes();
+        self.neutral();
         self.dispatch(k1, &[Self::vkb(logits), Self::vkb(part)], 1, &p1, 256);
         let p2 = 256u32.to_ne_bytes();
         // TWO output buffers (`out_id` AND `out_prob`) — `n_out` must be 2, not 1, or the hazard
@@ -10456,6 +12011,7 @@ impl<'a> Recorder<'a> {
         // previously harmless because nothing downstream of a fused `id_prob` ever read `out_id`
         // within the same `execute()` call (the caller always downloaded it after a full
         // queue-idle `execute`), until `build_mtp_draft_chain_graph` did exactly that.
+        self.neutral();
         self.dispatch(
             k2,
             &[Self::vkb(part), Self::vkb(out_id), Self::vkb(out_prob)],
@@ -10535,6 +12091,7 @@ impl<'a> Recorder<'a> {
     /// whole chunk's ids from the ring after ONE n-replay submission.
     pub fn id_log(&self, params: &dyn Buffer, id: &dyn Buffer, ring: &dyn Buffer) {
         let k = self.be.kernel("id_log", crate::gemm::id_log_spv(), 3, 0);
+        self.neutral();
         self.dispatch(
             k,
             &[Self::vkb(params), Self::vkb(id), Self::vkb(ring)],
@@ -10550,6 +12107,7 @@ impl<'a> Recorder<'a> {
         let k = self
             .be
             .kernel("params_advance", crate::gemm::params_advance_spv(), 1, 0);
+        self.neutral();
         self.dispatch(k, &[Self::vkb(params)], 1, &[], 1);
     }
 
@@ -10584,6 +12142,7 @@ impl<'a> Recorder<'a> {
             2,
             16,
         );
+        self.neutral();
         self.dispatch(k1, &[Self::vkb(logits), Self::vkb(cand)], 1, &push, 256);
         let mut push2 = [0u8; 16];
         push2[0..4].copy_from_slice(&(256u32 * top_k as u32).to_ne_bytes());
@@ -10591,6 +12150,7 @@ impl<'a> Recorder<'a> {
         let k2 = self
             .be
             .kernel("sample_topk", crate::gemm::sample_topk_spv(), 3, 16);
+        self.neutral();
         self.dispatch(
             k2,
             &[Self::vkb(cand), Self::vkb(u), Self::vkb(out_id)],
@@ -10631,6 +12191,7 @@ impl<'a> Recorder<'a> {
             2,
             16,
         );
+        self.neutral();
         self.dispatch(k1, &[Self::vkb(logits), Self::vkb(cand)], 1, &push, 256);
         let mut push2 = [0u8; 16];
         push2[0..4].copy_from_slice(&(256u32 * top_k as u32).to_ne_bytes());
@@ -10644,6 +12205,7 @@ impl<'a> Recorder<'a> {
             4,
             16,
         );
+        self.neutral();
         self.dispatch(
             k2,
             &[
@@ -10680,6 +12242,7 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&temp.to_ne_bytes());
         push[12..16].copy_from_slice(&top_p.to_ne_bytes());
         push[16..20].copy_from_slice(&u.to_ne_bytes());
+        self.neutral();
         self.dispatch(k, &[Self::vkb(logits), Self::vkb(out_id)], 1, &push, 1);
     }
 
@@ -10706,6 +12269,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(dim as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&temp_inv.to_ne_bytes());
+        self.neutral();
         self.dispatch(
             k,
             &[
@@ -10724,6 +12288,7 @@ impl<'a> Recorder<'a> {
     /// Zero a buffer's first `n` 4-byte elements (cmd_fill_buffer) — clears the bucket counters.
     pub fn zero(&self, buf: &dyn Buffer, n: usize) {
         // Transfer chokepoint (see `copy`): previously an un-stamped blind spot.
+        self.neutral();
         self.stamp("zero_fill");
         // `cmd_fill_buffer` takes a raw handle + explicit byte offset, not a descriptor — go
         // through `vk_handle`, not `vkb`. The fill starts at the buffer's `sub_offset` (0 for every
@@ -10752,6 +12317,7 @@ impl<'a> Recorder<'a> {
             2,
             4,
         );
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(tok_ids), Self::vkb(counts)],
@@ -10768,6 +12334,7 @@ impl<'a> Recorder<'a> {
         let k = self
             .be
             .kernel("moe_bucket_scan", crate::gemm::moe_bucket_scan_spv(), 2, 4);
+        self.neutral();
         self.dispatch(
             k,
             &[Self::vkb(counts), Self::vkb(offsets)],
@@ -10820,6 +12387,7 @@ impl<'a> Recorder<'a> {
             Self::vkb(bucket_wts),
             Self::vkb(inv_pos),
         ]);
+        self.neutral();
         self.dispatch_wide(k, &bufs, 4, &push, (n_pairs as u32).div_ceil(64));
     }
 
@@ -10837,27 +12405,50 @@ impl<'a> Recorder<'a> {
         n_slots: usize,
         k_dim: usize,
     ) {
-        let kq = self.be.kernel_sg(
-            "quant_q8_gather",
-            crate::gemm::quant_q8_gather_spv(),
-            5,
-            12,
-            32,
-        );
+        self.quant_q8_gather_with(a, bucket_rows, qa, dact, sact, None, n_slots, k_dim);
+    }
+
+    /// [`Self::quant_q8_gather`], on the outlier quantizer (`quant_q8.comp`'s `-DHI` build) when
+    /// `hres` is given: a block whose largest activation stands over `QUANT_Q8_HI_RATIO` times
+    /// above the rest carries its remainder and lane there (`[n_slots, k_dim/32]` `vec2`, 8 bytes
+    /// a block, written for such blocks only) and is marked by the sign bit of its `dact`, which
+    /// therefore only [`Self::matmul_mmq_experts_with`] can read. `None` is the plain build.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_q8_gather_with(
+        &self,
+        a: &dyn Buffer,
+        bucket_rows: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        hres: Option<&dyn Buffer>,
+        n_slots: usize,
+        k_dim: usize,
+    ) {
+        let (name, spv) = match hres {
+            None => ("quant_q8_gather", crate::gemm::quant_q8_gather_spv()),
+            Some(_) => ("quant_q8_gather_hi", crate::gemm::quant_q8_gather_hi_spv()),
+        };
+        // `hres` last when given; the plain build binds the first five (no allocation per call).
+        let all = [
+            Self::vkb(a),
+            Self::vkb(bucket_rows),
+            Self::vkb(qa),
+            Self::vkb(dact),
+            Self::vkb(sact),
+            Self::vkb(hres.unwrap_or(sact)),
+        ];
+        let bufs = &all[..5 + usize::from(hres.is_some())];
+        let kq = self.be.kernel_sg(name, spv, bufs.len(), 12, 32);
         let mut p = [0u8; 12];
         p[0..4].copy_from_slice(&(n_slots as u32).to_ne_bytes());
         p[4..8].copy_from_slice(&(k_dim as u32).to_ne_bytes());
         p[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             kq,
-            &[
-                Self::vkb(a),
-                Self::vkb(bucket_rows),
-                Self::vkb(qa),
-                Self::vkb(dact),
-                Self::vkb(sact),
-            ],
-            3,
+            bufs,
+            bufs.len() - 2,
             &p,
             (n_slots * (k_dim / 32)).div_ceil(QUANT_Q8_BLOCKS_PER_WG) as u32,
         );
@@ -10928,7 +12519,7 @@ impl<'a> Recorder<'a> {
     /// rows are real (the rest are past the expert's segment and their results are discarded at
     /// the store). `rows·n_used/n_expert` (integer division; sum(counts) == rows·n_used == n_pairs
     /// spread evenly is the EXACT mean, not a bound) selects a BM=32 tile
-    /// (`native_gemm_mmq_*_xp32`) below `MOE_EXPERT_SMALL_TILE_AVG_ROWS`, halving the average
+    /// (`native_gemm_mmq_*_xp32`) at or below `moe_mmq.bm32_max_avg_rows` (default 24), halving the average
     /// waste — measured via `moe_expert_grid_bound_bench`'s tile sweep (see its doc): BM=32 wins at
     /// avg~16 (qwen3.6-MoE), BM=64 (unchanged) still wins at avg~32+ (qwen3-30B-A3B, DG) where
     /// tiles are fuller and the smaller tile's extra per-workgroup fixed cost (barrier/staging,
@@ -10954,6 +12545,38 @@ impl<'a> Recorder<'a> {
         n_expert: usize,
         n_used: usize,
     ) {
+        self.matmul_mmq_experts_with(
+            dtype, stage, qa, dact, sact, None, w, w_base, stride, counts, offsets, c, rows, k, n,
+            n_expert, n_used,
+        );
+    }
+
+    /// [`Self::matmul_mmq_experts`], on activations from the outlier quantizer when `hres` is
+    /// given ([`Self::quant_q8_gather_with`] / [`Self::quant_q8_with`]): each block whose scale
+    /// carries the split mark adds its remainder times the weight element at its lane. Q4_K and
+    /// Q6_K only (`moe_mmq_hi_ok`); the tile is picked as the plain GEMM's is. `None` is the
+    /// plain GEMM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_mmq_experts_with(
+        &self,
+        dtype: infr_core::DType,
+        stage: &'static str,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: Option<&dyn Buffer>,
+        hres: Option<&dyn Buffer>,
+        w: &dyn Buffer,
+        w_base: usize,
+        stride: usize,
+        counts: &dyn Buffer,
+        offsets: &dyn Buffer,
+        c: &dyn Buffer,
+        rows: usize,
+        k: usize,
+        n: usize,
+        n_expert: usize,
+        n_used: usize,
+    ) {
         assert_native_k("matmul_mmq_experts", k);
         // The stacked expert bank is read from its resident-BDA arena address, never a bound SSBO.
         // `pc.m` is REPURPOSED as the per-expert BYTE stride applied on the pointer
@@ -10967,11 +12590,8 @@ impl<'a> Recorder<'a> {
         let arena_addr = w
             .device_addr()
             .expect("resident-BDA weight: matmul_mmq_experts requires a u64 BDA device address");
-        let avg_rows = rows.saturating_mul(n_used) / n_expert.max(1);
-        let small_tile = avg_rows <= MOE_EXPERT_SMALL_TILE_AVG_ROWS;
-        let wide_bn = n.is_multiple_of(2 * MOE_EXPERT_BN)
-            && (small_tile || k <= MOE_EXPERT_WIDE_BN_MAX_K)
-            && matches!(dtype, infr_core::DType::Q4K | infr_core::DType::Q6K);
+        let (small_tile, wide_bn) =
+            moe_mmq_tile_choice(self.tuning(), dtype, rows, k, n, n_expert, n_used);
         let bm: usize = if small_tile { 32 } else { 64 };
         let bn: usize = if wide_bn {
             2 * MOE_EXPERT_BN
@@ -10988,7 +12608,17 @@ impl<'a> Recorder<'a> {
                  Q5_K/Q6_K/Q8_0/Q5_0/Q5_1/Q2_K/Q3_K/Q2_0/IQ4_NL/IQ4_XS/IQ2_S/IQ3_S/MXFP4/NVFP4)"
             )
         });
-        let (name, spv) = if wide_bn {
+        let (name, spv) = if hres.is_some() {
+            let hi = desc.xp_hi.as_ref().unwrap_or_else(|| {
+                unreachable!("matmul_mmq_experts_with: {dtype:?} has no outlier build")
+            });
+            match (small_tile, wide_bn) {
+                (false, false) => hi.xp,
+                (true, false) => hi.xp32,
+                (false, true) => hi.xp128,
+                (true, true) => hi.xp32w,
+            }
+        } else if wide_bn {
             let (w128, w32w) = desc
                 .xp_wide
                 .expect("wide_bn is set only for Q4_K/Q6_K, which carry xp_wide");
@@ -11014,7 +12644,7 @@ impl<'a> Recorder<'a> {
             self.next_label
                 .set(Some(intern_label(format!("{stage}:{name}:{k}x{n}"))));
         }
-        let nb = desc.resident_nb;
+        let nb = desc.resident_nb + usize::from(hres.is_some());
         let kern = self.be.kernel(name, spv, nb, 24);
         let mut push = [0u8; 24];
         let stride_bytes = expert_stride_bytes(dtype, stride);
@@ -11030,12 +12660,14 @@ impl<'a> Recorder<'a> {
         }
         // The vacated weight-SSBO slot takes a small FILLER (`qa`) — same convention as
         // `matmul_mmq_at`'s dense twin; the arena is read by device address, not this slot.
-        bufs.extend_from_slice(&[
-            Self::vkb(qa),
-            Self::vkb(counts),
-            Self::vkb(offsets),
-            Self::vkb(c),
-        ]);
+        bufs.extend_from_slice(&[Self::vkb(qa), Self::vkb(counts), Self::vkb(offsets)]);
+        bufs.extend(hres.map(Self::vkb));
+        bufs.push(Self::vkb(c));
+        self.math(Math::Int8(if hres.is_some() {
+            Int8Act::Block32Outlier
+        } else {
+            Int8Act::Block32
+        }));
         self.dispatch3(kern, &bufs, 1, &push, gx, n_expert as u32, 1);
     }
 
@@ -11079,8 +12711,8 @@ impl<'a> Recorder<'a> {
         n_used: usize,
     ) {
         assert_native_k("matmul_mmq_experts_paged", k);
-        let avg_rows = rows.saturating_mul(n_used) / n_expert.max(1);
-        let small_tile = avg_rows <= MOE_EXPERT_SMALL_TILE_AVG_ROWS;
+        let (small_tile, _) =
+            moe_mmq_tile_choice(self.tuning(), dtype, rows, k, n, n_expert, n_used);
         let bm: usize = if small_tile { 32 } else { 64 };
         // Kernel selection from the SAME dtype→kernel table as the resident twin (see
         // [`moe_mmq_desc`]): paged uses the `_xpg`/`_xpg32` variants and one MORE binding than
@@ -11126,6 +12758,7 @@ impl<'a> Recorder<'a> {
             Self::vkb(offsets),
             Self::vkb(c),
         ]);
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch3(kern, &bufs, 1, &push, gx, n_expert as u32, 1);
     }
 
@@ -11157,6 +12790,7 @@ impl<'a> Recorder<'a> {
         push[4..8].copy_from_slice(&(ne as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(n_used as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(prescaled as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[
@@ -11282,6 +12916,7 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&stride_bytes.to_ne_bytes());
         push[20..24].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[24..28].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(x), Self::vkb(ids), Self::vkb(y)],
@@ -11330,6 +12965,7 @@ impl<'a> Recorder<'a> {
                 {
                     let k = self.be.kernel_sg(name, spv, 4, 32, self.sgp());
                     let groups = (n_used * out_f.div_ceil(nr as usize)) as u32;
+                    self.math(Math::F32);
                     self.dispatch_wide(k, &bufs, 1, &push, groups);
                     return;
                 }
@@ -11338,6 +12974,7 @@ impl<'a> Recorder<'a> {
         let (name, spv) =
             crate::gemm::native_idm_build_spv(dtype).expect("native idm streamed spv");
         let k = self.be.kernel(name, spv, 4, 32);
+        self.math(Math::F32);
         self.dispatch_wide(k, &bufs, 1, &push, (rows * n_used * out_f) as u32);
     }
 
@@ -11390,6 +13027,7 @@ impl<'a> Recorder<'a> {
         // mis-tracked as a read, silently dropping the barrier a later dispatch needs. Binding 0
         // (the old arena SSBO) is now unread by the shader; it takes a harmless filler (`lut`
         // again — a valid, small, read-only buffer) so the descriptor set stays fully written.
+        self.math(Math::F32);
         self.dispatch_wide(
             k,
             &[
@@ -11452,6 +13090,7 @@ impl<'a> Recorder<'a> {
             crate::linear::native_idm_paged_kernel_name(dtype).expect("native idm paged kernel");
         let spv = crate::gemm::native_idm_paged_build_spv(dtype).expect("native idm paged spv");
         let k = self.be.kernel(name, spv, 5, 36);
+        self.math(Math::F32);
         self.dispatch_wide(k, &bufs, 1, &push, (rows * n_used * out_f) as u32);
     }
 
@@ -11466,22 +13105,91 @@ impl<'a> Recorder<'a> {
         m: usize,
         k: usize,
     ) {
-        let kq = self
-            .be
-            .kernel_sg("quant_q8", crate::gemm::quant_q8_spv(), 4, 12, 32);
+        self.quant_q8_with(a, qa, dact, sact, None, m, k);
+    }
+
+    /// [`Self::quant_q8`], on the outlier quantizer when `hres` (`[m, k/32]` `vec2`) is given:
+    /// see [`Self::quant_q8_gather_with`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_q8_with(
+        &self,
+        a: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        hres: Option<&dyn Buffer>,
+        m: usize,
+        k: usize,
+    ) {
+        let (name, spv) = match hres {
+            None => ("quant_q8", crate::gemm::quant_q8_spv()),
+            Some(_) => ("quant_q8_hi", crate::gemm::quant_q8_hi_spv()),
+        };
+        // `hres` last when given; the plain build binds the first four (no allocation per call).
+        let all = [
+            Self::vkb(a),
+            Self::vkb(qa),
+            Self::vkb(dact),
+            Self::vkb(sact),
+            Self::vkb(hres.unwrap_or(sact)),
+        ];
+        let bufs = &all[..4 + usize::from(hres.is_some())];
+        let kq = self.be.kernel_sg(name, spv, bufs.len(), 12, 32);
         let mut p = [0u8; 12];
         p[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         p[4..8].copy_from_slice(&(k as u32).to_ne_bytes());
         p[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             kq,
-            &[
-                Self::vkb(a),
-                Self::vkb(qa),
-                Self::vkb(dact),
-                Self::vkb(sact),
-            ],
-            3,
+            bufs,
+            bufs.len() - 1,
+            &p,
+            (m * (k / 32)).div_ceil(QUANT_Q8_BLOCKS_PER_WG) as u32,
+        );
+    }
+
+    /// [`Self::quant_q8`] with the second code of the two-code activations (`quant_q8.comp`'s
+    /// `-DLO`): `qa`/`dact`/`sact` the first code (rounded against the f16 scale it is read with),
+    /// its scale and sum; `qlo` \[m,k\] the second code, in steps of
+    /// `dact / QUANT_Q8_LO_DIV`; `slo` (\[m, k/32\], f32) what `sact` and the second code
+    /// leave of each block's sum, in units of that same step (`dact / QUANT_Q8_LO_DIV`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_q8_lo(
+        &self,
+        a: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        qlo: &dyn Buffer,
+        slo: &dyn Buffer,
+        m: usize,
+        k: usize,
+    ) {
+        let bufs = [
+            Self::vkb(a),
+            Self::vkb(qa),
+            Self::vkb(dact),
+            Self::vkb(sact),
+            Self::vkb(qlo),
+            Self::vkb(slo),
+        ];
+        let kq = self.be.kernel_sg(
+            "quant_q8_lo",
+            crate::gemm::quant_q8_lo_spv(),
+            bufs.len(),
+            12,
+            32,
+        );
+        let mut p = [0u8; 12];
+        p[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
+        p[4..8].copy_from_slice(&(k as u32).to_ne_bytes());
+        p[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        self.neutral();
+        self.dispatch_wide(
+            kq,
+            &bufs,
+            bufs.len() - 1,
             &p,
             (m * (k / 32)).div_ceil(QUANT_Q8_BLOCKS_PER_WG) as u32,
         );
@@ -11555,6 +13263,7 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&stride_bytes.to_ne_bytes());
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.math(Math::Int8(Int8Act::Block32));
         self.dispatch_wide(
             k,
             &[
@@ -11596,6 +13305,7 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(ne as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n_used as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(prescaled as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch3(
             k,
             &[Self::vkb(down), Self::vkb(wts), Self::vkb(hidden)],
@@ -11623,6 +13333,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(slot as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(wts), Self::vkb(acc)],
@@ -11640,6 +13351,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&scale.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(k, &[Self::vkb(y)], 1, &push, (n as u32).div_ceil(64));
     }
 
@@ -11650,6 +13362,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&cap.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(y)],
@@ -11666,6 +13379,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&scale.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(acc)],
@@ -11678,6 +13392,7 @@ impl<'a> Recorder<'a> {
     /// Elementwise add; in place allowed (`a` may equal `y`).
     pub fn add(&self, a: &dyn Buffer, b: &dyn Buffer, y: &dyn Buffer, n: usize) {
         let k = self.be.kernel("add", crate::gemm::add_spv(), 3, 4);
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(a), Self::vkb(b), Self::vkb(y)],
@@ -11702,6 +13417,7 @@ impl<'a> Recorder<'a> {
             .kernel("add_bias", crate::gemm::add_bias_spv(), 3, 8);
         let mut pc = (n as u32).to_ne_bytes().to_vec();
         pc.extend_from_slice(&total.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(bias), Self::vkb(y)],
@@ -11718,6 +13434,7 @@ impl<'a> Recorder<'a> {
         let k = self.be.kernel("mul_vec", crate::gemm::mul_vec_spv(), 3, 8);
         let mut pc = (n as u32).to_ne_bytes().to_vec();
         pc.extend_from_slice(&total.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[Self::vkb(x), Self::vkb(vec), Self::vkb(y)],
@@ -11754,6 +13471,7 @@ impl<'a> Recorder<'a> {
         for w in [n as u32, total, pos, floor_scale, scale.to_bits(), offset] {
             pc.extend_from_slice(&w.to_ne_bytes());
         }
+        self.neutral();
         self.dispatch_wide(k, &[Self::vkb(x), Self::vkb(y)], 1, &pc, total.div_ceil(64));
         Ok(())
     }
@@ -11781,6 +13499,7 @@ impl<'a> Recorder<'a> {
         );
         let mut pc = (n as u32).to_ne_bytes().to_vec();
         pc.extend_from_slice(&total.to_ne_bytes());
+        self.neutral();
         self.dispatch_wide(
             k,
             &[
@@ -11822,6 +13541,7 @@ impl<'a> Recorder<'a> {
         let mut push = [0u8; 8];
         push[0..4].copy_from_slice(&(ne as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n_used as u32).to_ne_bytes());
+        self.neutral();
         self.dispatch3(
             k,
             &[
@@ -11899,7 +13619,7 @@ impl<'a> Recorder<'a> {
         }
         self.stamp_segment_end();
         // Each fallible step frees the transient objects before propagating — see `free_transient`.
-        if let Err(e) = unsafe { device.end_command_buffer(self.cmd.get()) } {
+        if let Err(e) = unsafe { crate::end_for_host(device, self.cmd.get()) } {
             self.free_transient();
             return Err(be(format!("end cmd: {e}")));
         }
@@ -12009,7 +13729,7 @@ impl<'a> Recorder<'a> {
         // On SUCCESS the cmd buffer + pools are handed to the returned `PendingSegment` (freed in
         // its `wait`); on every ERROR exit we own them still and must free them here (`Recorder`
         // has no `Drop`) — see `free_transient`.
-        if let Err(e) = unsafe { device.end_command_buffer(self.cmd.get()) } {
+        if let Err(e) = unsafe { crate::end_for_host(device, self.cmd.get()) } {
             self.free_transient();
             return Err(be(format!("end cmd: {e}")));
         }
@@ -12119,7 +13839,7 @@ impl<'a> Recorder<'a> {
         if self.stages {
             eprintln!("[prof] barriers emitted = {}", self.barriers.borrow());
         }
-        if let Err(e) = unsafe { self.be.shared.device.end_command_buffer(self.cmd.get()) } {
+        if let Err(e) = unsafe { crate::end_for_host(&self.be.shared.device, self.cmd.get()) } {
             self.free_transient();
             return Err(be(format!("end cmd: {e}")));
         }
@@ -12734,13 +14454,141 @@ mod tests {
         assert!(src.contains(&want), "quant_q8.comp lacks `{want}`");
     }
 
+    #[test]
+    fn rope_wg_matches_shader() {
+        let src = include_str!("../shaders/rope.comp");
+        let want = format!("layout(local_size_x = {ROPE_WG}, local_size_y = 1, local_size_z = 1)");
+        assert!(src.contains(&want), "rope.comp lacks `{want}`");
+    }
+
+    #[test]
+    fn attention_wg_matches_shader() {
+        let src = include_str!("../shaders/attn.comp");
+        let want =
+            format!("layout(local_size_x = {ATTENTION_WG}, local_size_y = 1, local_size_z = 1)");
+        assert!(src.contains(&want), "attn.comp lacks `{want}`");
+    }
+
+    #[test]
+    fn splitk_reduce_wg_matches_shader() {
+        let src = include_str!("../shaders/splitk_reduce.comp");
+        let want = format!(
+            "layout(local_size_x = {SPLITK_REDUCE_WG}, local_size_y = 1, local_size_z = 1)"
+        );
+        assert!(src.contains(&want), "splitk_reduce.comp lacks `{want}`");
+    }
+
+    /// Both builds of `splitk_reduce.comp` against host emulations of their sums, bit for bit, on
+    /// the same planes: the plain build (the cooperative-matrix split-K GEMM's) is the in-order f32
+    /// sum, and the `-DKAHAN` build (the fp32 K-quant tile's) the Kahan-compensated one. The planes
+    /// mix magnitudes so the two sums differ, which shows each build ran its own arithmetic.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn splitk_reduce_builds_match_their_host_sums() {
+        let (splits, n_elems) = (8usize, 4096usize);
+        let be = VulkanBackend::new().unwrap();
+        let mut seed = 0x9e37_79b9_u32;
+        let parts: Vec<f32> = (0..splits * n_elems)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.25;
+                if i / n_elems == 0 {
+                    v * 1e4
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let plain: Vec<f32> = (0..n_elems)
+            .map(|i| (0..splits).fold(0f32, |a, s| a + parts[s * n_elems + i]))
+            .collect();
+        let kahan: Vec<f32> = (0..n_elems)
+            .map(|i| {
+                let (mut acc, mut c) = (0f32, 0f32);
+                for s in 0..splits {
+                    let y = parts[s * n_elems + i] - c;
+                    let t = acc + y;
+                    c = (t - acc) - y;
+                    acc = t;
+                }
+                acc
+            })
+            .collect();
+        assert!(
+            plain.iter().zip(&kahan).any(|(a, b)| a != b),
+            "the planes do not separate the two sums"
+        );
+        let pb = be.alloc(parts.len() * 4, BufferUsage::Activations).unwrap();
+        be.upload(pb.as_ref(), bytemuck::cast_slice(&parts))
+            .unwrap();
+        for (name, spv, want) in [
+            ("splitk_reduce", crate::gemm::splitk_reduce_spv(), &plain),
+            (
+                "splitk_reduce_kahan",
+                crate::gemm::splitk_reduce_kahan_spv(),
+                &kahan,
+            ),
+        ] {
+            let out = be.alloc(n_elems * 4, BufferUsage::Readback).unwrap();
+            let rec = be.recorder().unwrap();
+            let k = be.kernel(name, spv, 2, 12);
+            let mut push = [0u8; 12];
+            push[0..4].copy_from_slice(&(n_elems as u32).to_ne_bytes());
+            push[4..8].copy_from_slice(&(splits as u32).to_ne_bytes());
+            push[8..12].copy_from_slice(&(n_elems as u32).to_ne_bytes());
+            rec.dispatch_wide(
+                k,
+                &[Recorder::vkb(pb.as_ref()), Recorder::vkb(out.as_ref())],
+                1,
+                &push,
+                (n_elems as u32).div_ceil(SPLITK_REDUCE_WG as u32),
+            );
+            rec.finish().unwrap();
+            let mut got = vec![0f32; n_elems];
+            be.download(out.as_ref(), bytemuck::cast_slice_mut(&mut got))
+                .unwrap();
+            let differ = got
+                .iter()
+                .zip(want.iter())
+                .filter(|(g, w)| g.to_bits() != w.to_bits())
+                .count();
+            assert_eq!(
+                differ, 0,
+                "{name}: {differ} of {n_elems} differ from its host sum"
+            );
+        }
+    }
+
+    #[test]
+    fn moe_ep_band_remap_wg_matches_shader() {
+        let src = include_str!("../shaders/moe_ep_band_remap.comp");
+        let want = format!(
+            "layout(local_size_x = {MOE_EP_BAND_REMAP_WG}, local_size_y = 1, local_size_z = 1)"
+        );
+        assert!(src.contains(&want), "moe_ep_band_remap.comp lacks `{want}`");
+    }
+
+    #[test]
+    fn quant_q8_lo_div_matches_shader() {
+        let src = include_str!("../shaders/quant_lo.glsl");
+        let want = format!("#define QUANT_Q8_LO_DIV {QUANT_Q8_LO_DIV:.1}");
+        assert!(src.contains(&want), "quant_lo.glsl lacks `{want}`");
+    }
+
+    #[test]
+    fn quant_q8_hi_ratio_matches_shader() {
+        let src = include_str!("../shaders/quant_q8.comp");
+        let want = format!("#define QUANT_Q8_HI_RATIO {QUANT_Q8_HI_RATIO:.1}");
+        assert!(src.contains(&want), "quant_q8.comp lacks `{want}`");
+    }
+
     /// A backend built on an EXPLICIT Vulkan kernel-tier configuration.
     ///
-    /// This is what replaced `EnvGuard::with([("INFR_FLASH_SPLITS", "4"), …])` in every test below:
-    /// the tier knobs are a VALUE handed to `VulkanBackend::new_with`, so nothing is process-global,
-    /// nothing has to be restored, and two backends with different tiers can be live at once (R7).
-    /// The cost is one device per configuration — these tests already built one per case.
-    /// The device is still the one `INFR_DEV` names (see `crate::test_config`).
+    /// This is what replaced `EnvGuard::with([("INFR_NO_FLASH_WARP", "1"), …])` in every test
+    /// below: the tier knobs are a VALUE handed to `VulkanBackend::new_with`, so nothing is
+    /// process-global, nothing has to be restored, and two backends with different tiers can be
+    /// live at once (R7). The cost is one device per configuration — these tests already built one
+    /// per case. The device is still the one `INFR_DEV` names (see `crate::test_config`).
     fn be_with(f: impl FnOnce(&mut infr_core::config::VulkanCfg)) -> VulkanBackend {
         let mut cfg = crate::test_config();
         f(&mut cfg.kernels.vulkan);
@@ -12778,6 +14626,10 @@ mod tests {
         assert_eq!(
             (c.coopmat_f16, c.coopmat_f8, c.coopmat_i8, c.coopmat_bf16),
             (None, None, None, None),
+            "a coopmat fragment spans the whole 64-lane subgroup"
+        );
+        assert!(
+            !c.f4_coopmat,
             "a coopmat fragment spans the whole 64-lane subgroup"
         );
         // 3 rows of 1000: every 256-lane workgroup reduces across all of its subgroups.
@@ -13059,7 +14911,12 @@ mod tests {
         // Not a multiple of the workgroup width or of `SPLIT_AT`, so the split grid has a ragged
         // last workgroup and padding workgroups after it.
         const N: usize = 64 * 10 + 5;
-        // Row-shaped cases.
+        // Row-shaped cases. The rope family and `attention` take ROWS tokens of W heads: one
+        // thread per (token, head) pair in `ROPE_WG`- / `ATTENTION_WG`-wide workgroups, so their
+        // grid is N threads like the elementwise kernels'. Both runs here use one grid, so a grid
+        // sized short of the pairs leaves the same rows unwritten in both and passes:
+        // `rope_recorder_matches_host` and `attention_recorder_matches_host` hold the sizing to a
+        // host reference.
         const ROWS: usize = 5;
         const W: usize = 129;
         const _: () = assert!(ROWS * W == N);
@@ -13072,7 +14929,7 @@ mod tests {
         const NQ8: usize = 32 * 11;
         // `quant_q8`: QUANT_Q8_BLOCKS_PER_WG blocks per workgroup, the last workgroup ragged.
         const NQ8B: usize = 32 * (QUANT_Q8_BLOCKS_PER_WG * 4 + 3);
-        // Workgroup-per-unit kernels (rope family, attention, qk_norm_rope, linear_bf16).
+        // Workgroup-per-unit kernels (attn_kv, qk_norm_rope, linear_bf16).
         const HD: usize = 64;
         const UNITS: usize = 5;
         // `linear_f32_mo` outputs.
@@ -13372,28 +15229,97 @@ mod tests {
             (
                 "rope",
                 vec![f(N * 16), f(N * 16)],
-                Box::new(|r, b| r.rope(b[0], b[1], ROWS, W, 16, 16, 1e4, 0, None, false, false)),
+                Box::new(|r, b| {
+                    r.rope(
+                        b[0],
+                        b[1],
+                        ROWS,
+                        W,
+                        16,
+                        16,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        None,
+                        false,
+                        false,
+                    )
+                }),
             ),
             (
                 "rope_f16",
                 vec![f(N * 16), f(N * 8)],
-                Box::new(|r, b| r.rope_f16(b[0], b[1], ROWS, W, 16, 16, 1e4, 0, 0, None)),
+                Box::new(|r, b| {
+                    r.rope_f16(
+                        b[0],
+                        b[1],
+                        ROWS,
+                        W,
+                        16,
+                        16,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        0,
+                        None,
+                    )
+                }),
             ),
             (
                 "rope_f16_ff",
                 vec![f(N * 16), f(8), f(N * 8)],
-                Box::new(|r, b| r.rope_f16(b[0], b[2], ROWS, W, 16, 16, 1e4, 0, 0, Some(b[1]))),
+                Box::new(|r, b| {
+                    r.rope_f16(
+                        b[0],
+                        b[2],
+                        ROWS,
+                        W,
+                        16,
+                        16,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        0,
+                        Some(b[1]),
+                    )
+                }),
             ),
             (
                 "rope_f16_dyn",
                 vec![f(N * 16), (8, Fill::Zero, Act), f(N * 8)],
-                Box::new(|r, b| r.rope_f16_dyn(b[0], b[1], b[2], ROWS, W, 16, 16, 1e4, 0, None)),
+                Box::new(|r, b| {
+                    r.rope_f16_dyn(
+                        b[0],
+                        b[1],
+                        b[2],
+                        ROWS,
+                        W,
+                        16,
+                        16,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        None,
+                    )
+                }),
             ),
             (
                 "rope_f16_dyn_ff",
                 vec![f(N * 16), (8, Fill::Zero, Act), f(8), f(N * 8)],
                 Box::new(|r, b| {
-                    r.rope_f16_dyn(b[0], b[1], b[3], ROWS, W, 16, 16, 1e4, 0, Some(b[2]))
+                    r.rope_f16_dyn(
+                        b[0],
+                        b[1],
+                        b[3],
+                        ROWS,
+                        W,
+                        16,
+                        16,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        Some(b[2]),
+                    )
                 }),
             ),
             (
@@ -13402,6 +15328,20 @@ mod tests {
                 Box::new(|r, b| {
                     let a = b[1].device_addr().unwrap();
                     r.rope_f16_at(b[0], b[1], a, ROWS, W, 16, 16, 1e4, 0, 0, None, None)
+                    r.rope_f16_at(
+                        b[0],
+                        b[1],
+                        a,
+                        ROWS,
+                        W,
+                        16,
+                        16,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        0,
+                        None,
+                    )
                 }),
             ),
             (
@@ -13410,6 +15350,20 @@ mod tests {
                 Box::new(|r, b| {
                     let a = b[2].device_addr().unwrap();
                     r.rope_f16_at(b[0], b[2], a, ROWS, W, 16, 16, 1e4, 0, 0, Some(b[1]), None)
+                    r.rope_f16_at(
+                        b[0],
+                        b[2],
+                        a,
+                        ROWS,
+                        W,
+                        16,
+                        16,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        0,
+                        Some(b[1]),
+                    )
                 }),
             ),
             (
@@ -13418,6 +15372,20 @@ mod tests {
                 Box::new(|r, b| {
                     let a = b[2].device_addr().unwrap();
                     r.rope_f16_dyn_at(b[0], b[1], b[2], a, ROWS, W, 16, 16, 1e4, 0, None, None)
+                    r.rope_f16_dyn_at(
+                        b[0],
+                        b[1],
+                        b[2],
+                        a,
+                        ROWS,
+                        W,
+                        16,
+                        16,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        None,
+                    )
                 }),
             ),
             (
@@ -13443,6 +15411,9 @@ mod tests {
                         0,
                         Some(b[2]),
                         None,
+                        &*r.be.rope_freq_table(1e4, 16).unwrap(),
+                        0,
+                        Some(b[2]),
                     )
                 }),
             ),
@@ -13455,7 +15426,21 @@ mod tests {
                 "qk_norm_rope",
                 vec![f(UNITS * HD), f(HD), (UNITS * HD * 2, Fill::Data, Act)],
                 Box::new(|r, b| {
-                    r.qk_norm_rope(b[0], b[1], b[2], UNITS, 1, HD, HD, 1e4, 0, 0, 1e-6, None)
+                    r.qk_norm_rope(
+                        b[0],
+                        b[1],
+                        b[2],
+                        UNITS,
+                        1,
+                        HD,
+                        HD,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, HD).unwrap(),
+                        0,
+                        0,
+                        1e-6,
+                        None,
+                    )
                 }),
             ),
             (
@@ -13471,6 +15456,7 @@ mod tests {
                         HD,
                         HD,
                         1e4,
+                        &*r.be.rope_freq_table(1e4, HD).unwrap(),
                         0,
                         0,
                         1e-6,
@@ -13488,7 +15474,20 @@ mod tests {
                 ],
                 Box::new(|r, b| {
                     r.qk_norm_rope_dyn(
-                        b[0], b[1], b[2], None, b[3], UNITS, 1, HD, HD, 1e4, 0, 1e-6, 0,
+                        b[0],
+                        b[1],
+                        b[2],
+                        None,
+                        b[3],
+                        UNITS,
+                        1,
+                        HD,
+                        HD,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, HD).unwrap(),
+                        0,
+                        1e-6,
+                        0,
                     )
                 }),
             ),
@@ -13499,20 +15498,34 @@ mod tests {
                     let a = b[2].device_addr().unwrap();
                     r.qk_norm_rope_at(
                         b[0], b[1], b[2], a, UNITS, 1, HD, HD, 1e4, 0, 0, 1e-6, None, None,
+                        b[0],
+                        b[1],
+                        b[2],
+                        a,
+                        UNITS,
+                        1,
+                        HD,
+                        HD,
+                        1e4,
+                        &*r.be.rope_freq_table(1e4, HD).unwrap(),
+                        0,
+                        0,
+                        1e-6,
+                        None,
                     )
                 }),
             ),
             (
-                "attention_kv",
+                "attn_kv",
                 vec![f(UNITS * HD), f(UNITS * HD), f(UNITS * HD), f(UNITS * HD)],
                 Box::new(|r, b| {
-                    r.attention_kv(
+                    r.attn_kv(
                         b[0], b[1], b[2], b[3], UNITS, UNITS, 1, 1, HD, 0, 0, 0.0, false, false, 0,
                     )
                 }),
             ),
             (
-                "attention_kv_at",
+                "attn_kv_at",
                 vec![
                     f(UNITS * HD),
                     (UNITS * HD * 2, Fill::Data, Kv),
@@ -13521,7 +15534,7 @@ mod tests {
                 ],
                 Box::new(|r, b| {
                     let (ka, va) = (b[1].device_addr().unwrap(), b[2].device_addr().unwrap());
-                    r.attention_kv_at(
+                    r.attn_kv_at(
                         b[0], b[1], b[2], ka, va, b[3], UNITS, UNITS, 1, 1, HD, 0, 0, 0.0, false,
                         false, 0,
                     )
@@ -13573,7 +15586,7 @@ mod tests {
             ),
         ];
         // Pinned to two PV splits so the non-flash prefill attention reaches `attn_pv_reduce`.
-        let be = be_with(|v| v.pv_splits = Some(2));
+        let be = be_with(|v| v.tune.pin("attn_pv.splits", "2"));
         // These two reach their reduce pass only through a GEMM tier the device may lack.
         if be.caps().f16_coopmat() {
             cases.extend::<Vec<(&str, Bufs, Op)>>(vec![
@@ -13684,6 +15697,406 @@ mod tests {
                 "{name}: the split grid wrote different bytes"
             );
         }
+    }
+
+    /// Record `op` on `be` with `dispatch_wide`'s split point at `split` (`None` = the real one)
+    /// and return how many dispatches took the 2-D split and every grid recorded.
+    fn record_counting_grids(
+        be: &VulkanBackend,
+        split: Option<u32>,
+        op: impl FnOnce(&Recorder),
+    ) -> (u32, crate::recorder::TestGrids) {
+        use std::cell::Cell;
+        WIDE_SPLIT_AT.with(|c| c.set(split));
+        WIDE_SPLITS.with(|c| c.set(0));
+        let ((), grids) = crate::recorder::capture_test_grids(|| {
+            let rec = be.recorder().unwrap();
+            op(&rec);
+            rec.finish().unwrap();
+        });
+        WIDE_SPLIT_AT.with(|c| c.set(None));
+        (WIDE_SPLITS.with(Cell::get), grids)
+    }
+
+    /// The grid `dispatch_wide` records for `groups` workgroups at split point `split`.
+    fn wide_grid(groups: u32, split: Option<u32>) -> [u32; 3] {
+        match split {
+            Some(s) if groups > s => [s, groups.div_ceil(s), 1],
+            _ => [groups, 1, 1],
+        }
+    }
+
+    /// A buffer of `bytes` bytes of `usage` holding `0x7FC0` in every 16-bit word: an f16 NaN, and
+    /// two of them an f32 NaN, so an element no dispatch wrote fails any bound.
+    fn nan_buffer(be: &VulkanBackend, bytes: usize, usage: BufferUsage) -> Box<dyn Buffer> {
+        const NAN16: [u8; 2] = 0x7FC0u16.to_ne_bytes();
+        let b = be.alloc(bytes, usage).unwrap();
+        let fill: Vec<u8> = NAN16.iter().copied().cycle().take(bytes).collect();
+        be.upload(b.as_ref(), &fill).unwrap();
+        b
+    }
+
+    fn download_f32(be: &VulkanBackend, b: &dyn Buffer, n: usize) -> Vec<f32> {
+        let mut v = vec![0u8; n * 4];
+        be.download(b, &mut v).unwrap();
+        v.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
+            .collect()
+    }
+
+    fn download_f16(be: &VulkanBackend, b: &dyn Buffer, n: usize) -> Vec<f32> {
+        let mut v = vec![0u8; n * 2];
+        be.download(b, &mut v).unwrap();
+        v.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::f16::from_ne_bytes(*c).to_f32())
+            .collect()
+    }
+
+    /// Every recorder rope dispatch site against `ops::tests::host_rope`, through `dispatch_wide`
+    /// at two shapes: one whose last workgroup is ragged, and, with the split point lowered, one
+    /// whose grid takes the 2-D split and ends in a padding workgroup. Each output starts NaN, so a
+    /// (token, head) pair the grid leaves out fails the bound; the grid each site recorded is
+    /// pinned to one thread per pair in `ROPE_WG`-wide workgroups, so a grid too large fails too.
+    /// `elementwise_ops_split_wide_grids` cannot catch a short grid: both of its runs use one.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn rope_recorder_matches_host() {
+        use crate::ops::tests::host_rope;
+        const HD: usize = 16;
+        // Short of HD, so the pass-through tail is covered too.
+        const RD: usize = 12;
+        const THETA: f32 = 1e4;
+        // The device's pow/sin/cos against the host's, at positions under 32, on inputs in
+        // [-1, 1]: the eager `rope_matches_host`'s bound.
+        const TOL_F32: f32 = 1e-4;
+        // The f16 builds also round outputs under 2 in magnitude to half precision, half an ulp
+        // of which is 2^-11 (4.9e-4) in [1, 2).
+        const TOL_F16: f32 = 1e-3;
+        const POS: usize = 2;
+        // The record-once builds read their position from `params`.
+        const P_POS: u32 = 3;
+        #[derive(Clone, Copy)]
+        enum Out {
+            F32,
+            F16,
+            F16At,
+        }
+        type RopeOp<'a> = Box<dyn Fn(&Recorder, &dyn Buffer, usize, usize) + 'a>;
+
+        let be = be_with(|_| {});
+        let ff: Vec<f32> = (0..RD / 2).map(|i| 1.0 + 0.5 * i as f32).collect();
+        let ffb = upf32(&be, &ff);
+        let params = be.alloc(8, BufferUsage::Activations).unwrap();
+        be.upload(params.as_ref(), bytemuck::cast_slice(&[P_POS, 0]))
+            .unwrap();
+        let (ffb, params) = (ffb.as_ref(), params.as_ref());
+        let rf = be.rope_freq_table(THETA, RD).unwrap();
+        let rf = rf.as_ref();
+        // (tokens, heads, split point): 143 pairs in three workgroups, the last ragged; then 645
+        // pairs in 11 workgroups, split at three into a 3 x 4 grid with one padding workgroup.
+        for (t, nh, split) in [(13usize, 11usize, None), (5, 129, Some(3u32))] {
+            let n = t * nh * HD;
+            let x: Vec<f32> = (0..n)
+                .map(|i| ((i * 37) % 101) as f32 * 0.02 - 1.0)
+                .collect();
+            let xb = upf32(&be, &x);
+            let xb = xb.as_ref();
+            let rope = |neox, back, ff: bool| -> RopeOp {
+                Box::new(move |r, y, t, nh| {
+                    let ff = ff.then_some(ffb);
+                    r.rope(xb, y, t, nh, HD, RD, THETA, rf, POS, ff, neox, back)
+                })
+            };
+            let cases: Vec<(&str, Out, u32, bool, bool, bool, RopeOp)> = vec![
+                (
+                    "rope",
+                    Out::F32,
+                    POS as u32,
+                    false,
+                    false,
+                    false,
+                    rope(false, false, false),
+                ),
+                (
+                    "rope_neox",
+                    Out::F32,
+                    POS as u32,
+                    false,
+                    true,
+                    false,
+                    rope(true, false, false),
+                ),
+                (
+                    "rope_back",
+                    Out::F32,
+                    POS as u32,
+                    false,
+                    false,
+                    true,
+                    rope(false, true, false),
+                ),
+                (
+                    "rope_ff",
+                    Out::F32,
+                    POS as u32,
+                    true,
+                    false,
+                    false,
+                    rope(false, false, true),
+                ),
+                (
+                    "rope_ff_neox",
+                    Out::F32,
+                    POS as u32,
+                    true,
+                    true,
+                    false,
+                    rope(true, false, true),
+                ),
+                (
+                    "rope_ff_back",
+                    Out::F32,
+                    POS as u32,
+                    true,
+                    false,
+                    true,
+                    rope(false, true, true),
+                ),
+                (
+                    "rope_f16",
+                    Out::F16,
+                    POS as u32,
+                    false,
+                    false,
+                    false,
+                    Box::new(|r, y, t, nh| {
+                        r.rope_f16(xb, y, t, nh, HD, RD, THETA, rf, POS, 0, None)
+                    }),
+                ),
+                (
+                    "rope_f16_ff",
+                    Out::F16,
+                    POS as u32,
+                    true,
+                    false,
+                    false,
+                    Box::new(|r, y, t, nh| {
+                        r.rope_f16(xb, y, t, nh, HD, RD, THETA, rf, POS, 0, Some(ffb))
+                    }),
+                ),
+                (
+                    "rope_f16_dyn",
+                    Out::F16,
+                    P_POS,
+                    false,
+                    false,
+                    false,
+                    Box::new(|r, y, t, nh| {
+                        r.rope_f16_dyn(xb, params, y, t, nh, HD, RD, THETA, rf, 0, None)
+                    }),
+                ),
+                (
+                    "rope_f16_dyn_ff",
+                    Out::F16,
+                    P_POS,
+                    true,
+                    false,
+                    false,
+                    Box::new(|r, y, t, nh| {
+                        r.rope_f16_dyn(xb, params, y, t, nh, HD, RD, THETA, rf, 0, Some(ffb))
+                    }),
+                ),
+                (
+                    "rope_f16_bda",
+                    Out::F16At,
+                    POS as u32,
+                    false,
+                    false,
+                    false,
+                    Box::new(|r, y, t, nh| {
+                        let a = y.device_addr().unwrap();
+                        r.rope_f16_at(xb, y, a, t, nh, HD, RD, THETA, rf, POS, 0, None)
+                    }),
+                ),
+                (
+                    "rope_f16_ff_bda",
+                    Out::F16At,
+                    POS as u32,
+                    true,
+                    false,
+                    false,
+                    Box::new(|r, y, t, nh| {
+                        let a = y.device_addr().unwrap();
+                        r.rope_f16_at(xb, y, a, t, nh, HD, RD, THETA, rf, POS, 0, Some(ffb))
+                    }),
+                ),
+                (
+                    "rope_f16_dyn_bda",
+                    Out::F16At,
+                    P_POS,
+                    false,
+                    false,
+                    false,
+                    Box::new(|r, y, t, nh| {
+                        let a = y.device_addr().unwrap();
+                        r.rope_f16_dyn_at(xb, params, y, a, t, nh, HD, RD, THETA, rf, 0, None)
+                    }),
+                ),
+                (
+                    "rope_f16_dyn_ff_bda",
+                    Out::F16At,
+                    P_POS,
+                    true,
+                    false,
+                    false,
+                    Box::new(|r, y, t, nh| {
+                        let a = y.device_addr().unwrap();
+                        r.rope_f16_dyn_at(xb, params, y, a, t, nh, HD, RD, THETA, rf, 0, Some(ffb))
+                    }),
+                ),
+            ];
+            for (name, out, pos0, with_ff, neox, back, op) in &cases {
+                let (y, tol) = match out {
+                    Out::F32 => (nan_buffer(&be, n * 4, BufferUsage::Activations), TOL_F32),
+                    Out::F16 => (nan_buffer(&be, n * 2, BufferUsage::Activations), TOL_F16),
+                    Out::F16At => (nan_buffer(&be, n * 2, BufferUsage::KvCache), TOL_F16),
+                };
+                let (n_split, grids) =
+                    record_counting_grids(&be, split, |r| op(r, y.as_ref(), t, nh));
+                assert_eq!(n_split > 0, split.is_some(), "{name} {t}x{nh}: split taken");
+                let got = match out {
+                    Out::F32 => download_f32(&be, y.as_ref(), n),
+                    Out::F16 | Out::F16At => download_f16(&be, y.as_ref(), n),
+                };
+                let ff = with_ff.then_some(&ff[..]);
+                let want = host_rope(&x, t, nh, HD, RD, THETA, *pos0 as usize, ff, *neox, *back);
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+                eprintln!("{name} {t}x{nh}: worst |gpu - host| {worst:.3e}");
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= tol,
+                        "{name} {t}x{nh}: element {i} (token {}, head {}): {g} vs {w}",
+                        i / (nh * HD),
+                        i / HD % nh,
+                    );
+                }
+                let groups = (t * nh).div_ceil(ROPE_WG) as u32;
+                assert_eq!(
+                    grids,
+                    [(*name, wide_grid(groups, split))],
+                    "{name} {t}x{nh}"
+                );
+            }
+        }
+    }
+
+    /// `Recorder::attention` against `ops::tests::host_attention` at a ragged last workgroup and,
+    /// with the split point lowered, through `dispatch_wide`'s 2-D split with a padding workgroup.
+    /// The output starts NaN, so a (token, head) pair the grid leaves out fails the bound; the
+    /// recorded grid is pinned to one thread per pair in `ATTENTION_WG`-wide workgroups, so a grid
+    /// too large fails too.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_recorder_matches_host() {
+        use crate::ops::tests::host_attention;
+        const HD: usize = 16;
+        const NKV: usize = 4;
+        // An f32 online softmax against the host's two-pass one over at most 13 keys.
+        const TOL: f32 = 1e-4;
+        let be = be_with(|_| {});
+        // (tokens, heads, split point): 156 pairs in three workgroups, the last ragged; then 660
+        // pairs in 11 workgroups, split at three into a 3 x 4 grid with one padding workgroup.
+        for (t, nh, split) in [(13usize, 12usize, None), (5, 132, Some(3u32))] {
+            let q: Vec<f32> = (0..t * nh * HD).map(|i| (i as f32 * 0.013).sin()).collect();
+            let k: Vec<f32> = (0..t * NKV * HD)
+                .map(|i| (i as f32 * 0.017).cos())
+                .collect();
+            let v: Vec<f32> = (0..t * NKV * HD)
+                .map(|i| ((i * 37) % 101) as f32 * 0.02 - 1.0)
+                .collect();
+            let (qb, kb, vb) = (upf32(&be, &q), upf32(&be, &k), upf32(&be, &v));
+            let o = nan_buffer(&be, t * nh * HD * 4, BufferUsage::Activations);
+            let (n_split, grids) = record_counting_grids(&be, split, |r| {
+                r.attention(
+                    qb.as_ref(),
+                    kb.as_ref(),
+                    vb.as_ref(),
+                    o.as_ref(),
+                    t,
+                    nh,
+                    NKV,
+                    HD,
+                )
+            });
+            assert_eq!(n_split > 0, split.is_some(), "{t}x{nh}: split taken");
+            let got = download_f32(&be, o.as_ref(), t * nh * HD);
+            let want = host_attention(&q, &k, &v, t, nh, NKV, HD);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() <= TOL,
+                    "{t}x{nh}: element {i} (token {}, head {}): {g} vs {w}",
+                    i / (nh * HD),
+                    i / HD % nh,
+                );
+            }
+            let groups = (t * nh).div_ceil(ATTENTION_WG) as u32;
+            assert_eq!(grids, [("attention", wide_grid(groups, split))], "{t}x{nh}");
+        }
+    }
+
+    /// `Recorder::moe_ep_band_remap` against the host remap it implements, over a packed
+    /// assignment count whose last workgroup is ragged. Every id starts nonzero and outside
+    /// `[0, hi - lo)`, and every weight nonzero, so an assignment the grid leaves out keeps a value
+    /// the remap never produces; the recorded grid is pinned to one thread per assignment in
+    /// `MOE_EP_BAND_REMAP_WG`-wide workgroups, so a grid too large fails too.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn moe_ep_band_remap_matches_host() {
+        // 13 rows of top-8: 104 assignments in two workgroups, the last ragged.
+        const N: usize = 13 * 8;
+        const N_EXPERT: u32 = 32;
+        let (lo, hi) = (8u32, 16u32);
+        let be = be_with(|_| {});
+        // Ids 1..N_EXPERT: in band for some assignments, below and above it for others.
+        let ids: Vec<u32> = (0..N as u32)
+            .map(|i| 1 + (i * 7) % (N_EXPERT - 1))
+            .collect();
+        let wts: Vec<f32> = (0..N).map(|i| 0.1 + i as f32 * 0.01).collect();
+        let in_band = |id: u32| (lo..hi).contains(&id);
+        assert!(ids.iter().any(|&id| in_band(id)) && ids.iter().any(|&id| !in_band(id)));
+        let want_ids: Vec<u32> = ids
+            .iter()
+            .map(|&id| if in_band(id) { id - lo } else { 0 })
+            .collect();
+        let want_wts: Vec<f32> = ids
+            .iter()
+            .zip(&wts)
+            .map(|(&id, &w)| if in_band(id) { w } else { 0.0 })
+            .collect();
+        // The remap's own guard: no starting value equals what the remap writes there.
+        assert!(ids.iter().zip(&want_ids).all(|(a, b)| a != b));
+        let idb = be.alloc(N * 4, BufferUsage::Activations).unwrap();
+        be.upload(idb.as_ref(), bytemuck::cast_slice(&ids)).unwrap();
+        let wb = upf32(&be, &wts);
+        let (_, grids) = record_counting_grids(&be, None, |r| {
+            r.moe_ep_band_remap(idb.as_ref(), wb.as_ref(), N, lo, hi)
+        });
+        let bits = |v: &[f32]| v.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
+        // Ids are read back through the f32 helper's bytes: the remap writes them exactly.
+        let got_ids = bits(&download_f32(&be, idb.as_ref(), N));
+        let got_wts = download_f32(&be, wb.as_ref(), N);
+        assert_eq!(got_ids, want_ids);
+        // Exact: the remap copies a weight or writes 0.0.
+        assert_eq!(bits(&got_wts), bits(&want_wts));
+        let groups = N.div_ceil(MOE_EP_BAND_REMAP_WG) as u32;
+        assert_eq!(grids, [("moe_ep_band_remap", [groups, 1, 1])]);
     }
 
     /// The dense tiled GEMMs without matrix units (`matmul_mmq_at` for every
@@ -13897,6 +16310,30 @@ mod tests {
         assert_eq!(expert_grid_x(32_767, 64, 8192, 64, u32::MAX), Ok(65_536));
     }
 
+    /// The fp32 K-quant GEMM's grid is a plain 1-D dispatch (the k slice rides the top of
+    /// `gl_WorkGroupID.x`), so past the device's limit it is refused rather than split: a 4096-row
+    /// prefill of a 131k-wide output lands one group under the guaranteed minimum, and the same
+    /// shape one row tile wider is refused.
+    #[test]
+    fn kq_fma_grid_x_refuses_a_grid_past_the_limit() {
+        let spec_min = Recorder::MAX_GROUP_COUNT_X;
+        // m=4096 is 32 row tiles of 128 rows; n is the column count in bn-wide tiles.
+        assert_eq!(kq_fma_grid_x(4096, 131_008, 64, 1, spec_min), Ok(65_504));
+        assert_eq!(kq_fma_grid_x(4096, 131_072, 64, 1, spec_min), Err(65_536));
+        assert_eq!(
+            kq_fma_grid_x(4096, 131_072, 64, 1, spec_min + 1),
+            Ok(65_536)
+        );
+        assert_eq!(kq_fma_grid_x(4352, 131_072, 64, 1, spec_min), Err(69_632));
+        // A 128-column tile halves the column count; each k slice multiplies the grid back.
+        assert_eq!(kq_fma_grid_x(4096, 131_072, 128, 1, spec_min), Ok(32_768));
+        assert_eq!(kq_fma_grid_x(4096, 131_072, 128, 2, spec_min), Err(65_536));
+        assert_eq!(kq_fma_grid_x(4096, 131_072, 128, 4, spec_min), Err(131_072));
+        // Shapes a prefill actually runs are orders of magnitude below the limit.
+        assert_eq!(kq_fma_grid_x(512, 4096, 64, 1, spec_min), Ok(256));
+        assert_eq!(kq_fma_grid_x(2, 256, 128, 4, spec_min), Ok(8));
+    }
+
     /// `matmul_mmq_experts` refuses its grid against the limit the device reports
     /// (`KernelLimits::workgroup_count_x`, played smaller here through `TEST_KERNEL_LIMITS`): at
     /// the grid's own x count the recording finishes, one group below it the finish returns the
@@ -13973,96 +16410,6 @@ mod tests {
         );
     }
 
-    /// #1 drift guard: `kernels.vulkan.gemv` must resolve, for any env state, EXACTLY what the
-    /// pre-config per-call `std::env::var` reads in the GEMV dispatchers would have returned — so
-    /// neither the (deleted) `OnceLock<GemvKnobs>` memo nor its replacement can change a
-    /// kernel-selection decision.
-    ///
-    /// The struct under test is now `infr_core::config::GemvCfg`, resolved through the config
-    /// ENV LAYER with an injected reader — the same `HashMap` states as before, and still zero
-    /// contact with the process environment (R7).
-    #[test]
-    fn gemv_knobs_resolve_matches_env_reads() {
-        use std::collections::HashMap;
-        let states: Vec<HashMap<&str, &str>> = vec![
-            // all defaults
-            HashMap::new(),
-            // every disable flag set (value present, even empty)
-            HashMap::from([
-                ("INFR_NO_GEMV_RM", ""),
-                ("INFR_NO_GEMV_SG", ""),
-                ("INFR_NO_GEMV_ID_SG", ""),
-                ("INFR_NO_GEMV_REG", ""),
-            ]),
-            // explicit overrides on the numeric knobs + a variant
-            HashMap::from([
-                ("INFR_GEMV_RM", "4"),
-                ("INFR_GEMV_RM_MAXOUT", "9000"),
-                ("INFR_GEMV_RM_MINOUT", "1000"),
-                ("INFR_GEMV_SG_MINOUT", "512"),
-                ("INFR_GEMV_SG_MAXOUT", "4096"),
-                ("INFR_GEMV_SG_NR", "8"),
-                ("INFR_GEMV_VARIANT", "o4"),
-            ]),
-            // unparseable values must fall back to the defaults, same as `.parse().ok()` did
-            HashMap::from([("INFR_GEMV_RM", "xx"), ("INFR_GEMV_SG_NR", "yy")]),
-        ];
-        for st in states {
-            let get = |name: &str| st.get(name).map(|s| s.to_string());
-            let layer = infr_core::config::env::parse(&get).expect("gemv keys never error");
-            let k = &infr_core::config::Config::load_from_layers(&[layer])
-                .kernels
-                .vulkan
-                .gemv;
-            // The OLD inline reads, replicated verbatim against the same env map:
-            let old_variant = if get("INFR_NO_GEMV_REG").is_some() {
-                None
-            } else {
-                get("INFR_GEMV_VARIANT").or_else(|| Some("reg".to_string()))
-            };
-            assert_eq!(k.no_rm, get("INFR_NO_GEMV_RM").is_some());
-            assert_eq!(
-                k.rm_maxout,
-                get("INFR_GEMV_RM_MAXOUT")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(usize::MAX)
-            );
-            assert_eq!(
-                k.rm_minout,
-                get("INFR_GEMV_RM_MINOUT")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(2048usize)
-            );
-            assert_eq!(
-                k.rm,
-                get("INFR_GEMV_RM")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(2u32)
-            );
-            assert_eq!(k.no_sg, get("INFR_NO_GEMV_SG").is_some());
-            assert_eq!(k.no_id_sg, get("INFR_NO_GEMV_ID_SG").is_some());
-            assert_eq!(
-                k.sg_minout,
-                get("INFR_GEMV_SG_MINOUT")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(2048usize)
-            );
-            assert_eq!(
-                k.sg_maxout,
-                get("INFR_GEMV_SG_MAXOUT")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(8192usize)
-            );
-            assert_eq!(
-                k.sg_nr,
-                get("INFR_GEMV_SG_NR")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(2u32)
-            );
-            assert_eq!(k.variant, old_variant);
-        }
-    }
-
     /// #4 drift guard: the ONE unified [`moe_mmq_desc`] table must produce, for every dtype in
     /// `MOE_MMQ_DTYPES`, the SAME `(kernel_name, nbind)` the two old hand-synced match tables did —
     /// resident (`_xp`/`_xp32` + Q4_K/Q6_K wide `_xp128`/`_xp32w`) and paged (`_xpg`/`_xpg32`,
@@ -14136,8 +16483,22 @@ mod tests {
                     format!("native_gemm_mmq_{stem}_xp32w").as_str(),
                     "{dt:?} xp32w"
                 );
+                let hi = d.xp_hi.as_ref().expect("Q4_K/Q6_K carry xp_hi");
+                for (got, tile) in [
+                    (hi.xp, "xp"),
+                    (hi.xp32, "xp32"),
+                    (hi.xp128, "xp128"),
+                    (hi.xp32w, "xp32w"),
+                ] {
+                    assert_eq!(
+                        got.0,
+                        format!("native_gemm_mmq_{stem}_{tile}_hi").as_str(),
+                        "{dt:?} {tile}_hi"
+                    );
+                }
             } else {
                 assert!(d.xp_wide.is_none(), "{dt:?} must not carry xp_wide");
+                assert!(d.xp_hi.is_none(), "{dt:?} must not carry xp_hi");
             }
         }
         // A dtype outside the mmq set maps to None (drives the callers' `unreachable!`).
@@ -14183,7 +16544,7 @@ mod tests {
     }
 
     // Reference attention. `window`>0 = sliding-window lower bound (gemma SWA); `scale_in`>0 overrides
-    // the default 1/√hd (gemma4 = 1.0). Matches attention_kv.comp and attn_softmax.comp semantics.
+    // the default 1/√hd (gemma4 = 1.0). Matches attn_kv.comp and attn_softmax.comp semantics.
     #[allow(clippy::too_many_arguments)]
     fn attn_kv_cpu(
         q: &[f32],
@@ -14258,7 +16619,7 @@ mod tests {
             .alloc(q_len * nh * hd * 4, BufferUsage::Readback)
             .unwrap();
         let rec = be.recorder().unwrap();
-        rec.attention_kv(
+        rec.attn_kv(
             bq.as_ref(),
             bk.as_ref(),
             bv.as_ref(),
@@ -14285,12 +16646,13 @@ mod tests {
             .zip(&want)
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, infr_testkit::nan_max);
-        println!("attention_kv q_len={q_len} kv_len={kv_len} max_err={err:e}");
-        assert!(err < 5e-3, "attention_kv mismatch: {err}");
+        println!("attn_kv q_len={q_len} kv_len={kv_len} max_err={err:e}");
+        assert!(err < 5e-3, "attn_kv mismatch: {err}");
     }
 
     fn run_attn_kv_split(kv_len: usize, nh: usize, nkv: usize, hd: usize, scale: f32, win: usize) {
         let be = VulkanBackend::new().unwrap();
+        let _ = be.llc();
         let chunk = 512usize;
         let n_chunks = kv_len.div_ceil(chunk);
         let pos_offset = kv_len - 1; // decode: one new token at the end
@@ -14316,7 +16678,7 @@ mod tests {
             .alloc(nh * n_chunks * hd * 4, BufferUsage::Activations)
             .unwrap();
         let rec = be.recorder().unwrap();
-        rec.attention_kv_split(
+        rec.attn_kv_split(
             bq.as_ref(),
             bk.as_ref(),
             bv.as_ref(),
@@ -14365,6 +16727,9 @@ mod tests {
         win: usize,
     ) {
         let be = VulkanBackend::new().unwrap();
+        // Settle the cache figure before recording (the ladder reads it; the sweep must not run
+        // with the recording open).
+        let _ = be.llc();
         let chunk = cap.div_ceil(1024).max(64);
         let n_chunks = cap.div_ceil(chunk);
         let pos_offset = kv_len - 1;
@@ -14397,8 +16762,9 @@ mod tests {
         .unwrap();
         let args = be.alloc(16, BufferUsage::Activations).unwrap();
         let rec = be.recorder().unwrap();
-        rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh, chunk, win);
-        rec.attention_kv_split_dynac(
+        let gqa = rec.attn_split_replay_gqa_heads(kv_len, nh, nkv, hd, chunk, win, false, false);
+        rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh / gqa, chunk, win);
+        rec.attn_kv_split_dynac(
             bq.as_ref(),
             bk.as_ref(),
             bv.as_ref(),
@@ -14408,6 +16774,7 @@ mod tests {
             pacc.as_ref(),
             params.as_ref(),
             args.as_ref(),
+            kv_len,
             nh,
             nkv,
             hd,
@@ -14436,7 +16803,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan GPU"]
-    fn attention_kv_split_dynac_matches_cpu() {
+    fn attn_kv_split_dynac_matches_cpu() {
         run_attn_kv_split_dynac(20, 68, 16, 8, 128, 0.0, 0); // shallow: 1 live chunk, tiny cap
         run_attn_kv_split_dynac(600, 8065, 9, 3, 64, 0.0, 0); // wide bake, few live
         run_attn_kv_split_dynac(8000, 8065, 16, 8, 128, 0.0, 0); // deep: 32 live chunks
@@ -14451,7 +16818,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan GPU"]
-    fn attention_kv_split_matches_cpu() {
+    fn attn_kv_split_matches_cpu() {
         run_attn_kv_split(600, 9, 3, 64, 0.0, 0); // 2 chunks
         run_attn_kv_split(2050, 9, 3, 64, 0.0, 0); // 5 chunks, partial last
         run_attn_kv_split(8000, 4, 2, 32, 0.0, 0); // 16 chunks
@@ -14463,7 +16830,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan GPU"]
-    fn attention_kv_decode_matches_cpu() {
+    fn attn_kv_decode_matches_cpu() {
         // decode: 1 new token over a cache; 2500 exercises multi-tile flash (>TILE=1024)
         run_attn_kv(1, 200, 9, 3, 64);
         run_attn_kv(1, 13, 4, 2, 32);
@@ -14473,7 +16840,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan GPU"]
-    fn attention_kv_prefill_matches_cpu() {
+    fn attn_kv_prefill_matches_cpu() {
         run_attn_kv(17, 17, 9, 3, 64);
         run_attn_kv(40, 1500, 9, 3, 64); // multi-tile prefill (kv_len > TILE)
                                          // gemma4: SWA layers (hd=256, GQA 16:8) and full layers (hd=512, GQA 16:1).
@@ -14568,6 +16935,7 @@ mod tests {
             hd,
             rope_dim,
             theta,
+            &*be.rope_freq_table(theta, rope_dim).unwrap(),
             rope_pos,
             out_base,
             1e-6,
@@ -14645,7 +17013,7 @@ mod tests {
         run_attn_prefill_nonfa(&be, 70, 400, 16, 8, 256, 64, 1.0); // SWA, non-64-aligned q
                                                                    // Force the split-K PV path (n_splits>1) and verify the partial-sum reduce is correct,
                                                                    // incl. with a window (split reduce must respect the softmax mask) and hd=512.
-        let split = be_with(|v| v.pv_splits = Some(4));
+        let split = be_with(|v| v.tune.pin("attn_pv.splits", "4"));
         run_attn_prefill_nonfa(&split, 70, 300, 4, 2, 128, 0, 0.0);
         run_attn_prefill_nonfa(&split, 128, 500, 2, 1, 128, 0, 0.0);
         run_attn_prefill_nonfa(&split, 128, 3000, 16, 8, 256, 200, 1.0); // SWA, long kv, split-K
@@ -14658,8 +17026,8 @@ mod tests {
     #[ignore = "requires a Vulkan GPU"]
     fn attention_zero_split_override_falls_back() {
         let zero = be_with(|v| {
-            v.pv_splits = Some(0);
-            v.flash_splits = Some(0);
+            v.tune.pin("attn_pv.splits", "0");
+            v.tune.pin("attn_flash.splits", "0");
         });
         if !crate::test_has_f16_coopmat(&zero, "attention_zero_split_override_falls_back") {
             return;
@@ -14764,7 +17132,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan GPU"]
     fn attention_prefill_flash_matches_cpu() {
-        let be = be_with(|_| {});
+        let be = be_with(|v| v.tune.pin("attn_flash.sg_rows", "false"));
         if !crate::test_has_f16_coopmat(&be, "attention_prefill_flash_matches_cpu") {
             return;
         }
@@ -14779,22 +17147,44 @@ mod tests {
             run_attn_prefill_flash(&be, q, kv, nh, nkv, hd);
         }
         // force the split-K flash path (partial+combine) and verify the merge is correct
-        let split = be_with(|v| v.flash_splits = Some(4));
+        let split = be_with(|v| {
+            v.tune.pin("attn_flash.splits", "4");
+            v.tune.pin("attn_flash.sg_rows", "false");
+        });
         run_attn_prefill_flash(&split, 64, 2000, 16, 8, 128);
         run_attn_prefill_flash(&split, 128, 500, 2, 1, 128);
-        // Force the bm=32 tile (otherwise only selected on sub-64 KB-shared devices like NVIDIA /
-        // MoltenVK) so the small shaders get numeric-parity coverage on any GPU: the fused kernel
+        // Force the bm=32 tile (otherwise selected on sub-64 KB-shared devices like NVIDIA /
+        // MoltenVK, for partial tiles, and where a tuning row sets `attn_flash.force_bm32`) so the
+        // small shaders get numeric-parity coverage on any GPU: the fused kernel
         // (hd=64), the warp split-K partial+combine (hd=128), and the non-warp partial
-        // (`flash_warp = false`). Without this, a 64 KB device only ever exercises the bm=64 build.
-        let bm32 = be_with(|v| v.flash_bm32 = true);
+        // (`flash_warp = false`). Without this, a 64 KB device that no such row matches exercises
+        // only the bm=64 build.
+        let bm32 = be_with(|v| {
+            v.tune.pin("attn_flash.force_bm32", "true");
+            v.tune.pin("attn_flash.sg_rows", "false");
+        });
         run_attn_prefill_flash(&bm32, 80, 300, 9, 3, 64); // fused attn_flash_bm32
         run_attn_prefill_flash(&bm32, 128, 200, 4, 2, 128); // warp partial+combine (bm32)
         run_attn_prefill_flash(&bm32, 448, 2000, 16, 8, 128); // warp, multi-block kv
         let bm32_nowarp = be_with(|v| {
-            v.flash_bm32 = true;
+            v.tune.pin("attn_flash.force_bm32", "true");
             v.flash_warp = false;
         });
         run_attn_prefill_flash(&bm32_nowarp, 128, 500, 2, 1, 128); // non-warp attn_flash_partial_bm32
+
+        // `attn_flash.sg_rows`: attn_flash_sg at one split and at several (the cases above pin it
+        // off, so a row that turns it on leaves them on the warp/own builds).
+        let sg = be_with(|v| v.tune.pin("attn_flash.sg_rows", "true"));
+        run_attn_prefill_flash(&sg, 70, 70, 2, 2, 128);
+        run_attn_prefill_flash(&sg, 448, 2000, 16, 8, 128);
+        let sg_split = be_with(|v| {
+            v.tune.pin("attn_flash.sg_rows", "true");
+            v.tune.pin("attn_flash.splits", "4");
+        });
+        run_attn_prefill_flash(&sg_split, 64, 2000, 16, 8, 128);
+        run_attn_prefill_flash(&sg_split, 128, 500, 2, 1, 128);
+        assert_eq!(flash_builds(&sg), ["attn_flash_sg"]);
+        assert_eq!(flash_builds(&sg_split), ["attn_flash_sg"]);
     }
 
     fn run_attn_prefill_flash(
@@ -14805,6 +17195,85 @@ mod tests {
         nkv: usize,
         hd: usize,
     ) {
+        run_attn_prefill_flash_with(be, q_len, kv_len, nh, nkv, hd, false);
+    }
+
+    /// The flash prefill kernels skip their O rescale for a key block in which every row's
+    /// correction is exactly 1.0 (no row's max moved), and take it otherwise. Planted (`run_attn_prefill_flash_with`): two keys scoring far above every
+    /// other key, the second a little higher, so the block holding it rescales by a correction
+    /// between 0.5 and 1.0 and the later blocks of every row that sees it skip; and, with two
+    /// KV heads or more, a `+inf` key in KV head 0 early in the prefix, so
+    /// that head's rows take a NaN correction in every later block: that runs the NaN path, but
+    /// those rows are NaN whether it skips or rescales, so only their confinement to KV head 0's
+    /// query heads is checked. Every row whose reference
+    /// is finite is held to the CPU reference, over the builds and splits of
+    /// `attention_prefill_flash_matches_cpu`, `attn_flash_sg` among them.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_prefill_flash_rescale_skip_matches_cpu() {
+        const NAME: &str = "attention_prefill_flash_rescale_skip_matches_cpu";
+        let be = be_with(|v| v.tune.pin("attn_flash.sg_rows", "false"));
+        if !crate::test_has_f16_coopmat(&be, NAME) {
+            return;
+        }
+        let shapes: &[(usize, usize, usize, usize, usize)] = &[
+            (128, 200, 4, 2, 128),
+            (70, 700, 2, 2, 128),
+            (192, 500, 2, 1, 128),
+            (80, 300, 9, 3, 64),
+            (448, 2000, 16, 8, 128),
+        ];
+        for &(q, kv, nh, nkv, hd) in shapes {
+            run_attn_prefill_flash_with(&be, q, kv, nh, nkv, hd, true);
+        }
+        let split = be_with(|v| {
+            v.tune.pin("attn_flash.splits", "4");
+            v.tune.pin("attn_flash.sg_rows", "false");
+        });
+        run_attn_prefill_flash_with(&split, 64, 2000, 16, 8, 128, true);
+        run_attn_prefill_flash_with(&split, 128, 500, 2, 1, 128, true);
+        let bm32 = be_with(|v| {
+            v.tune.pin("attn_flash.force_bm32", "true");
+            v.tune.pin("attn_flash.sg_rows", "false");
+        });
+        run_attn_prefill_flash_with(&bm32, 80, 300, 9, 3, 64, true);
+        run_attn_prefill_flash_with(&bm32, 448, 2000, 16, 8, 128, true);
+        let bm32_nowarp = be_with(|v| {
+            v.tune.pin("attn_flash.force_bm32", "true");
+            v.flash_warp = false;
+        });
+        run_attn_prefill_flash_with(&bm32_nowarp, 128, 500, 2, 1, 128, true);
+        let nowarp_split = be_with(|v| {
+            v.tune.pin("attn_flash.splits", "3");
+            v.flash_warp = false;
+        });
+        run_attn_prefill_flash_with(&nowarp_split, 70, 700, 2, 2, 128, true);
+        let sg = be_with(|v| v.tune.pin("attn_flash.sg_rows", "true"));
+        for &(q, kv, nh, nkv, hd) in shapes.iter().filter(|s| s.4 == 128) {
+            run_attn_prefill_flash_with(&sg, q, kv, nh, nkv, hd, true);
+        }
+        let sg_split = be_with(|v| {
+            v.tune.pin("attn_flash.sg_rows", "true");
+            v.tune.pin("attn_flash.splits", "4");
+        });
+        run_attn_prefill_flash_with(&sg_split, 64, 2000, 16, 8, 128, true);
+        run_attn_prefill_flash_with(&sg_split, 128, 500, 2, 1, 128, true);
+        assert_eq!(flash_builds(&sg), ["attn_flash_sg"]);
+        assert_eq!(flash_builds(&sg_split), ["attn_flash_sg"]);
+    }
+
+    /// [`run_attn_prefill_flash`], with the rescale plants of
+    /// `attention_prefill_flash_rescale_skip_matches_cpu` when `plant` is set.
+    #[allow(clippy::too_many_arguments)]
+    fn run_attn_prefill_flash_with(
+        be: &VulkanBackend,
+        q_len: usize,
+        kv_len: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        plant: bool,
+    ) {
         let pos_offset = kv_len - q_len;
         let mpad = q_len.div_ceil(64) * 64;
         let gen = |n: usize, salt: usize| -> Vec<f32> {
@@ -14812,9 +17281,32 @@ mod tests {
                 .map(|i| (((i * 13 + salt) % 29) as f32 - 14.0) * 0.05)
                 .collect()
         };
-        let q = r16(&gen(q_len * nh * hd, 1));
-        let k = r16(&gen(kv_len * nkv * hd, 2));
+        let mut q = r16(&gen(q_len * nh * hd, 1));
+        let mut k = r16(&gen(kv_len * nkv * hd, 2));
         let v = r16(&gen(kv_len * nkv * hd, 3));
+        // The planted keys score through dimension 0 alone, where every query is 1.0.
+        // Two keys far above the rest, `mid` then `big` a few tenths higher, early enough that
+        // every row sees both and blocks follow `big` in every row's range.
+        let (mid, big) = (pos_offset / 4, pos_offset * 3 / 4);
+        let (k_mid, k_big) = (68.0f32, 72.0f32);
+        let inf = (nkv >= 2 && pos_offset >= 128).then_some(pos_offset / 2);
+        if plant {
+            for x in q.chunks_mut(hd) {
+                x[0] = 1.0;
+            }
+            for (j, x) in [(mid, k_mid), (big, k_big)] {
+                for kvh in 0..nkv {
+                    let b = (j * nkv + kvh) * hd;
+                    k[b..b + hd].fill(0.0);
+                    k[b] = x;
+                }
+            }
+            if let Some(j) = inf {
+                let b = j * nkv * hd;
+                k[b..b + hd].fill(0.0);
+                k[b] = f32::INFINITY;
+            }
+        }
         let mut qp = q.clone();
         qp.resize(mpad * nh * hd, 0.0);
         let mut kp = k.clone();
@@ -14857,6 +17349,51 @@ mod tests {
         be.download(bo.as_ref(), &mut bytes).unwrap();
         let got: &[f32] = bytemuck::cast_slice(&bytes);
         let want = attn_kv_cpu(&q, &k, &v, q_len, nh, nkv, hd, pos_offset, 0, 0.0);
+        if plant {
+            let label = format!("attn_prefill_flash planted q_len={q_len} kv_len={kv_len}");
+            // `mid` and `big` outscore every other finite key by a wide margin. So where they
+            // fall in different blocks, `big`'s block takes a correction of exp(mid - big),
+            // between 0.5 and 1.0 and weighing on `mid`'s large share of O, which a skip there
+            // would leave unscaled; and no later block moves the max of a row that sees `big`,
+            // so its correction there is exactly exp(0) = 1.0 and the block skips.
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut other = f32::NEG_INFINITY;
+            for (qi, x) in q.chunks(hd).enumerate() {
+                let kvh = (qi % nh) / (nh / nkv);
+                for j in (0..kv_len).filter(|&j| j != mid && j != big && Some(j) != inf) {
+                    let b = (j * nkv + kvh) * hd;
+                    let d: f32 = x.iter().zip(&k[b..b + hd]).map(|(a, c)| a * c).sum();
+                    other = other.max(d * scale);
+                }
+            }
+            let corr = ((k_mid - k_big) * scale).exp();
+            assert!(
+                k_mid * scale - other > 1.0 && (0.5..1.0).contains(&corr),
+                "{label}: the planted keys score {} and {} against {other}",
+                k_mid * scale,
+                k_big * scale
+            );
+            let (compared, poisoned) =
+                finite_rows_match(&label, &got[..q_len * nh * hd], &want, hd, nh, 5e-3, |_| {
+                    false
+                });
+            assert!(compared > 0, "{label}: no row was compared");
+            assert!(
+                big / 64 < (pos_offset + q_len - 1) / 64,
+                "{label}: no key block follows the big key's, so none would skip"
+            );
+            // The +inf key makes every row of KV head 0's query heads NaN, on the host too.
+            assert_eq!(
+                poisoned,
+                if inf.is_some() { q_len * (nh / nkv) } else { 0 },
+                "{label}: the +inf key poisoned an unexpected number of rows"
+            );
+            println!(
+                "{label}: compared {compared} slices, {poisoned} poisoned (keys {mid} and \
+                 {big}, +inf key {inf:?})"
+            );
+            return;
+        }
         let err = got[..q_len * nh * hd]
             .iter()
             .zip(&want)
@@ -14864,6 +17401,155 @@ mod tests {
             .fold(0f32, infr_testkit::nan_max);
         println!("attn_prefill_flash q_len={q_len} kv_len={kv_len} max_err={err:e}");
         assert!(err < 5e-3, "attn_prefill_flash mismatch: {err}");
+    }
+
+    /// Plan 27 S5: the GQA-folded flash prefill (`attn_flash.gqa_fold`), at the deep short-suffix
+    /// shapes the tier could not reach before. A tile row is a (token, query head) pair, so a
+    /// 2/4/8/16-row suffix fills a 16/32/64-row tile. Each shape is held to the CPU reference,
+    /// and the folded output is compared with the unfolded accumulator-O build's on the same
+    /// input: the fold moves bits by design (tile row mapping, plus the raised split boundaries
+    /// from the smaller grid), so the test reports the worst |Δ| and the KL between the two
+    /// per-head output distributions and asserts the outputs differ (a fold that did not run
+    /// would be bit-identical).
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_prefill_flash_gqa_fold_matches_cpu() {
+        const NAME: &str = "attention_prefill_flash_gqa_fold_matches_cpu";
+        // Leave `attn_flash.sg_rows` at the device default (true on RX 7900 XTX AMD Windows and
+        // RX 9060 XT RADV): `gqa_fold` must take precedence over `sg_rows` on small-m GQA calls.
+        let be = be_with(|v| {
+            v.tune.pin("attn_flash.gqa_fold", "true");
+        });
+        if !crate::test_has_f16_coopmat(&be, NAME) {
+            return;
+        }
+        // The unfolded arm takes the same kernel and split policy, so a difference is the fold's
+        // row mapping or its raised split count.
+        let plain_be = be_with(|v| {
+            v.tune.pin("attn_flash.gqa_fold", "false");
+            v.tune.pin("attn_flash.row_own", "true");
+            v.tune.pin("attn_flash.sg_rows", "false");
+        });
+        let gen = |n: usize, salt: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 13 + salt) % 29) as f32 - 14.0) * 0.05)
+                .collect()
+        };
+        let hd = 128usize;
+        // (rows, keys, nh, nkv, non-finite K/V past kv_len): deep suffixes whose folded rows fill
+        // a tile, including multi-tile partial-last-tile shapes (`tile > 0` with `qr0 + qtok >
+        // q_len`). The last leaves NaN/∞ in the rows past kv_len, which the masked V read must not
+        // take in.
+        let cases: &[(usize, usize, usize, usize, bool)] = &[
+            (2, 8704, 32, 8, false),
+            (4, 8704, 32, 8, false),
+            (6, 8704, 32, 8, false),
+            (8, 8704, 32, 4, false),
+            (10, 8704, 32, 4, false),
+            (8, 9000, 32, 4, false),
+            (16, 8704, 16, 8, false),
+            (8, 8704, 32, 4, true),
+        ];
+        for &(q_len, kv_len, nh, nkv, stale) in cases {
+            let pos_offset = kv_len - q_len;
+            let mpad = q_len.div_ceil(64) * 64;
+            let q = r16(&gen(q_len * nh * hd, 1));
+            let k = r16(&gen(kv_len * nkv * hd, 2));
+            let v = r16(&gen(kv_len * nkv * hd, 3));
+            let want = attn_kv_cpu(&q, &k, &v, q_len, nh, nkv, hd, pos_offset, 0, 0.0);
+            let padrows = kv_len + 128;
+            let mut qp = q.clone();
+            qp.resize(mpad * nh * hd, 0.0);
+            let mut kp = k.clone();
+            kp.resize(padrows * nkv * hd, 0.0);
+            let mut vp = v.clone();
+            vp.resize(padrows * nkv * hd, 0.0);
+            if stale {
+                for j in kv_len..padrows {
+                    let x = if j % 2 == 0 { f32::NAN } else { f32::INFINITY };
+                    let b = j * nkv * hd;
+                    kp[b..b + nkv * hd].fill(x);
+                    vp[b..b + nkv * hd].fill(x);
+                }
+            }
+            let run = |be: &VulkanBackend, splits: usize| -> Vec<f32> {
+                let bq = upf16(be, &qp);
+                let bk = upf16(be, &kp);
+                let bv = upf16(be, &vp);
+                let bytes = run_flash_bytes_with_splits(
+                    be,
+                    bq.as_ref(),
+                    bk.as_ref(),
+                    bv.as_ref(),
+                    q_len,
+                    kv_len,
+                    nh,
+                    nkv,
+                    hd,
+                    pos_offset,
+                    FlashStage::Off,
+                    None,
+                    splits,
+                );
+                bytemuck::cast_slice(&bytes).to_vec()
+            };
+            let (fold_bm, fold_splits) = flash_fold_plan(
+                be.tuning(),
+                be.max_shared_memory_bytes(),
+                be.caps().compute_units,
+                q_len,
+                nh,
+                nkv,
+                kv_len,
+            )
+            .unwrap_or_else(|| {
+                panic!("{NAME}: q={q_len} kv={kv_len} nh={nh} nkv={nkv} takes no fold plan")
+            });
+            let label = format!("{NAME} q={q_len} kv={kv_len} nh={nh} nkv={nkv} bm={fold_bm}");
+            let got = run(&be, fold_splits as usize);
+            let folded = &got[..q_len * nh * hd];
+            let (compared, _) = finite_rows_match(&label, folded, &want, hd, nh, 5e-3, |_| false);
+            assert_eq!(compared, q_len * nh, "{label}: a reference row was skipped");
+            // The fold must actually have run: the unfolded build's output differs (different
+            // split boundaries alone change the last bits).
+            let plain = run(&plain_be, 8);
+            let plain = &plain[..q_len * nh * hd];
+            let max_delta = folded
+                .iter()
+                .zip(plain)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_delta > 0.0,
+                "{label}: folded and unfolded outputs are bit-identical; the fold did not run"
+            );
+            // KL between the per-(row, head) softmaxes of the two output vectors, as a second
+            // view of how far the fold's bits moved (the kernel's own accuracy check above is
+            // against the CPU).
+            let mut max_kl = 0.0f64;
+            for (a, b) in folded.chunks(hd).zip(plain.chunks(hd)) {
+                let (pa, pb) = (softmax64(a), softmax64(b));
+                let kl: f64 = pa.iter().zip(&pb).map(|(p, q)| p * (p / q).ln()).sum();
+                max_kl = max_kl.max(kl);
+            }
+            println!(
+                "{label}: splits={fold_splits} max_err={:e} max|Δ| unfolded={max_delta:e} \
+                 max KL={max_kl:e}",
+                folded
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max)
+            );
+        }
+    }
+
+    /// A row's per-head softmax in f64, for the fold's KL against the unfolded build.
+    fn softmax64(x: &[f32]) -> Vec<f64> {
+        let max = x.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64));
+        let e: Vec<f64> = x.iter().map(|&v| ((v as f64) - max).exp()).collect();
+        let sum: f64 = e.iter().sum();
+        e.iter().map(|v| v / sum).collect()
     }
 
     /// Run one `attention_prefill_flash` and return the raw f32 output bytes (for BITWISE compares).
@@ -14882,17 +17568,76 @@ mod tests {
         stage: FlashStage,
         kv_addr: Option<(u64, u64)>,
     ) -> Vec<u8> {
+        run_flash_bytes_with_splits(
+            be, bq, bk, bv, q_len, kv_len, nh, nkv, hd, pos_offset, stage, kv_addr, 8,
+        )
+    }
+
+    /// [`run_flash_bytes`] with the partials scratch sized for `splits` (the GQA fold raises the
+    /// count past the unfolded ceiling of 8).
+    #[allow(clippy::too_many_arguments)]
+    fn run_flash_bytes_with_splits(
+        be: &VulkanBackend,
+        bq: &dyn Buffer,
+        bk: &dyn Buffer,
+        bv: &dyn Buffer,
+        q_len: usize,
+        kv_len: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        pos_offset: usize,
+        stage: FlashStage,
+        kv_addr: Option<(u64, u64)>,
+        splits: usize,
+    ) -> Vec<u8> {
+        let dims = (q_len, kv_len, nh, nkv, hd, pos_offset);
+        run_flash_parts_with_splits(be, bq, bk, bv, dims, stage, kv_addr, false, splits).0
+    }
+
+    /// The split-K partials of one flash prefill, as the combine reads them: `po`
+    /// `[split, mpad, nh, hd]`, `pm` and `pl` `[split, mpad, nh]`, for every scratch split.
+    type FlashPartials = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+    /// [`run_flash_bytes`], and with `keep` the partials too. `dims` is
+    /// `(q_len, kv_len, nh, nkv, hd, pos_offset)`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_flash_parts(
+        be: &VulkanBackend,
+        bq: &dyn Buffer,
+        bk: &dyn Buffer,
+        bv: &dyn Buffer,
+        dims: (usize, usize, usize, usize, usize, usize),
+        stage: FlashStage,
+        kv_addr: Option<(u64, u64)>,
+        keep: bool,
+    ) -> (Vec<u8>, Option<FlashPartials>) {
+        run_flash_parts_with_splits(be, bq, bk, bv, dims, stage, kv_addr, keep, 8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_flash_parts_with_splits(
+        be: &VulkanBackend,
+        bq: &dyn Buffer,
+        bk: &dyn Buffer,
+        bv: &dyn Buffer,
+        dims: (usize, usize, usize, usize, usize, usize),
+        stage: FlashStage,
+        kv_addr: Option<(u64, u64)>,
+        keep: bool,
+        splits: usize,
+    ) -> (Vec<u8>, Option<FlashPartials>) {
+        let (q_len, kv_len, nh, nkv, hd, pos_offset) = dims;
         let mpad = q_len.div_ceil(64) * 64;
         let bo = be.alloc(mpad * nh * hd * 4, BufferUsage::Readback).unwrap();
-        let po = be
-            .alloc(8 * mpad * nh * hd * 4, BufferUsage::Activations)
-            .unwrap();
-        let pmb = be
-            .alloc(8 * mpad * nh * 4, BufferUsage::Activations)
-            .unwrap();
-        let plb = be
-            .alloc(8 * mpad * nh * 4, BufferUsage::Activations)
-            .unwrap();
+        let usage = if keep {
+            BufferUsage::Readback
+        } else {
+            BufferUsage::Activations
+        };
+        let po = be.alloc(splits * mpad * nh * hd * 4, usage).unwrap();
+        let pmb = be.alloc(splits * mpad * nh * 4, usage).unwrap();
+        let plb = be.alloc(splits * mpad * nh * 4, usage).unwrap();
         let rec = be.recorder().unwrap();
         rec.attention_prefill_flash(
             bq,
@@ -14914,7 +17659,397 @@ mod tests {
         rec.finish().unwrap();
         let mut bytes = vec![0u8; mpad * nh * hd * 4];
         be.download(bo.as_ref(), &mut bytes).unwrap();
-        bytes
+        let parts = keep.then(|| {
+            let get = |b: &dyn Buffer, n: usize| -> Vec<f32> {
+                let mut raw = vec![0u8; n * 4];
+                be.download(b, &mut raw).unwrap();
+                bytemuck::cast_slice(&raw).to_vec()
+            };
+            (
+                get(po.as_ref(), splits * mpad * nh * hd),
+                get(pmb.as_ref(), splits * mpad * nh),
+                get(plb.as_ref(), splits * mpad * nh),
+            )
+        });
+        (bytes, parts)
+    }
+
+    /// The 32-row warp flash tile (`attn_flash_warp_bm32`, and its `_bda` twin) is bit-identical
+    /// to the 64-row one (`attn_flash_warp`, `attn_flash_warp_bda`) on the same device and input,
+    /// at the split-K shapes Qwen3-1.7B's prefill takes at depth: 512 query rows, 16 heads over 8
+    /// KV heads, hd 128, a non-zero `pos_offset`, and enough keys that the default split policy
+    /// takes 2, 4 and 8 splits. The tile only changes how many query rows a workgroup holds; the
+    /// kv blocks and fragment order are the same, so any differing byte is a tile bug. This is the
+    /// accuracy check behind the tuning rows that force the small tile (`attn_flash.force_bm32`).
+    ///
+    /// The same comparison holds `attn_flash_own` (`attn_flash.row_own`) to `attn_flash_warp`: it
+    /// only moves O from the shared slab into the loop-carried accumulators, with the same
+    /// rescale arithmetic, so any differing byte is an accumulator or rescale bug. A shallow, a
+    /// deep (≥ 8k keys) and a masked-V shape (non-finite K/V left in the padded rows past
+    /// `kv_len`) are all covered. Without a device address the `_bda` leg keeps the shared-O
+    /// build, since the accumulator-O kernel has no BDA twin.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attn_flash_warp_bm32_matches_bm64_bitwise() {
+        const NAME: &str = "attn_flash_warp_bm32_matches_bm64_bitwise";
+        // Pinned, not left at the defaults: a row may force the small tile or the accumulator-O
+        // build on this device.
+        let big = be_with(|v| {
+            v.tune.pin("attn_flash.force_bm32", "false");
+            v.tune.pin("attn_flash.row_own", "false");
+            v.tune.pin("attn_flash.sg_rows", "false");
+            v.tune.pin("attn_flash.gqa_fold", "false");
+        });
+        if !crate::test_has_f16_coopmat(&big, NAME) {
+            return;
+        }
+        let need = 64 * crate::FLASH_SHARED_PER_ROW;
+        if big.max_shared_memory_bytes() < need {
+            eprintln!(
+                "skip: {NAME} needs {need} B of shared memory for the 64-row tile, the device has {}",
+                big.max_shared_memory_bytes()
+            );
+            return;
+        }
+        let own = be_with(|v| {
+            v.tune.pin("attn_flash.force_bm32", "false");
+            v.tune.pin("attn_flash.row_own", "true");
+            v.tune.pin("attn_flash.sg_rows", "false");
+            v.tune.pin("attn_flash.gqa_fold", "false");
+        });
+        let small = be_with(|v| {
+            v.tune.pin("attn_flash.force_bm32", "true");
+            v.tune.pin("attn_flash.row_own", "false");
+            v.tune.pin("attn_flash.sg_rows", "false");
+            v.tune.pin("attn_flash.gqa_fold", "false");
+        });
+        assert!(!big.tuning().flash_force_bm32 && !big.tuning().flash_row_own);
+        assert!(!own.tuning().flash_force_bm32 && own.tuning().flash_row_own);
+        assert!(small.tuning().flash_force_bm32 && !small.tuning().flash_row_own);
+        // A hashed fill, so no two heads or rows share a pattern a tile mix-up could hide behind.
+        let gen = |n: usize, salt: u64| -> Vec<f32> {
+            (0..n as u64)
+                .map(|i| {
+                    let h = (i ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    ((h >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0
+                })
+                .collect()
+        };
+        let (nh, nkv, hd) = (16usize, 8usize, 128usize);
+        let mut bda_ran = false;
+        // (query rows, keys, non-finite K/V in the padded rows past kv_len)
+        let cases: &[(usize, usize, bool)] = &[
+            (512, 4608, false),
+            (512, 8704, false),
+            (500, 8692, false),
+            (512, 33280, false),
+            (128, 8704, true),
+        ];
+        for &(q_len, kv_len, stale_kv) in cases {
+            let pos_offset = kv_len - q_len;
+            let mpad = q_len.div_ceil(64) * 64;
+            let base_wg = ((mpad / 64) * nh) as u32;
+            let splits = big.tuning().flash.count(base_wg, kv_len as u32);
+            assert_eq!(splits, small.tuning().flash.count(base_wg, kv_len as u32));
+            assert_eq!(splits, own.tuning().flash.count(base_wg, kv_len as u32));
+            assert!(
+                splits > 1,
+                "q={q_len} kv={kv_len} takes {splits} split(s): the case must exercise split-K"
+            );
+            let padrows = kv_len + 128;
+            let q = r16(&gen(q_len * nh * hd, 1));
+            let k = r16(&gen(kv_len * nkv * hd, 2));
+            let v = r16(&gen(kv_len * nkv * hd, 3));
+            // Buffers belong to the backend that allocated them: each gets its own copy of the
+            // same bytes, K/V in KvCache buffers so the BDA builds can read them by address.
+            let run = |be: &VulkanBackend| -> (Vec<u8>, Option<Vec<u8>>) {
+                let mut qp = q.clone();
+                qp.resize(mpad * nh * hd, 0.0);
+                let mut kp = k.clone();
+                kp.resize(padrows * nkv * hd, 0.0);
+                let mut vp = v.clone();
+                vp.resize(padrows * nkv * hd, 0.0);
+                if stale_kv {
+                    // The over-read and the masked V tiles must never let these poison a row.
+                    for (buf, salt) in [(&mut kp, 0usize), (&mut vp, 1usize)] {
+                        for j in kv_len..padrows {
+                            let x = if (j + salt) % 2 == 0 {
+                                f32::NAN
+                            } else {
+                                f32::INFINITY
+                            };
+                            let b = j * nkv * hd;
+                            buf[b..b + nkv * hd].fill(x);
+                        }
+                    }
+                }
+                let (bq, bk, bv) = (upf16(be, &qp), upf16_kv(be, &kp), upf16_kv(be, &vp));
+                let flash = |addr| {
+                    run_flash_bytes(
+                        be,
+                        bq.as_ref(),
+                        bk.as_ref(),
+                        bv.as_ref(),
+                        q_len,
+                        kv_len,
+                        nh,
+                        nkv,
+                        hd,
+                        pos_offset,
+                        FlashStage::Off,
+                        addr,
+                    )
+                };
+                let bound = flash(None);
+                let addr = bk.device_addr().zip(bv.device_addr());
+                (bound, addr.map(|a| flash(Some(a))))
+            };
+            let (b64, d64) = run(&big);
+            let (bown, down) = run(&own);
+            let (b32, d32) = run(&small);
+            let out: &[f32] = bytemuck::cast_slice(&b64);
+            assert!(
+                out[..q_len * nh * hd]
+                    .iter()
+                    .any(|x| x.is_finite() && *x != 0.0),
+                "the 64-row output is degenerate (all zero or NaN) at q={q_len} kv={kv_len}"
+            );
+            assert!(
+                b64 == bown,
+                "attn_flash_own differs from attn_flash_warp at q={q_len} kv={kv_len} \
+                 ({splits} splits, stale_kv={stale_kv})"
+            );
+            assert!(
+                b64 == b32,
+                "attn_flash_warp_bm32 differs from attn_flash_warp at q={q_len} kv={kv_len} \
+                 ({splits} splits)"
+            );
+            match (d64, d32) {
+                (Some(d64), Some(d32)) => {
+                    assert!(
+                        d64 == d32,
+                        "attn_flash_warp_bm32_bda differs from attn_flash_warp_bda at q={q_len} \
+                         kv={kv_len} ({splits} splits)"
+                    );
+                    assert!(d64 == b64, "the BDA build differs from the bound one");
+                    if let Some(down) = down {
+                        // With `row_own` on, the device-address leg falls back to the shared-O
+                        // `_bda` build (the accumulator-O kernel has no BDA twin), so this is the
+                        // same kernel on two backends: a difference is cross-backend drift.
+                        assert_eq!(down, d64, "the BDA leg differs across backends");
+                    }
+                    bda_ran = true;
+                }
+                _ => eprintln!("skip: {NAME} BDA leg, the KV buffers have no device address"),
+            }
+            println!(
+                "{NAME}: q={q_len} kv={kv_len} splits={splits} stale_kv={stale_kv} \
+                 warp/own/bm32 bound and BDA identical"
+            );
+        }
+        // The selector must have sent each backend to the build it names, or the compares above
+        // compared a kernel with itself.
+        let flash_kernels = |be: &VulkanBackend| -> Vec<&'static str> {
+            be.built_kernel_names()
+                .into_iter()
+                .filter(|n| n.starts_with("attn_flash"))
+                .collect()
+        };
+        let want = |names: &[&'static str]| -> Vec<&'static str> {
+            let mut v = vec!["attn_flash_combine"];
+            v.extend_from_slice(if bda_ran { names } else { &names[..1] });
+            v
+        };
+        assert_eq!(
+            flash_kernels(&big),
+            want(&["attn_flash_warp", "attn_flash_warp_bda"])
+        );
+        assert_eq!(
+            flash_kernels(&own),
+            want(&["attn_flash_own", "attn_flash_warp_bda"])
+        );
+        assert_eq!(
+            flash_kernels(&small),
+            want(&["attn_flash_warp_bm32", "attn_flash_warp_bm32_bda"])
+        );
+    }
+
+    /// `attn_flash_sg` (`attn_flash.sg_rows`), whose subgroups each own 16 query rows with O in
+    /// registers, is bit-identical to the warp flash tiles (`attn_flash_warp`,
+    /// `attn_flash_warp_bm32`) and `attn_flash_own` (`attn_flash.row_own`) on the same device and
+    /// input: the same key blocks, split ranges, accumulation orders and softmax include, so any
+    /// differing byte is a bug in the new build. Covers the split-K shapes Qwen3-1.7B takes at
+    /// depth, one split, key counts off the 64-key grid, query rows off the 64-row grid, and few
+    /// rows over many splits, where a split starts past the causal end of some rows. Such a row's
+    /// partial for that split keeps the max -1e30, and its sum and O are whatever the blocks its
+    /// subgroup ran left (a subgroup skips a split past all of its rows, where the warp tile may
+    /// run blocks of it), so they can differ between the builds: the combine must weigh them by
+    /// exactly 0, which it does when they are finite and the row has a split with a real max. So
+    /// every partial the combine reads is held finite, those dead ones are counted where a case is
+    /// built to make them, and every row has a split with a real max.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attn_flash_sg_matches_warp_bitwise() {
+        const NAME: &str = "attn_flash_sg_matches_warp_bitwise";
+        let sg = be_with(|v| v.tune.pin("attn_flash.sg_rows", "true"));
+        if !crate::test_has_f16_coopmat(&sg, NAME) {
+            return;
+        }
+        let gen = |n: usize, salt: u64| -> Vec<f32> {
+            (0..n as u64)
+                .map(|i| {
+                    let h = (i ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    ((h >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0
+                })
+                .collect()
+        };
+        // (force_bm32, row_own, label)
+        let refs: &[(&str, &str, &str)] = &[
+            ("true", "false", "warp_bm32"),
+            ("false", "false", "warp"),
+            ("false", "true", "row_own"),
+        ];
+        let (nh, nkv, hd) = (16usize, 8usize, 128usize);
+        // (q_len, kv_len, pinned splits, a split starts past some rows' causal end)
+        for &(q_len, kv_len, splits, dead) in &[
+            (512usize, 4608usize, None, false),
+            (512, 33280, None, false),
+            (500, 8692, None, false),
+            (70, 70, Some("1"), false),
+            (128, 1000, Some("3"), false),
+            (192, 777, Some("1"), false),
+            (100, 200, Some("8"), true),
+            (40, 300, Some("8"), true),
+            (150, 400, Some("5"), true),
+        ] {
+            let pos_offset = kv_len - q_len;
+            let mpad = q_len.div_ceil(64) * 64;
+            let padrows = kv_len + 128;
+            let q = r16(&gen(q_len * nh * hd, 1));
+            let k = r16(&gen(kv_len * nkv * hd, 2));
+            let v = r16(&gen(kv_len * nkv * hd, 3));
+            let run = |be: &VulkanBackend, keep: bool| {
+                let mut qp = q.clone();
+                qp.resize(mpad * nh * hd, 0.0);
+                let mut kp = k.clone();
+                kp.resize(padrows * nkv * hd, 0.0);
+                let mut vp = v.clone();
+                vp.resize(padrows * nkv * hd, 0.0);
+                let (bq, bk, bv) = (upf16(be, &qp), upf16(be, &kp), upf16(be, &vp));
+                let dims = (q_len, kv_len, nh, nkv, hd, pos_offset);
+                run_flash_parts(
+                    be,
+                    bq.as_ref(),
+                    bk.as_ref(),
+                    bv.as_ref(),
+                    dims,
+                    FlashStage::Off,
+                    None,
+                    keep,
+                )
+            };
+            let with = |extra: &[(&str, &str)], sg_rows: bool| {
+                be_with(|t| {
+                    t.tune
+                        .pin("attn_flash.sg_rows", if sg_rows { "true" } else { "false" });
+                    if let Some(n) = splits {
+                        t.tune.pin("attn_flash.splits", n);
+                    }
+                    for &(key, val) in extra {
+                        t.tune.pin(key, val);
+                    }
+                })
+            };
+            // Pin `row_own = true` alongside `sg_rows = true` to confirm `sg_rows` takes
+            // precedence over `row_own`.
+            let sg_be = with(&[("attn_flash.row_own", "true")], true);
+            let (got, parts) = run(&sg_be, true);
+            assert!(
+                sg_be.built_kernel_names().contains(&"attn_flash_sg"),
+                "{NAME}: the pin did not route to attn_flash_sg"
+            );
+            let out: &[f32] = bytemuck::cast_slice(&got);
+            assert!(
+                out[..q_len * nh * hd]
+                    .iter()
+                    .any(|x| x.is_finite() && *x != 0.0),
+                "{NAME}: degenerate output at q={q_len} kv={kv_len}"
+            );
+            let n_splits = sg_be
+                .tuning()
+                .flash
+                .count(((mpad / 64) * nh) as u32, kv_len as u32)
+                as usize;
+            let (po, pm, pl) = parts.unwrap();
+            let mut deads = 0;
+            for row in 0..mpad {
+                for h in 0..nh {
+                    let mut real = false;
+                    for s in 0..n_splits {
+                        let i = (s * mpad + row) * nh + h;
+                        let o = &po[i * hd..(i + 1) * hd];
+                        assert!(
+                            pm[i].is_finite()
+                                && pm[i] >= -1e30
+                                && pl[i].is_finite()
+                                && pl[i] >= 0.0,
+                            "{NAME}: q={q_len} kv={kv_len} split {s} row {row} head {h}: \
+                             max {} sum {}",
+                            pm[i],
+                            pl[i]
+                        );
+                        assert!(
+                            o.iter().all(|x| x.is_finite()),
+                            "{NAME}: q={q_len} kv={kv_len} split {s} row {row} head {h}: \
+                             non-finite partial O"
+                        );
+                        if pm[i] == -1e30 {
+                            deads += 1;
+                        } else {
+                            real = true;
+                        }
+                    }
+                    assert!(
+                        real,
+                        "{NAME}: q={q_len} kv={kv_len} row {row} head {h} has no split with a \
+                         real max, so the combine would weigh a dead partial"
+                    );
+                }
+            }
+            assert_eq!(
+                deads > 0,
+                dead,
+                "{NAME}: q={q_len} kv={kv_len} ({n_splits} splits): {deads} dead partials"
+            );
+            for &(bm32, row_own, label) in refs {
+                let be = with(
+                    &[
+                        ("attn_flash.force_bm32", bm32),
+                        ("attn_flash.row_own", row_own),
+                    ],
+                    false,
+                );
+                let want = run(&be, false).0;
+                let n = q_len * nh * hd * 4;
+                let diff = got[..n]
+                    .chunks(4)
+                    .zip(want[..n].chunks(4))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert!(
+                    diff == 0,
+                    "{NAME}: attn_flash_sg differs from {label} at \
+                     q={q_len} kv={kv_len} in {diff} of {} values",
+                    n / 4
+                );
+            }
+            println!(
+                "{NAME}: q={q_len} kv={kv_len} ({n_splits} splits, {deads} dead partials) \
+                 identical to warp, warp_bm32 and row_own"
+            );
+        }
     }
 
     /// Levers 2 & 5 (kv-decode-perf-levers): the shmem-staged `attn_flash_partial` builds compute
@@ -14936,16 +18071,16 @@ mod tests {
     #[ignore = "requires a Vulkan GPU"]
     fn attn_flash_stage_dequant_parity() {
         use infr_core::DType;
-        // Pin Off onto the DIRECT attn_flash_partial (same kernel the staged builds fork from):
-        // no register warp, forced split-K partial+combine (n_splits==1 else takes the fused
-        // attn_flash). Staged/Dequant force the partial path themselves but read the same splits.
-        // A per-backend `Config` value, not an `EnvGuard`: this test and
-        // `attn_flash_warp_dequant_parity` both drive `flash_splits`, and while they were env-global
-        // one would clear the knob the other was still running under (both failed together, both
-        // passed individually). Two backends, two values, no lock, no restore (R7).
+        // Pin Off onto the DIRECT attn_flash_partial (same kernel the staged builds fork from): no
+        // register warp, forced split-K partial+combine (n_splits==1 else takes the fused
+        // attn_flash). Staged/Dequant force the partial path themselves but read the same splits. A
+        // per-backend `Config` value, not an `EnvGuard`: this test and
+        // `attn_flash_warp_dequant_parity` both drive `attn_flash.splits`, and while they were
+        // env-global one would clear the knob the other was still running under (both failed
+        // together, both passed individually). Two backends, two values, no lock, no restore (R7).
         let be = be_with(|v| {
             v.flash_warp = false;
-            v.flash_splits = Some(2);
+            v.tune.pin("attn_flash.splits", "2");
         });
         if !crate::test_has_f16_coopmat(&be, "attn_flash_stage_dequant_parity") {
             return;
@@ -15111,7 +18246,7 @@ mod tests {
         // Leave warp ON (`flash_warp` default `true`). Force split-K so the warp partial+combine
         // reduce is covered in addition to the n_splits==1 warp path. Its own backend, so the knob
         // cannot collide with `attn_flash_stage_dequant_parity` running in parallel.
-        let be = be_with(|v| v.flash_splits = Some(2));
+        let be = be_with(|v| v.tune.pin("attn_flash.splits", "2"));
         if !crate::test_has_f16_coopmat(&be, "attn_flash_warp_dequant_parity") {
             return;
         }
@@ -15245,6 +18380,27 @@ mod tests {
         pos_offset: usize,
         kv_addr: Option<(u64, u64)>,
     ) -> Vec<u8> {
+        run_flash_reg_bytes_br(
+            be, bq, bk, bv, q_len, kv_len, nh, nkv, hd, pos_offset, kv_addr, None,
+        )
+    }
+
+    /// [`run_flash_reg_bytes`] with the row tile forced to `br` when given.
+    #[allow(clippy::too_many_arguments)]
+    fn run_flash_reg_bytes_br(
+        be: &VulkanBackend,
+        bq: &dyn Buffer,
+        bk: &dyn Buffer,
+        bv: &dyn Buffer,
+        q_len: usize,
+        kv_len: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        pos_offset: usize,
+        kv_addr: Option<(u64, u64)>,
+        br: Option<u32>,
+    ) -> Vec<u8> {
         let mpad = q_len.div_ceil(128) * 128;
         let bo = be.alloc(mpad * nh * hd * 4, BufferUsage::Readback).unwrap();
         let po = be
@@ -15257,22 +18413,42 @@ mod tests {
             .alloc(8 * mpad * nh * 4, BufferUsage::Activations)
             .unwrap();
         let rec = be.recorder().unwrap();
-        rec.attention_prefill_flash_reg(
-            bq,
-            bk,
-            bv,
-            bo.as_ref(),
-            po.as_ref(),
-            pmb.as_ref(),
-            plb.as_ref(),
-            q_len,
-            kv_len,
-            nh,
-            nkv,
-            hd,
-            pos_offset,
-            kv_addr,
-        );
+        // Unforced, the recorder picks the tile itself, as a model's run does.
+        match br {
+            None => rec.attention_prefill_flash_reg(
+                bq,
+                bk,
+                bv,
+                bo.as_ref(),
+                po.as_ref(),
+                pmb.as_ref(),
+                plb.as_ref(),
+                q_len,
+                kv_len,
+                nh,
+                nkv,
+                hd,
+                pos_offset,
+                kv_addr,
+            ),
+            Some(br) => rec.attention_prefill_flash_reg_br(
+                bq,
+                bk,
+                bv,
+                bo.as_ref(),
+                po.as_ref(),
+                pmb.as_ref(),
+                plb.as_ref(),
+                q_len,
+                kv_len,
+                nh,
+                nkv,
+                hd,
+                pos_offset,
+                kv_addr,
+                br,
+            ),
+        }
         rec.finish().unwrap();
         let mut bytes = vec![0u8; mpad * nh * hd * 4];
         be.download(bo.as_ref(), &mut bytes).unwrap();
@@ -15298,26 +18474,34 @@ mod tests {
                 .collect()
         };
         // The four `attention_prefill_flash` build selections, each as its own backend + tier
-        // config. These used to be four `EnvGuard` cases over ONE backend; the tiers are now
+        // config, `attn_flash.sg_rows` pinned off so the bound build is the BDA one's twin. These
+        // used to be four `EnvGuard` cases over ONE backend; the tiers are now
         // resolved at construction, so a case IS a backend (R7 — no env, no serialization).
         #[allow(clippy::type_complexity)]
         let cases: Vec<(VulkanBackend, &str)> = vec![
-            (be_with(|_| {}), "warp (n_splits default)"),
             (
-                be_with(|v| v.flash_splits = Some(2)),
+                be_with(|v| v.tune.pin("attn_flash.sg_rows", "false")),
+                "warp (n_splits default)",
+            ),
+            (
+                be_with(|v| {
+                    v.tune.pin("attn_flash.splits", "2");
+                    v.tune.pin("attn_flash.sg_rows", "false");
+                }),
                 "warp split-K partial+combine",
             ),
             (
                 be_with(|v| {
                     v.flash_warp = false;
-                    v.flash_splits = Some(2);
+                    v.tune.pin("attn_flash.splits", "2");
                 }),
                 "non-warp attn_flash_partial",
             ),
             (
                 be_with(|v| {
-                    v.flash_bm32 = true;
-                    v.flash_splits = Some(2);
+                    v.tune.pin("attn_flash.force_bm32", "true");
+                    v.tune.pin("attn_flash.splits", "2");
+                    v.tune.pin("attn_flash.sg_rows", "false");
                 }),
                 "bm=32 tile",
             ),
@@ -15454,6 +18638,1331 @@ mod tests {
         }
     }
 
+    /// The non-FA coopmat prefill (`attn_qk` → `attn_softmax` → `attn_pv{,_warp}`) gives a
+    /// non-finite V at a masked key no weight wherever the key is masked for all 64 rows of an
+    /// `attn_pv` workgroup's tile: at or past `kv_len` (the P·V reads up to `kv_len` rounded to
+    /// 256, and a rewind leaves stale rows there), past the causal end of every row of the tile,
+    /// or below the window base of every row. Planted: `+inf` and NaN rows of V inside `kv_len`
+    /// (past some rows' causal end, below some rows' window base) and non-finite K and V rows
+    /// past it. Every row whose reference is finite and whose whole 64-row tile has the planted
+    /// keys masked must match the host reference; a key masked for some rows of a tile and live
+    /// for others still multiplies its V by P = 0 (docs/backlog.md B-MASKED-V-NAN). Runs
+    /// `attn_pv` and `attn_pv_warp`, unsplit and split-K, and checks which kernel ran.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_prefill_nonfa_masked_nonfinite_v() {
+        const NAME: &str = "attention_prefill_nonfa_masked_nonfinite_v";
+        let be = |splits: &str, warp: bool| {
+            be_with(|v| {
+                v.tune.pin("attn_pv.splits", splits);
+                v.pv_warp = warp;
+            })
+        };
+        if !crate::test_has_f16_coopmat(&be("1", true), NAME) {
+            return;
+        }
+        // (kernel that must run, backend, head dim)
+        let cases: Vec<(&str, VulkanBackend, usize)> = vec![
+            ("attn_pv", be("1", false), 128),
+            ("attn_pv", be("3", false), 64),
+            ("attn_pv_warp", be("1", true), 256),
+            ("attn_pv_warp", be("3", true), 128),
+        ];
+        for (kernel, be, hd) in &cases {
+            let hd = *hd;
+            // (q_len, kv_len, nh, nkv, window)
+            for &(q_len, kv_len, nh, nkv, window) in &[
+                (100usize, 300usize, 4usize, 2usize, 0usize),
+                (192, 500, 2, 1, 0),
+                (130, 700, 4, 2, 100),
+            ] {
+                let pos = kv_len - q_len;
+                let rw = nkv * hd;
+                let mpad = q_len.div_ceil(64) * 64;
+                let kv_pad = kv_len.div_ceil(256) * 256;
+                let rows = kv_pad + 64;
+                let lo = |r: usize| {
+                    if window > 0 {
+                        (pos + r + 1).saturating_sub(window)
+                    } else {
+                        0
+                    }
+                };
+                let masked = |r: usize, p: usize| p > pos + r || p < lo(r);
+                let (q, k, v) = nc_fa_inputs((q_len, kv_len, nh, nkv, hd, 0, 0.0, None));
+                let mut qp = q.clone();
+                qp.resize(mpad * nh * hd, 0.0);
+                let bq = upf16(be, &qp);
+                // Inside kv_len: past the causal end of the first tile's rows, or (windowed)
+                // below the window base of the second tile's rows. One kind at a time, so the
+                // rows one poisons do not hide the rows the other is masked for.
+                let mut kinds = vec![(pos + 70, f32::INFINITY)];
+                if window > 0 {
+                    kinds.push((pos + 64 - window - 5, f32::NAN));
+                }
+                for (planted, inside, stale) in kinds
+                    .iter()
+                    .flat_map(|&kind| [(Some(kind), false), (Some(kind), true)])
+                    .chain([(None, true)])
+                    .map(|(kind, stale)| (kind, kind.is_some(), stale))
+                {
+                    let mut kc = k.clone();
+                    let mut vc = v.clone();
+                    if let Some((p, x)) = planted {
+                        plant_row(&mut vc, rw, p, x);
+                    }
+                    let want = attn_kv_cpu(&q, &kc, &vc, q_len, nh, nkv, hd, pos, window, 0.0);
+                    kc.resize(rows * rw, 0.0);
+                    vc.resize(rows * rw, 0.0);
+                    if stale {
+                        for j in kv_len..rows {
+                            let x = if j % 2 == 0 { f32::NAN } else { f32::INFINITY };
+                            plant_row(&mut kc, rw, j, x);
+                            plant_row(&mut vc, rw, j, x);
+                        }
+                    }
+                    let bk = upf16(be, &kc);
+                    let bv = upf16(be, &vc);
+                    let bo = be.alloc(mpad * nh * hd * 4, BufferUsage::Readback).unwrap();
+                    let bs = be
+                        .alloc(nh * mpad * kv_pad * 2, BufferUsage::Activations)
+                        .unwrap();
+                    let bpv = be
+                        .alloc(8 * mpad * nh * hd * 4, BufferUsage::Activations)
+                        .unwrap();
+                    let rec = be.recorder().unwrap();
+                    rec.attention_prefill_nonfa(
+                        bq.as_ref(),
+                        bk.as_ref(),
+                        bv.as_ref(),
+                        bo.as_ref(),
+                        bs.as_ref(),
+                        bpv.as_ref(),
+                        q_len,
+                        kv_len,
+                        nh,
+                        nkv,
+                        hd,
+                        pos,
+                        window,
+                        0.0,
+                    );
+                    rec.finish().unwrap();
+                    let mut bytes = vec![0u8; mpad * nh * hd * 4];
+                    be.download(bo.as_ref(), &mut bytes).unwrap();
+                    let got: &[f32] = bytemuck::cast_slice(&bytes);
+                    let label = format!(
+                        "{kernel} q={q_len} kv={kv_len} nh={nh}/{nkv} hd={hd} win={window} \
+                         inside={inside} stale={stale}"
+                    );
+                    // A planted key must be masked for every row of the row's 64-row tile.
+                    let skip = |row: usize| {
+                        let t0 = row / 64 * 64;
+                        planted.is_some_and(|(p, _)| (t0..t0 + 64).any(|r| !masked(r, p)))
+                    };
+                    let (compared, poisoned) = finite_rows_match(
+                        &label,
+                        &got[..q_len * nh * hd],
+                        &want,
+                        hd,
+                        nh,
+                        5e-3,
+                        skip,
+                    );
+                    println!("{label}: {compared} slices match, {poisoned} poisoned");
+                    assert!(compared > 0, "{label}: no row compared");
+                    assert_eq!(poisoned > 0, inside, "{label}: planting");
+                }
+            }
+            let built = be.shared.kernels.lock().unwrap().contains_key(kernel);
+            assert!(built, "{kernel} never ran");
+        }
+    }
+
+    /// The coopmat flash prefill gives a non-finite V at a masked key no weight wherever the
+    /// key is masked for every row a subgroup's P·V tile holds: past `kv_len` (a rewind leaves
+    /// stale rows there, and the direct-read arms load whole 16-key tiles), and past the
+    /// causal end of all 16 rows of a subgroup. Planted: `+inf` and NaN rows of V inside
+    /// `kv_len`, and non-finite K and V rows past it, alone and together. Every row whose
+    /// reference is finite and whose 16-row group (the whole tile for the `-DSTAGE` builds,
+    /// whose staged block every subgroup shares) ends before the first planted position must
+    /// match the host reference. A key inside that group's own causal span still multiplies
+    /// its V by P = 0 (docs/backlog.md B-MASKED-V-NAN). Every build is forced through the
+    /// knobs: each tile of the direct-read kernels and their `-DKV_COOPMAT_BDA` twins, the
+    /// staged f16 and dequant builds, the register-O kernel, and `attn_flash_sg`, with
+    /// `attn_flash.sg_rows` also on for builds it has no twin of (hd 64, BDA, staged, dequant,
+    /// the non-warp partial), which must keep their own kernel. Each case asserts the build
+    /// routing really made, which on a device short of shared memory is the small tile
+    /// ([`flash_routed_build`]); a build the device cannot hold is listed, not run.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_prefill_flash_masked_nonfinite_v() {
+        const NAME: &str = "attention_prefill_flash_masked_nonfinite_v";
+        #[derive(Clone, Copy)]
+        enum Path {
+            Flash(FlashStage, bool),
+            Reg(bool, Option<u32>),
+        }
+        use infr_core::DType;
+        // Every knob the build pick reads is pinned: a tuning row may force the small tile or the
+        // accumulator-O build (`radv-rdna3-flash-row-own`) or `attn_flash_sg`, so all are named.
+        let be = |splits: &str, bm32: bool, warp: bool| {
+            be_with(|v| {
+                v.tune.pin("attn_flash.splits", splits);
+                v.tune
+                    .pin("attn_flash.force_bm32", if bm32 { "true" } else { "false" });
+                v.tune.pin("attn_flash.row_own", "false");
+                v.tune.pin("attn_flash.sg_rows", "false");
+                v.tune.pin("attn_flash.gqa_fold", "false");
+                v.flash_warp = warp;
+            })
+        };
+        // The same, with `attn_flash.sg_rows` on: its build where it has one, else the build
+        // the other knobs pick.
+        let be_sg = |splits: &str, bm32: bool, warp: bool| {
+            be_with(|v| {
+                v.tune.pin("attn_flash.splits", splits);
+                v.tune
+                    .pin("attn_flash.force_bm32", if bm32 { "true" } else { "false" });
+                v.tune.pin("attn_flash.row_own", "false");
+                v.tune.pin("attn_flash.sg_rows", "true");
+                v.tune.pin("attn_flash.gqa_fold", "false");
+                v.flash_warp = warp;
+            })
+        };
+        if !crate::test_has_f16_coopmat(&be("1", false, true), NAME) {
+            return;
+        }
+        let (off, stage) = (FlashStage::Off, FlashStage::Stage);
+        let deq = |dt| Path::Flash(FlashStage::Dequant(dt), false);
+        let reg = |bda, br| Path::Reg(bda, br);
+        let flash = |stage, bda| Path::Flash(stage, bda);
+        // (the build the case covers on a device with 64 KB of shared memory, backend, head
+        // dim, path). Every tile, BDA, staged, dequant and register-O build is forced through
+        // the knobs rather than left to the device's tuning.
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(&str, VulkanBackend, usize, Path)> = vec![
+            ("attn_flash", be("1", false, true), 64, flash(off, false)),
+            (
+                "attn_flash_bm32",
+                be("1", true, true),
+                64,
+                flash(off, false),
+            ),
+            (
+                "attn_flash_warp",
+                be("2", false, true),
+                128,
+                flash(off, false),
+            ),
+            (
+                "attn_flash_warp_bda",
+                be("2", false, true),
+                128,
+                flash(off, true),
+            ),
+            (
+                "attn_flash_warp_bm32",
+                be("2", true, true),
+                128,
+                flash(off, false),
+            ),
+            (
+                "attn_flash_warp_bm32_bda",
+                be("2", true, true),
+                128,
+                flash(off, true),
+            ),
+            (
+                "attn_flash_partial",
+                be("3", false, false),
+                128,
+                flash(off, false),
+            ),
+            (
+                "attn_flash_partial_bda",
+                be("3", false, false),
+                128,
+                flash(off, true),
+            ),
+            (
+                "attn_flash_partial_bm32",
+                be("2", true, false),
+                64,
+                flash(off, false),
+            ),
+            (
+                "attn_flash_partial_bm32_bda",
+                be("2", true, false),
+                128,
+                flash(off, true),
+            ),
+            (
+                "attn_flash_partial_stage",
+                be("2", false, true),
+                128,
+                flash(stage, false),
+            ),
+            (
+                "attn_flash_partial_stage_bm32",
+                be("2", true, true),
+                128,
+                flash(stage, false),
+            ),
+            (
+                "attn_flash_warp_deq_q4_0",
+                be("2", false, true),
+                128,
+                deq(DType::Q4_0),
+            ),
+            (
+                "attn_flash_warp_deq_q5_1_bm32",
+                be("2", true, true),
+                128,
+                deq(DType::Q5_1),
+            ),
+            (
+                "attn_flash_partial_deq_q4_1",
+                be("2", false, false),
+                128,
+                deq(DType::Q4_1),
+            ),
+            (
+                "attn_flash_partial_deq_q5_0_bm32",
+                be("2", true, false),
+                128,
+                deq(DType::Q5_0),
+            ),
+            (
+                "attn_flash_sg",
+                be_sg("2", false, true),
+                128,
+                flash(off, false),
+            ),
+            (
+                "attn_flash_sg",
+                be_sg("1", true, true),
+                128,
+                flash(off, false),
+            ),
+            // `attn_flash.sg_rows` on where attn_flash_sg has no build: the other knobs' pick.
+            ("attn_flash", be_sg("1", false, true), 64, flash(off, false)),
+            (
+                "attn_flash_warp_bda",
+                be_sg("2", false, true),
+                128,
+                flash(off, true),
+            ),
+            (
+                "attn_flash_partial",
+                be_sg("3", false, false),
+                128,
+                flash(off, false),
+            ),
+            (
+                "attn_flash_partial_stage",
+                be_sg("2", false, true),
+                128,
+                flash(stage, false),
+            ),
+            (
+                "attn_flash_warp_deq_q4_0",
+                be_sg("2", false, true),
+                128,
+                deq(DType::Q4_0),
+            ),
+            (
+                "attn_flash_reg",
+                be("2", false, true),
+                128,
+                reg(false, None),
+            ),
+            (
+                "attn_flash_reg_bda",
+                be("2", false, true),
+                128,
+                reg(true, None),
+            ),
+            (
+                "attn_flash_reg_br64",
+                be("2", false, true),
+                128,
+                reg(false, Some(64)),
+            ),
+            (
+                "attn_flash_reg_br64_bda",
+                be("2", false, true),
+                128,
+                reg(true, Some(64)),
+            ),
+        ];
+        let mut covered = Vec::new();
+        let mut not_buildable = Vec::new();
+        for (intended, be, hd, path) in &cases {
+            let (be, hd) = (be, *hd);
+            let shared = be.max_shared_memory_bytes();
+            // Every shape below has at least 64 rows, so one tile pick serves them all.
+            let kernel = flash_routed_build(intended, shared, 64, be.tuning().flash_force_bm32);
+            // On a 64 KB device every case runs the build it names.
+            if shared >= 64 * 1024 {
+                assert_eq!(
+                    kernel, *intended,
+                    "{intended}: the case's knobs route elsewhere"
+                );
+            }
+            // A build whose shared memory the device lacks cannot be created on it (the
+            // `-DSTAGE` 32-row tile on a 32 KB device: docs/backlog.md B-FLASH-STAGE-32K).
+            if flash_build_shared_bytes(&kernel) > shared {
+                not_buildable.push(kernel);
+                continue;
+            }
+            // Rows a masked key must span to be zeroed: a subgroup's 16, or the whole tile for
+            // the `-DSTAGE` builds, whose staged block every subgroup shares.
+            let group = if kernel.contains("_stage") || kernel.contains("_deq_") {
+                if kernel.contains("_bm32") {
+                    32
+                } else {
+                    64
+                }
+            } else {
+                16
+            };
+            for &(q_len, kv_len, nh, nkv) in &[
+                (100usize, 300usize, 4usize, 2usize),
+                (192, 500, 2, 1),
+                (64, 200, 4, 4),
+            ] {
+                let pos = kv_len - q_len;
+                let rw = nkv * hd;
+                let (q, k, v) = nc_fa_inputs((q_len, kv_len, nh, nkv, hd, 0, 0.0, None));
+                let mut qp = q.clone();
+                qp.resize(q_len.div_ceil(128) * 128 * nh * hd, 0.0);
+                let bq = upf16(be, &qp);
+                let rows = kv_len + 128;
+                for (inside, stale) in [(true, false), (false, true), (true, true)] {
+                    let mut kc = k.clone();
+                    let mut vc = v.clone();
+                    let first = pos + q_len * 3 / 4;
+                    if inside {
+                        plant_row(&mut vc, rw, first, f32::INFINITY);
+                        plant_row(&mut vc, rw, pos + q_len - 1, f32::NAN);
+                    }
+                    let want = attn_kv_cpu(&q, &kc, &vc, q_len, nh, nkv, hd, pos, 0, 0.0);
+                    kc.resize(rows * rw, 0.0);
+                    vc.resize(rows * rw, 0.0);
+                    if stale {
+                        for j in kv_len..rows {
+                            let x = if j % 2 == 0 { f32::NAN } else { f32::INFINITY };
+                            plant_row(&mut kc, rw, j, x);
+                            plant_row(&mut vc, rw, j, x);
+                        }
+                    }
+                    let (bk, bv, want) = match *path {
+                        // A quantized cache: plant a non-finite scale in every block of a row,
+                        // and take the reference from the prepass dequant of the same blocks.
+                        Path::Flash(FlashStage::Dequant(dt), _) => {
+                            let mut kq = quant_rows(dt, rows * rw, 1);
+                            let mut vq = quant_rows(dt, rows * rw, 2);
+                            if inside {
+                                plant_quant_row(&mut vq, dt, rw, first);
+                                plant_quant_row(&mut vq, dt, rw, pos + q_len - 1);
+                            }
+                            if stale {
+                                for j in kv_len..rows {
+                                    plant_quant_row(&mut kq, dt, rw, j);
+                                    plant_quant_row(&mut vq, dt, rw, j);
+                                }
+                            }
+                            let up = |b: &[u8]| {
+                                let buf = be.alloc(b.len(), BufferUsage::KvCache).unwrap();
+                                be.upload(buf.as_ref(), b).unwrap();
+                                buf
+                            };
+                            let (bk, bv) = (up(&kq), up(&vq));
+                            let kf = dequant_to_host(be, dt, bk.as_ref(), kv_len * rw);
+                            let vf = dequant_to_host(be, dt, bv.as_ref(), kv_len * rw);
+                            let want = attn_kv_cpu(&q, &kf, &vf, q_len, nh, nkv, hd, pos, 0, 0.0);
+                            (bk, bv, want)
+                        }
+                        _ => (upf16_kv(be, &kc), upf16_kv(be, &vc), want),
+                    };
+                    let addr = Some((bk.device_addr().unwrap(), bv.device_addr().unwrap()));
+                    let bytes = match *path {
+                        Path::Flash(stage, bda) => run_flash_bytes(
+                            be,
+                            bq.as_ref(),
+                            bk.as_ref(),
+                            bv.as_ref(),
+                            q_len,
+                            kv_len,
+                            nh,
+                            nkv,
+                            hd,
+                            pos,
+                            stage,
+                            addr.filter(|_| bda),
+                        ),
+                        Path::Reg(bda, br) => run_flash_reg_bytes_br(
+                            be,
+                            bq.as_ref(),
+                            bk.as_ref(),
+                            bv.as_ref(),
+                            q_len,
+                            kv_len,
+                            nh,
+                            nkv,
+                            hd,
+                            pos,
+                            addr.filter(|_| bda),
+                            br,
+                        ),
+                    };
+                    let got: &[f32] = bytemuck::cast_slice(&bytes);
+                    let label = format!(
+                        "{kernel} q={q_len} kv={kv_len} nh={nh}/{nkv} hd={hd} inside={inside} \
+                         stale={stale}"
+                    );
+                    let skip = |row: usize| inside && (row | (group - 1)) + pos >= first;
+                    let (compared, poisoned) = finite_rows_match(
+                        &label,
+                        &got[..q_len * nh * hd],
+                        &want,
+                        hd,
+                        nh,
+                        5e-3,
+                        skip,
+                    );
+                    println!("{label}: {compared} slices match, {poisoned} poisoned");
+                    assert_eq!(
+                        compared > 0,
+                        (0..q_len).any(|r| !skip(r)),
+                        "{label}: rows compared"
+                    );
+                    assert_eq!(poisoned > 0, inside, "{label}: planting");
+                }
+            }
+            // The build routing picked: the only flash prefill kernel this case's backend made.
+            let built = flash_builds(be);
+            assert_eq!(
+                built,
+                std::slice::from_ref(&kernel),
+                "{intended}: routing built {built:?}, expected {kernel}"
+            );
+            covered.push(kernel);
+        }
+        println!("covered: {covered:?}");
+        println!("not buildable on this device: {not_buildable:?}");
+        // Only a device short of shared memory may leave a case out, so an over-estimate of a
+        // build's size cannot hide cases where every build fits.
+        let shared = cases[0].1.max_shared_memory_bytes();
+        assert!(
+            not_buildable.is_empty() || shared < 64 * 1024,
+            "{not_buildable:?} left out on a {shared} B device"
+        );
+        assert!(!covered.is_empty());
+    }
+
+    /// The flash prefill kernels (not the combine) `be` has built, sorted.
+    fn flash_builds(be: &VulkanBackend) -> Vec<String> {
+        let mut v: Vec<String> = be
+            .shared
+            .kernels
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|n| n.starts_with("attn_flash") && **n != "attn_flash_combine")
+            .map(|n| n.to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The build `attention_prefill_flash{,_reg}` routes `intended` to for `n` rows on a device
+    /// with `shared` bytes of shared memory and `attn_flash.force_bm32` at `force_bm32`, by the
+    /// recorder's own tile picks ([`flash_bm`], [`flash_reg_br`]). `intended` names the build on
+    /// a 64 KB device; a `_br64` register-O name is a forced tile and kept.
+    fn flash_routed_build(intended: &str, shared: u32, n: usize, force_bm32: bool) -> String {
+        if intended == "attn_flash_sg" {
+            intended.to_string()
+        } else if let Some(rest) = intended.strip_prefix("attn_flash_reg") {
+            if rest.starts_with("_br64") || flash_reg_br(shared) == 128 {
+                intended.to_string()
+            } else {
+                format!("attn_flash_reg_br64{rest}")
+            }
+        } else {
+            let base = intended.replace("_bm32", "").replace("_bm16", "");
+            let row_own = base.starts_with("attn_flash_own");
+            match flash_bm(shared, n, force_bm32, row_own) {
+                64 => base,
+                16 => format!("{base}_bm16"),
+                _ => {
+                    if let Some(stem) = base.strip_suffix("_bda") {
+                        format!("{stem}_bm32_bda")
+                    } else {
+                        format!("{base}_bm32")
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shared memory the flash prefill build `name` needs, by the recorder's tile sizes
+    /// ([`flash_tile_shared_bytes`], [`flash_own_tile_shared_bytes`],
+    /// [`flash_fold_tile_shared_bytes`], [`flash_reg_tile_shared_bytes`]).
+    fn flash_build_shared_bytes(name: &str) -> u32 {
+        if name.starts_with("attn_flash_reg") {
+            flash_reg_tile_shared_bytes(if name.contains("_br64") { 64 } else { 128 })
+        } else if name == "attn_flash_sg" {
+            FLASH_SG_SHARED_BYTES
+        } else if name.starts_with("attn_flash_own") {
+            let bm = if name.contains("_bm16") {
+                16
+            } else if name.contains("_bm32") {
+                32
+            } else {
+                64
+            };
+            if name.contains("_fold") {
+                flash_fold_tile_shared_bytes(bm)
+            } else {
+                flash_own_tile_shared_bytes(bm)
+            }
+        } else {
+            let bm = if name.contains("_bm32") { 32 } else { 64 };
+            flash_tile_shared_bytes(bm, name.contains("_stage") || name.contains("_deq_"))
+        }
+    }
+
+    /// The GQA fold's tile-fill gate ([`flash_fold_plan`]) and split-count raise
+    /// ([`crate::tuning::AttnSplit::fold_count`]): the folded rows (`rows * g`) pick the
+    /// 16/32/64-row build they fill, the split count rises to cover the device from the shrunken
+    /// grid (including on 32 KB AMD Windows where `attn_flash.sg_rows` is on), and the shapes the
+    /// fold cannot fill (or fill too sparsely) decline so the adapter keeps the unfolded row gate.
+    #[test]
+    fn flash_fold_plan_fills_the_tile_and_the_device() {
+        let mut t = crate::tuning::tests::fixture_tuning("rx7900xtx-radv");
+        t.flash_gqa_fold = true;
+        let (shared, cu) = (64 * 1024, 96u32);
+        let plan = |t: &crate::tuning::Tuning, rows, nh, nkv, kv| {
+            flash_fold_plan(t, shared, cu, rows, nh, nkv, kv)
+        };
+        // Qwen3-8B's group is 4 (8 rows × 4 = 32 folded rows → the 32-row build; 2 and 4 rows take
+        // the 16-row build); Qwen3-30B-A3B's is 8 (8 rows fill the 64-row build); Qwen3-1.7B's 2
+        // (16 rows fill 32, 8 rows fill 16).
+        assert_eq!(plan(&t, 8, 32, 8, 32_000).map(|p| p.0), Some(32));
+        assert_eq!(plan(&t, 4, 32, 8, 32_000).map(|p| p.0), Some(16));
+        assert_eq!(plan(&t, 2, 32, 8, 32_000).map(|p| p.0), Some(16));
+        assert_eq!(plan(&t, 8, 32, 4, 32_000).map(|p| p.0), Some(64));
+        assert_eq!(plan(&t, 16, 16, 8, 32_000).map(|p| p.0), Some(32));
+        assert_eq!(plan(&t, 8, 16, 8, 32_000).map(|p| p.0), Some(16));
+        // 1 tile × 4 KV heads is 4 workgroups; CU alignment snaps 32 splits to 24 (96 WGs = 1 × 96
+        // CUs) to avoid a 33%-full tail wave.
+        let (_, splits) = plan(&t, 8, 32, 4, 32_000).expect("the MoE's 8-row suffix fills a tile");
+        assert_eq!(splits, 24);
+        assert!(4 * splits >= cu, "the folded grid must cover the device");
+        // Qwen3-8B pp2/pp4 at 16k/32k: 1 tile × 8 KV heads = 8 workgroups → CU-aligned to 24
+        // splits (192 workgroups = exact 2 × 96 CUs).
+        for (rows, kv) in [(2, 16_384), (4, 16_384), (2, 32_768), (4, 32_768)] {
+            let (bm, s) = plan(&t, rows, 32, 8, kv).expect("8B pp2/pp4 fills bm16");
+            assert_eq!(bm, 16);
+            assert_eq!(s, 24);
+            assert!(8 * s >= cu);
+        }
+        // On RX 7900 XTX AMD Windows (32 KB shared, `attn_flash.sg_rows = true` and
+        // `attn_flash.gqa_fold = true` by default), the 64-row fold tile (37632 B) does not fit
+        // so MoE pp8 drops to bm32 (18816 B, 2 tiles × 4 KV = 8 wg) and aligns splits to 24
+        // (192 wg = exact 2 × 96 CUs); unfolded pp64+ returns None so it stays on `attn_flash_sg`.
+        let win = crate::tuning::tests::fixture_tuning("rx7900xtx-amdwin");
+        assert!(win.flash_sg_rows, "rx7900xtx-amdwin defaults sg_rows on");
+        assert!(win.flash_gqa_fold, "rx7900xtx-amdwin defaults gqa_fold on");
+        assert_eq!(
+            flash_fold_plan(&win, 32 * 1024, cu, 8, 32, 4, 32_768),
+            Some((32, 24))
+        );
+        assert_eq!(
+            flash_fold_plan(&win, 32 * 1024, cu, 2, 32, 8, 32_768),
+            Some((16, 24))
+        );
+        assert_eq!(
+            flash_fold_plan(&win, 32 * 1024, cu, 64, 32, 8, 32_768),
+            None
+        );
+        // `force_bm32` holds 64-row fold tiles to 32 even at 64 KB.
+        t.flash_force_bm32 = true;
+        assert_eq!(plan(&t, 8, 32, 4, 32_000).map(|p| p.0), Some(32));
+        t.flash_force_bm32 = false;
+        // A tiny shared-memory limit (< 16 * 588 = 9408 B) declines cleanly.
+        assert_eq!(flash_fold_plan(&t, 8 * 1024, cu, 2, 32, 8, 32_000), None);
+        // Declines: the switch off, 64+ rows (a full unfolded tile), a span under the flash
+        // floor, an MHA group (nothing to fold), one row, a group that does not divide the tile,
+        // and a grid even the split ceiling leaves under the device (one KV head at 8k keys).
+        let mut off = t.clone();
+        off.flash_gqa_fold = false;
+        assert_eq!(flash_fold_plan(&off, shared, cu, 8, 32, 4, 32_000), None);
+        assert_eq!(plan(&t, 64, 32, 8, 32_000), None);
+        assert_eq!(plan(&t, 8, 32, 8, 8_191), None);
+        assert_eq!(plan(&t, 8, 32, 32, 32_000), None);
+        assert_eq!(plan(&t, 1, 32, 8, 32_000), None);
+        assert_eq!(plan(&t, 3, 12, 4, 32_000), None);
+        assert_eq!(plan(&t, 2, 16, 1, 8_192), None);
+        // `attn_flash.min_kv_deep` shifts the deep-kv floor of `flash_fold_plan`.
+        t.flash_min_kv_deep = 4_096;
+        assert_eq!(plan(&t, 8, 32, 8, 4_095), None);
+        assert_eq!(plan(&t, 8, 32, 8, 4_096).map(|p| p.0), Some(32));
+        t.flash_min_kv_deep = 16_384;
+        assert_eq!(plan(&t, 8, 32, 8, 8_192), None);
+        assert_eq!(plan(&t, 8, 32, 8, 16_384).map(|p| p.0), Some(32));
+    }
+
+    /// The recorder's flash tile picks ([`flash_bm`], [`flash_reg_br`]) and sizes on a 32 KB
+    /// device (the AMD Windows driver's limit) and a 64 KB one, and [`flash_routed_build`]'s
+    /// names for them: the small tiles at 32 KB, the 16-row tile for small `attn_flash_own`
+    /// prefills, and the staged 32-row tile unbuildable at 32 KB.
+    #[test]
+    fn flash_tile_picks_follow_the_shared_limit() {
+        let (k32, k64) = (32 * 1024, 64 * 1024);
+        assert_eq!(flash_bm(k64, 64, false, false), 64);
+        assert_eq!(flash_bm(k64, 63, false, false), 32);
+        assert_eq!(flash_bm(k64, 512, true, false), 32);
+        assert_eq!(flash_bm(k32, 512, false, false), 32);
+        // `row_own` (`attn_flash_own`) has a 16-row build for small prefills (n <= 16); the
+        // warp/partial builds only exist at 32 and 64.
+        assert_eq!(flash_bm(k64, 16, false, true), 16);
+        assert_eq!(flash_bm(k64, 8, false, true), 16);
+        assert_eq!(flash_bm(k32, 16, false, true), 16);
+        assert_eq!(flash_bm(k64, 17, false, true), 32);
+        assert_eq!(flash_bm(k64, 16, false, false), 32);
+        // The accumulator-O tile's 37632 B fits a 40 KB device where the shared-O one's 62208 B
+        // does not, so the smaller figure is the one the pick must read.
+        assert_eq!(flash_bm(40 * 1024, 64, false, false), 32);
+        assert_eq!(flash_bm(40 * 1024, 64, false, true), 64);
+        assert_eq!(flash_reg_br(k64), 128);
+        assert_eq!(flash_reg_br(k32), 64);
+        let small = |n| flash_routed_build(n, k32, 64, false);
+        assert_eq!(small("attn_flash"), "attn_flash_bm32");
+        assert_eq!(small("attn_flash_warp_bda"), "attn_flash_warp_bm32_bda");
+        assert_eq!(small("attn_flash_own"), "attn_flash_own_bm32");
+        assert_eq!(
+            flash_routed_build("attn_flash_own", k64, 16, false),
+            "attn_flash_own_bm16"
+        );
+        assert_eq!(
+            small("attn_flash_partial_stage"),
+            "attn_flash_partial_stage_bm32"
+        );
+        assert_eq!(
+            small("attn_flash_warp_deq_q4_0"),
+            "attn_flash_warp_deq_q4_0_bm32"
+        );
+        assert_eq!(small("attn_flash_reg"), "attn_flash_reg_br64");
+        assert_eq!(small("attn_flash_reg_bda"), "attn_flash_reg_br64_bda");
+        assert_eq!(small("attn_flash_reg_br64"), "attn_flash_reg_br64");
+        for n in [
+            "attn_flash",
+            "attn_flash_warp_bda",
+            "attn_flash_reg",
+            "attn_flash_own",
+        ] {
+            assert_eq!(flash_routed_build(n, k64, 64, false), n);
+        }
+        assert_eq!(
+            flash_routed_build("attn_flash_partial_bm32_bda", k64, 64, true),
+            "attn_flash_partial_bm32_bda"
+        );
+        assert!(flash_build_shared_bytes("attn_flash_partial_stage_bm32") > k32);
+        assert!(flash_build_shared_bytes("attn_flash_warp_bm32_bda") <= k32);
+        assert!(flash_build_shared_bytes("attn_flash_reg_br64") <= k32);
+        assert_eq!(flash_build_shared_bytes("attn_flash_own"), 64 * 588);
+        assert_eq!(flash_build_shared_bytes("attn_flash_own_bm32"), 32 * 588);
+        assert_eq!(flash_build_shared_bytes("attn_flash_own_bm16"), 16 * 588);
+        assert_eq!(flash_build_shared_bytes("attn_flash_own_fold"), 64 * 588);
+        assert_eq!(
+            flash_build_shared_bytes("attn_flash_own_fold_bm32"),
+            32 * 588
+        );
+        assert_eq!(
+            flash_build_shared_bytes("attn_flash_own_fold_bm16"),
+            16 * 588
+        );
+        for n in [
+            "attn_flash_warp",
+            "attn_flash_partial_stage",
+            "attn_flash_reg",
+        ] {
+            assert!(flash_build_shared_bytes(n) <= k64, "{n}");
+        }
+    }
+
+    /// `n` elements of a GGUF block cache of `dt` (Q4_0, Q4_1, Q5_0 or Q5_1) with finite, small
+    /// values: a scale of 0.03, a minimum of -0.1 where the format has one, pseudo-random codes.
+    fn quant_rows(dt: infr_core::DType, n: usize, salt: usize) -> Vec<u8> {
+        use infr_core::DType;
+        let (blk, has_m, has_qh) = match dt {
+            DType::Q4_0 => (18, false, false),
+            DType::Q4_1 => (20, true, false),
+            DType::Q5_0 => (22, false, true),
+            DType::Q5_1 => (24, true, true),
+            _ => unreachable!("quant_rows: {dt:?}"),
+        };
+        let mut out = Vec::with_capacity(n / 32 * blk);
+        for b in 0..n / 32 {
+            out.extend_from_slice(&half::f16::from_f32(0.03).to_bits().to_le_bytes());
+            if has_m {
+                out.extend_from_slice(&half::f16::from_f32(-0.1).to_bits().to_le_bytes());
+            }
+            // qh (Q5 formats) and the packed codes.
+            for i in 0..if has_qh { 20 } else { 16 } {
+                out.push((((b * 31 + i * 7 + salt * 13) * 2654435761usize) >> 9) as u8);
+            }
+        }
+        out
+    }
+
+    /// Sets the scale of every block of cache row `j` (`rw` elements a row) to `+inf`, so the
+    /// row dequantizes to infinities and NaNs.
+    fn plant_quant_row(cache: &mut [u8], dt: infr_core::DType, rw: usize, j: usize) {
+        let blk = match dt {
+            infr_core::DType::Q4_0 => 18,
+            infr_core::DType::Q4_1 => 20,
+            infr_core::DType::Q5_0 => 22,
+            _ => 24,
+        };
+        for b in j * rw / 32..(j + 1) * rw / 32 {
+            cache[b * blk..b * blk + 2]
+                .copy_from_slice(&half::f16::INFINITY.to_bits().to_le_bytes());
+        }
+    }
+
+    /// The first `n` elements of the block cache `src`, through the prepass dequant, on the host.
+    fn dequant_to_host(
+        be: &VulkanBackend,
+        dt: infr_core::DType,
+        src: &dyn Buffer,
+        n: usize,
+    ) -> Vec<f32> {
+        let dst = be.alloc(n * 2, BufferUsage::Readback).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.dequant_kv_f16(dt, src, dst.as_ref(), n);
+        rec.finish().unwrap();
+        let mut bytes = vec![0u8; n * 2];
+        be.download(dst.as_ref(), &mut bytes).unwrap();
+        bytemuck::cast_slice::<u8, u16>(&bytes)
+            .iter()
+            .map(|&b| half::f16::from_bits(b).to_f32())
+            .collect()
+    }
+
+    /// One `attn_nc_fa` test shape: `(q_len, kv_len, nh, nkv, hd, window, scale, ring rows)`.
+    type NcFaShape = (usize, usize, usize, usize, usize, usize, f32, Option<usize>);
+
+    /// The shapes the `attn_nc_fa` tests run: causal / windowed / ring-wrapped / GQA configs on
+    /// every HD_MAX build.
+    const NC_FA_SHAPES: &[NcFaShape] = &[
+        // causal, GQA, rows not a tile multiple (pad-row guards), hd128 build
+        (100, 160, 4, 2, 128, 0, 0.0, None),
+        // multi-block kv, qwen3-shaped
+        (448, 2000, 16, 8, 128, 0, 0.0, None),
+        // sliding window on a full-context cache + non-default scale (gemma4 pushes 1.0)
+        (100, 300, 4, 2, 128, 64, 1.0, None),
+        // hd=64 (BK tail guards: hd < the build's HD_MAX)
+        (80, 300, 9, 3, 64, 0, 0.0, None),
+        // Head dims off the 64-dim V chunk, hd128 build: 96 leaves the second V chunk half
+        // full; 80 leaves a partial QK chunk as well, here windowed.
+        (100, 300, 4, 2, 96, 0, 0.0, None),
+        (100, 300, 4, 1, 80, 64, 0.0, None),
+        // hd256 build at 192: the build's last V chunk lies wholly past the head and is skipped.
+        (96, 288, 8, 4, 192, 0, 0.0, None),
+        // hd256 build, windowed (gemma4 SWA shape)
+        (96, 400, 8, 4, 256, 128, 1.0, None),
+        // hd512 build (BM=16 tile)
+        (70, 200, 2, 1, 512, 0, 0.0, None),
+        // RING cache wrapped past capacity (kv_len > ring rows): window 64, ring 192 —
+        // union span (kvend - first tile's window base) = 163 <= 192, the runner's invariant
+        (100, 260, 4, 2, 128, 64, 0.0, Some(192)),
+        // ring + hd256 + gemma scale
+        (96, 288, 8, 4, 256, 96, 1.0, Some(192)),
+        // gemma-4-12b mid-prefill ubatch chunk, EXACT runner shapes (INFR_UBATCH=256): SWA layer
+        // (hd 256, window 1024, ring = round64(window+ubatch) = 1280, wrapped: kv_len 1536)…
+        (256, 1536, 16, 8, 256, 1024, 1.0, Some(1280)),
+        // …and the paired global layer (hd 512, BM=16 build, full-context cache, deep pos)
+        (256, 1536, 16, 1, 512, 0, 1.0, None),
+        // GQA-shared tiles (`attn_nc_fa.gqa_heads`). Four heads per kv head, rows a multiple of
+        // neither 8 nor 16 and kv_len of no 64-key block
+        (100, 300, 8, 2, 128, 0, 0.0, None),
+        // four heads per kv head, windowed: the window base of a 16- or 8-row tile differs from
+        // the one-head 32-row tile's, so the block start must come from the latter
+        (130, 700, 8, 2, 128, 50, 0.0, None),
+        // four heads per kv head on a wrapped ring
+        (100, 260, 8, 2, 128, 64, 0.0, Some(192)),
+        // hd256 build, four heads per kv head, windowed on a wrapped ring: window + rows = 224
+        // <= 256 ring rows, so no row's window reaches a recycled row (the runner's invariant)
+        (96, 400, 8, 2, 256, 128, 1.0, Some(256)),
+        // hd512 build (BM=16: 4- and 8-row tiles), four heads per kv head, windowed
+        (37, 211, 4, 1, 512, 48, 1.0, None),
+        // six heads per kv head (gqa_heads 4 narrows to 2), a short partial tile
+        (21, 333, 12, 2, 64, 0, 0.0, None),
+        // MHA: every gqa_heads value narrows to 1
+        (50, 130, 4, 4, 128, 0, 0.0, None),
+    ];
+
+    /// A backend opened from the test environment with `attn_nc_fa.pv_unroll8` forced to
+    /// `pv_unroll8` and `attn_nc_fa.gqa_heads` to `gqa_heads`.
+    fn nc_fa_backend(pv_unroll8: bool, gqa_heads: usize) -> VulkanBackend {
+        let gqa = gqa_heads.to_string();
+        let cfg = infr_testkit::gpu_env::env_config_with_tune(&[
+            (
+                "attn_nc_fa.pv_unroll8",
+                if pv_unroll8 { "true" } else { "false" },
+            ),
+            ("attn_nc_fa.gqa_heads", gqa.as_str()),
+        ]);
+        let be = VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap();
+        assert_eq!(be.tuning().attn_nc_fa_pv_unroll8, pv_unroll8);
+        assert_eq!(be.tuning().attn_nc_fa_gqa_heads, gqa_heads);
+        be
+    }
+
+    /// The `attn_nc_fa` builds `be` has created, sorted.
+    fn nc_fa_built(be: &VulkanBackend) -> Vec<&'static str> {
+        let mut v: Vec<&str> = be
+            .shared
+            .kernels
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .filter(|n| n.starts_with("attn_nc_fa"))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// The kernels that take a hyperbolic tangent (`safe_tanh.glsl`) stay finite and match the
+    /// host at gate and logit values far past tanh's saturation: the fused GeGLU
+    /// (`gelu_mul_fused`), the strided GeGLU (`gelu_mul_off`, `silu_mul.comp -DGELU`) and the
+    /// logit softcap. A driver whose `tanh` overflows for a large argument fails it without the
+    /// clamp. The E2B gate (`e2b_gate.comp`) is not driven: it reads its weight through a
+    /// resident arena this test does not build, and it calls the same helper on the same GELU
+    /// expression.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn safe_tanh_saturates_like_tanh() {
+        let be = VulkanBackend::new_with(std::sync::Arc::new(crate::test_config())).unwrap();
+        let g = [
+            0.0f32, 1.0, -1.0, 5.0, 9.0, 12.0, 16.8, -16.8, 30.0, -30.0, 100.0, -100.0,
+        ];
+        let n = g.len();
+        let gelu = |x: f32| 0.5 * x * (1.0 + (0.797_884_6f32 * (x + 0.044715 * x * x * x)).tanh());
+        let read = |y: &dyn Buffer| -> Vec<f32> {
+            let mut bytes = vec![0u8; n * 4];
+            be.download(y, &mut bytes).unwrap();
+            bytemuck::cast_slice(&bytes).to_vec()
+        };
+        let check = |name: &str, got: &[f32], want: &[f32]| {
+            for ((x, a), b) in g.iter().zip(got).zip(want) {
+                assert!(a.is_finite(), "{name} at {x}: non-finite {a}");
+                let err = (a - b).abs() / b.abs().max(1.0);
+                assert!(err < 1e-5, "{name} at {x}: GPU {a}, host {b}");
+            }
+        };
+        let want_gelu: Vec<f32> = g.iter().map(|&x| gelu(x)).collect();
+
+        // Fused GeGLU over gate||up, up = 1.
+        let mut gu = g.to_vec();
+        gu.extend(std::iter::repeat_n(1.0f32, n));
+        let gu = upf32(&be, &gu);
+        let y = be.alloc(n * 4, BufferUsage::Readback).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.gelu_mul_fused(gu.as_ref(), y.as_ref(), 1, n, None);
+        rec.finish().unwrap();
+        check("gelu_mul_fused", &read(y.as_ref()), &want_gelu);
+
+        // Strided GeGLU over separate gate and up buffers, read flat.
+        let gate = upf32(&be, &g);
+        let up = upf32(&be, &vec![1.0f32; n]);
+        let y = be.alloc(n * 4, BufferUsage::Readback).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.gelu_mul_off(gate.as_ref(), up.as_ref(), 0, 0, n, 0, 0, 0, y.as_ref(), n);
+        rec.finish().unwrap();
+        check("gelu_mul_off", &read(y.as_ref()), &want_gelu);
+
+        // Softcap: cap = 1 puts the tanh argument at the values themselves.
+        let x = upf32(&be, &g);
+        let y = be.alloc(n * 4, BufferUsage::Readback).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.softcap(x.as_ref(), y.as_ref(), 1.0, n);
+        rec.finish().unwrap();
+        let want_cap: Vec<f32> = g.iter().map(|x| x.tanh()).collect();
+        check("softcap", &read(y.as_ref()), &want_cap);
+    }
+
+    /// Non-coopmat fma flash prefill (`attn_nc_fa`): host-reference parity over
+    /// [`NC_FA_SHAPES`], in both P·V loop shapes (`attn_nc_fa.pv_unroll8` on and off) and at
+    /// every `attn_nc_fa.gqa_heads`, PLUS same-dispatch-3x bitwise determinism (the mmq
+    /// barrier-race lesson — goldens can't catch intra-dispatch races). Runs on any GPU: the
+    /// kernel uses no coopmat and no subgroup ops.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_prefill_nc_fa_matches_cpu() {
+        // Every configuration sees the same inputs, so each shape's host reference is computed
+        // once and checked against all of them.
+        let backends: Vec<VulkanBackend> = [true, false]
+            .into_iter()
+            .flat_map(|pv_unroll8| [1, 2, 4].map(|gqa_heads| nc_fa_backend(pv_unroll8, gqa_heads)))
+            .collect();
+        for &shape in NC_FA_SHAPES {
+            let (q_len, kv_len, nh, nkv, hd, window, scale, _) = shape;
+            let (q, k, v) = nc_fa_inputs(shape);
+            let want = attn_kv_cpu(
+                &q,
+                &k,
+                &v,
+                q_len,
+                nh,
+                nkv,
+                hd,
+                kv_len - q_len,
+                window,
+                scale,
+            );
+            for be in &backends {
+                run_attn_nc_fa(be, shape, (&q, &k, &v), &want);
+            }
+        }
+    }
+
+    /// GQA-shared tiles (`attn_nc_fa.gqa_heads` 2 and 4, the `_g2`/`_g4` builds) agree with the
+    /// one-head tiles bit for bit on one device and one input, over every shape in
+    /// [`NC_FA_SHAPES`] (partial tiles, kv lengths off the 64-key block, windows, wrapped rings,
+    /// every head-dim build, two to sixteen heads per kv head and MHA), in both P·V loop shapes.
+    /// Each row's sums run in the same order in both, and the shared tile walks the one-head
+    /// tile's key blocks, so no tolerance is owed. It also checks which builds ran: a shape whose
+    /// heads per kv head the count does not divide narrows it (`gemm::attn_gqa_heads`).
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_prefill_nc_fa_gqa_is_bit_identical() {
+        for pv_unroll8 in [true, false] {
+            let one = nc_fa_backend(pv_unroll8, 1);
+            for gqa_heads in [2, 4] {
+                let shared = nc_fa_backend(pv_unroll8, gqa_heads);
+                for &shape in NC_FA_SHAPES {
+                    let (q, k, v) = nc_fa_inputs(shape);
+                    let want = nc_fa_dispatch(&one, shape, &q, &k, &v, 1).remove(0);
+                    let got = nc_fa_dispatch(&shared, shape, &q, &k, &v, 1).remove(0);
+                    let mismatch = got
+                        .iter()
+                        .zip(&want)
+                        .position(|(a, b)| a.to_bits() != b.to_bits());
+                    let ndiff = got
+                        .iter()
+                        .zip(&want)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    assert_eq!(
+                        mismatch,
+                        None,
+                        "attn_nc_fa {shape:?} pv_unroll8={pv_unroll8}: gqa_heads={gqa_heads} \
+                         differs from 1 at element {mismatch:?} ({ndiff} of {} differ)",
+                        got.len()
+                    );
+                }
+                // Every head-dim ceiling ran in its GQA build, some shape fell back to the one-head
+                // build, and with 4 some shape narrowed to 2.
+                let built = nc_fa_built(&shared);
+                let suffix = format!("_g{gqa_heads}");
+                let pv = if pv_unroll8 { "" } else { "_pvfull" };
+                for ceil in [128, 256, 512] {
+                    let name = format!("attn_nc_fa_hd{ceil}{pv}{suffix}");
+                    assert!(
+                        built.contains(&name.as_str()),
+                        "gqa_heads={gqa_heads}: {name} never ran: {built:?}"
+                    );
+                }
+                assert!(
+                    built.iter().any(|n| !n.contains("_g")),
+                    "gqa_heads={gqa_heads}: no shape fell back to the one-head build: {built:?}"
+                );
+                if gqa_heads == 4 {
+                    assert!(
+                        built.iter().any(|n| n.ends_with("_g2")),
+                        "gqa_heads=4: no shape narrowed to 2: {built:?}"
+                    );
+                }
+            }
+            assert!(nc_fa_built(&one).iter().all(|n| !n.contains("_g")));
+        }
+    }
+
+    /// The two P·V loop shapes of `attn_nc_fa` sum the same products in the same order, so on one
+    /// device and one input they agree bit for bit, over every shape in [`NC_FA_SHAPES`]: one
+    /// dispatch per build, no host reference (`attention_prefill_nc_fa_matches_cpu` holds both
+    /// builds to it). The unrolled-by-8 side is a backend at its defaults, so this also shows the
+    /// default selects the unrolled-by-8 builds and `attn_nc_fa.pv_unroll8 = false` their
+    /// `_pvfull` twins.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_prefill_nc_fa_pv_unroll_is_bit_identical() {
+        let unroll8 = VulkanBackend::new().unwrap();
+        assert!(
+            unroll8.tuning().attn_nc_fa_pv_unroll8,
+            "attn_nc_fa.pv_unroll8 is off by default here; unset INFR_TUNE"
+        );
+        let full = nc_fa_backend(false, 1);
+        for &shape in NC_FA_SHAPES {
+            let (q, k, v) = nc_fa_inputs(shape);
+            let want = nc_fa_dispatch(&unroll8, shape, &q, &k, &v, 1).remove(0);
+            let got = nc_fa_dispatch(&full, shape, &q, &k, &v, 1).remove(0);
+            let mismatch = got
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(
+                mismatch, None,
+                "attn_nc_fa {shape:?}: the PV_FULL_UNROLL build differs at element {mismatch:?}"
+            );
+        }
+        // Which builds each backend created: every head-dim ceiling ran, in its own loop shape.
+        let built = nc_fa_built;
+        assert_eq!(
+            built(&unroll8),
+            ["attn_nc_fa_hd128", "attn_nc_fa_hd256", "attn_nc_fa_hd512"]
+        );
+        assert_eq!(
+            built(&full),
+            [
+                "attn_nc_fa_hd128_pvfull",
+                "attn_nc_fa_hd256_pvfull",
+                "attn_nc_fa_hd512_pvfull"
+            ]
+        );
+    }
+
+    /// Sets every element of cache position `p` (all kv heads, all dims; `rw` = nkv·hd) to `x`.
+    fn plant_row(cache: &mut [f32], rw: usize, p: usize, x: f32) {
+        cache[p * rw..(p + 1) * rw].fill(x);
+    }
+
+    /// Checks `got` against the host reference `want` per (row, head) slice of `hd`: a slice
+    /// whose reference is finite must be finite on the GPU and within `tol`; a slice for which
+    /// `skip(row)` holds is not compared. Returns how many slices were compared and how many
+    /// reference slices are non-finite (the planted values reach those rows legitimately).
+    fn finite_rows_match(
+        label: &str,
+        got: &[f32],
+        want: &[f32],
+        hd: usize,
+        nh: usize,
+        tol: f32,
+        skip: impl Fn(usize) -> bool,
+    ) -> (usize, usize) {
+        let (mut compared, mut poisoned) = (0, 0);
+        for (s, (g, w)) in got.chunks(hd).zip(want.chunks(hd)).enumerate() {
+            if !w.iter().all(|x| x.is_finite()) {
+                poisoned += 1;
+                continue;
+            }
+            if skip(s / nh) {
+                continue;
+            }
+            compared += 1;
+            let err = g
+                .iter()
+                .zip(w)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, infr_testkit::nan_max);
+            assert!(
+                err < tol,
+                "{label}: row {} head {}: max_err {err:e} (non-finite: {})",
+                s / nh,
+                s % nh,
+                g.iter().any(|x| !x.is_finite())
+            );
+        }
+        (compared, poisoned)
+    }
+
+    /// A key the causal, window or `kv_len` mask removes contributes exactly nothing to
+    /// `attn_nc_fa`'s output, so a non-finite V there leaves the row finite, as it leaves the
+    /// host reference (which never reads it). Planted: `+inf` and NaN rows of V inside `kv_len`
+    /// past some rows' causal end, NaN below a windowed row's base, and non-finite K and V rows
+    /// past `kv_len` (what a rewind leaves). Every row whose reference is finite must match it.
+    /// Runs every head-dim build in both P·V loop shapes and at every `attn_nc_fa.gqa_heads`,
+    /// and checks those builds ran.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attention_prefill_nc_fa_masked_nonfinite_v() {
+        const SHAPES: &[NcFaShape] = &[
+            (100, 300, 4, 2, 128, 0, 0.0, None),
+            (100, 300, 4, 2, 128, 64, 1.0, None),
+            (130, 700, 8, 2, 128, 50, 0.0, None),
+            (96, 400, 8, 2, 256, 128, 1.0, None),
+            (37, 211, 4, 1, 512, 48, 1.0, None),
+            (100, 260, 8, 2, 128, 64, 0.0, Some(192)),
+        ];
+        for pv_unroll8 in [true, false] {
+            for gqa_heads in [1, 2, 4] {
+                let be = nc_fa_backend(pv_unroll8, gqa_heads);
+                for &shape in SHAPES {
+                    let (q_len, kv_len, nh, nkv, hd, window, scale, ring_rows) = shape;
+                    let pos = kv_len - q_len;
+                    let rw = nkv * hd;
+                    let (q, k, v0) = nc_fa_inputs(shape);
+                    for (windowed, stale) in
+                        [(false, false), (false, true), (true, false), (true, true)]
+                    {
+                        if windowed && window == 0 {
+                            continue;
+                        }
+                        let mut v = v0.clone();
+                        if windowed {
+                            // Nine positions below the last row's window base: masked for the
+                            // last nine rows, inside the first block their tiles walk, and live
+                            // (poisoning them) for the rows from it to nine before the end.
+                            plant_row(&mut v, rw, pos + q_len - window - 9, f32::NAN);
+                        } else {
+                            // Masked for the rows before each, live for the rows from it on.
+                            plant_row(&mut v, rw, pos + q_len / 2, f32::INFINITY);
+                            plant_row(&mut v, rw, pos + q_len / 4, f32::NAN);
+                        }
+                        let want = attn_kv_cpu(&q, &k, &v, q_len, nh, nkv, hd, pos, window, scale);
+                        // A full-context cache gets 64 rows past kv_len, zero when fresh and
+                        // non-finite after a rewind; a ring has no rows past it.
+                        let rcap = ring_rows.unwrap_or(kv_len + 64);
+                        if stale && ring_rows.is_some() {
+                            continue;
+                        }
+                        let mut kr = vec![0f32; rcap * rw];
+                        let mut vr = vec![0f32; rcap * rw];
+                        for j in 0..kv_len {
+                            let r = j % rcap;
+                            kr[r * rw..(r + 1) * rw].copy_from_slice(&k[j * rw..(j + 1) * rw]);
+                            vr[r * rw..(r + 1) * rw].copy_from_slice(&v[j * rw..(j + 1) * rw]);
+                        }
+                        if stale {
+                            for j in kv_len..rcap {
+                                let x = if j % 2 == 0 {
+                                    f32::NAN
+                                } else {
+                                    f32::NEG_INFINITY
+                                };
+                                plant_row(&mut kr, rw, j, x);
+                                plant_row(&mut vr, rw, j, x);
+                            }
+                        }
+                        let got =
+                            nc_fa_dispatch_cache(&be, shape, &q, &kr, &vr, rcap * rw, 1).remove(0);
+                        let label = format!(
+                            "attn_nc_fa pv_unroll8={pv_unroll8} gqa_heads={gqa_heads} \
+                             {shape:?} windowed={windowed} stale={stale}"
+                        );
+                        let (compared, poisoned) =
+                            finite_rows_match(&label, &got, &want, hd, nh, 5e-3, |_| false);
+                        println!("{label}: {compared} slices match, {poisoned} poisoned");
+                        assert!(compared > 0 && poisoned > 0, "{label}: nothing planted");
+                    }
+                }
+                let built = nc_fa_built(&be);
+                let pv = if pv_unroll8 { "" } else { "_pvfull" };
+                let g = if gqa_heads > 1 {
+                    format!("_g{gqa_heads}")
+                } else {
+                    String::new()
+                };
+                for ceil in [128, 256, 512] {
+                    let name = format!("attn_nc_fa_hd{ceil}{pv}{g}");
+                    assert!(
+                        built.contains(&name.as_str()),
+                        "{name} never ran: {built:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rows-batched split-K pass (`attn_partial_mrows_c256`, opt-in `INFR_MROWS_ATTN=1`)
+    /// sums one V stream into four rows' accumulators, so a key one row masks (past its causal
+    /// end, or below its window base) is still read for it with p = 0. A non-finite V there must
+    /// leave that row finite, as it leaves the host reference. Planted: `+inf` and NaN rows of V
+    /// inside the groups' spans; every row whose reference is finite must match it. Checks the
+    /// batched kernel ran.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn attn_kv_split_mrows_masked_nonfinite_v() {
+        let be = be_with(|_| {});
+        let (rows, kv_len, nh, nkv, hd, chunk) = (8usize, 600usize, 4usize, 2usize, 128usize, 256);
+        let n_chunks = kv_len.div_ceil(chunk);
+        let pos = kv_len - rows;
+        let rw = nkv * hd;
+        for window in [0usize, 64] {
+            // Causal: masked for rows 0-1 of group 0 and row 4 of group 1, live for the rest.
+            // Windowed: one below row 5's window base, live for row 4 only.
+            let mut plants = vec![(pos + 2, f32::NAN), (pos + 5, f32::INFINITY)];
+            if window > 0 {
+                plants.push((pos + 5 - window, f32::NAN));
+            }
+            for &(p, x) in &plants {
+                let (q, k, mut v) = nc_fa_inputs((rows, kv_len, nh, nkv, hd, 0, 0.0, None));
+                plant_row(&mut v, rw, p, x);
+                let want = attn_kv_cpu(&q, &k, &v, rows, nh, nkv, hd, pos, window, 0.0);
+                let bq = upf16(&be, &q);
+                let bk = upf16(&be, &k);
+                let bv = upf16(&be, &v);
+                let o = be.alloc(rows * nh * hd * 4, BufferUsage::Readback).unwrap();
+                let pm = be
+                    .alloc(rows * nh * n_chunks * 4, BufferUsage::Activations)
+                    .unwrap();
+                let pl = be
+                    .alloc(rows * nh * n_chunks * 4, BufferUsage::Activations)
+                    .unwrap();
+                let pacc = be
+                    .alloc(rows * nh * n_chunks * hd * 4, BufferUsage::Activations)
+                    .unwrap();
+                let rec = be.recorder().unwrap();
+                rec.attn_kv_split(
+                    bq.as_ref(),
+                    bk.as_ref(),
+                    bv.as_ref(),
+                    o.as_ref(),
+                    pm.as_ref(),
+                    pl.as_ref(),
+                    pacc.as_ref(),
+                    rows,
+                    pos,
+                    kv_len,
+                    nh,
+                    nkv,
+                    hd,
+                    chunk,
+                    n_chunks,
+                    0.0,
+                    window,
+                    None,
+                    false,
+                    false,
+                    0,
+                    true,
+                );
+                rec.finish().unwrap();
+                let mut bytes = vec![0u8; rows * nh * hd * 4];
+                be.download(o.as_ref(), &mut bytes).unwrap();
+                let got: &[f32] = bytemuck::cast_slice(&bytes);
+                let label = format!("attn_partial_mrows_c256 window={window} planted={p}");
+                let (compared, poisoned) =
+                    finite_rows_match(&label, got, &want, hd, nh, 5e-3, |_| false);
+                println!("{label}: {compared} slices match, {poisoned} poisoned");
+                assert!(compared > 0 && poisoned > 0, "{label}: nothing planted");
+            }
+        }
+        let built = be
+            .shared
+            .kernels
+            .lock()
+            .unwrap()
+            .contains_key("attn_partial_mrows_c256");
+        assert!(built, "attn_partial_mrows_c256 never ran");
+    }
+
     /// Non-coopmat fma flash prefill (`attn_nc_fa`): host-reference parity across causal /
     /// windowed / ring-wrapped / GQA configs on all three HD_MAX builds, PLUS same-dispatch-3x
     /// bitwise determinism (the mmq barrier-race lesson — goldens can't catch intra-dispatch
@@ -15546,14 +20055,31 @@ mod tests {
         ),
     ) -> Vec<f32> {
         let pos_offset = kv_len - q_len;
+    /// The logical (position-ordered) Q, K and V of one [`NcFaShape`], rounded to f16.
+    fn nc_fa_inputs((q_len, kv_len, nh, nkv, hd, ..): NcFaShape) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let gen = |n: usize, salt: usize| -> Vec<f32> {
             (0..n)
                 .map(|i| (((i * 13 + salt) % 29) as f32 - 14.0) * 0.05)
                 .collect()
         };
-        let q = r16(&gen(q_len * nh * hd, 1));
-        let k = r16(&gen(kv_len * nkv * hd, 2));
-        let v = r16(&gen(kv_len * nkv * hd, 3));
+        (
+            r16(&gen(q_len * nh * hd, 1)),
+            r16(&gen(kv_len * nkv * hd, 2)),
+            r16(&gen(kv_len * nkv * hd, 3)),
+        )
+    }
+
+    /// Uploads `q`, `k`, `v` (from [`nc_fa_inputs`]) for one [`NcFaShape`], records `runs`
+    /// `attention_prefill_nc_fa` dispatches on `be` into separate outputs, and returns each output.
+    fn nc_fa_dispatch(
+        be: &VulkanBackend,
+        shape: NcFaShape,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        runs: usize,
+    ) -> Vec<Vec<f32>> {
+        let (_, kv_len, _, nkv, hd, _, _, ring_rows) = shape;
         // Build the cache buffers in RING layout: position j lives at row j % rcap, ascending j
         // so later positions overwrite recycled rows (exactly what the runner's ring writes do).
         // rcap = kv_len for the full-context configs (the modulo is an identity there).
@@ -15569,14 +20095,31 @@ mod tests {
         let bq = upf16(be, &q);
         let bk = upf16(be, &kr);
         let bv = upf16(be, &vr);
+        nc_fa_dispatch_cache(be, shape, q, &kr, &vr, rcap * rw, runs)
+    }
+
+    /// [`nc_fa_dispatch`] over caches already in their cache layout: `kr`/`vr` hold whole cache
+    /// rows (position `j` at row `j % (cap / (nkv·hd))`), and may run past `kv_len`.
+    fn nc_fa_dispatch_cache(
+        be: &VulkanBackend,
+        (q_len, kv_len, nh, nkv, hd, window, scale, _): NcFaShape,
+        q: &[f32],
+        kr: &[f32],
+        vr: &[f32],
+        cap: usize,
+        runs: usize,
+    ) -> Vec<Vec<f32>> {
+        let pos_offset = kv_len - q_len;
+        let bq = upf16(be, q);
+        let bk = upf16(be, kr);
+        let bv = upf16(be, vr);
         // dst is NOT tile-padded — the kernel guards pad-row writes (no Internal requirement)
-        let outs: Vec<_> = (0..3)
+        let outs: Vec<_> = (0..runs)
             .map(|_| {
                 be.alloc(q_len * nh * hd * 4, BufferUsage::Readback)
                     .unwrap()
             })
             .collect();
-        let cap = rcap * rw;
         let rec = be.recorder().unwrap();
         for o in &outs {
             rec.attention_prefill_nc_fa(
@@ -15596,44 +20139,63 @@ mod tests {
             );
         }
         rec.finish().unwrap();
-        let dl = |b: &dyn Buffer| -> Vec<f32> {
-            let mut bytes = vec![0u8; q_len * nh * hd * 4];
-            be.download(b, &mut bytes).unwrap();
-            bytemuck::cast_slice(&bytes).to_vec()
-        };
-        let got = dl(outs[0].as_ref());
+        outs.iter()
+            .map(|o| {
+                let mut bytes = vec![0u8; q_len * nh * hd * 4];
+                be.download(o.as_ref(), &mut bytes).unwrap();
+                bytemuck::cast_slice(&bytes).to_vec()
+            })
+            .collect()
+    }
+
+    /// Runs one [`NcFaShape`] on `be` three times over `inputs` (its [`nc_fa_inputs`]) and checks
+    /// the three outputs agree bit for bit and the first is within the bound of `want`, the host
+    /// reference over the logical (position-ordered) K/V: the ring layout must be invisible.
+    fn run_attn_nc_fa(
+        be: &VulkanBackend,
+        shape: NcFaShape,
+        (q, k, v): (&[f32], &[f32], &[f32]),
+        want: &[f32],
+    ) {
+        let (q_len, kv_len, nh, nkv, hd, window, _, ring_rows) = shape;
+        let pv_unroll8 = be.tuning().attn_nc_fa_pv_unroll8;
+        let gqa_heads = be.tuning().attn_nc_fa_gqa_heads;
+        let outs = nc_fa_dispatch(be, shape, q, k, v, 3);
+        let got = &outs[0];
         assert!(
             got.iter().all(|x| x.is_finite()),
             "attn_nc_fa q={q_len} kv={kv_len} hd={hd}: non-finite output"
         );
-        for (run, o) in outs.iter().enumerate().skip(1) {
-            let other = dl(o.as_ref());
-            let ndiff = got.iter().zip(&other).filter(|(a, b)| a != b).count();
+        for (run, other) in outs.iter().enumerate().skip(1) {
+            let ndiff = got.iter().zip(other).filter(|(a, b)| a != b).count();
             assert_eq!(
                 ndiff, 0,
                 "attn_nc_fa q={q_len} kv={kv_len} hd={hd} ring={ring_rows:?}: \
                  nondeterministic — dispatch 0 vs {run}: {ndiff} differ"
             );
         }
-        // reference over the LOGICAL (position-ordered) K/V — the ring layout must be invisible
-        let want = attn_kv_cpu(&q, &k, &v, q_len, nh, nkv, hd, pos_offset, window, scale);
         let err = got
             .iter()
-            .zip(&want)
+            .zip(want)
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, infr_testkit::nan_max);
         println!(
-            "attn_nc_fa q={q_len} kv={kv_len} nh={nh}/{nkv} hd={hd} win={window} \
-             ring={ring_rows:?} max_err={err:e}"
+            "attn_nc_fa pv_unroll8={pv_unroll8} gqa_heads={gqa_heads} q={q_len} kv={kv_len} \
+             nh={nh}/{nkv} hd={hd} win={window} ring={ring_rows:?} max_err={err:e}"
+        );
+        assert!(
+            err < 5e-3,
+            "attn_nc_fa pv_unroll8={pv_unroll8} gqa_heads={gqa_heads}: mismatch: {err}"
         );
         assert!(err < 5e-3, "attn_nc_fa mismatch: {err}");
         got
     }
 
     /// The work bound cuts the non-coopmat flash prefill (`attn_nc_fa`, one workgroup per query
-    /// tile and head) into ranges of its grid, each in a submit of its own, bit-identical to the
-    /// whole dispatch: one backend with the bound off, one with a budget and prior so small that
-    /// the dispatch is cut. Runs on any GPU, natively and under `INFR_FORCE_WAVE64`.
+    /// tile and head group) into ranges of its grid, each in a submit of its own, bit-identical to
+    /// the whole dispatch: one backend with the bound off, one with a budget and prior so small
+    /// that the dispatch is cut, with one head per workgroup and with GQA-shared tiles. Runs on
+    /// any GPU, natively and under `INFR_FORCE_WAVE64`.
     #[test]
     #[ignore = "requires a Vulkan GPU"]
     fn attention_prefill_nc_fa_cut_is_bit_identical() {
@@ -15643,7 +20205,6 @@ mod tests {
             cfg.kernels.vulkan.force_wave64 |= infr_testkit::gpu_env::force_wave64();
             cfg.kernels.vulkan.tune = infr_core::config::tune::TuneMap {
                 entries: infr_core::config::tune::parse_list(tune).expect("tune list"),
-                aliases: Vec::new(),
             };
             VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap()
         };
@@ -15683,26 +20244,232 @@ mod tests {
             be.download(out.as_ref(), &mut bytes).unwrap();
             bytemuck::cast_slice(&bytes).to_vec()
         };
-        let whole = tuned("submit.budget_ms=0");
-        let want = run(&whole);
-        assert_eq!(whole.work_splits(), 0);
-        let cut = tuned("submit.budget_ms=1,submit.prior_gflops=1");
-        let got = run(&cut);
+        // Both tilings: one head per workgroup, and GQA-shared tiles (4 narrows to the `_g2`
+        // build here, two heads per kv head).
+        for gqa in ["1", "4"] {
+            let whole = tuned(&format!("submit.budget_ms=0,attn_nc_fa.gqa_heads={gqa}"));
+            let want = run(&whole);
+            assert_eq!(whole.work_splits(), 0);
+            let cut = tuned(&format!(
+                "submit.budget_ms=1,submit.prior_gflops=1,attn_nc_fa.gqa_heads={gqa}"
+            ));
+            let got = run(&cut);
+            println!(
+                "attn_nc_fa gqa_heads={gqa} cut: {} dispatch(es) cut, {} submit(s) opened",
+                cut.work_splits(),
+                cut.segment_cuts().work
+            );
+            assert_eq!(cut.split_kernels().len(), 1, "{:?}", cut.split_kernels());
+            assert!(cut.segment_cuts().work > 0, "the ranges shared one submit");
+            let mismatch = got
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(
+                mismatch, None,
+                "cut attn_nc_fa gqa_heads={gqa} differs at element {mismatch:?}"
+            );
+        }
+    }
+
+    /// One `attn_nc_fa` microbenchmark cell: `(label, rows, kv_len, nh, nkv, hd, window, ring
+    /// rows)`; the query rows sit at the end of the context (`pos = kv_len - rows`).
+    type NcFaBenchCell = (
+        &'static str,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        Option<usize>,
+    );
+
+    /// The `attn_nc_fa` microbenchmark's cells: each model shape at a shallow, an 8K-deep and a
+    /// 32K-deep context, 512 query rows (one prefill ubatch). The windowed shape reads a ring
+    /// cache sized as the runner sizes it (window plus ubatch, rounded up to 64 rows).
+    const NC_FA_BENCH_CELLS: &[NcFaBenchCell] = &[
+        ("qwen3-1.7b nh16/8 hd128", 512, 512, 16, 8, 128, 0, None),
+        ("qwen3-1.7b nh16/8 hd128", 512, 8192, 16, 8, 128, 0, None),
+        ("qwen3-1.7b nh16/8 hd128", 512, 32768, 16, 8, 128, 0, None),
+        ("qwen3-8b nh32/8 hd128", 512, 512, 32, 8, 128, 0, None),
+        ("qwen3-8b nh32/8 hd128", 512, 8192, 32, 8, 128, 0, None),
+        ("qwen3-8b nh32/8 hd128", 512, 32768, 32, 8, 128, 0, None),
+        ("gemma-swa nh16/8 hd256", 512, 512, 16, 8, 256, 1024, None),
+        (
+            "gemma-swa nh16/8 hd256",
+            512,
+            8192,
+            16,
+            8,
+            256,
+            1024,
+            Some(1536),
+        ),
+        (
+            "gemma-swa nh16/8 hd256",
+            512,
+            32768,
+            16,
+            8,
+            256,
+            1024,
+            Some(1536),
+        ),
+    ];
+
+    /// An ESTIMATED fp32 FMA peak of `be`'s device in GFLOP/s, or `None` when it cannot be
+    /// derived: compute units × 64 lanes × 2 FLOPs × the highest shader clock the kernel driver
+    /// lists. Single-issue: it does not count RDNA3/RDNA4 dual issue. Vulkan reports no clock, so
+    /// this reads Linux amdgpu's `pp_dpm_sclk` of the one DRM card whose PCI vendor and device
+    /// ids match the Vulkan device's (two matching cards, another OS or another driver: `None`).
+    fn nc_fa_bench_peak_estimate(be: &VulkanBackend) -> Option<f64> {
+        let cu = be.caps().compute_units;
+        if cu == 0 {
+            return None;
+        }
+        // SAFETY: the backend owns a live instance and physical device for its whole lifetime.
+        let props = unsafe {
+            be.shared
+                .instance
+                .get_physical_device_properties(be.shared.physical_device)
+        };
+        let hex = |p: &std::path::Path| -> Option<u32> {
+            let s = std::fs::read_to_string(p).ok()?;
+            u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+        };
+        let mut clocks = Vec::new();
+        for card in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
+            let name = card.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let dev = card.path().join("device");
+            if hex(&dev.join("vendor")) != Some(props.vendor_id)
+                || hex(&dev.join("device")) != Some(props.device_id)
+            {
+                continue;
+            }
+            let sclk = std::fs::read_to_string(dev.join("pp_dpm_sclk")).ok()?;
+            let mhz = sclk
+                .lines()
+                .filter_map(|l| {
+                    let v = l.split(':').nth(1)?.trim();
+                    v.split("Mhz").next()?.trim().parse::<f64>().ok()
+                })
+                .fold(0f64, f64::max);
+            clocks.push(mhz);
+        }
+        match clocks[..] {
+            [mhz] if mhz > 0.0 => Some(f64::from(cu) * 64.0 * 2.0 * mhz / 1e3),
+            _ => None,
+        }
+    }
+
+    /// Times `attention_prefill_nc_fa` on [`NC_FA_BENCH_CELLS`] and prints, per cell, the median
+    /// wall time of one dispatch in its own submit (after a warm-up dispatch) and two rates: one
+    /// over the recorder's `work_next` count, `4 · rows · kv_len · hd · nh`, which counts the keys
+    /// the causal and window masks leave dead as well, and one over the live keys alone, given as
+    /// a fraction of an ESTIMATED device peak ([`nc_fa_bench_peak_estimate`]). The wall time
+    /// covers creating the recorder, recording, submitting and waiting on the fence as well as
+    /// the kernel, a fixed cost that weighs most on the shallow cells. The work bound is off
+    /// (`submit.budget_ms = 0`) so each dispatch runs whole; other tuning comes from the
+    /// environment (`INFR_TUNE`), which is how two builds are compared. A measurement, not a
+    /// check: it asserts nothing.
+    #[test]
+    #[ignore = "requires a Vulkan GPU; a microbenchmark"]
+    fn attention_prefill_nc_fa_bench() {
+        let cfg = infr_testkit::gpu_env::env_config_with_tune(&[("submit.budget_ms", "0")]);
+        let be = VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap();
+        let peak = nc_fa_bench_peak_estimate(&be);
         println!(
-            "attn_nc_fa cut: {} dispatch(es) cut, {} submit(s) opened",
-            cut.work_splits(),
-            cut.segment_cuts().work
+            "attn_nc_fa bench on {} ({} CU), pv_unroll8={} gqa_heads={}; peak ESTIMATE {}",
+            be.caps().name,
+            be.caps().compute_units,
+            be.tuning().attn_nc_fa_pv_unroll8,
+            be.tuning().attn_nc_fa_gqa_heads,
+            match peak {
+                Some(p) => format!("{p:.0} GFLOP/s (CU x 64 lanes x 2 x max sclk, single-issue)"),
+                None => "unknown".to_string(),
+            }
         );
-        assert_eq!(cut.split_kernels().len(), 1, "{:?}", cut.split_kernels());
-        assert!(cut.segment_cuts().work > 0, "the ranges shared one submit");
-        let mismatch = got
-            .iter()
-            .zip(&want)
-            .position(|(a, b)| a.to_bits() != b.to_bits());
-        assert_eq!(
-            mismatch, None,
-            "cut attn_nc_fa differs at element {mismatch:?}"
+        println!(
+            "ms: wall time of record + submit + fence wait for one dispatch (host overhead \
+             included); first rate: 4*rows*kv_len*hd*nh FLOPs (counts masked-dead keys); live \
+             keys: 4*hd*nh per attended key; median of the timed runs"
         );
+        for &(label, rows, kv_len, nh, nkv, hd, window, ring_rows) in NC_FA_BENCH_CELLS {
+            let rcap = ring_rows.unwrap_or(kv_len);
+            let gen = |n: usize, salt: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| (((i * 13 + salt) % 29) as f32 - 14.0) * 0.05)
+                    .collect()
+            };
+            let up = |v: &[f32], usage| {
+                let bits: Vec<u16> = v
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x).to_bits())
+                    .collect();
+                let b = be.alloc(bits.len() * 2, usage).unwrap();
+                be.upload(b.as_ref(), bytemuck::cast_slice(&bits)).unwrap();
+                b
+            };
+            let bq = up(&gen(rows * nh * hd, 1), BufferUsage::Activations);
+            let bk = up(&gen(rcap * nkv * hd, 2), BufferUsage::KvCache);
+            let bv = up(&gen(rcap * nkv * hd, 3), BufferUsage::KvCache);
+            let out = be
+                .alloc(rows * nh * hd * 4, BufferUsage::Activations)
+                .unwrap();
+            let once = || {
+                let rec = be.recorder().unwrap();
+                let t0 = std::time::Instant::now();
+                rec.attention_prefill_nc_fa(
+                    bq.as_ref(),
+                    bk.as_ref(),
+                    bv.as_ref(),
+                    out.as_ref(),
+                    rows,
+                    kv_len,
+                    nh,
+                    nkv,
+                    hd,
+                    kv_len - rows,
+                    window,
+                    0.0,
+                    rcap * nkv * hd,
+                );
+                rec.finish().unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            once();
+            let runs = if kv_len >= 32768 { 3 } else { 5 };
+            let mut ms: Vec<f64> = (0..runs).map(|_| once()).collect();
+            ms.sort_by(f64::total_cmp);
+            let med = ms[runs / 2];
+            let gflop = 4.0 * (rows * kv_len * hd * nh) as f64 / 1e9;
+            let rate = gflop / (med / 1e3);
+            // The keys each row attends to (causal end, window base), for a rate a windowed cell
+            // can be compared by.
+            let live: usize = (kv_len - rows..kv_len)
+                .map(|p| {
+                    if window > 0 {
+                        (p + 1).min(window)
+                    } else {
+                        p + 1
+                    }
+                })
+                .sum();
+            let live_rate = 4.0 * (live * hd * nh) as f64 / 1e9 / (med / 1e3);
+            println!(
+                "{label:<24} rows {rows:>4} kv {kv_len:>5} pos {:>5}: {med:>9.2} ms  \
+                 {rate:>7.1} GFLOP/s  live keys {live_rate:>6.1} GFLOP/s {}  (runs {ms:.2?})",
+                kv_len - rows,
+                match peak {
+                    Some(p) => format!("{:>5.1}% of est. peak", 100.0 * live_rate / p),
+                    None => "peak unknown".to_string(),
+                },
+            );
+        }
     }
 
     #[test]
@@ -15721,7 +20488,7 @@ mod tests {
         ] {
             run_attn_flash_reg(&be, q, kv, nh, nkv, 128);
         }
-        let split = be_with(|v| v.flash_splits = Some(4));
+        let split = be_with(|v| v.tune.pin("attn_flash.splits", "4"));
         run_attn_flash_reg(&split, 128, 2000, 16, 8, 128);
         run_attn_flash_reg(&split, 200, 600, 2, 1, 128);
     }
@@ -16842,6 +21609,7 @@ mod tests {
             0, // mask_type: causal
             0, // window
             theta,
+            &*be.rope_freq_table(theta, qk_rope).unwrap(),
             cap_rows as u32, // cache_cap_rows — ring capacity > kv_len
             0,               // canvas_lo — unused by the causal mask
             None,            // freq_factors — no YaRN divisors in the reference test
@@ -17149,6 +21917,7 @@ mod tests {
                 c.mask_type,
                 c.window,
                 theta,
+                &*be.rope_freq_table(theta, qk_rope).unwrap(),
                 c.cap as u32,
                 c.canvas_lo,
                 None,
@@ -17223,5 +21992,134 @@ mod tests {
                 c.name
             );
         }
+    }
+
+    #[test]
+    fn gemm_warp_tile_choice_respects_tuning_and_cfg_escapes() {
+        use crate::tuning::tests::{fixture_tuning, fixture_tuning_env};
+        let def = fixture_tuning("unknown");
+        let vk = infr_core::config::VulkanCfg::default();
+
+        // Defaults reproduce prior hardcoded thresholds (bm32 <= 24, bm16 <= 16, wide_tile = false).
+        assert_eq!(
+            gemm_warp_tile_choice(&def, &vk, 16, 4096),
+            (false, true, true)
+        );
+        assert_eq!(
+            gemm_warp_tile_choice(&def, &vk, 24, 4096),
+            (false, true, false)
+        );
+        assert_eq!(
+            gemm_warp_tile_choice(&def, &vk, 25, 4096),
+            (false, false, false)
+        );
+        assert_eq!(
+            gemm_warp_tile_choice(&def, &vk, 512, 4096),
+            (false, false, false)
+        );
+        assert!(gemm_warp_use_wide_off(&def, 512, 4096)); // wide_grid = 8 * 16 = 128
+        assert!(!gemm_warp_use_wide_off(&def, 512, 2048)); // wide_grid = 8 * 8 = 64
+
+        // Tuning overrides for bm32_max_m / bm16_max_m (0 disables each tier).
+        let no_bm16 = fixture_tuning_env("unknown", &[("INFR_TUNE", "gemm_warp.bm16_max_m=0")]);
+        assert_eq!(
+            gemm_warp_tile_choice(&no_bm16, &vk, 8, 4096),
+            (false, true, false)
+        );
+        let no_bm32 = fixture_tuning_env("unknown", &[("INFR_TUNE", "gemm_warp.bm32_max_m=0")]);
+        assert_eq!(
+            gemm_warp_tile_choice(&no_bm32, &vk, 8, 4096),
+            (false, false, false)
+        );
+
+        // Tuning overrides for wide_tile and wide_min_grid.
+        let wide_on = fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "gemm_warp.wide_tile=true,gemm_warp.wide_min_grid=64",
+            )],
+        );
+        assert_eq!(
+            gemm_warp_tile_choice(&wide_on, &vk, 512, 2048),
+            (true, false, false)
+        );
+        assert!(gemm_warp_use_wide_off(&wide_on, 512, 2048));
+        assert!(!gemm_warp_use_wide_off(&wide_on, 256, 2048)); // wide_grid = 4 * 8 = 32
+
+        // Legacy VulkanCfg escapes still work.
+        let vk_wide = infr_core::config::VulkanCfg {
+            gemm_wide_tile: true,
+            ..vk.clone()
+        };
+        assert_eq!(
+            gemm_warp_tile_choice(&def, &vk_wide, 512, 4096),
+            (true, false, false)
+        );
+        let vk_no_bm16 = infr_core::config::VulkanCfg {
+            bm16: false,
+            ..vk.clone()
+        };
+        assert_eq!(
+            gemm_warp_tile_choice(&def, &vk_no_bm16, 8, 4096),
+            (false, true, false)
+        );
+    }
+
+    #[test]
+    fn moe_mmq_tile_choice_respects_tuning_overrides() {
+        use crate::tuning::tests::{fixture_tuning, fixture_tuning_env};
+        use infr_core::DType::{Q4K, Q8_0};
+        let def = fixture_tuning("unknown");
+
+        // Defaults: avg_rows <= 24 selects BM=32; small_tile takes wide_bn unconditionally on
+        // Q4_K/Q6_K; BM=64 takes wide_bn iff k <= 1024.
+        assert_eq!(
+            moe_mmq_tile_choice(&def, Q4K, 24, 2048, 256, 8, 8),
+            (true, true)
+        );
+        assert_eq!(
+            moe_mmq_tile_choice(&def, Q4K, 25, 2048, 256, 8, 8),
+            (false, false)
+        );
+        assert_eq!(
+            moe_mmq_tile_choice(&def, Q4K, 25, 1024, 256, 8, 8),
+            (false, true)
+        );
+        assert_eq!(
+            moe_mmq_tile_choice(&def, Q8_0, 24, 1024, 256, 8, 8),
+            (true, false)
+        );
+
+        // Disabling wide_bn_small_tile keeps BM=32 on BN=64 even at shallow k.
+        let no_small_wide = fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "moe_mmq.wide_bn_small_tile=false")],
+        );
+        assert_eq!(
+            moe_mmq_tile_choice(&no_small_wide, Q4K, 24, 512, 256, 8, 8),
+            (true, false)
+        );
+        assert_eq!(
+            moe_mmq_tile_choice(&no_small_wide, Q4K, 25, 512, 256, 8, 8),
+            (false, true)
+        );
+
+        // Raising wide_bn_max_k and disabling bm32 (0 disables even when avg_rows == 0).
+        let tuned = fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "moe_mmq.bm32_max_avg_rows=0,moe_mmq.wide_bn_max_k=2048",
+            )],
+        );
+        assert_eq!(
+            moe_mmq_tile_choice(&tuned, Q4K, 1, 2048, 256, 64, 2),
+            (false, true)
+        );
+        assert_eq!(
+            moe_mmq_tile_choice(&tuned, Q4K, 1, 2049, 256, 64, 2),
+            (false, false)
+        );
     }
 }

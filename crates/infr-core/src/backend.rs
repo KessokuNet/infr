@@ -71,18 +71,24 @@ pub struct Capabilities {
     /// f8 (== fp8, E4M3/E5M2) storage/convert support (`VK_EXT_shader_float8`-class). infr has no
     /// scalar f8 math path today; this exists for symmetry / future use. False on RDNA3.
     pub f8: bool,
-    /// The (M,N,K) tile the cooperative-matrix unit accepts for f8 (E4M3/E5M2) A/B components —
-    /// the fp8 coopmat GEMM tier. Detected by enumerating the device's coopmat configs; NOT a
-    /// subset of `coopmat_f16` (a unit can do f16 components but not f8). Only
-    /// [`COOPMAT_TILE_16`] is ever selected (no f8 8x8x16 kernels exist). `None` on all
-    /// pre-RDNA4/pre-Ada HW.
+    /// The (M,N,K) tile the cooperative-matrix unit accepts for f8 (E4M3) A/B components —
+    /// the fp8 coopmat GEMM tier (`native_gemm_f8cm_q8_0.comp` declares `floate4m3_t` operands).
+    /// Detected by enumerating the device's coopmat configs; NOT a subset of `coopmat_f16` (a unit
+    /// can do f16 components but not f8). Only [`COOPMAT_TILE_16`] is ever selected (no f8 8x8x16
+    /// kernels exist). `None` on all pre-RDNA4/pre-Ada HW.
     pub coopmat_f8: Option<(u32, u32, u32)>,
+    /// Native FP4 (`E2M1`) cooperative-matrix hardware capability: `VK_KHR_cooperative_matrix`,
+    /// `VK_EXT_shader_ocp_microscaling_types` (`shaderFloat4`), and a trusted cooperative-matrix
+    /// config accepting `VK_COMPONENT_TYPE_FLOAT4_E2M1_EXT` for both A and B operands. False on
+    /// pre-Blackwell / pre-CDNA4 hardware (and on CPU/Metal).
+    pub f4_coopmat: bool,
     /// i8 (== int8) storage & math in shaders (`shaderInt8`) — the scalar integer path.
     pub i8: bool,
-    /// The device advertises packed i8 dot-product (`VK_KHR_shader_integer_dot_product` /
-    /// `dotPacked4x8AccSat`, core in Vulkan 1.3) — the decode i8 `mmv` path's dp4a accumulate. A
-    /// SEPARATE primitive from coopmat (hence not `coopmat_i8`). False = route to the scalar
-    /// dequant GEMV (needs no extension). Independent of `f16`/`coopmat_f16`.
+    /// Hardware-accelerated packed i8 dot-product (`VK_KHR_shader_integer_dot_product` /
+    /// `dotPacked4x8EXT`, core in Vulkan 1.3, with `integerDotProduct4x8BitPackedSignedAccelerated`
+    /// set on Vulkan) — the decode i8 `mmv` path's dp4a accumulate. Software-emulated driver paths
+    /// leave this `false` so kernels route to native float instead. A SEPARATE primitive from
+    /// coopmat (hence not `coopmat_i8`). Independent of `f16`/`coopmat_f16`.
     pub i8_dot: bool,
     /// `i8_dot` and the driver reports the packed signed 4x8 dot as hardware-accelerated. False
     /// on GPUs that emulate dp4a in ALU (AMD GCN), where fp32 FMA kernels beat it.
@@ -96,18 +102,32 @@ pub struct Capabilities {
     /// the adapter only dispatches it when `INFR_I8_COOPMAT=1` is also set (default off) — see
     /// adapter.rs's `Op::Linear` GEMM branch. The Vulkan backend adds a third gate the other
     /// tiers have no equivalent of: the kernel reads its accumulator elements at a (row,col)
-    /// mapping the cooperative-matrix spec fixes per IMPLEMENTATION, so that mapping is checked
-    /// against a known-answer product on the actual device before the tier is armed
-    /// (`VulkanBackend::verify_i8_coopmat_layout`).
+    /// mapping the cooperative-matrix spec fixes per IMPLEMENTATION, so that mapping is read
+    /// back from a known-answer product on the actual device, and the tier is armed only when it
+    /// is one a kernel build exists for (`VulkanBackend::verify_i8_coopmat_layout`).
     pub coopmat_i8: Option<(u32, u32, u32)>,
     /// bf16 (bfloat16) scalar storage/convert support (`VK_KHR_shader_bfloat16`-class). Distinct
     /// from `f16` (IEEE half): same 16 bits but 8 exponent / 7 mantissa. False on RDNA3.
     pub bf16: bool,
+    /// Hardware-accelerated bfloat16 dot-product (`VK_KHR_shader_bfloat16`'s
+    /// `shaderBFloat16DotProduct` feature). Distinct from scalar `bf16` and `coopmat_bf16`.
+    /// False on pre-RDNA4/pre-Ada hardware.
+    pub bf16_dot: bool,
     /// The (M,N,K) tile the cooperative-matrix unit accepts for bf16 components
     /// (bf16×bf16→bf16/f32). Enumerated from the device's coopmat config list (raw
     /// `VK_COMPONENT_TYPE_BFLOAT16_KHR`, confirmed on RDNA4/Navi44). NOT a subset of
     /// `coopmat_f16`. Only [`COOPMAT_TILE_16`] is ever selected. `None` on all pre-RDNA4 HW.
     pub coopmat_bf16: Option<(u32, u32, u32)>,
+    /// `VK_NV_cooperative_matrix2` passed the full feature + flexible-dimensions gate (all seven
+    /// coopmat2 feature bits, `bufferDeviceAddress`, workgroup-scope fp16×fp16→fp16/fp32 flexible
+    /// tiles at 128 and 256 invocations, `maxDimension >= 512`, and usable
+    /// `VK_KHR_cooperative_matrix`). False on devices without qualifying coopmat2 support (or when
+    /// coopmat is masked off).
+    pub coopmat2: bool,
+    /// `VK_NV_cooperative_vector` (`cooperativeVector` feature bit) — hardware cooperative-vector
+    /// matrix-vector multiply-accumulate (`coopVecMatMulAddNV`) for small-batch / decode GEMV.
+    /// False on devices that do not advertise the extension or leave `cooperativeVector` false.
+    pub coopvec: bool,
     /// Supported subgroup-size range (`VkPhysicalDeviceSubgroupSizeControlProperties`). The coopmat
     /// GEMM pins `requiredSubgroupSize = 32` (RDNA3 wave32); a device whose range excludes 32 can't
     /// run the pinned kernel and must fall back to a non-pinned variant. `(0, 0)` =
@@ -122,9 +142,13 @@ pub struct Capabilities {
     /// `subgroup_min <= 16` (SIMD8/SIMD16 EUs — Intel Arc, future small-subgroup GPUs) default
     /// to 16, everything else (RADV wave32, NVIDIA warp32) defaults to 32. Every OTHER pinned-32
     /// kernel (rmsnorm/softmax/coopmat GEMM/attention…) is unaffected by this field.
-    /// `INFR_SG=16|32` overrides for A/B; a request the device can't pin falls back to 32.
+    /// `INFR_TUNE=device.sg_pref=16|32` overrides for A/B; a request the device can't pin falls
+    /// back to 32.
     /// 0 on backends without subgroup pinning (CPU/Metal — the field gates Vulkan shader picks).
     pub sg_pref: u32,
+    /// `VK_KHR_shader_subgroup_rotate` (core in Vulkan 1.4, `shaderSubgroupRotate` feature bit) —
+    /// hardware subgroup rotate instructions (`subgroupRotate`) for warp reductions and shuffles.
+    pub subgroup_rotate: bool,
     /// `VkPhysicalDeviceProperties.deviceType == INTEGRATED_GPU` — an iGPU/APU sharing the CPU's
     /// memory controller and carrying one to two ORDERS OF MAGNITUDE less compute than the
     /// discrete cards every dispatch shape here is tuned for (a Ryzen 9950X3D's RDNA2 iGPU is
@@ -143,6 +167,13 @@ pub struct Capabilities {
     /// else 0 = UNKNOWN. ADVISORY only — it scales the `integrated` chunk budget where present.
     /// Never gate correctness on it: most drivers report nothing.
     pub compute_units: u32,
+    /// Backend-chosen default prefill chunk height (positive rows per forward), e.g. Vulkan's
+    /// `submit.ubatch_rows` tuning parameter. When `Some(rows)`, the seam's `default_ubatch_rows`
+    /// uses `rows` instead of deriving a default from `integrated`/`compute_units` (`None` keeps
+    /// that fallback, leaving CPU, Metal, and existing test fixtures unchanged). Explicit
+    /// `device.ubatch` / `INFR_UBATCH` / `--ubatch` and adaptive VRAM placement clamps still
+    /// apply on top.
+    pub default_ubatch: Option<usize>,
     /// `VkPhysicalDeviceVulkan12Features.bufferDeviceAddress` — the device can hand a shader a
     /// 64-bit `VkDeviceAddress` for a buffer (`GL_EXT_buffer_reference`), so a kernel may read a
     /// buffer LARGER than `maxStorageBufferRange` (one SSBO binding's ~4 GiB reach on RADV). infr's
@@ -358,6 +389,10 @@ impl Capabilities {
     pub fn f8_coopmat(&self) -> bool {
         self.coopmat_f8 == Some(COOPMAT_TILE_16)
     }
+    /// Native FP4 (`E2M1`) cooperative-matrix hardware capability (see `f4_coopmat`).
+    pub fn f4_coopmat(&self) -> bool {
+        self.f4_coopmat
+    }
     /// 16x16x16 i8 coopmat available — DETECTION ONLY, the adapter additionally requires
     /// `INFR_I8_COOPMAT=1` (see `coopmat_i8`).
     pub fn i8_coopmat(&self) -> bool {
@@ -406,6 +441,11 @@ impl KvAllocCost {
             large_from,
             overhead,
         }
+    }
+
+    /// The size from which a buffer is in the large class.
+    pub fn large_from(&self) -> u64 {
+        self.large_from
     }
 
     /// Bytes the device commits for a KV buffer of `bytes` bytes. Zero bytes is no buffer and
@@ -550,6 +590,16 @@ impl<'a> Bindings<'a> {
     }
 }
 
+/// One expert layer a backend still serves from its paged-MoE cache, as the safe-point promotion
+/// policy reads it (plan 14 Q, `seam::MoePromotion`): the layer's index, the placeholder buffer
+/// identities its role banks were registered under, and the bytes a resident promotion of it takes.
+#[derive(Clone, Debug)]
+pub struct PagedMoeLayer {
+    pub layer: usize,
+    pub buf_ids: Vec<usize>,
+    pub bytes: u64,
+}
+
 /// A compute device. Implementations: `infr-vulkan`, `infr-cpu`, `infr-metal`.
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
@@ -653,6 +703,15 @@ pub trait Backend: Send + Sync {
     /// on some other model.
     fn activation_peak(&self) -> Option<u64> {
         None
+    }
+    /// Whether [`Backend::device_alloc_room`] is a LIVE figure — free memory as the driver reports
+    /// it right now, with other processes' holdings and this process's own allocations already
+    /// netted out — rather than a best-effort total. The safe-point MoE promotion policy only runs
+    /// on a live budget: a figure that does not move with allocations cannot measure the room a
+    /// later free returned (plan 14 Q). Default `false`; the Vulkan backend answers with whether
+    /// its driver reports `VK_EXT_memory_budget`.
+    fn live_budget(&self) -> bool {
+        false
     }
     /// Open a weight-load progress scope: while the returned guard lives, this backend's weight
     /// allocations (`BufferUsage::Weights`/`HostWeights`) advance a visible progress display;
@@ -787,6 +846,13 @@ pub trait Backend: Send + Sync {
 
     fn sync(&self) -> Result<()>;
 
+    /// Mark the forwards recorded from now on as part of `phase`, for a backend that reports what
+    /// each dispatch computed in ([`crate::op_math`]). Ignored by default. The phase is backend
+    /// state that stays until the next call: the dense runner calls it before the batched prefill
+    /// and before the per-token forwards, and nothing else does, so a forward recorded on another
+    /// path (an MTP verify, a speculative draft) is filed under whichever phase was set last.
+    fn op_phase(&self, _phase: crate::op_math::Phase) {}
+
     /// Whether the currently loaded model is running any MoE expert layer through a paged VRAM
     /// cache (an expert bank too big to keep fully resident — see `infr_vulkan::pager::GpuPager`).
     /// Paged execution needs a host readback of the router's chosen expert ids BETWEEN a layer's
@@ -799,6 +865,28 @@ pub trait Backend: Send + Sync {
     /// overwhelming common case: MoE experts that fit VRAM are fully resident with zero change).
     fn moe_paged(&self) -> bool {
         false
+    }
+
+    /// The expert layers this backend still serves from its paged-MoE cache, in layer order, with
+    /// the placeholder identities and resident bytes a promotion takes (plan 14 Q). Empty for every
+    /// backend that pages nothing, and for a paged model once every lazy layer has been promoted.
+    ///
+    /// The safe-point promotion policy reads this rather than re-deriving the set: a promoted layer
+    /// leaves the backend's table, so "the next un-promoted layer" is the first entry, and a run
+    /// that never pages pays one empty `Vec`.
+    fn moe_paged_layers(&self) -> Vec<PagedMoeLayer> {
+        Vec::new()
+    }
+
+    /// Promote one paged MoE expert layer — `layer`'s role banks, identified by the placeholder
+    /// `buf_ids` from [`Backend::moe_paged_layers`] — into resident VRAM and stop paging it.
+    ///
+    /// A SAFE-POINT operation: call it between forwards, never during one. Failure leaves the layer
+    /// paged and is expected (a refused allocation is how a run learns the room is not there);
+    /// success and every no-op answer alike must leave the model running. Default: `Ok(())`
+    /// (nothing is paged).
+    fn promote_paged_moe_layer(&self, _layer: usize, _buf_ids: &[usize]) -> Result<()> {
+        Ok(())
     }
 
     /// Whether the currently loaded DENSE model streams per-layer weight blocks through a paged
@@ -1045,6 +1133,7 @@ mod tests {
         let caps = Capabilities::default();
         assert!(!caps.integrated);
         assert_eq!(caps.compute_units, 0);
+        assert_eq!(caps.default_ubatch, None);
     }
 
     /// The `copy_buffer` bounds-check helper: an oversize prefix errors instead of panicking, and

@@ -6,7 +6,7 @@
 #![cfg(target_os = "macos")]
 
 use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage};
-use infr_core::graph::{Graph, Op};
+use infr_core::graph::{AttnMask, Graph, Op};
 use infr_core::tensor::{DType, TensorDesc, TensorId};
 use infr_cpu::CpuBackend;
 use infr_metal::MetalBackend;
@@ -2444,8 +2444,8 @@ fn writekv_f16_parity() {
     assert_eq!(cpu, mtl, "WriteKv f16 cache bytes must be identical");
 }
 
-// Q8_0 KV cache (INFR_KV_Q8): the quantization on write must be BYTE-identical between the CPU
-// reference and the Metal kernel (d = amax/127 as f16, q = rint(x/d)).
+// Q8_0 KV cache (INFR_KV_TYPE_K/V=q8_0): the quantization on write must be BYTE-identical
+// between the CPU reference and the Metal kernel (d = amax/127 as f16, q = rint(x/d)).
 #[test]
 #[ignore = "requires a Metal GPU"]
 fn writekv_q8_parity() {
@@ -2550,7 +2550,7 @@ fn attention_q8_flash_parity() {
     q8_attention_test(17, 136, 128, 119, 5e-3, 260);
 }
 
-// hd=256 q8 decode (gemma + INFR_KV_Q8): the NSG=16 q8 vector instantiation.
+// hd=256 q8 decode (gemma + a q8_0 KV cache): the NSG=16 q8 vector instantiation.
 #[test]
 #[ignore = "requires a Metal GPU"]
 fn attention_q8_vec_hd256_parity() {
@@ -2725,7 +2725,7 @@ fn kvquant_newest_key_is_attended(kdt: DType, vdt: DType, kv_len: usize, hd: usi
 // shape, and coupled (quant/quant) at the scalar prefill shape. Both routes read the f16 scratch.
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_q4_0_parity() {
+fn attn_kv_q4_0_parity() {
     kvquant_attention_test(DType::F16, DType::Q4_0, 1, 200, 128, 199, 6e-3, 300);
     kvquant_newest_key_is_attended(DType::F16, DType::Q4_0, 200, 128, 301);
     kvquant_attention_test(DType::Q4_0, DType::Q4_0, 3, 6, 64, 3, 6e-3, 305);
@@ -2733,14 +2733,14 @@ fn attention_kv_q4_0_parity() {
 
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_q4_1_parity() {
+fn attn_kv_q4_1_parity() {
     kvquant_attention_test(DType::F16, DType::Q4_1, 1, 200, 128, 199, 6e-3, 310);
     kvquant_attention_test(DType::Q4_1, DType::Q4_1, 3, 6, 64, 3, 6e-3, 315);
 }
 
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_q5_0_parity() {
+fn attn_kv_q5_0_parity() {
     kvquant_attention_test(DType::F16, DType::Q5_0, 1, 200, 128, 199, 6e-3, 320);
     kvquant_newest_key_is_attended(DType::F16, DType::Q5_0, 200, 128, 321);
     kvquant_attention_test(DType::Q5_0, DType::Q5_0, 3, 6, 64, 3, 6e-3, 325);
@@ -2748,14 +2748,14 @@ fn attention_kv_q5_0_parity() {
 
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_q5_1_parity() {
+fn attn_kv_q5_1_parity() {
     kvquant_attention_test(DType::F16, DType::Q5_1, 1, 200, 128, 199, 6e-3, 330);
     kvquant_attention_test(DType::Q5_1, DType::Q5_1, 3, 6, 64, 3, 6e-3, 335);
 }
 
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_iq4_nl_parity() {
+fn attn_kv_iq4_nl_parity() {
     kvquant_attention_test(DType::F16, DType::Iq4Nl, 1, 200, 128, 199, 6e-3, 340);
     kvquant_attention_test(DType::Iq4Nl, DType::Iq4Nl, 3, 6, 64, 3, 6e-3, 345);
 }
@@ -2768,7 +2768,7 @@ fn attention_kv_iq4_nl_parity() {
 // both-sides × f16-attention precision compounding, which these tolerances bound).
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_deep_coupled_parity() {
+fn attn_kv_deep_coupled_parity() {
     for (kdt, vdt, seed) in [
         (DType::Q4_0, DType::Q4_0, 360),
         (DType::Q4_1, DType::Q4_1, 362),
@@ -2784,7 +2784,7 @@ fn attention_kv_deep_coupled_parity() {
 // Dense bf16 (near-lossless top-16-bits store, dequant <<16 → f16). Decoupled + coupled.
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_bf16_parity() {
+fn attn_kv_bf16_parity() {
     kvquant_attention_test(DType::F16, DType::Bf16, 1, 200, 128, 199, 5e-3, 350);
     kvquant_attention_test(DType::Bf16, DType::Bf16, 3, 6, 64, 3, 5e-3, 355);
 }
@@ -2793,7 +2793,7 @@ fn attention_kv_bf16_parity() {
 // a mixed f32/other request). Both backends run f32 SDPA, so a tight tolerance.
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_f32_parity() {
+fn attn_kv_f32_parity() {
     kvquant_attention_test(DType::F32, DType::F32, 1, 200, 128, 199, 1e-3, 360);
     kvquant_attention_test(DType::F32, DType::F32, 3, 6, 64, 3, 1e-3, 365);
 }
@@ -2803,7 +2803,7 @@ fn attention_kv_f32_parity() {
 // dequant plus f16-scratch storage widen the tolerance vs the block quants.
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_turbo2_parity() {
+fn attn_kv_turbo2_parity() {
     kvquant_attention_test(DType::Turbo2, DType::Turbo2, 1, 200, 128, 199, 1.2e-2, 370);
     kvquant_newest_key_is_attended(DType::Turbo2, DType::Turbo2, 200, 128, 371);
     kvquant_attention_test(DType::F16, DType::Turbo2, 3, 6, 128, 3, 1.2e-2, 375);
@@ -2811,7 +2811,7 @@ fn attention_kv_turbo2_parity() {
 
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_turbo3_parity() {
+fn attn_kv_turbo3_parity() {
     kvquant_attention_test(DType::Turbo3, DType::Turbo3, 1, 200, 128, 199, 1.2e-2, 380);
     kvquant_newest_key_is_attended(DType::Turbo3, DType::Turbo3, 200, 128, 381);
     kvquant_attention_test(DType::F16, DType::Turbo3, 3, 6, 128, 3, 1.2e-2, 385);
@@ -2819,7 +2819,7 @@ fn attention_kv_turbo3_parity() {
 
 #[test]
 #[ignore = "requires a Metal GPU"]
-fn attention_kv_turbo4_parity() {
+fn attn_kv_turbo4_parity() {
     kvquant_attention_test(DType::Turbo4, DType::Turbo4, 1, 200, 128, 199, 1.2e-2, 390);
     kvquant_newest_key_is_attended(DType::Turbo4, DType::Turbo4, 200, 128, 391);
     kvquant_attention_test(DType::F16, DType::Turbo4, 3, 6, 128, 3, 1.2e-2, 395);
@@ -3225,6 +3225,302 @@ fn attention_flash2_sliding_window_parity() {
         (vc, f16_bytes(&rand_f32(kv_len * nkv * hd, 193))),
     ];
     assert_parity(&g, &bound, dst, rows * nh * hd, 5e-3);
+}
+
+// ── B-MASKED-V-NAN, the flash prefill kernels ─────────────────────────────────────────────────
+// A flash kernel's P*V step multiplies every key of its KV block by P, and a key the causal, window
+// or kv_len mask removes carries P = 0. Where such a key is dead for the WHOLE query tile — past
+// its newest key, or below its window floor — the reference never reads its V, so `0 * inf` /
+// `0 * NaN` turning every row of the tile non-finite is a defect the kernels now avoid by staging
+// a zero V for those keys (`flash_v_frag` in attention.metal; the V staging loop of
+// `attnflash2_q8kv_t`). A key dead for only PART of a tile (the causal diagonal: masked for the
+// earlier rows, live for the later ones) still multiplies its V, as on Vulkan — closing that needs
+// a per-row select in the P*V step — so only keys dead for every row are planted here.
+
+/// One masked-V case: a single `Op::Attention` over a `dt` KV cache holding `cache_rows` rows, plus
+/// the key positions dead for every query row.
+struct MaskedVCase {
+    /// What the case covers, for assertion messages.
+    what: &'static str,
+    /// The prefill flash pipeline this shape must route to.
+    kernel: &'static str,
+    /// A sibling kernel the routing must not pick, or the case stops covering `kernel`.
+    not_kernel: &'static str,
+    rows: usize,
+    kv_len: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    pos: usize,
+    mask: AttnMask,
+    dt: DType,
+    cache_rows: usize,
+    dead: Vec<usize>,
+    seed: u64,
+}
+
+impl MaskedVCase {
+    fn cache_elems(&self) -> usize {
+        self.cache_rows * self.nkv * self.hd
+    }
+
+    /// The bound V cache: random finite values, with every element of each `dead` row set to `plant`
+    /// (f16) or every 32-element block scale of it set to `plant` (q8_0, the non-finite scale a
+    /// quantized cache can hold).
+    fn v_cache(&self, plant: f32) -> Vec<u8> {
+        let row = self.nkv * self.hd;
+        let mut v = rand_f32(self.cache_elems(), self.seed + 2);
+        if self.dt == DType::F16 {
+            for &j in &self.dead {
+                v[j * row..(j + 1) * row].fill(plant);
+            }
+            return f16_bytes(&v);
+        }
+        assert_eq!(self.dt, DType::Q8_0);
+        assert_eq!(row % 32, 0, "q8_0 blocks never straddle a row");
+        let mut b = quantize_q8_0(&v);
+        for &j in &self.dead {
+            for blk in 0..row / 32 {
+                let off = (j * (row / 32) + blk) * 34;
+                b[off..off + 2].copy_from_slice(&half::f16::from_f32(plant).to_le_bytes());
+            }
+        }
+        b
+    }
+
+    /// The graph, its bound inputs (`dst` is the `[rows, n_head, head_dim]` output) and a V cache
+    /// whose `dead` rows hold `plant`.
+    fn graph(&self, plant: f32) -> (Graph, TensorId, Vec<(TensorId, Vec<u8>)>) {
+        let mut g = Graph::new();
+        let q = g.input(TensorDesc::new(
+            vec![self.rows, self.nh, self.hd],
+            DType::F32,
+        ));
+        let kc = g.input(TensorDesc::new(
+            vec![self.cache_rows, self.nkv, self.hd],
+            self.dt,
+        ));
+        let vc = g.input(TensorDesc::new(
+            vec![self.cache_rows, self.nkv, self.hd],
+            self.dt,
+        ));
+        let dst = g.output(TensorDesc::new(
+            vec![self.rows, self.nh, self.hd],
+            DType::F32,
+        ));
+        g.push(Op::Attention {
+            q,
+            k_cache: kc,
+            v_cache: vc,
+            dst,
+            rows: self.rows as u32,
+            kv_len: self.kv_len as u32,
+            n_head: self.nh as u32,
+            n_kv: self.nkv as u32,
+            head_dim: self.hd as u32,
+            scale: 1.0 / (self.hd as f32).sqrt(),
+            mask: self.mask,
+            pos: self.pos as u32,
+            sinks: None,
+            key_bias: None,
+            comp: None,
+        });
+        let k = if self.dt == DType::F16 {
+            f16_bytes(&rand_f32(self.cache_elems(), self.seed + 1))
+        } else {
+            quantize_q8_0(&rand_f32(self.cache_elems(), self.seed + 1))
+        };
+        let bound = vec![
+            (
+                q,
+                f32_bytes(&rand_f32(self.rows * self.nh * self.hd, self.seed)),
+            ),
+            (kc, k),
+            (vc, self.v_cache(plant)),
+        ];
+        (g, dst, bound)
+    }
+
+    fn run_on(&self, be: &dyn Backend, plant: f32) -> Vec<f32> {
+        let (g, dst, bound) = self.graph(plant);
+        run(be, &g, &bound, dst, self.rows * self.nh * self.hd)
+    }
+}
+
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn attention_prefill_flash_masked_nonfinite_v() {
+    let cases = [
+        // Single-simdgroup flash (hd 72 has no cooperative instantiation): its 16-row V blocks
+        // run past the newest key into the cache's padded rows.
+        MaskedVCase {
+            what: "attnflash_f16kv hd72 causal",
+            kernel: "attnflash_f16kv",
+            not_kernel: "attnflash2_f16kv_hd128",
+            rows: 17,
+            kv_len: 136,
+            nh: 8,
+            nkv: 2,
+            hd: 72,
+            pos: 119,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 144,
+            dead: (136..144).collect(),
+            seed: 601,
+        },
+        // The same kernel's window floor: its first block starts at `lo_min & ~15`, so keys below
+        // every row's window are read (and must not be multiplied).
+        MaskedVCase {
+            what: "attnflash_f16kv hd72 window 30",
+            kernel: "attnflash_f16kv",
+            not_kernel: "attnflash2_f16kv_hd128",
+            rows: 17,
+            kv_len: 136,
+            nh: 8,
+            nkv: 2,
+            hd: 72,
+            pos: 119,
+            mask: AttnMask::SlidingWindow(30),
+            dt: DType::F16,
+            cache_rows: 144,
+            dead: (80..90).chain(136..144).collect(),
+            seed: 602,
+        },
+        // Cooperative flash at hd 128, kv_len off an 8-row block boundary: the last 8-key V
+        // fragment of the final tile reads keys past every row's causal end.
+        MaskedVCase {
+            what: "attnflash2_f16kv_hd128 causal",
+            kernel: "attnflash2_f16kv_hd128",
+            not_kernel: "attnflash_f16kv",
+            rows: 17,
+            kv_len: 134,
+            nh: 8,
+            nkv: 2,
+            hd: 128,
+            pos: 117,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 144,
+            dead: (134..136).collect(),
+            seed: 603,
+        },
+        // Cooperative flash, whole 64-key blocks below the window floor of every row.
+        MaskedVCase {
+            what: "attnflash2_f16kv_hd128 window 30",
+            kernel: "attnflash2_f16kv_hd128",
+            not_kernel: "attnflash_f16kv",
+            rows: 17,
+            kv_len: 134,
+            nh: 8,
+            nkv: 2,
+            hd: 128,
+            pos: 117,
+            mask: AttnMask::SlidingWindow(30),
+            dt: DType::F16,
+            cache_rows: 144,
+            dead: (64..88).chain(134..136).collect(),
+            seed: 604,
+        },
+        // The C=128 four-row prefill build (a 128-key block over 4 queries).
+        MaskedVCase {
+            what: "attnflash2_c128_f16kv_hd128 causal",
+            kernel: "attnflash2_c128_f16kv_hd128",
+            not_kernel: "attnflash2_f16kv_hd128",
+            rows: 4,
+            kv_len: 70,
+            nh: 16,
+            nkv: 8,
+            hd: 128,
+            pos: 66,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 80,
+            dead: (70..72).collect(),
+            seed: 605,
+        },
+        // The q8_0 cooperative flash: its V tile is dequantized into shared memory, so a dead key
+        // is a zero staged instead of a decoded inf/NaN block scale.
+        MaskedVCase {
+            what: "attnflash2_q8kv_hd128 causal",
+            kernel: "attnflash2_q8kv_hd128",
+            not_kernel: "attnvec_q8kv_hd128",
+            rows: 17,
+            kv_len: 140,
+            nh: 8,
+            nkv: 2,
+            hd: 128,
+            pos: 117,
+            mask: AttnMask::Causal,
+            dt: DType::Q8_0,
+            cache_rows: 144,
+            dead: (134..140).collect(),
+            seed: 606,
+        },
+    ];
+    for c in &cases {
+        assert!(!c.dead.is_empty(), "{}: nothing planted", c.what);
+        assert!(
+            c.dead.iter().all(|&j| j < c.cache_rows),
+            "{}: a dead key is past the bound cache",
+            c.what
+        );
+        let mtl = MetalBackend::new().expect("metal backend");
+        for plant in [f32::INFINITY, f32::NAN] {
+            let got = c.run_on(&mtl, plant);
+            let served = mtl.pipeline_cache_stats().served;
+            assert!(
+                served.contains_key(c.kernel),
+                "{}: routing built {served:?}, expected {}",
+                c.what,
+                c.kernel
+            );
+            assert!(
+                !served.contains_key(c.not_kernel),
+                "{}: routing also built {}",
+                c.what,
+                c.not_kernel
+            );
+            for (i, x) in got.iter().enumerate() {
+                assert!(
+                    x.is_finite(),
+                    "{}: planted {plant}, elem {i} = {x} — a key no row can read multiplied its V \
+                     by P = 0",
+                    c.what
+                );
+            }
+            // The reference never reads the dead keys, so it is the same output the kernel owes.
+            let want = c.run_on(&CpuBackend::new(), plant);
+            for (i, (w, m)) in want.iter().zip(&got).enumerate() {
+                let err = (w - m).abs() / w.abs().max(1.0);
+                assert!(
+                    err <= 5e-3,
+                    "{}: planted {plant}, elem {i}: cpu={w} metal={m} rel_err={err} > 5e-3",
+                    c.what
+                );
+            }
+        }
+        // With finite values there instead — what every existing flash test feeds — changing them
+        // must not move a single output bit: a dead key reaches no live row, which is the property
+        // that keeps this change live-row neutral.
+        let a = c.run_on(&mtl, 0.5);
+        let b = c.run_on(&mtl, -0.25);
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            // `to_bits` alone would call two NaNs identical; the phase above already requires a
+            // finite result, and this keeps this assertion honest on its own.
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "{}: elem {i} is not finite ({x} vs {y})",
+                c.what
+            );
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{}: elem {i} moved when the dead V rows' finite values changed ({x} vs {y})",
+                c.what
+            );
+        }
+    }
 }
 
 // Long-context decode shape (rows=1, kv_len >= 128, hd=128): routes to the VECTOR flash kernel

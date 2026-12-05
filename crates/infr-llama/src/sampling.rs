@@ -50,7 +50,7 @@ impl Sampler {
 
     /// The sampler the decode loop actually runs: ONE sequence's EXPLICIT overrides (its
     /// [`RequestCtx`], carried by the scheduler's slot) layered over [`from_cfg`](Self::from_cfg).
-    /// `req: None` (`infr run`, `bench`, every test) IS `from_cfg(cfg)` — the precedence
+    /// `req: None` (`infr run`, most of `bench`, most tests) IS `from_cfg(cfg)` — the precedence
     /// (`RequestCtx` > `Config`) is byte-for-byte what it was over `from_env()`.
     pub fn resolve(req: Option<&RequestCtx>, cfg: &infr_core::config::SamplingCfg) -> Self {
         let mut s = Self::from_cfg(cfg);
@@ -363,7 +363,7 @@ impl std::fmt::Display for UnsupportedSampling {
 impl std::error::Error for UnsupportedSampling {}
 
 /// EVERYTHING one in-flight sequence owns that is not its KV cache: its sampling config, its abort
-/// latch, and its turn on the GPU.
+/// latch, its turn on the GPU, and (for `infr bench`) the ids its decode feeds.
 ///
 /// **This used to be a `thread_local!`** (a `RequestSampling` installed by an RAII `RequestScope`),
 /// which was only sound because one generation owned one thread: `infr serve` serialised ALL
@@ -373,8 +373,9 @@ impl std::error::Error for UnsupportedSampling {}
 ///
 /// So the state is now EXPLICIT and per-sequence: the scheduler hands each in-flight sequence its
 /// own `RequestCtx`, threaded into `generate_dense_backend` as `req: Option<&RequestCtx>` and read
-/// nowhere else. `None` (`infr run`, `bench`, every test, every golden) means "inherit the process
-/// default", i.e. byte-for-byte the pre-existing behavior — there is no thread-local left on any
+/// nowhere else. `None` (`infr run`, a `bench` run that feeds no decode — a text workload, or a
+/// prefill alone — and every golden) means "inherit the process default", i.e. byte-for-byte the
+/// pre-existing behavior — there is no thread-local left on any
 /// path a decode step can reach.
 ///
 /// Shared across threads by `&`: `abort` is an atomic and `gate` is an `Arc`, so the server's
@@ -394,6 +395,10 @@ pub struct RequestCtx {
     /// Per-token log probabilities this request asked for, waiting for the text callback to take
     /// them. `None` when the request did not ask; then the decode loop computes nothing.
     logprobs: Option<std::sync::Mutex<Vec<infr_chat::TokenLogprob>>>,
+    /// Ids the decode feeds in place of the ones it samples, set by
+    /// [`with_decode_feed`](Self::with_decode_feed). `None` = the sampled ids, as every
+    /// generation that is not a benchmark feeds.
+    decode_feed: Option<Vec<u32>>,
     /// Test-only: [`aborted`](Self::aborted) answers true from this poll on, counting from zero.
     /// The prefill loop polls once before each chunk, so a test can cancel between two chunks.
     #[cfg(test)]
@@ -410,6 +415,7 @@ impl RequestCtx {
             cancel: None,
             gate: None,
             logprobs,
+            decode_feed: None,
             #[cfg(test)]
             abort_at_poll: None,
         }
@@ -425,6 +431,7 @@ impl RequestCtx {
             cancel: None,
             gate: Some(gate),
             logprobs,
+            decode_feed: None,
             #[cfg(test)]
             abort_at_poll: None,
         }
@@ -447,6 +454,24 @@ impl RequestCtx {
         &self.sampling
     }
 
+    /// Feed `ids` to the decode instead of the tokens it samples: after its `i`-th sampled token
+    /// the decode feeds `ids[i]`, so no step's input depends on the model's output. This is
+    /// `llama-bench`'s decode, which feeds random ids and never samples: on a routed-expert
+    /// model the fed ids choose the experts, so a decode fed its own tokens measures a different
+    /// load ([`crate::BenchWorkload`]). The decode still samples each step (its tokens come back,
+    /// they are only not fed), ignores EOS, and runs one step per submit, since a chained decode
+    /// feeds each step the id the device sampled. A decode of `n` tokens feeds `n - 1` ids (its
+    /// last sampled token is never fed); a feed shorter than that is refused before the prefill.
+    /// Only the dense decode loop (`generate_dense_backend`) honours a feed.
+    pub(crate) fn with_decode_feed(mut self, ids: Vec<u32>) -> Self {
+        self.decode_feed = Some(ids);
+        self
+    }
+
+    /// The ids set by [`with_decode_feed`](Self::with_decode_feed).
+    pub(crate) fn decode_feed(&self) -> Option<&[u32]> {
+        self.decode_feed.as_deref()
+    }
     /// Queue one token's log probability for the text callback to attach to the piece it belongs
     /// to. No-op when this request did not ask for log probabilities.
     pub fn push_logprob(&self, lp: infr_chat::TokenLogprob) {
@@ -834,6 +859,12 @@ const NUCLEUS_PROBE_K: usize = 1024;
 /// `top_p >= 1` now skips the selection entirely (see [`truncated_softmax`]).
 const NUCLEUS_WIDEN: usize = 8;
 
+/// The value reported for a probability that underflowed to 0 in binary32, which has no finite
+/// logarithm: `serde_json` writes `-inf` as `null`, and a client reading `logprob` as a number
+/// would choke. llama.cpp's server (`completion_token_output::logarithm`) reports the lowest
+/// finite float in that case, and so does this.
+const LOGPROB_FLOOR: f32 = f32::MIN;
+
 /// Build the truncated, normalized sampling support shared by [`sample_logits`] and
 /// [`truncated_dist`]: top-k select, temperature softmax, normalize, then the top-p (nucleus)
 /// cutoff. Returns `(idx, probs)` — parallel, ALREADY truncated to the nucleus, with `probs`
@@ -1081,38 +1112,46 @@ pub(crate) fn truncated_dist(logits: &[f32], s: Sampler) -> Vec<(u32, f32)> {
         .collect()
 }
 
-/// One token's log probability and up to `top_n` most likely alternatives, from the full
-/// temperature-scaled softmax over the logits row. Top-k/top-p/min-p truncate the SAMPLING
-/// support, but they are not part of the model's distribution: renormalizing over the nucleus
-/// reports 0.0 for a token the model was merely the most likely to emit, which is exactly the
-/// confidence signal a logprobs client reads. `temp <= 0` (greedy) reports the raw softmax, as
-/// llama.cpp's distribution sampler does when `n_probs` is set. Text is left empty for the caller
-/// that owns the tokenizer.
+/// One token's log probability and up to `top_n` most likely alternatives: the log-softmax of the
+/// whole logits row. Top-k/top-p/min-p truncate the SAMPLING support, but they are not part of
+/// the model's distribution: renormalizing over the nucleus reports 0.0 for a token the model was
+/// merely the most likely to emit, which is exactly the confidence signal a logprobs client
+/// reads. Text is left empty for the caller that owns the tokenizer.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn token_logprob(
     logits: &[f32],
-    s: Sampler,
     selected: u32,
     top_n: usize,
 ) -> infr_chat::TokenLogprob {
-    // `truncated_softmax` with an open support IS the full-vocab softmax: top_k 0 keeps every
-    // token, top_p 1 skips the nucleus cut, min_p 0 cuts nothing, and its denominator is the sum
-    // over the whole row. Its `(idx, probs)` are in ascending id order.
-    let temp = if s.temp > 0.0 { s.temp } else { 1.0 };
-    let (idx, probs) = truncated_softmax(logits, temp, 0, 1.0, 0.0);
-    let logprob = idx
-        .iter()
-        .position(|&id| id as u32 == selected)
-        .map_or(f32::NEG_INFINITY, |j| math::ln(probs[j]));
+    // The model's OWN distribution: no temperature (it is a sampling knob, applied after the
+    // distribution is fixed, and llama.cpp's `n_probs` reports without it too), and no top-k /
+    // top-p / min-p truncation, which narrows the sampling support rather than the distribution.
+    // `logits` reach here after `logit_bias` and the penalties were applied, so those ARE included.
+    //
+    // `ln p_i = l_i - max - ln(sum_j e^(l_j - max))`, taken directly rather than as the logarithm
+    // of a normalized probability, so a token whose probability underflows binary32 still gets
+    // its finite value. The normalizer is summed in binary64, because a binary32 running sum over
+    // a whole vocabulary accumulates a rounding error per term and shifts every reported value by
+    // the same amount. Its logarithm is binary32 (`math::ln`, correctly rounded): platform `ln`
+    // is barred here because its last bits differ across platforms (`tests/no_platform_libm.rs`
+    // in `infr-core`), and `infr_core::math` has no binary64 logarithm.
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = logits.iter().map(|&l| f64::from(math::exp(l - max))).sum();
+    let norm = f64::from(max) + f64::from(math::ln(sum as f32));
+    // A `-inf` logit, or a value past binary32's range, has no finite report: clamped, as below.
+    let logprob_of = |l: f32| ((f64::from(l) - norm) as f32).max(LOGPROB_FLOOR);
+    let logprob = logits
+        .get(selected as usize)
+        .map_or(LOGPROB_FLOOR, |&l| logprob_of(l));
     if top_n == 0 {
         return infr_chat::TokenLogprob::unresolved(selected, logprob, Vec::new());
     }
-    let mut dist: Vec<(u32, f32)> = idx
-        .into_iter()
-        .zip(probs)
-        .map(|(id, p)| (id as u32, p))
+    let mut dist: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(id, &l)| (id as u32, l))
         .collect();
-    // Select the top n in O(n), then sort only those n.
+    // Select the top n in O(n), then sort only those n. Log probabilities order as the logits do.
     let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     if dist.len() > top_n {
         dist.select_nth_unstable_by(top_n - 1, cmp);
@@ -1121,11 +1160,11 @@ pub(crate) fn token_logprob(
     dist.sort_unstable_by(cmp);
     let top = dist
         .into_iter()
-        .map(|(id, p)| infr_chat::TokenLogprobAlt {
+        .map(|(id, l)| infr_chat::TokenLogprobAlt {
             token: id,
             text: String::new(),
             bytes: Vec::new(),
-            logprob: math::ln(p),
+            logprob: logprob_of(l),
         })
         .collect();
     infr_chat::TokenLogprob::unresolved(selected, logprob, top)
@@ -1263,14 +1302,15 @@ mod tests {
     #[test]
     fn token_logprob_reports_the_sampled_support() {
         let logits = [0.0f32, 1.0, 2.0, 3.0];
-        let s = Sampler {
+        // An open support AT temperature 1: what the report is taken from.
+        let open = Sampler {
             temp: 1.0,
             top_k: 0,
             top_p: 1.0,
             min_p: 0.0,
         };
-        let lp = token_logprob(&logits, s, 2, 2);
-        let dist = truncated_dist(&logits, s);
+        let lp = token_logprob(&logits, 2, 2);
+        let dist = truncated_dist(&logits, open);
         let expected = dist.iter().find(|(id, _)| *id == 2).unwrap().1.ln();
         assert!((lp.logprob - expected).abs() < 1e-6);
         assert_eq!(lp.top.len(), 2);
@@ -1279,11 +1319,97 @@ mod tests {
             (lp.top[0].logprob - dist.iter().find(|(id, _)| *id == 3).unwrap().1.ln()).abs() < 1e-6
         );
 
-        let only = token_logprob(&logits, s, 2, 0);
+        let only = token_logprob(&logits, 2, 0);
         assert!(only.top.is_empty());
         assert_eq!(only.logprob, lp.logprob);
     }
 
+    /// The report is the model's distribution, not the sampler's: temperature scales the logits
+    /// before sampling, so a report taken from the scaled row would read near 0 for almost every
+    /// token at `temperature: 0.01` and then jump at `temperature: 0`.
+    #[test]
+    fn token_logprob_ignores_temperature() {
+        let logits = [0.0f32, 1.0, 2.0, 3.0];
+        let cold = Sampler {
+            temp: 0.01,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+        };
+        let scaled = truncated_dist(&logits, cold)
+            .iter()
+            .find(|(id, _)| *id == 2)
+            .unwrap()
+            .1
+            .ln();
+        assert!(
+            scaled < -10.0,
+            "a near-zero temperature would have reported {scaled}"
+        );
+        assert!(token_logprob(&logits, 2, 0).logprob > scaled);
+    }
+
+    /// Over a whole vocabulary the report stays within [`BOUND`] of an f64 log-softmax of the
+    /// row: a binary32 running normalizer accumulates a rounding error per term, which moves every
+    /// reported value by the same amount.
+    #[test]
+    fn token_logprob_is_the_log_softmax_of_a_vocabulary_sized_row() {
+        /// The report's own roundings: the binary32 logarithm of the normalizer and the final
+        /// binary32 value, each half an ulp of a number below 32.
+        const BOUND: f64 = 1e-5;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let logits: Vec<f32> = (0..151_936)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 12.0 - 6.0
+            })
+            .collect();
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = f64::from(max)
+            + logits
+                .iter()
+                .map(|&l| (f64::from(l) - f64::from(max)).exp())
+                .sum::<f64>()
+                .ln();
+        let mut worst = 0f64;
+        for id in [0u32, 1, 77_777, 151_935] {
+            let lp = token_logprob(&logits, id, 3);
+            let want = f64::from(logits[id as usize]) - lse;
+            let err = (f64::from(lp.logprob) - want).abs();
+            worst = worst.max(err);
+            assert!(err < BOUND, "token {id}: {} against {want}", lp.logprob);
+            for alt in &lp.top {
+                let want = f64::from(logits[alt.token as usize]) - lse;
+                let err = (f64::from(alt.logprob) - want).abs();
+                worst = worst.max(err);
+                assert!(
+                    err < BOUND,
+                    "token {}: {} against {want}",
+                    alt.token,
+                    alt.logprob
+                );
+            }
+        }
+        eprintln!("worst error {worst:e} against the bound {BOUND:e}");
+    }
+
+    #[test]
+    fn an_underflowing_probability_is_clamped_not_infinite() {
+        // e^0 next to e^2000 is 0 in binary32, but its log probability is still -2000 exactly:
+        // the report is the log-softmax, not the logarithm of an underflowed probability.
+        let logits = [0.0f32, 2000.0];
+        let lp = token_logprob(&logits, 0, 0);
+        assert!(lp.logprob.is_finite(), "got {}", lp.logprob);
+        assert_eq!(lp.logprob, -2000.0);
+        // A token the row rules out has no finite log probability at all: clamped.
+        let lp = token_logprob(&[f32::NEG_INFINITY, 0.0], 0, 2);
+        assert_eq!(lp.logprob, LOGPROB_FLOOR);
+        assert_eq!(lp.top[1].logprob, LOGPROB_FLOOR);
+        // llama.cpp's value, `std::numeric_limits<float>::lowest()`.
+        assert_eq!(lp.logprob, f32::MIN);
+    }
     /// The PROCESS-default sampling config these tests layer their per-request overrides over —
     /// the shipped defaults, built as a value. This is what `Sampler::resolve` /
     /// `resolve_seed` take instead of reading the environment, so these tests no longer depend on
@@ -2380,54 +2506,74 @@ mod tests {
         );
     }
 
-    /// **`top_p >= 1` with no top-k keeps the whole distribution, and gets it right**, on a row the
-    /// size of a real vocabulary: a large random row, a masked one (the shape a grammar leaves),
-    /// a heavily tied one, and a flat one, at several temperatures. A support that dropped or
-    /// duplicated a token, kept a masked one, or normalized over anything but the full row fails
+    /// The vocabulary size [`top_p_one_keeps_the_whole_distribution`]'s rows have: a real one.
+    const TOP_P_ONE_VOCAB: usize = 128_256;
+
+    /// **`top_p >= 1` with no top-k keeps the whole distribution, and gets it right**, on the row
+    /// `row` (named `shape`) at several temperatures. A support that dropped or duplicated a
+    /// token, kept a masked one, or normalized over anything but the full row fails
     /// [`assert_full_support`]. Draws over many seeds must also land only on tokens with mass,
     /// through both [`sample_logits`] and [`truncated_dist`]/[`sample_from_dist`].
     ///
     /// That the fast path is FASTER is measured, not asserted (timing in a unit test is noise);
     /// [`top_p_one_without_top_k_sorts_nothing`] asserts the mechanism that makes it so.
-    #[test]
-    fn top_p_one_without_top_k_keeps_the_whole_distribution() {
-        const VOCAB: usize = 128_256;
-        let rows = [
-            ("random", seeded_logits(VOCAB, 5, 8.0, 0, false)),
-            ("masked", seeded_logits(VOCAB, 6, 8.0, 0, true)),
-            ("tied", seeded_logits(VOCAB, 7, 4.0, 2, false)),
-            ("flat", vec![0.0f32; VOCAB]),
-        ];
-        for (shape, row) in &rows {
-            for &temp in &[0.05f32, 0.6, 1.0, 2.5] {
-                let what = format!("{shape} temp={temp}");
-                let support = assert_full_support(row, temp, &what);
-                if *shape == "masked" {
-                    assert!(
-                        support.iter().all(|&i| row[i].is_finite()),
-                        "{what}: a masked token is in the support"
-                    );
-                }
-                let s = Sampler {
-                    temp,
-                    top_k: 0,
-                    top_p: 1.0,
-                    min_p: 0.0,
-                };
-                let dist = truncated_dist(row, s);
-                assert_eq!(dist.len(), support.len(), "{what}: MTP support differs");
-                let mut rng = legal_xorshift_state(0xC0FFEE);
-                for _ in 0..64 {
-                    let t = sample_logits(row, s, &mut rng) as usize;
-                    assert!(support.contains(&t), "{what}: drew {t}, which has no mass");
-                    let t = sample_from_dist(&dist, &mut rng) as usize;
-                    assert!(
-                        support.contains(&t),
-                        "{what}: MTP drew {t}, which has no mass"
-                    );
-                }
+    fn top_p_one_keeps_the_whole_distribution(shape: &str, row: &[f32]) {
+        for &temp in &[0.05f32, 0.6, 1.0, 2.5] {
+            let what = format!("{shape} temp={temp}");
+            let support = assert_full_support(row, temp, &what);
+            if shape == "masked" {
+                assert!(
+                    support.iter().all(|&i| row[i].is_finite()),
+                    "{what}: a masked token is in the support"
+                );
+            }
+            let s = Sampler {
+                temp,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+            };
+            let dist = truncated_dist(row, s);
+            assert_eq!(dist.len(), support.len(), "{what}: MTP support differs");
+            let mut rng = legal_xorshift_state(0xC0FFEE);
+            for _ in 0..64 {
+                let t = sample_logits(row, s, &mut rng) as usize;
+                assert!(support.contains(&t), "{what}: drew {t}, which has no mass");
+                let t = sample_from_dist(&dist, &mut rng) as usize;
+                assert!(
+                    support.contains(&t),
+                    "{what}: MTP drew {t}, which has no mass"
+                );
             }
         }
+    }
+
+    /// [`top_p_one_keeps_the_whole_distribution`] on a large random row.
+    #[test]
+    fn top_p_one_without_top_k_keeps_a_random_distribution() {
+        let row = seeded_logits(TOP_P_ONE_VOCAB, 5, 8.0, 0, false);
+        top_p_one_keeps_the_whole_distribution("random", &row);
+    }
+
+    /// [`top_p_one_keeps_the_whole_distribution`] on a masked row, the shape a grammar leaves:
+    /// no masked token may be in the support.
+    #[test]
+    fn top_p_one_without_top_k_keeps_a_masked_distribution() {
+        let row = seeded_logits(TOP_P_ONE_VOCAB, 6, 8.0, 0, true);
+        top_p_one_keeps_the_whole_distribution("masked", &row);
+    }
+
+    /// [`top_p_one_keeps_the_whole_distribution`] on a heavily tied row.
+    #[test]
+    fn top_p_one_without_top_k_keeps_a_tied_distribution() {
+        let row = seeded_logits(TOP_P_ONE_VOCAB, 7, 4.0, 2, false);
+        top_p_one_keeps_the_whole_distribution("tied", &row);
+    }
+
+    /// [`top_p_one_keeps_the_whole_distribution`] on a flat row.
+    #[test]
+    fn top_p_one_without_top_k_keeps_a_flat_distribution() {
+        top_p_one_keeps_the_whole_distribution("flat", &vec![0.0f32; TOP_P_ONE_VOCAB]);
     }
 
     /// **The mechanism: `top_p >= 1` with no top-k sorts nothing.** The widening loop would end in

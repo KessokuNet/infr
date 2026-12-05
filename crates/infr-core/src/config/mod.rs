@@ -91,8 +91,6 @@ cfg_struct! {
         /// (`0` = wait forever, for debugging). `None` = the backend's default; the Vulkan backend
         /// refuses any other value under its minimum at creation.
         gpu_wait_timeout_ms: Option<u64> = None,
-        /// `INFR_SG`: subgroup-size preference, exactly 16 or 32. `None` = vendor-derived.
-        subgroup_pref: Option<u32> = None,
         /// Worker threads. Sourced from the CLI's `-t`; still PUBLISHED as `RAYON_NUM_THREADS`
         /// because rayon has no other input. Not an `INFR_*` knob.
         threads: Option<usize> = None,
@@ -145,10 +143,10 @@ cfg_struct! {
         type_k_specified: bool = false,
         /// `INFR_KV_TYPE_V`: requested V-cache dtype.
         type_v: Option<DType> = None,
+        /// `INFR_KV_Q8`: a q8_0 fallback for each side `type_k` / `type_v` leaves unnamed.
+        force_q8: bool = false,
         /// Was `INFR_KV_TYPE_V` supplied at all (see [`KvCfg::type_k_specified`])?
         type_v_specified: bool = false,
-        /// `INFR_KV_Q8`: the legacy both-sides-q8 alias.
-        force_q8: bool = false,
         /// `INFR_KV_SLOTS`: prefix-cache slots.
         slots: usize = 4,
         /// `INFR_NO_KV_RING` (inverted): the SWA ring cache.
@@ -203,12 +201,15 @@ cfg_struct! {
         ///
         /// - `None` (the default) is automatic. The CPU backend keeps the zero-copy mmap path when
         ///   the weights fit host memory. Otherwise an arena is sized from what the host can spare,
-        ///   or the mmap path stays when nothing can be measured or too little is free. On a
+        ///   or the mmap path stays when nothing can be measured or too little is free. On a GPU,
+        ///   a KV cache spilled to system RAM (`kv.overflow`) is priced first and the arena takes
+        ///   what it leaves. On a
         ///   unified-memory GPU the automatic answer is no arena at all: blocks are read from the
         ///   file straight into the GPU-visible arena above, as with `dram_bypass`.
         /// - `Some(0)` keeps the mmap path.
         /// - Any other size is the arena's budget, on unified memory too (a budget too small to
-        ///   seat one block keeps the mmap path).
+        ///   seat one block keeps the mmap path). A spilled KV cache that does not fit beside it is
+        ///   refused at load.
         ///
         /// `dram_bypass` outranks every value here: the GPU tiers then read through with no
         /// arena, and the CPU backend keeps the mmap path.
@@ -269,45 +270,16 @@ cfg_struct! {
 }
 
 cfg_struct! {
-    /// The native GEMV knob family. Every field is an ALIAS of a Vulkan tuning parameter
-    /// (`gemv.*`, `gemv_rm.*`, `gemv_sg.*`, `gemv_id_sg.*`; `infr tune list` names them): the
-    /// backend's tuning resolver reads these fields and writes the parameter at the level that set
-    /// them ([`tune::TUNE_ALIASES`]), and the kernels read the parameter.
-    GemvCfg / PartialGemvCfg {
-        /// `INFR_NO_GEMV_RM`: force the RM=1 path.
-        no_rm: bool = false,
-        /// `INFR_GEMV_RM`: the RM factor.
-        rm: u32 = 2,
-        /// `INFR_GEMV_RM_MAXOUT`.
-        rm_maxout: usize = usize::MAX,
-        /// `INFR_GEMV_RM_MINOUT`.
-        rm_minout: usize = 2048,
-        /// `INFR_NO_GEMV_SG`.
-        no_sg: bool = false,
-        /// `INFR_NO_GEMV_ID_SG`.
-        no_id_sg: bool = false,
-        /// `INFR_GEMV_SG_MINOUT`.
-        sg_minout: usize = 2048,
-        /// `INFR_GEMV_SG_MAXOUT`.
-        sg_maxout: usize = 8192,
-        /// `INFR_GEMV_SG_NR`.
-        sg_nr: u32 = 2,
-        /// The selected GEMV variant, COMPUTED from two keys exactly as `GemvKnobs::resolve`
-        /// does it: `INFR_NO_GEMV_REG` present ⇒ `None` (and it silently wins over
-        /// `INFR_GEMV_VARIANT`); otherwise `INFR_GEMV_VARIANT`, else `Some("reg")`.
-        variant: Option<String> = Some("reg".to_string()),
-    }
-}
-
-cfg_struct! {
     /// How the Vulkan backend resolves its per-device tuning parameters (`infr-vulkan`'s `tuning`
     /// module; `infr tune show` prints the result). The values themselves are set under
     /// [`VulkanCfg::tune`].
     TuningCfg / PartialTuningCfg {
         /// `INFR_TUNE_FILE`: a tuning file of rows in the built-in table's schema, applied above
         /// the built-in rows and below every config, environment and command-line setting. A
-        /// value in it that fails validation is a hard error. Relative to the config file's folder
-        /// when set in a config file, to the working directory from the environment or `--set`.
+        /// value in it that fails validation is a hard error, but for a device listing, which
+        /// prints `not known: the tuning does not resolve (…)` for the figure instead. Relative
+        /// to the config file's folder when set in a config file, to the working directory from
+        /// the environment or `--set`.
         file: Option<PathBuf> = None,
         /// `INFR_TUNE_NO_ROWS` (inverted): apply the built-in table's device-class and device
         /// rows. `false` resolves every parameter from its generic default (and the user's
@@ -325,16 +297,8 @@ cfg_struct! {
     /// `true` when the feature is on; the env layer inverts the `INFR_NO_*` spellings. The four
     /// `no_*` fields are the sanctioned exceptions — their EFFECT is negative, so a positive
     /// name would be a lie.
-    ///
-    /// The fields listed in [`tune::TUNE_ALIASES`] (`flash_splits`, `pv_splits`,
-    /// `flash_min_rows`, `flash_bm32`, `mmv_mw_warps`, `moe_small_m`, `canvas_chunk_n`,
-    /// `i8cm_kq`, `kq_fma_gemv`, `gfx_queue`, the `gemv` group) are aliases of Vulkan tuning
-    /// parameters: they keep their
-    /// spelling and meaning, and the backend's tuning resolver turns them into the parameter.
     VulkanCfg / PartialVulkanCfg {
         subs {
-            /// The GEMV family.
-            gemv: GemvCfg => PartialGemvCfg,
             /// How the per-device tuning parameters are resolved.
             tuning: TuningCfg => PartialTuningCfg,
         }
@@ -349,23 +313,12 @@ cfg_struct! {
         coopmat: bool = true,
         /// `INFR_CM_8X8`: the 8x8x16 coopmat shape (Intel Arc XMX opt-in).
         coopmat_8x8: bool = false,
-        /// `INFR_BF16_COOPMAT`.
-        bf16_coopmat: bool = false,
-        /// `INFR_F8_COOPMAT`.
-        f8_coopmat: bool = false,
         /// `INFR_F8_PREPACK`.
         f8_prepack: bool = false,
         /// `INFR_I8_COOPMAT`.
         i8_coopmat: bool = false,
         /// `INFR_I8_ROW_SCALE`.
         i8_row_scale: bool = false,
-        /// `INFR_NO_I8CM_KQ` (inverted): the int8 cooperative-matrix K-quant prefill GEMM
-        /// (`native_gemm_i8cm_kq.comp`) on the devices it was measured faster on.
-        i8cm_kq: bool = true,
-        /// `INFR_NO_DP4A_KQ` (inverted): the packed-int8-dot K-quant prefill GEMM
-        /// (`native_gemm_dp4a_kq.comp`) as the non-coopmat tier's K-quant GEMM; off, those
-        /// shapes take the per-dtype `native_gemm_mmq_*` tile.
-        dp4a_kq: bool = true,
         /// `INFR_NO_F16` (inverted).
         f16: bool = true,
         /// `INFR_NO_I8DOT` (inverted).
@@ -425,11 +378,6 @@ cfg_struct! {
         mmv_m4: bool = true,
         /// `INFR_NO_MMV_O4` (inverted).
         mmv_o4: bool = true,
-        /// `INFR_MMV_MW`, TRI-state: `None` = vendor default, `Some(false)` = `"0"` (force off),
-        /// `Some(true)` = any other value (force on). Three different dtype lists.
-        mmv_mw: Option<bool> = None,
-        /// `INFR_MMV_MW_WARPS`.
-        mmv_mw_warps: Option<usize> = None,
         /// `INFR_MMV_FUSE_QUANT` — fuse the per-Linear `quant_q8` dispatch into the decode
         /// GEMV kernel (inline f32→int8 quantization per 32-block). Q4_K/Q6_K only, opt-in.
         mmv_fuse_quant: bool = false,
@@ -441,18 +389,7 @@ cfg_struct! {
         f32_mrow: bool = true,
         /// `INFR_NO_F32_V4` (inverted).
         f32_v4: bool = true,
-        /// `INFR_MOE_SMALL_M` (`tier::EnvRows`, clamped 0..=64 by the accessor — an unclamped
-        /// override trips the amdgpu ring watchdog).
-        moe_small_m: usize = 8,
-        /// `INFR_CANVAS_CHUNK_N` (`tier::EnvRows`, floored at 1).
-        canvas_chunk_n: usize = 3,
 
-        /// `INFR_FLASH_SPLITS`.
-        flash_splits: Option<usize> = None,
-        /// `INFR_FLASH_BM`: compared to the LITERAL `"32"`, not parsed as an int.
-        flash_bm32: bool = false,
-        /// `INFR_FLASH_MIN_ROWS`.
-        flash_min_rows: usize = 24,
         /// `INFR_FLASH_STAGE`.
         flash_stage: bool = false,
         /// `INFR_FLASH_DEQUANT`.
@@ -465,8 +402,6 @@ cfg_struct! {
         qk_warp: bool = true,
         /// `INFR_NO_PV_WARP` (inverted).
         pv_warp: bool = true,
-        /// `INFR_PV_SPLITS`.
-        pv_splits: Option<usize> = None,
         /// `INFR_NO_ATTN_HD`: a `presence` knob despite the `NO_` spelling — sanctioned negative
         /// field.
         no_attn_hd_spec: bool = false,
@@ -503,10 +438,6 @@ cfg_struct! {
         delta_strided: bool = false,
         /// `INFR_NO_PUSH_DESC` (inverted).
         push_desc: bool = true,
-        /// `INFR_GFX_QUEUE` — submit on the universal (graphics) family even where the device
-        /// rule would pick a COMPUTE-only one. An alias of the Vulkan tuning parameter
-        /// `queue.family`, which it sets to `graphics`.
-        gfx_queue: bool = false,
         /// `INFR_NO_PIPELINE_CACHE` (inverted).
         pipeline_cache_disk: bool = true,
         /// `INFR_NO_VRAM_GUARD` — sanctioned negative field.
@@ -612,6 +543,43 @@ cfg_struct! {
         spinpool: bool = true,
         /// `INFR_CPU_REPACK_MB`: repack-cache byte budget, in MiB.
         repack_mb: usize = 4096,
+        /// `INFR_CPU_PREFILL_ROWS`: weight rows one prefill `Op::Linear` task holds while its
+        /// token blocks pass over them (with [`CpuCfg::moe_blocking`], also one `Op::MoeFfn`
+        /// expert GEMM task, up to its own rows), rounded down to the route's row group (eight
+        /// rows on the grouped kernels) and at least one group. Unset: sized from the caches one
+        /// compute thread gets (`infr_plat::cache`) on the packed GEMM, eight on the per-row
+        /// kernels. Speed only: every blocking gives the same bits.
+        prefill_rows: Option<usize> = None,
+        /// `INFR_CPU_PREFILL_TOKENS`: tokens in one block of a prefill `Op::Linear` task (with
+        /// [`CpuCfg::moe_blocking`], also of an `Op::MoeFfn` expert GEMM task), the activations
+        /// it keeps in cache across its weight rows (at least one). Unset: sized from the caches,
+        /// as [`CpuCfg::prefill_rows`].
+        prefill_tokens: Option<usize> = None,
+        /// `INFR_CPU_PREFILL_SPAN`: tokens one pass over the whole weight takes before the next
+        /// pass starts, the activations every compute thread shares in the last-level cache (at
+        /// least one). Unset: sized from the caches, as [`CpuCfg::prefill_rows`].
+        prefill_span: Option<usize> = None,
+        /// Cache-block the prefill `Op::MoeFfn` expert GEMMs as the prefill `Op::Linear` is
+        /// ([`CpuCfg::prefill_rows`] and [`CpuCfg::prefill_tokens`], per bucket of the tokens
+        /// routed to one expert; no span level). Speed only: every blocking gives the same bits.
+        /// Off: on a Ryzen 9 9950X3D it gained on `infr bench`'s prompt, whose routing sends
+        /// nearly every token to one expert, but not on real text (`docs/perf/cpu.md`, "MoE
+        /// expert GEMMs"). No env key, like [`CpuCfg::reference`]:
+        /// `--set kernels.cpu.moe_blocking=true` or the TOML file.
+        moe_blocking: bool = false,
+        /// Claim the prefill `Op::MoeFfn` expert GEMM tasks largest bucket first (longest
+        /// processing time first) instead of in expert order. Speed only: every output is
+        /// written by one task either way. Off: it lost on real text on a Ryzen 9 9950X3D
+        /// (`docs/perf/cpu.md`, "MoE expert GEMMs"). No env key, like [`CpuCfg::reference`]:
+        /// `--set kernels.cpu.moe_largest_first=true` or the TOML file.
+        moe_largest_first: bool = false,
+        /// The token tile of the packed AVX-512 VNNI GEMM (Q4_K, Q5_K, Q6_K prefill and MoE
+        /// expert GEMMs): how many tokens one pass over a packed 8-row weight group feeds, `4`,
+        /// `6` or `8` ([`PackedTile`]; any other value is a config error). Unset: eight
+        /// (`docs/perf/cpu.md`, "Packed GEMM token tiles"). Speed only: every width gives the
+        /// same bits. No env key, like [`CpuCfg::reference`]: `--set kernels.cpu.packed_tile=4`
+        /// or the TOML file.
+        packed_tile: Option<PackedTile> = None,
         /// `INFR_CPU_MAX_TIER`: the widest SIMD tier the CPU backend's kernels and
         /// `infr_core::math`'s slice functions may run (`scalar`; `avx2`, `avx512` or
         /// `avx512vnni` on x86-64; `dotprod` on aarch64: a [`crate::simd::SimdTier`] name; any
@@ -707,6 +675,48 @@ cfg_struct! {
         tp_p2p: bool = true,
         /// `INFR_EP_HOST` (inverted).
         ep_p2p: bool = true,
+    }
+}
+
+/// The token tile of the CPU backend's packed AVX-512 VNNI GEMM ([`CpuCfg::packed_tile`]): how
+/// many tokens one pass over a packed 8-row weight group feeds. A wider tile reads the group
+/// fewer times per token and holds more accumulators; every width gives the same bits, since
+/// each token's sums are its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackedTile {
+    /// Four tokens a pass.
+    T4,
+    /// Six tokens a pass.
+    T6,
+    /// Eight tokens a pass.
+    T8,
+}
+
+impl PackedTile {
+    /// Every width, narrowest first.
+    pub const ALL: [PackedTile; 3] = [PackedTile::T4, PackedTile::T6, PackedTile::T8];
+
+    /// The tokens one pass feeds.
+    pub const fn tokens(self) -> usize {
+        match self {
+            PackedTile::T4 => 4,
+            PackedTile::T6 => 6,
+            PackedTile::T8 => 8,
+        }
+    }
+}
+
+impl std::str::FromStr for PackedTile {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        let n: usize = s.trim().parse().map_err(|_| ())?;
+        Self::ALL.into_iter().find(|t| t.tokens() == n).ok_or(())
+    }
+}
+
+impl std::fmt::Display for PackedTile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.tokens())
     }
 }
 
@@ -1053,10 +1063,10 @@ pub enum ConfigError {
         /// The repeated path.
         path: String,
     },
-    /// An environment variable held a value the engine rejects LOUDLY (`INFR_SG`,
-    /// `INFR_SUBMIT_DISPATCHES`, the three multi-GPU device lists, and `INFR_TUNE`, which was born
-    /// strict). Those keep erroring — that is the behaviour being preserved, not an
-    /// `unwrap_or` (R1).
+    /// An environment variable held a value the engine rejects LOUDLY (`INFR_SUBMIT_DISPATCHES`,
+    /// the three multi-GPU device lists, and `INFR_TUNE`, which was born strict, among them:
+    /// `manifest::BadValue::Error` marks every one). Those keep erroring — that is the behaviour
+    /// being preserved, not an `unwrap_or` (R1).
     #[error("{key}: {message}")]
     Env {
         /// The `INFR_*` variable.
@@ -1122,9 +1132,9 @@ impl Config {
     /// `Config::default()`.
     ///
     /// That infallibility is exactly why `VulkanBackend::new` and
-    /// `MetalBackend::new` do NOT use this: all six loud keys are `Config`-sourced, so
-    /// swallowing the layer error there would silently drop an `INFR_SG` /
-    /// `INFR_SUBMIT_DISPATCHES` / device-list / `INFR_TUNE` rejection a caller gets today. They build the same
+    /// `MetalBackend::new` do NOT use this: every loud key is `Config`-sourced, so swallowing the
+    /// layer error there would silently drop an `INFR_SUBMIT_DISPATCHES` / device-list /
+    /// `INFR_TUNE` rejection a caller gets today. They build the same
     /// fold with `ConfigLayer::env()?` instead.
     pub fn load_from_env() -> Config {
         let layer = ConfigLayer::env().unwrap_or_default();

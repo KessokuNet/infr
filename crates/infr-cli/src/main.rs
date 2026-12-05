@@ -25,10 +25,10 @@ struct Cli {
     #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
-    /// Set one config field: `--set kernels.vulkan.flash_splits=2`. Repeatable. The path is the
-    /// CONFIG path (the same one the TOML file uses), never the `INFR_*` name — they are not 1:1.
-    /// ADDITIVE to the dedicated flags: where both name the same field the dedicated flag wins and
-    /// says so; the same path twice, or an unknown path, is an error.
+    /// Set one config field: `--set kernels.vulkan.tune.attn_flash.splits=2`. Repeatable. The path
+    /// is the CONFIG path (the same one the TOML file uses), never the `INFR_*` name — they are not
+    /// 1:1. ADDITIVE to the dedicated flags: where both name the same field the dedicated flag wins
+    /// and says so; the same path twice, or an unknown path, is an error.
     #[arg(long = "set", value_name = "PATH=VALUE", global = true)]
     set: Vec<String>,
 
@@ -343,7 +343,9 @@ enum Against {
 enum TuneCmd {
     /// The device, the key the tuning table matches it by, the rows that matched, then every
     /// parameter's value and the level it came from (default, a table row, the tuning file, or a
-    /// config / environment / command-line setting).
+    /// config / environment / command-line setting). Settles the last-level cache figure
+    /// (`device.llc_bytes`), running the bandwidth sweep once if no setting, row or kept
+    /// measurement gives it.
     Show {
         /// Vulkan device (`Vulkan0`, `Vulkan1`, …). Unset = the default device.
         #[arg(long)]
@@ -412,6 +414,11 @@ enum TuneCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Audit the built-in Vulkan tuning table (`table.toml`) against the built-in device
+    /// fixtures: warn on redundant row entries that already equal the resolved default, and on
+    /// non-default values set by two or more rows whose generic default should be reviewed. Runs
+    /// offline without opening any Vulkan device.
+    Audit,
 }
 
 #[derive(Subcommand)]
@@ -427,10 +434,17 @@ enum Cmd {
     /// List the Vulkan physical devices infr can see — index, name, type, VRAM — marking the
     /// device the default (no `--dev`) path binds. The index is the `--dev VulkanN` / `INFR_DEV`
     /// handle. Reports each device's external-memory extensions (GPU↔GPU / dma-buf feasibility).
+    /// List the Vulkan GPUs infr can see — index, name, type, VRAM — marking the device the
+    /// default (no `--dev`) path binds. The index is the `--dev VulkanN` / `INFR_DEV` handle; CPU
+    /// devices (llvmpipe, lavapipe) are not listed and take no index. Reports each device's
+    /// external-memory extensions (GPU↔GPU / dma-buf feasibility) and its last-level cache
+    /// figure (`device.llc_bytes`) where a setting, a table row or a kept measurement gives it,
+    /// without opening the device; `infr tune show` measures a device that has none.
     Devices,
     /// The per-device Vulkan kernel tuning parameters: which value each one has on a device and
-    /// where it came from (`show`), every parameter with its range and default rule (`list`), or
-    /// whether the device is still within tolerance of the CPU reference with them (`check`).
+    /// where it came from (`show`), every parameter with its range and default rule (`list`),
+    /// whether the device is still within tolerance of the CPU reference with them (`check`), or
+    /// an offline audit of the built-in tuning table (`audit`).
     Tune {
         #[command(subcommand)]
         action: TuneCmd,
@@ -551,6 +565,14 @@ enum Cmd {
         /// Emit `[{"avg_ts": X}]` (same shape as `llama-bench -o json`) for scripted comparison.
         #[arg(long)]
         json: bool,
+        /// What the run feeds the model. `llama-bench` (the default): random ids for the prefill,
+        /// the depth fill and every decode step, as `llama-bench` feeds, so a figure compares with
+        /// its figure. `text`: the built-in text (a frozen sample of infr's own docs and code) for
+        /// the prefill and the depth fill, and the model's own greedy tokens for the decode, as a
+        /// real session feeds; `text:FILE` does the same from FILE. A text shorter than the run
+        /// needs is refused, never repeated. Every result line names its workload.
+        #[arg(long, value_name = "WORKLOAD")]
+        workload: Option<String>,
         /// Shared device/config flags: `--dev` (Vulkan/metal/cpu), `-u`/`--ubatch`, `-t`/`--threads`
         /// (`--ctx` is accepted too; it just sets INFR_CTX).
         #[command(flatten)]
@@ -765,6 +787,7 @@ fn run() -> anyhow::Result<()> {
     let cfg = Arc::new(Config::load(&overrides)?);
     publish_thread_count(&cfg);
     publish_profile_out(&cfg);
+    arm_device_report(&cfg, &cmd);
     // WHICH paths a layer actually specified — the one thing a resolved `Config` cannot answer,
     // and the input the model-recommended sampling defaults need (they may only fill a knob nobody
     // named). This used to be answered by re-publishing the values into the environment and
@@ -817,10 +840,13 @@ fn cli_flag_layer(cmd: &Cmd) -> anyhow::Result<PartialConfig> {
             }
         }
         Cmd::Tune { action } => {
-            let (TuneCmd::Show { dev, .. }
-            | TuneCmd::List { dev, .. }
-            | TuneCmd::Check { dev, .. }) = action;
-            if let Some(d) = dev.as_deref() {
+            let dev = match action {
+                TuneCmd::Show { dev, .. }
+                | TuneCmd::List { dev, .. }
+                | TuneCmd::Check { dev, .. } => dev.as_deref(),
+                TuneCmd::Audit => None,
+            };
+            if let Some(d) = dev {
                 match parse_dev_spec(d).with_context(|| format!("invalid --dev `{d}`"))? {
                     backend @ Backend::Vulkan(_) => {
                         layer.device.dev = Some(Some(dev_spec_of(&backend)));
@@ -886,6 +912,7 @@ fn dispatch(
             reps,
             ngl,
             json,
+            workload,
             ..
         } => cmd_bench(&model, n_prompt, n_gen, depth, pg, reps, ngl, json, cfg),
         Cmd::Perplexity {
@@ -903,6 +930,9 @@ fn dispatch(
             dimensions,
             ..
         } => cmd_embed(&model, &input, &images, dimensions, cfg),
+        } => cmd_bench(
+            &model, n_prompt, n_gen, depth, pg, reps, ngl, json, workload, cfg,
+        ),
         Cmd::Compare {
             models,
             sweep,
@@ -1069,6 +1099,39 @@ fn publish_profile_out(cfg: &Config) {
     infr_prof_rt::set_trace_out(cfg.prof.trace.as_deref().and_then(|p| p.to_str()));
 }
 
+/// `prof.ops` → the profiler runtime's exit report, armed here once for every backend, so a run
+/// that times nothing (Metal without `prof.metal_device_time`, a decode that only replays) says so
+/// at exit instead of printing nothing. Pushed for the same reason as [`publish_profile_out`].
+fn arm_device_report(cfg: &Config, cmd: &Cmd) {
+    if wants_device_report(cfg, cmd) {
+        infr_prof_rt::arm_device_report();
+    }
+}
+
+/// Whether [`arm_device_report`] arms: `prof.ops` is on and `cmd` can run a model in this process
+/// ([`runs_a_model`]). A command that cannot would report "nothing timed" about work it never
+/// meant to do.
+fn wants_device_report(cfg: &Config, cmd: &Cmd) -> bool {
+    cfg.prof.ops && runs_a_model(cmd)
+}
+
+/// Does `cmd` run model forwards in this process? `compare` does not here: its `infr bench`
+/// children report for themselves, into the same `prof.out`, which an armed parent would print a
+/// false empty report after and overwrite. Its one in-process run, a diffusion-gemma model's,
+/// arms the report itself ([`ModelBench::dg_infr`]). That keeps the parent out of `prof.out` for
+/// every `compare` but a `--sweep` mixing a diffusion-gemma model with others: there the parent
+/// is armed and its exit report still overwrites the last child's file (backlog B-PROF-SWEEP-OUT).
+fn runs_a_model(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Run { .. } | Cmd::Serve { .. } | Cmd::Multi { .. } | Cmd::Bench { .. } => true,
+        Cmd::Tune { action } => match action {
+            TuneCmd::Check { .. } => true,
+            TuneCmd::Show { .. } | TuneCmd::List { .. } | TuneCmd::Audit => false,
+        },
+        Cmd::Pull { .. } | Cmd::Devices | Cmd::Compare { .. } => false,
+    }
+}
+
 /// Is `path` a usable LOCAL model: an existing regular FILE whose extension is `.gguf`
 /// (case-insensitive)? A directory, a wrong-extension file, or a missing path is NOT local — the
 /// gate that keeps `resolve` from treating a cwd entry that merely collides with an `org/repo` ref
@@ -1118,12 +1181,13 @@ fn resolve(model: &str, cfg: &Config) -> anyhow::Result<(PathBuf, Option<PathBuf
 }
 
 /// `infr devices` — enumerate the Vulkan physical devices (index/name/type/VRAM), mark the default
-/// pick, and report external-memory extensions so the multi-GPU campaign can see the P2P surface.
+/// pick, and report external-memory extensions so the multi-GPU campaign can see the P2P surface,
+/// and each device's last-level cache figure as far as it is known without opening the device.
 fn cmd_devices(cfg: &Config) -> anyhow::Result<()> {
     let devs = infr_vulkan::VulkanBackend::enumerate_devices(cfg).map_err(|e| anyhow!("{e}"))?;
     if devs.is_empty() {
         // print-ok: program OUTPUT — the `infr devices` / `infr resolve` listing users pipe.
-        println!("no Vulkan physical devices found");
+        println!("no Vulkan GPU found (CPU devices such as llvmpipe are not listed)");
         return Ok(());
     }
     // print-ok: program OUTPUT — the `infr devices` / `infr resolve` listing users pipe.
@@ -1173,18 +1237,36 @@ fn cmd_devices(cfg: &Config) -> anyhow::Result<()> {
                 ext.join(", ")
             }
         );
+        // print-ok: program OUTPUT — the `infr devices` / `infr resolve` listing users pipe.
+        println!("           last-level cache: {}", llc_line(&d.llc));
     }
     Ok(())
 }
 
+/// `infr devices`' last-level cache line: the figure and where it came from.
+fn llc_line(f: &infr_vulkan::LlcFigure) -> String {
+    match f.bytes {
+        None => f.source.clone(),
+        Some(0) => format!("not known ({})", f.source),
+        Some(b) => format!(
+            "{:.1} MiB, {b} bytes ({})",
+            b as f64 / (1u64 << 20) as f64,
+            f.source
+        ),
+    }
+}
+
 /// `infr tune`: `show` and `list` print the tuning parameter set of one Vulkan device, resolved
 /// exactly as a run on it would resolve it (the same config, environment and command line), by
-/// creating the backend; `check` is [`tune_check::run`].
+/// creating the backend; `check` is [`tune_check::run`]; `audit` runs the offline built-in
+/// tuning-table audit (`infr_vulkan::tuning::audit_builtin_table`).
 fn cmd_tune(action: &TuneCmd, cfg: &Arc<Config>) -> anyhow::Result<()> {
     match action {
         TuneCmd::Show { json, .. } => {
             let be = tune_backend(cfg)?;
-            let report = be.tuning_report();
+            // Settles `device.llc_bytes`, measuring it if nothing gives it yet: this is where a
+            // user looks for the figure.
+            let report = &be.tuning_report_measured();
             if *json {
                 // print-ok: program OUTPUT — the `infr tune show --json` document.
                 println!("{}", serde_json::to_string_pretty(&tune_json(report))?);
@@ -1222,6 +1304,12 @@ fn cmd_tune(action: &TuneCmd, cfg: &Arc<Config>) -> anyhow::Result<()> {
             json,
             ..
         } => tune_check::run(model, *json, cfg),
+        TuneCmd::Audit => {
+            let audit = infr_vulkan::tuning::audit_builtin_table();
+            // print-ok: program OUTPUT — the `infr tune audit` report.
+            print!("{}", audit.format());
+            Ok(())
+        }
     }
 }
 
@@ -2108,6 +2196,10 @@ struct SeamGenerator {
     /// [`infr_llama::chat::ChatModel::supports_constraint`], read at construction for the same
     /// reason.
     constrains: bool,
+    /// [`infr_llama::chat::ChatModel::supports_logprobs`], read at construction for the same
+    /// reason: the server asks it on the request path, before queueing, and a generation holds
+    /// the model's lock for its whole run.
+    logprobs: bool,
     /// [`infr_llama::chat::ChatModel::max_prompt_tokens`], `0` while unknown: read at
     /// construction, after every generation, and whenever a request is prepared while no
     /// generation holds the model (a lazily opened session only knows its size once open), so a
@@ -2129,6 +2221,7 @@ impl SeamGenerator {
             backend,
             vocab: model.render_model().config().vocab,
             constrains: model.supports_constraint(),
+            logprobs: model.supports_logprobs(),
             max_prompt: model.max_prompt_tokens().unwrap_or(0).into(),
             model: std::sync::Mutex::new(model),
             renderer: infr_llama::chat::OaiRenderer::open_with_tokenizer(gguf_path, tok, cfg)?,
@@ -2180,6 +2273,12 @@ trait GenBackend: Send + Sync {
         None
     }
 
+    /// Whether `id` is a special token the streamed text leaves out, so its `logprobs` entry
+    /// belongs to no returned text.
+    fn token_hidden(&self, _id: u32) -> bool {
+        false
+    }
+
     /// The reply budget for a request that names none: `sampling.max_new` (`INFR_MAX_NEW`; the
     /// default is `SamplingCfg`'s) off the config this backend's renderer was opened with. A
     /// trait method rather than a free function because the config is per-backend state — and
@@ -2224,6 +2323,10 @@ impl GenBackend for SeamGenerator {
 
     fn token_text(&self, id: u32) -> Option<(String, Vec<u8>)> {
         self.renderer.token_text(id)
+    }
+
+    fn token_hidden(&self, id: u32) -> bool {
+        self.renderer.token_is_hidden(id)
     }
 
     fn request_ctx(
@@ -2310,6 +2413,10 @@ impl GenBackend for ParallelGenerator {
         self.renderer.token_text(id)
     }
 
+    fn token_hidden(&self, id: u32) -> bool {
+        self.renderer.token_is_hidden(id)
+    }
+
     fn request_ctx(
         &self,
         sampling: infr_llama::sampling::RequestSampling,
@@ -2393,6 +2500,7 @@ impl infr_server::ChatGenerator for SeamGenerator {
         dimensions: Option<usize>,
     ) -> anyhow::Result<(Vec<f32>, usize)> {
         lock_recovered(&self.model).embed_image(image, dimensions)
+        self.logprobs
     }
 
     fn chat(
@@ -2452,6 +2560,31 @@ impl infr_server::ChatGenerator for SeamGenerator {
             Some(p) => run_prepared(self, p, params, cancel, on_delta),
             None => run_chat(self, messages, tools, tool_choice, params, cancel, on_delta),
         }
+    }
+
+    fn complete(
+        &self,
+        prompt: &str,
+        params: &infr_server::GenParams,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+        on_text: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<infr_server::ChatOutcome> {
+        run_completion(self, prompt, params, cancel, on_text, None)
+    }
+
+    fn complete_with_logprobs(
+        &self,
+        prompt: &str,
+        params: &infr_server::GenParams,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+        on_text: &mut dyn FnMut(&str),
+        on_logprob: &mut dyn FnMut(infr_engine::TokenLogprob),
+    ) -> anyhow::Result<infr_server::ChatOutcome> {
+        run_completion(self, prompt, params, cancel, on_text, Some(on_logprob))
+    }
+
+    fn prepare_completion(&self, prompt: &str) -> anyhow::Result<Option<(u32, Option<u32>)>> {
+        Ok(Some(count_completion_tokens(self, prompt)?))
     }
 }
 
@@ -2548,6 +2681,102 @@ impl infr_server::ChatGenerator for ParallelGenerator {
             None => run_chat(self, messages, tools, tool_choice, params, cancel, on_delta),
         }
     }
+
+    fn complete(
+        &self,
+        prompt: &str,
+        params: &infr_server::GenParams,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+        on_text: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<infr_server::ChatOutcome> {
+        run_completion(self, prompt, params, cancel, on_text, None)
+    }
+
+    fn complete_with_logprobs(
+        &self,
+        prompt: &str,
+        params: &infr_server::GenParams,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+        on_text: &mut dyn FnMut(&str),
+        on_logprob: &mut dyn FnMut(infr_engine::TokenLogprob),
+    ) -> anyhow::Result<infr_server::ChatOutcome> {
+        run_completion(self, prompt, params, cancel, on_text, Some(on_logprob))
+    }
+
+    fn prepare_completion(&self, prompt: &str) -> anyhow::Result<Option<(u32, Option<u32>)>> {
+        Ok(Some(count_completion_tokens(self, prompt)?))
+    }
+}
+
+/// The raw prompt as generation will see it (BOS included), in tokens, and the model's prompt
+/// budget — what lets the server refuse an over-long completion before it queues for a slot.
+fn count_completion_tokens(
+    be: &dyn GenBackend,
+    prompt: &str,
+) -> anyhow::Result<(u32, Option<u32>)> {
+    let renderer = be.renderer();
+    let n = renderer.count_tokens(&renderer.with_bos(prompt))?;
+    let saturate = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok((saturate(n), be.max_prompt_tokens().map(saturate)))
+}
+
+/// The `/v1/completions` body shared by every serve backend: the raw prompt (plus BOS when the model
+/// wants one) is continued as plain text, with stop sequences applied to the decoded stream.
+fn run_completion(
+    be: &dyn GenBackend,
+    prompt: &str,
+    params: &infr_server::GenParams,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    on_text: &mut dyn FnMut(&str),
+    mut on_logprob: Option<&mut dyn FnMut(infr_engine::TokenLogprob)>,
+) -> anyhow::Result<infr_server::ChatOutcome> {
+    be.weights().check()?;
+    let prompt = be.renderer().with_bos(prompt);
+    // No text and no BOS is no tokens: the request's fault, not the engine failure it would be.
+    if prompt.is_empty() {
+        return Err(infr_server::ParamError::empty_prompt().into());
+    }
+    let max_new = params
+        .max_tokens
+        .map(|v| v as usize)
+        .unwrap_or_else(|| be.max_new_default());
+    let req = be
+        .request_ctx(request_sampling(params))
+        .with_cancel(cancel.clone());
+    let mut stops = infr_server::LogprobStops::new(params.stop.clone());
+    let mut send = |out: Vec<infr_server::TokenText>| {
+        for run in out {
+            if let Some(cb) = on_logprob.as_mut() {
+                for lp in run.logprobs {
+                    cb(lp);
+                }
+            }
+            if !run.text.is_empty() {
+                on_text(&run.text);
+            }
+        }
+    };
+    let stats = be
+        .generate(&prompt, max_new, None, &req, &mut |piece: &str| {
+            send(stops.push(piece, piece_logprobs(be, &req)));
+            if stops.hit() {
+                req.abort();
+            }
+        })
+        .map_err(|e| {
+            // The request's own fault reaches the server as its typed 400: an over-long prompt,
+            // or a sampling field this backend refuses.
+            context_length_exceeded(&e, "prompt", params.max_tokens.is_some())
+                .or_else(|| unsupported_sampling(&e))
+                .unwrap_or(e)
+        })?;
+    send(stops.flush());
+    // `finish_reason`/`chat_outcome`, not a copy: `ctx_full` and `natural_stop` decide `length`
+    // versus `stop`, and `prompt_tokens` is the WHOLE prompt, cached part included.
+    Ok(chat_outcome(
+        finish_reason(stops.hit(), &stats, max_new),
+        &stats,
+    ))
 }
 
 /// The `/v1/completions` body shared by every serve backend: the raw prompt (plus BOS when the model
@@ -2652,6 +2881,20 @@ fn flush_logprobs(
     for lp in pending.drain(..) {
         on_delta(infr_engine::Delta::Logprob(lp));
     }
+/// The entries of the tokens that produced the piece the decode loop is handing over: every one
+/// it queued since the previous piece (each token's entry is queued before its text is decoded,
+/// and a token that completes no text yet adds no piece of its own), resolved against the
+/// tokenizer. A special token the stream leaves out has no text in the reply, so its entry is
+/// dropped rather than attached to text it did not produce.
+fn piece_logprobs(
+    be: &dyn GenBackend,
+    req: &infr_llama::sampling::RequestCtx,
+) -> Vec<infr_engine::TokenLogprob> {
+    req.take_logprobs()
+        .into_iter()
+        .filter(|lp| !be.token_hidden(lp.token))
+        .map(|lp| resolve_logprob(be, lp))
+        .collect()
 }
 
 /// Fill one token's `text`/`bytes` (and its alternatives') from the backend's tokenizer.
@@ -2761,6 +3004,8 @@ fn prepare(
         .map_err(|e| grammar_rejected(e, "tools"))?
     {
         let prompt = be.renderer().render(messages, tools, params.think)?;
+        refuse_logprobs_with(params, "tool_choice")?;
+        let prompt = be.renderer().render(messages, tools)?;
         return Ok(Prepared {
             prompt: format!("{prompt}<tool_call>\n"),
             plan: Plan::ForcedTool(constraint),
@@ -2778,6 +3023,7 @@ fn prepare(
         });
     };
     need_constraint("response_format")?;
+    refuse_logprobs_with(params, "response_format")?;
     let constraint = be
         .renderer()
         .response_constraint(&format.schema(), tools.filter(|_| calls))
@@ -2787,6 +3033,23 @@ fn prepare(
         plan: Plan::Json { constraint, calls },
         think: None,
     })
+}
+
+/// A grammar-constrained reply is generated through the constrained decode, which has no logprob
+/// tap: a request that asked for them is refused here, naming `logprobs`, rather than answered with
+/// an empty `logprobs` object it did not ask for.
+fn refuse_logprobs_with(
+    params: &infr_server::GenParams,
+    param: &'static str,
+) -> anyhow::Result<()> {
+    if !params.logprobs {
+        return Ok(());
+    }
+    Err(infr_server::ParamError {
+        param: "logprobs",
+        message: format!("logprobs is not supported with {param}"),
+    }
+    .into())
 }
 
 /// A grammar the engine refused, as the [`infr_server::ParamError`] naming the request field at
@@ -2900,7 +3163,7 @@ fn run_prepared(
     // the field whose constraint a backend without grammar support could not apply, `None` for an
     // unconstrained reply.
     let refusal = |e: &anyhow::Error, param: Option<&'static str>| {
-        context_length_exceeded(e, params.max_tokens.is_some())
+        context_length_exceeded(e, "messages", params.max_tokens.is_some())
             .or_else(|| unsupported_sampling(e))
             .or_else(|| unsupported_constraint(e, param?))
     };
@@ -2988,6 +3251,7 @@ fn run_prepared(
             let mut stops = infr_server::StopMatcher::new(params.stop.clone());
             // Log probabilities whose text the stop matcher has not released yet.
             let mut pending_logprobs: Vec<infr_engine::TokenLogprob> = Vec::new();
+            let mut stops = infr_server::LogprobStops::new(params.stop.clone());
             let stats = {
                 let od = &mut *on_delta;
                 // Template-prefilled thinking (the PROMPT ends with the `<think>` opener): inject
@@ -2996,6 +3260,12 @@ fn run_prepared(
                 if infr_engine::prompt_prefills_think(&prompt) {
                     stream.push("<think>", &mut *od);
                 }
+                let mut send =
+                    |out: Vec<infr_server::TokenText>, od: &mut dyn FnMut(infr_engine::Delta)| {
+                        for run in out {
+                            stream.push_with_logprobs(&run.text, run.logprobs, od);
+                        }
+                    };
                 let stats = be
                     .generate(&prompt, max_new, None, &req, &mut |piece: &str| {
                         let safe = stops.push(piece);
@@ -3003,6 +3273,7 @@ fn run_prepared(
                         if !safe.is_empty() {
                             stream.push_with_logprobs(&safe, &mut pending_logprobs, &mut *od);
                         }
+                        send(stops.push(piece, piece_logprobs(be, &req)), &mut *od);
                         // A stop sequence hit aborts THIS sequence's decode at its next poll,
                         // freeing the GPU slot promptly (the server's `cancel` already reaches it
                         // through `req`).
@@ -3025,6 +3296,7 @@ fn run_prepared(
                 if !stops.hit() {
                     flush_logprobs(&mut pending_logprobs, &mut *od);
                 }
+                send(stops.flush(), &mut *od);
                 stats
             };
             stream.finish(on_delta);
@@ -3261,39 +3533,84 @@ fn unsupported_sampling(e: &anyhow::Error) -> Option<anyhow::Error> {
 /// [`infr_server::ContextLengthExceeded`], which it answers `400 context_length_exceeded` instead
 /// of `500`; `None` for any other error.
 ///
-/// The message opens with OpenAI's own wording, because client-side error mappers match on it.
-/// Lowering `max_tokens` is suggested only when the client set it and it is part of the overflow:
-/// a reply budget the client never chose, or one of zero, is nothing it can lower. The length
-/// quoted is the usable one: the engine keeps a row of the context in reserve, so a request the
-/// size of the whole context is refused too, and quoting the full size would read as "fits".
+/// The wording is the server's (`ContextLengthExceeded`'s constructors), naming `input`, the
+/// request field the prompt came from: `messages` for a chat turn, `prompt` for a raw completion.
+/// Lowering `max_tokens` is suggested only when the client set it and it is part of the overflow.
+/// The length quoted is the usable one: the engine keeps a row of the context in reserve, so a
+/// request the size of the whole context is refused too, and quoting the full size would read as
+/// "fits".
 fn context_length_exceeded(
     e: &anyhow::Error,
+    input: &str,
     client_set_max_tokens: bool,
 ) -> Option<anyhow::Error> {
     let o = e.downcast_ref::<infr_llama::ContextOverflow>()?;
     let usable = o.max_ctx.saturating_sub(1);
-    if o.gen == 0 {
-        return Some(infr_server::ContextLengthExceeded::prompt_too_long(usable, o.prompt).into());
+    Some(
+        if o.gen == 0 {
+            infr_server::ContextLengthExceeded::prompt_too_long(input, usable, o.prompt)
+        } else {
+            infr_server::ContextLengthExceeded::reply_too_long(
+                input,
+                usable,
+                o.prompt,
+                o.gen,
+                client_set_max_tokens,
+            )
+        }
+        .into(),
+    )
+}
+
+/// `infr bench --workload`, parsed and its text read before any model loads, so a mistyped
+/// workload or an unreadable file fails before the load does.
+enum WorkloadArg {
+    LlamaBench,
+    Text {
+        label: String,
+        text: std::borrow::Cow<'static, str>,
+    },
+}
+
+impl WorkloadArg {
+    fn parse(arg: &str) -> anyhow::Result<Self> {
+        if arg == "llama-bench" {
+            return Ok(Self::LlamaBench);
+        }
+        if arg == "text" {
+            return Ok(Self::Text {
+                label: arg.to_string(),
+                text: std::borrow::Cow::Borrowed(infr_llama::BENCH_TEXT_BUILTIN),
+            });
+        }
+        match arg.strip_prefix("text:") {
+            Some(path) if !path.is_empty() => Ok(Self::Text {
+                label: arg.to_string(),
+                text: std::borrow::Cow::Owned(
+                    std::fs::read_to_string(path)
+                        .with_context(|| format!("--workload {arg}: reading {path}"))?,
+                ),
+            }),
+            _ => {
+                anyhow::bail!("--workload takes `llama-bench`, `text` or `text:FILE`, not `{arg}`")
+            }
+        }
     }
-    let advice = if client_set_max_tokens {
-        "Please reduce the length of the messages or completion."
-    } else {
-        "Please reduce the length of the messages."
-    };
-    let message = format!(
-        "This model's maximum context length is {} tokens. However, you requested {} tokens ({} \
-         in the messages, {} in the completion). {advice}",
-        usable,
-        o.prompt + o.gen,
-        o.prompt,
-        o.gen
-    );
-    Some(infr_server::ContextLengthExceeded { message }.into())
+
+    /// The workload `model` runs: a text tokenized by its own tokenizer.
+    fn load(&self, model: &infr_llama::SeamModel) -> anyhow::Result<infr_llama::BenchWorkload> {
+        match self {
+            Self::LlamaBench => Ok(infr_llama::BenchWorkload::LlamaBench),
+            Self::Text { label, text } => model.bench_text(label.clone(), text),
+        }
+    }
 }
 
 /// Benchmark prefill (pp) or decode (tg) tok/s with the same -p/-n/-d/-r interface as
-/// `llama-bench`, so `infr bench` and `llama-bench` are directly comparable. Dummy tokens (timing
-/// is data-independent), `prefill_chunk` policy for the prefill batching (the engine's real path).
+/// `llama-bench`, so `infr bench` and `llama-bench` are directly comparable: by default it feeds
+/// `llama-bench`'s workload (random ids everywhere, the decode included), which matters on a
+/// routed-expert model, where the ids choose the experts (`infr_llama::BenchWorkload`).
+/// `prefill_chunk` policy for the prefill batching (the engine's real path).
 #[allow(clippy::too_many_arguments)]
 fn cmd_bench(
     model: &str,
@@ -3304,6 +3621,7 @@ fn cmd_bench(
     reps: usize,
     ngl: usize,
     json: bool,
+    workload: Option<String>,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
     // `--dev`/`-u`/`-t` reached the engine before the model loads: `--dev` through this `cfg`
@@ -3320,6 +3638,11 @@ fn cmd_bench(
             Ok((p.trim().parse()?, g.trim().parse()?))
         })
         .transpose()?;
+    let workload_arg = workload
+        .as_deref()
+        .map(WorkloadArg::parse)
+        .transpose()?
+        .unwrap_or(WorkloadArg::LlamaBench);
     let (gguf, tok) = resolve(model, cfg)?;
     // Stamped before the model loads and checked before any arm reports, so the timed window is
     // covered end to end. Each sub-bench arm below stamps its own for the same reason.
@@ -3336,6 +3659,12 @@ fn cmd_bench(
     // `infr bench` measures infr's OWN decode shape (block prefill + canvas denoise, see
     // `cmd_bench_diffusion_gemma`'s doc) instead of routing through the AR pp/tg arms below.
     if infr_llama::diffusion::is_diffusion_gemma(&gguf) {
+        if let Some(w) = &workload {
+            anyhow::bail!(
+                "diffusion-gemma bench feeds its own repeated sentence (its sampler needs real \
+                 text); --workload {w} does not apply to it"
+            );
+        }
         let metal = matches!(backend, Backend::Metal);
         let cpu = matches!(backend, Backend::Cpu);
         return cmd_bench_diffusion_gemma(
@@ -3369,6 +3698,7 @@ fn cmd_bench(
             pg,
             reps,
             json,
+            &workload_arg,
             cfg,
         );
     }
@@ -3385,6 +3715,7 @@ fn cmd_bench(
             pg,
             reps,
             json,
+            &workload_arg,
             cfg,
         );
     }
@@ -3392,7 +3723,8 @@ fn cmd_bench(
     // `VulkanBackend::new_with` when it picks the physical device; the prefill chunk
     // (`-u`/`device.ubatch`) rides the same config. Nothing to set here — straight to the seam.
     let model = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg.clone())?;
-    let (samples, placement) = model.bench_vulkan(n_prompt, n_gen, depth, pg, reps)?;
+    let workload = workload_arg.load(&model)?;
+    let (samples, placement) = model.bench_vulkan(&workload, n_prompt, n_gen, depth, pg, reps)?;
     let label = if let Some((p, g)) = pg {
         format!("pg{p}+{g}")
     } else if n_gen > 0 {
@@ -3426,6 +3758,7 @@ fn cmd_bench(
         "",
         reps,
         json,
+        workload.label(),
         mtp.as_ref(),
         Some(&placement),
     );
@@ -3455,6 +3788,10 @@ struct MtpBenchStats {
 /// α is content-sensitive, so cross-engine mtp ratios are only meaningful on shared
 /// un-templated content.
 const MTP_SENTENCE: &str = "The quick brown fox jumps over the lazy dog. ";
+
+/// The workload a bench reports for a decode of [`MTP_SENTENCE`] repeated: the MTP segment of a
+/// result line, and a diffusion-gemma bench ([`dg_bench_run`]).
+const SENTENCE_WORKLOAD: &str = "sentence";
 
 fn bench_mtp_tg(
     model: &infr_llama::SeamModel,
@@ -3522,18 +3859,21 @@ fn print_bench_avg_mtp(
     suffix: &str,
     reps: usize,
     json: bool,
+    workload: &str,
     mtp: Option<&MtpBenchStats>,
     placement: Option<&infr_llama::BenchPlacement>,
 ) {
     let Some(m) = mtp else {
-        print_bench_avg(samples, label, depth, suffix, reps, json, placement);
+        print_bench_avg(
+            samples, label, depth, suffix, reps, json, workload, placement,
+        );
         return;
     };
     let avg = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
     let ratio = m.ts / avg.max(1e-9);
     if json {
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
-        println!("{}", bench_json_line(samples, Some(m), placement));
+        println!("{}", bench_json_line(samples, workload, Some(m), placement));
         return;
     }
     let d = if depth > 0 {
@@ -3543,10 +3883,11 @@ fn print_bench_avg_mtp(
     };
     // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
     println!(
-        "{label}{d}: {avg:.1} t/s | mtp{}: {:.1} t/s ({ratio:.2}x, alpha={:.2}, draft {:.0}% verify {:.0}% catchup {:.0}%)  ({reps} reps{}){}",
+        "{label}{d}: {avg:.1} t/s | mtp{}: {:.1} t/s ({ratio:.2}x, alpha={:.2}, draft {:.0}% verify {:.0}% catchup {:.0}%, workload {SENTENCE_WORKLOAD})  ({reps} reps{}){}{}",
         m.n_gen, m.ts, m.alpha, m.draft_pct, m.verify_pct, m.catchup_pct,
         spread_note(samples, avg),
         placement_note(placement),
+        workload_note(workload),
     );
 }
 
@@ -3556,11 +3897,12 @@ fn print_bench_avg_mtp(
 ///
 /// **The contract this holds:** a one-element array whose object starts with `avg_ts`, matching
 /// `llama-bench -o json` closely enough that `ModelBench::infr_json` (and any user script) reads
-/// it with `[0]["avg_ts"]`. Everything else is ADDITIVE — `reps_ts` and the placement fields — so
-/// adding a field can never break a reader. It must also be the ONLY thing on stdout: `main`
-/// pins the tracing subscriber to stderr for exactly this reason.
+/// it with `[0]["avg_ts"]`. Everything else is ADDITIVE — `reps_ts`, `workload` and the placement
+/// fields — so adding a field can never break a reader. It must also be the ONLY thing on stdout:
+/// `main` pins the tracing subscriber to stderr for exactly this reason.
 fn bench_json_line(
     samples: &[f64],
+    workload: &str,
     mtp: Option<&MtpBenchStats>,
     placement: Option<&infr_llama::BenchPlacement>,
 ) -> String {
@@ -3568,7 +3910,7 @@ fn bench_json_line(
     let reps_ts: Vec<String> = samples.iter().map(|s| format!("{s:.2}")).collect();
     let mtp_fields = match mtp {
         Some(m) => format!(
-            ", \"mtp_ts\": {:.2}, \"mtp_ratio\": {:.4}, \"alpha\": {:.4}, \"draft_pct\": {:.1}, \"verify_pct\": {:.1}, \"catchup_pct\": {:.1}",
+            ", \"mtp_ts\": {:.2}, \"mtp_ratio\": {:.4}, \"alpha\": {:.4}, \"draft_pct\": {:.1}, \"verify_pct\": {:.1}, \"catchup_pct\": {:.1}, \"mtp_workload\": \"{SENTENCE_WORKLOAD}\"",
             m.ts,
             m.ts / avg.max(1e-9),
             m.alpha,
@@ -3579,16 +3921,35 @@ fn bench_json_line(
         None => String::new(),
     };
     let place = match placement {
-        Some(p) => format!(
-            ", \"ubatch\": {}, \"ubatch_pinned\": {}, \"kv_q8\": {}, \"submit_cap\": {}",
-            p.ubatch, p.ubatch_pinned, p.kv_q8, p.submit_cap
-        ),
+        Some(p) => {
+            // A dense model has no expert placement to report, so the keys are ABSENT there
+            // rather than zeroed — `experts_paged: 0` would read as "measured, all resident".
+            let experts = match p.expert_layers {
+                0 => String::new(),
+                n => format!(
+                    ", \"experts_paged\": {}, \"expert_layers\": {n}",
+                    p.experts_paged
+                ),
+            };
+            format!(
+                ", \"ubatch\": {}, \"ubatch_pinned\": {}, \"kv_q8\": {}, \"submit_cap\": {}{experts}",
+                p.ubatch, p.ubatch_pinned, p.kv_q8, p.submit_cap
+            )
+        }
         None => String::new(),
     };
     format!(
-        "[{{\"avg_ts\": {avg:.2}{mtp_fields}, \"reps_ts\": [{}]{place}}}]",
-        reps_ts.join(", ")
+        "[{{\"avg_ts\": {avg:.2}{mtp_fields}, \"reps_ts\": [{}], \"workload\": {}{place}}}]",
+        reps_ts.join(", "),
+        serde_json::Value::from(workload),
     )
+}
+
+/// The ` [workload llama-bench]` fragment every `infr bench` result line ends with: a figure
+/// measured on one workload does not compare with one measured on another
+/// (`infr_llama::BenchWorkload`).
+fn workload_note(workload: &str) -> String {
+    format!(" [workload {workload}]")
 }
 
 /// How the reps SPREAD, as `min-max` t/s plus the peak-to-peak percentage of the mean — the half
@@ -3611,14 +3972,20 @@ fn spread_note(samples: &[f64], avg: f64) -> String {
 }
 
 /// The `ubatch=N kv=f16 submit=unlimited` fragment `infr bench` appends so a throughput number can
-/// be attributed later — see [`infr_llama::BenchPlacement`] for why these three and not others.
+/// be attributed later — see [`infr_llama::BenchPlacement`] for why these and not others — plus,
+/// for an MoE model, `experts paged N/M`: a run that pages its experts is several times slower and
+/// used to be indistinguishable from a resident one (backlog B-PP-SLOW-RUNS).
 /// Empty for the CPU/Metal arms, which have no Vulkan placement to report.
 fn placement_note(p: Option<&infr_llama::BenchPlacement>) -> String {
     let Some(p) = p else {
         return String::new();
     };
+    let experts = match p.expert_layers {
+        0 => String::new(),
+        n => format!(", experts paged {}/{n}", p.experts_paged),
+    };
     format!(
-        " [ubatch {}{}, kv {}, submit {}]",
+        " [ubatch {}{}, kv {}, submit {}{experts}]",
         p.ubatch,
         if p.ubatch_pinned { " pinned" } else { "" },
         if p.kv_q8 { "q8_0" } else { "f16" },
@@ -3631,13 +3998,15 @@ fn placement_note(p: Option<&infr_llama::BenchPlacement>) -> String {
 }
 
 /// Shared bench-result reporter: average the per-rep t/s samples and print either the JSON shape
-/// (`[{"avg_ts": ..}]`, llama-bench-comparable) or `label[ @ dN][tag]: X t/s (N reps)`. One
-/// implementation for the dense-CPU / qwen35 bench tails (they previously each had a copy).
+/// (`[{"avg_ts": ..}]`, llama-bench-comparable) or `label[ @ dN][tag]: X t/s (N reps)`, both
+/// naming the workload. One implementation for the dense-CPU / qwen35 bench tails (they
+/// previously each had a copy).
 ///
 /// Both shapes carry the per-rep spread and — on Vulkan — the [`infr_llama::BenchPlacement`] the
 /// run settled on. The JSON keeps `avg_ts` as its first key and only ADDS fields, so
 /// `llama-bench -o json` consumers (including this CLI's own `ModelBench::infr_json`) are
 /// unaffected.
+#[allow(clippy::too_many_arguments)]
 fn print_bench_avg(
     samples: &[f64],
     label: &str,
@@ -3645,12 +4014,13 @@ fn print_bench_avg(
     tag: &str,
     reps: usize,
     json: bool,
+    workload: &str,
     placement: Option<&infr_llama::BenchPlacement>,
 ) {
     let avg = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
     if json {
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
-        println!("{}", bench_json_line(samples, None, placement));
+        println!("{}", bench_json_line(samples, workload, None, placement));
     } else {
         let d = if depth > 0 {
             format!(" @ d{depth}")
@@ -3659,9 +4029,10 @@ fn print_bench_avg(
         };
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
         println!(
-            "{label}{d}{tag}: {avg:.1} t/s  ({reps} reps{}){}",
+            "{label}{d}{tag}: {avg:.1} t/s  ({reps} reps{}){}{}",
             spread_note(samples, avg),
             placement_note(placement),
+            workload_note(workload),
         );
     }
 }
@@ -3726,17 +4097,21 @@ fn cmd_bench_metal(
     pg: Option<(usize, usize)>,
     reps: usize,
     json: bool,
+    workload: &WorkloadArg,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (gguf, tok, n_prompt, n_gen, depth, pg, reps, json, cfg);
+        let _ = (
+            gguf, tok, n_prompt, n_gen, depth, pg, reps, json, workload, cfg,
+        );
         anyhow::bail!("metal bench requires macOS");
     }
     #[cfg(target_os = "macos")]
     {
         let watch = infr_llama::WeightWatch::open_model(gguf)?;
         let model = infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?;
+        let workload = workload.load(&model)?;
         let shape = metal_bench_shape(n_prompt, n_gen, depth, pg);
         // ONE session for warmup + every rep: backend, uploaded weights, compiled pipelines and
         // the dequant/repack weight caches persist (each rep still measures a full prefill —
@@ -3744,17 +4119,18 @@ fn cmd_bench_metal(
         // one-time costs inside the measurement.
         let mut sess = model.metal_session(shape.max_ctx)?;
         // One untimed warmup: build the weight caches and compile pipelines.
-        let _ = model.bench_metal(&mut sess, 8, 2, true, false);
+        let _ = model.bench_metal(&mut sess, &workload, 8, 2, true, false);
         let mut samples = Vec::with_capacity(reps);
         for _ in 0..reps {
             let reset_measured = if let Some(warm_prompt) = shape.depth_warm_prompt {
-                let _ = model.bench_metal(&mut sess, warm_prompt, 0, true, false)?;
+                let _ = model.bench_metal(&mut sess, &workload, warm_prompt, 0, true, false)?;
                 false
             } else {
                 true
             };
             let s = model.bench_metal(
                 &mut sess,
+                &workload,
                 shape.measured_prompt,
                 shape.measured_gen,
                 reset_measured,
@@ -3798,6 +4174,7 @@ fn cmd_bench_metal(
             " [metal]",
             reps,
             json,
+            workload.label(),
             mtp.as_ref(),
             None, // Metal has no Vulkan placement ladder / submit splitter to report.
         );
@@ -3817,29 +4194,33 @@ fn cmd_bench_cpu(
     pg: Option<(usize, usize)>,
     reps: usize,
     json: bool,
+    workload: &WorkloadArg,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
     let watch = infr_llama::WeightWatch::open_model(gguf)?;
     let model = infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?;
+    let workload = workload.load(&model)?;
     let measure_tg = pg.is_none() && n_gen > 0;
     let rep = || -> anyhow::Result<f64> {
         Ok(if let Some((p, g)) = pg {
-            let s = model.bench(p, g)?; // pg: prefill p + decode g, throughput (p+g)/total
+            // pg: prefill p + decode g, throughput (p+g)/total
+            let s = model.bench(&workload, p, g)?;
             (p + g) as f64 / (s.prompt_secs + s.decode_secs)
         } else if measure_tg {
-            let s = model.bench(depth.max(1), n_gen)?; // tg@depth: decode at `depth` context
+            // tg@depth: decode at `depth` context
+            let s = model.bench(&workload, depth.max(1), n_gen)?;
             n_gen as f64 / s.decode_secs
         } else {
-            let s = model.bench(n_prompt, 0)?; // pp: prefill only
+            let s = model.bench(&workload, n_prompt, 0)?; // pp: prefill only
             n_prompt as f64 / s.prompt_secs
         })
     };
     // One untimed warmup that IS a timed rep, as llama-bench's warmup run: it builds the model's
     // CPU resident (backend, bound weights, their caches and any paged arena) that every timed rep
     // then reuses — each rep still builds its own spin pool — and faults in from the mapping every
-    // weight the reps read. Under greedy sampling (the
-    // default) its tokens are the reps' tokens, so a MoE model's decode routes through the same
-    // experts; a one-token warmup left the first tg rep paying for the experts it had not touched.
+    // weight the reps read. Its decode feeds the reps' ids (the workload's feed, or under greedy
+    // sampling the same sampled tokens), so a MoE model's decode routes through the same experts;
+    // a one-token warmup left the first tg rep paying for the experts it had not touched.
     rep()?;
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
@@ -3855,7 +4236,16 @@ fn cmd_bench_cpu(
     // Numbers measured against a mapping whose file moved under it are not numbers. Checked
     // before REPORTING rather than before running, so the whole timed window is covered.
     watch.check()?;
-    print_bench_avg(&samples, &label, depth, " [cpu]", reps, json, None);
+    print_bench_avg(
+        &samples,
+        &label,
+        depth,
+        " [cpu]",
+        reps,
+        json,
+        workload.label(),
+        None,
+    );
     Ok(())
 }
 
@@ -3892,7 +4282,7 @@ struct DgBenchResult {
 ///
 /// `-p P`/`-d D` behave like every other bench arm: `D` extra prompt tokens are prefilled UNTIMED
 /// first, then `P` more (an exact-prefix extension of the same real-text token sequence — see the
-/// in-body comment on why NOT the AR arms' `i % 100` dummy ids) through the SAME session — its
+/// in-body comment on why NOT the AR arms' random dummy ids) through the SAME session — its
 /// reuse forwards only the new `P` suffix, so `prompt_secs` times exactly that, matching the
 /// `-d`/`-p` split every other arch's bench reports. `-n N` then times the block-diffusion decode of
 /// N tokens (`ceil(N / canvas_length)` whole canvas blocks — a `-n 64` request still denoises a
@@ -3977,14 +4367,15 @@ fn dg_bench_run(
     };
     let max_ctx = depth + p_eff + blocks_wanted * canvas_len + 64;
 
-    // Unlike the AR bench arms' `i % 100` dummy ids (matmul timing there truly IS
-    // content-independent), DG's entropy-bound sampler converges (steps run, trim point) on the
-    // ACTUAL logits — an out-of-distribution raw-id prompt made the model collapse the whole
-    // canvas to one repeated token in 2 steps (`trim_canvas` then cut it to 0 committed tokens),
-    // which measures a degenerate path instead of the shape `-n` asks for. Encode a real repeated
-    // sentence instead (same "fixed synthetic prompt" convention `bench_mtp_tg` uses) and slice
-    // it: `dummy(depth)` is then an exact prefix of `dummy(depth + p_eff)` by construction, so the
-    // untimed depth warm + timed suffix prefill still gets the session's prefix-diff reuse.
+    // Unlike the AR bench arms' random dummy ids (`SeamModel::bench_prompt`: an AR forward does
+    // the same work whatever the logits say), DG's entropy-bound sampler converges (steps run,
+    // trim point) on the ACTUAL logits — an out-of-distribution raw-id prompt made the model
+    // collapse the whole canvas to one repeated token in 2 steps (`trim_canvas` then cut it to 0
+    // committed tokens), which measures a degenerate path instead of the shape `-n` asks for.
+    // Encode a real repeated sentence instead (same "fixed synthetic prompt" convention
+    // `bench_mtp_tg` uses) and slice it: `dummy(depth)` is then an exact prefix of
+    // `dummy(depth + p_eff)` by construction, so the untimed depth warm + timed suffix prefill
+    // still gets the session's prefix-diff reuse.
     let full_ids = match prompt_ids {
         Some(ids) => ids,
         None => {
@@ -4130,16 +4521,22 @@ fn cmd_bench_diffusion_gemma(
     if json {
         let a = if n_gen > 0 { r.gen_ts } else { r.pp_ts };
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
-        println!("[{{\"avg_ts\": {a:.2}}}]");
+        println!("[{{\"avg_ts\": {a:.2}, \"workload\": \"{SENTENCE_WORKLOAD}\"}}]");
     } else if n_gen > 0 {
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
         println!(
-            "pp{}: {:.1} t/s | gen{}: {:.1} t/s (end-to-end) | {:.1} steps | in-step parallel {:.1} t/s{tag}  ({reps} reps)",
+            "pp{}: {:.1} t/s | gen{}: {:.1} t/s (end-to-end) | {:.1} steps | in-step parallel {:.1} t/s{tag}  ({reps} reps){}",
             r.last_np, r.pp_ts, r.last_ng, r.gen_ts, r.steps, r.parallel_ts,
+            workload_note(SENTENCE_WORKLOAD),
         );
     } else {
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
-        println!("pp{}: {:.1} t/s{tag}  ({reps} reps)", r.last_np, r.pp_ts);
+        println!(
+            "pp{}: {:.1} t/s{tag}  ({reps} reps){}",
+            r.last_np,
+            r.pp_ts,
+            workload_note(SENTENCE_WORKLOAD),
+        );
     }
     Ok(())
 }
@@ -4601,7 +4998,13 @@ impl ModelBench {
     /// a coding-agent-shaped prefill scenario). `cpu` follows `ngl == 0`, matching every other
     /// arm's `-ngl 0` = CPU-reference-backend convention; Metal has no wiring here (`compare`
     /// doesn't expose a Metal device selector — out of scope for this arm).
+    ///
+    /// The one model run `compare` does in its own process, so it arms the exit report here
+    /// under `prof.ops`, which `main` leaves unarmed for `compare` (see [`runs_a_model`]).
     fn dg_infr(&self, n_gen: usize) -> anyhow::Result<DgBenchResult> {
+        if self.cfg.prof.ops {
+            infr_prof_rt::arm_device_report();
+        }
         dg_bench_run(
             &self.gguf_path,
             self.tok_path.as_deref(),
@@ -5485,14 +5888,23 @@ fn cmd_multi(
 
     for (i, spec) in specs.iter().enumerate() {
         let (model_ref, dev_opt) = parse_model_spec(spec)?;
-        // Round-robin the pool for specs without an explicit device.
-        let dev = dev_opt.unwrap_or(i % devices.len());
-        if dev >= devices.len() {
-            anyhow::bail!(
-                "`{spec}` asks for Vulkan{dev} but this system has {} device(s) (see `infr devices`)",
-                devices.len()
-            );
-        }
+        // Round-robin the pool for specs without an explicit device. Looked up by `index`, not by
+        // position: a GPU that dropped out mid-process leaves a gap in the indices.
+        let device = match dev_opt {
+            Some(want) => devices.iter().find(|d| d.index == want).ok_or_else(|| {
+                let listed: Vec<String> = devices
+                    .iter()
+                    .map(|d| format!("Vulkan{}", d.index))
+                    .collect();
+                anyhow!(
+                    "`{spec}` asks for Vulkan{want}, which is not listed (listed: {}; see \
+                     `infr devices`)",
+                    listed.join(", ")
+                )
+            })?,
+            None => &devices[i % devices.len()],
+        };
+        let dev = device.index;
         let (gguf, tok) = resolve(model_ref, cfg)?;
         if infr_llama::diffusion::is_diffusion_gemma(&gguf) {
             anyhow::bail!(
@@ -5526,7 +5938,7 @@ fn cmd_multi(
 
         tracing::info!(
             "[multi] loading {model_id} on Vulkan{dev} ({})",
-            devices[dev].name
+            device.name
         );
         let loaded = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), hosted_cfg.clone())?;
         let engine =
@@ -5563,6 +5975,39 @@ fn cmd_multi(
 mod tests {
     use super::*;
     use infr_llama::arch::*;
+
+    /// The exit report is armed with `prof.ops` on, for the commands that can run a model here,
+    /// and for no other, so an exported `INFR_PROF_OPS=1` does not make `infr pull` report that it
+    /// timed nothing.
+    #[test]
+    fn only_commands_that_run_a_model_arm_the_device_report() {
+        let mut on = Config::default();
+        on.prof.ops = true;
+        let off = Config::default();
+        let arms = |cfg: &Config, argv: &[&str]| {
+            let cli = Cli::try_parse_from(["infr"].iter().chain(argv)).expect("parses");
+            wants_device_report(cfg, &cli.cmd.expect("a subcommand"))
+        };
+        for argv in [
+            &["run", "m.gguf"][..],
+            &["serve", "m.gguf"],
+            &["multi", "a.gguf", "b.gguf"],
+            &["bench", "m.gguf"],
+            &["tune", "check", "m.gguf"],
+        ] {
+            assert!(arms(&on, argv), "{argv:?} runs a model");
+            assert!(!arms(&off, argv), "{argv:?} with prof.ops off");
+        }
+        for argv in [
+            &["pull", "m.gguf"][..],
+            &["devices"],
+            &["tune", "show"],
+            &["tune", "list"],
+            &["compare", "m.gguf"],
+        ] {
+            assert!(!arms(&on, argv), "{argv:?} runs no model in this process");
+        }
+    }
 
     /// A synthetic `INFR_*` environment, driven through the config env layer's INJECTED reader.
     ///
@@ -5996,9 +6441,17 @@ mod tests {
         let cfg = resolve_cfg(
             &[],
             PartialConfig::default(),
-            &["kernels.vulkan.flash_splits=2"],
+            &["kernels.vulkan.tune.attn_flash.splits=2"],
         );
-        assert_eq!(cfg.kernels.vulkan.flash_splits, Some(2));
+        let tune: Vec<(&str, &str)> = cfg
+            .kernels
+            .vulkan
+            .tune
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(tune, [("attn_flash.splits", "2")]);
         // …it beats the environment…
         let cfg = resolve_cfg(
             &[("INFR_TEMP", "0.6")],
@@ -6048,6 +6501,7 @@ mod tests {
             reps: 3,
             ngl: 999,
             json: false,
+            workload: None,
             device: device_opts(None),
         }
     }
@@ -6238,7 +6692,7 @@ mod tests {
         let overrides = ConfigOverrides {
             config_path: Some("bench.toml".into()),
             sets: vec![
-                "kernels.vulkan.flash_splits=2".into(),
+                "kernels.vulkan.tune.attn_flash.splits=2".into(),
                 "debug.chat=true".into(),
             ],
             flags: PartialConfig::default(),
@@ -6255,7 +6709,7 @@ mod tests {
                 "--config",
                 "bench.toml",
                 "--set",
-                "kernels.vulkan.flash_splits=2",
+                "kernels.vulkan.tune.attn_flash.splits=2",
                 "--set",
                 "debug.chat=true",
                 "bench"
@@ -6384,12 +6838,23 @@ mod tests {
             ubatch_pinned: true,
             kv_q8: true,
             submit_cap: 112,
+            experts_paged: 48,
+            expert_layers: 48,
         };
         for (name, line) in [
-            ("bare", bench_json_line(&samples, None, None)),
-            ("placement", bench_json_line(&samples, None, Some(&place))),
-            ("mtp", bench_json_line(&samples, Some(&mtp), None)),
-            ("both", bench_json_line(&samples, Some(&mtp), Some(&place))),
+            ("bare", bench_json_line(&samples, "llama-bench", None, None)),
+            (
+                "placement",
+                bench_json_line(&samples, "llama-bench", None, Some(&place)),
+            ),
+            (
+                "mtp",
+                bench_json_line(&samples, "llama-bench", Some(&mtp), None),
+            ),
+            (
+                "both",
+                bench_json_line(&samples, "llama-bench", Some(&mtp), Some(&place)),
+            ),
         ] {
             assert!(
                 line.starts_with("[{\"avg_ts\": "),
@@ -6406,21 +6871,82 @@ mod tests {
                 Some(3),
                 "{name}: every rep is reported"
             );
+            assert_eq!(
+                v[0]["workload"].as_str(),
+                Some("llama-bench"),
+                "{name}: the workload is named"
+            );
         }
+        // A file workload's label is a path, quoted as JSON.
+        let label = r#"text:C:\a "b".txt"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&bench_json_line(&samples, label, None, None)).unwrap();
+        assert_eq!(v[0]["workload"].as_str(), Some(label));
         // The placement block is what makes an archived number attributable after the fact.
         let v: serde_json::Value =
-            serde_json::from_str(&bench_json_line(&samples, Some(&mtp), Some(&place))).unwrap();
+            serde_json::from_str(&bench_json_line(&samples, "text", Some(&mtp), Some(&place)))
+                .unwrap();
         assert_eq!(v[0]["ubatch"].as_u64(), Some(256));
         assert_eq!(v[0]["ubatch_pinned"].as_bool(), Some(true));
         assert_eq!(v[0]["kv_q8"].as_bool(), Some(true));
         assert_eq!(v[0]["submit_cap"].as_u64(), Some(112));
+        // The expert placement rides the same block: a paged run must not read as a resident one.
+        assert_eq!(v[0]["experts_paged"].as_u64(), Some(48));
+        assert_eq!(v[0]["expert_layers"].as_u64(), Some(48));
         assert_eq!(v[0]["mtp_ts"].as_f64(), Some(150.0));
+        // The MTP segment decodes its own sentence, whatever the baseline's workload.
+        assert_eq!(v[0]["mtp_workload"].as_str(), Some(SENTENCE_WORKLOAD));
         // The CPU/Metal arms have no Vulkan placement: those keys must be ABSENT, not zeroed —
         // a `submit_cap: 0` there would read as "measured, unlimited" instead of "not applicable".
         let bare: serde_json::Value =
-            serde_json::from_str(&bench_json_line(&samples, None, None)).unwrap();
+            serde_json::from_str(&bench_json_line(&samples, "text", None, None)).unwrap();
         assert!(bare[0]["ubatch"].is_null());
         assert!(bare[0]["submit_cap"].is_null());
+        // A Vulkan run of a DENSE model has a placement but no expert placement: those two keys
+        // must be absent as well, so a reader cannot take a zeroed count for a measured one.
+        let dense = infr_llama::BenchPlacement {
+            experts_paged: 0,
+            expert_layers: 0,
+            ..place
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&bench_json_line(&samples, "text", None, Some(&dense))).unwrap();
+        assert_eq!(v[0]["ubatch"].as_u64(), Some(256));
+        assert!(v[0]["experts_paged"].is_null());
+        assert!(v[0]["expert_layers"].is_null());
+    }
+
+    /// `--workload` names one of three workloads and nothing else, and a file is read when the
+    /// flag is parsed, so a bad one fails before a model loads.
+    #[test]
+    fn bench_workload_flag_parses_its_three_forms() {
+        assert!(matches!(
+            WorkloadArg::parse("llama-bench").unwrap(),
+            WorkloadArg::LlamaBench
+        ));
+        let WorkloadArg::Text { label, text } = WorkloadArg::parse("text").unwrap() else {
+            panic!("`text` is the built-in text");
+        };
+        assert_eq!(label, "text");
+        assert_eq!(text, infr_llama::BENCH_TEXT_BUILTIN);
+        let dir = std::env::temp_dir().join(format!("infr-bench-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let arg = format!("text:{}", file.display());
+        let WorkloadArg::Text { label, text } = WorkloadArg::parse(&arg).unwrap() else {
+            panic!("`text:FILE` is a text workload");
+        };
+        assert_eq!(label, arg);
+        assert_eq!(text, "fn main() {}\n");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        for bad in ["", "text:", "random", "llama_bench"] {
+            let err = WorkloadArg::parse(bad).err().expect(bad).to_string();
+            assert!(err.contains("--workload takes"), "{bad}: {err}");
+        }
+        let missing = format!("text:{}", dir.join("missing.txt").display());
+        assert!(WorkloadArg::parse(&missing).is_err());
     }
 
     /// The spread note is the anti-average: it must show the peak-to-peak range, and say nothing
@@ -6436,7 +6962,9 @@ mod tests {
     }
 
     /// The placement note must distinguish "the splitter never armed" from "it armed at N" —
-    /// they are different runs and an A/B across them is not a comparison.
+    /// they are different runs and an A/B across them is not a comparison — and must name an MoE
+    /// run's expert placement, which is what tells a paged run (several times slower) from a
+    /// resident one. A dense model has no expert count and gets no fragment.
     #[test]
     fn placement_note_distinguishes_unlimited_from_split() {
         let base = infr_llama::BenchPlacement {
@@ -6444,6 +6972,8 @@ mod tests {
             ubatch_pinned: false,
             kv_q8: false,
             submit_cap: 0,
+            experts_paged: 0,
+            expert_layers: 0,
         };
         let s = placement_note(Some(&base));
         assert_eq!(s, " [ubatch 1024, kv f16, submit unlimited]");
@@ -6452,10 +6982,21 @@ mod tests {
             ubatch_pinned: true,
             kv_q8: true,
             submit_cap: 112,
+            experts_paged: 48,
+            expert_layers: 48,
         };
         assert_eq!(
             placement_note(Some(&split)),
-            " [ubatch 256 pinned, kv q8_0, submit split/112]"
+            " [ubatch 256 pinned, kv q8_0, submit split/112, experts paged 48/48]"
+        );
+        // The fast path still labels itself, so an all-resident MoE run is distinguishable too.
+        let resident = infr_llama::BenchPlacement {
+            experts_paged: 0,
+            ..split
+        };
+        assert_eq!(
+            placement_note(Some(&resident)),
+            " [ubatch 256 pinned, kv q8_0, submit split/112, experts paged 0/48]"
         );
         assert_eq!(placement_note(None), "");
     }
@@ -6520,14 +7061,14 @@ mod tests {
     /// `400 context_length_exceeded`), also through added context; any other error is left alone.
     #[test]
     fn a_context_overflow_becomes_the_servers_typed_error() {
-        let message = |prompt, gen, client_set_max_tokens| {
+        let message = |input: &str, prompt, gen, client_set_max_tokens| {
             let overflow = anyhow::Error::new(infr_llama::ContextOverflow {
                 prompt,
                 gen,
                 max_ctx: 4096,
             })
             .context("generating");
-            context_length_exceeded(&overflow, client_set_max_tokens)
+            context_length_exceeded(&overflow, input, client_set_max_tokens)
                 .expect("an overflow must map")
                 .downcast_ref::<infr_server::ContextLengthExceeded>()
                 .expect("the server's type")
@@ -6535,22 +7076,35 @@ mod tests {
                 .clone()
         };
         assert_eq!(
-            message(5000, 0, true),
+            message("messages", 5000, 0, true),
             "This model's maximum context length is 4095 tokens. However, your messages resulted \
              in 5000 tokens. Please reduce the length of the messages."
         );
         assert_eq!(
-            message(3000, 2000, true),
+            message("messages", 3000, 2000, true),
             "This model's maximum context length is 4095 tokens. However, you requested 5000 \
              tokens (3000 in the messages, 2000 in the completion). Please reduce the length of \
              the messages or completion."
         );
         // A reply budget the client did not choose is not advice it can follow.
-        assert!(message(3000, 2048, false).ends_with("Please reduce the length of the messages."));
+        assert!(message("messages", 3000, 2048, false)
+            .ends_with("Please reduce the length of the messages."));
         // A request the size of the whole context is refused, and must not read as fitting.
-        assert!(message(4096, 0, true)
+        assert!(message("messages", 4096, 0, true)
             .contains("is 4095 tokens. However, your messages resulted in 4096"));
-        assert!(context_length_exceeded(&anyhow::anyhow!("boom"), true).is_none());
+        // A raw completion's overflow names its prompt, in the same sentences.
+        assert_eq!(
+            message("prompt", 5000, 0, true),
+            "This model's maximum context length is 4095 tokens. However, your prompt resulted \
+             in 5000 tokens. Please reduce the length of the prompt."
+        );
+        assert_eq!(
+            message("prompt", 3000, 2000, false),
+            "This model's maximum context length is 4095 tokens. However, you requested 5000 \
+             tokens (3000 in the prompt, 2000 in the completion). Please reduce the length of \
+             the prompt."
+        );
+        assert!(context_length_exceeded(&anyhow::anyhow!("boom"), "messages", true).is_none());
     }
 
     /// Panics on its first generation, then generates normally; counts its KV resets.
@@ -7085,6 +7639,7 @@ mod tests {
             backend: "cpu",
             vocab: 0,
             constrains: false,
+            logprobs: false,
             max_prompt: 0.into(),
         };
         assert_eq!(GenBackend::max_prompt_tokens(&generator), None);
@@ -7095,5 +7650,605 @@ mod tests {
         limit.store(10, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(GenBackend::max_prompt_tokens(&generator), Some(4095));
         drop(held);
+    }
+
+    /// A raw prompt that comes to no tokens (empty text, and a vocabulary that adds no BOS) is
+    /// the request's typed fault naming `prompt`, refused before the engine sees it.
+    #[test]
+    fn an_empty_raw_prompt_is_a_param_error_naming_prompt() {
+        let be = ScriptBackend::new(false, &["x"]);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = run_completion(&be, "", &params_with(None), &cancel, &mut |_| {}, None)
+            .expect_err("an empty prompt must be refused");
+        assert_eq!(
+            err.downcast_ref::<infr_server::ParamError>(),
+            Some(&infr_server::ParamError::empty_prompt())
+        );
+        assert!(be.prompts.lock().unwrap().is_empty(), "never generated");
+        // Any text at all is generated from.
+        run_completion(&be, "a", &params_with(None), &cancel, &mut |_| {}, None)
+            .expect("generates");
+    }
+
+    // --- logprobs alignment -------------------------------------------------------------------
+
+    /// A serve backend whose decode is scripted token by token, as the seam decode loop runs:
+    /// each token's entry is queued on the request before its text, and the text arrives as the
+    /// detokenizer releases it — nothing for a special token the stream skips, or for the first
+    /// half of a character split across two tokens.
+    struct TokenScript {
+        be: ScriptBackend,
+        /// `(id, the token's own bytes, the text the stream releases once it is decoded)`.
+        tokens: Vec<(u32, &'static [u8], &'static str)>,
+        hidden: Vec<u32>,
+    }
+
+    impl TokenScript {
+        fn new(tokens: &[(u32, &'static [u8], &'static str)], hidden: &[u32]) -> Self {
+            Self {
+                be: ScriptBackend::new(false, &[]),
+                tokens: tokens.to_vec(),
+                hidden: hidden.to_vec(),
+            }
+        }
+    }
+
+    impl GenBackend for TokenScript {
+        fn renderer(&self) -> &infr_llama::chat::OaiRenderer {
+            self.be.renderer()
+        }
+        fn weights(&self) -> &infr_llama::WeightWatch {
+            self.be.weights()
+        }
+        fn token_text(&self, id: u32) -> Option<(String, Vec<u8>)> {
+            let (_, bytes, _) = self.tokens.iter().find(|t| t.0 == id)?;
+            Some((String::from_utf8_lossy(bytes).into_owned(), bytes.to_vec()))
+        }
+        fn token_hidden(&self, id: u32) -> bool {
+            self.hidden.contains(&id)
+        }
+        fn max_new_default(&self) -> usize {
+            64
+        }
+        fn request_ctx(
+            &self,
+            sampling: infr_llama::sampling::RequestSampling,
+        ) -> infr_llama::sampling::RequestCtx {
+            infr_llama::sampling::RequestCtx::new(sampling)
+        }
+        fn can_constrain(&self) -> bool {
+            false
+        }
+        fn max_prompt_tokens(&self) -> Option<usize> {
+            Some(4095)
+        }
+        fn generate(
+            &self,
+            _prompt: &str,
+            _max_new: usize,
+            _constraint: Option<&mut infr_llama::grammar::Constraint>,
+            req: &infr_llama::sampling::RequestCtx,
+            on_piece: &mut dyn FnMut(&str),
+        ) -> anyhow::Result<infr_llama::GenStats> {
+            let mut n_gen = 0;
+            for &(id, _, piece) in &self.tokens {
+                n_gen += 1;
+                req.push_logprob(infr_engine::TokenLogprob::unresolved(
+                    id,
+                    -(id as f32) / 100.0,
+                    Vec::new(),
+                ));
+                if !piece.is_empty() {
+                    on_piece(piece);
+                }
+                if req.aborted() {
+                    return Ok(infr_llama::GenStats {
+                        n_gen,
+                        ..Default::default()
+                    });
+                }
+            }
+            Ok(infr_llama::GenStats {
+                n_gen,
+                natural_stop: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn logprob_params(stop: &[&str]) -> infr_server::GenParams {
+        infr_server::GenParams {
+            logprobs: true,
+            stop: stop.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// One reply as a streaming client receives it: each text chunk with the entries the server
+    /// puts on it (those emitted since the previous chunk), and the entries left for the finish
+    /// chunk.
+    type Chunks = (
+        Vec<(String, Vec<infr_engine::TokenLogprob>)>,
+        Vec<infr_engine::TokenLogprob>,
+    );
+
+    /// `/v1/completions` on `be`: entries arrive through `on_logprob` ahead of the text they ride.
+    fn completion_chunks(be: &TokenScript, params: &infr_server::GenParams) -> Chunks {
+        let pending = std::cell::RefCell::new(Vec::new());
+        let mut chunks = Vec::new();
+        run_completion(
+            be,
+            "a",
+            params,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut |text| chunks.push((text.to_owned(), pending.take())),
+            Some(&mut |lp| pending.borrow_mut().push(lp)),
+        )
+        .expect("generate");
+        (chunks, pending.take())
+    }
+
+    /// The chat route on `be`: entries arrive as `Delta::Logprob` ahead of the content they ride.
+    /// Only content chunks are kept; an entry riding anything else fails the test.
+    fn chat_chunks(be: &TokenScript, params: &infr_server::GenParams) -> Chunks {
+        let mut pending = Vec::new();
+        let mut chunks = Vec::new();
+        run_chat(
+            be,
+            &user_hi(),
+            None,
+            None,
+            params,
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut |d| match d {
+                infr_engine::Delta::Logprob(lp) => pending.push(lp),
+                infr_engine::Delta::Content(text) => {
+                    chunks.push((text, std::mem::take(&mut pending)))
+                }
+                other => assert!(pending.is_empty(), "{pending:?} rode {other:?}"),
+            },
+        )
+        .expect("generate");
+        (chunks, pending)
+    }
+
+    fn ids(chunks: &Chunks) -> Vec<u32> {
+        chunks
+            .0
+            .iter()
+            .flat_map(|c| &c.1)
+            .chain(&chunks.1)
+            .map(|lp| lp.token)
+            .collect()
+    }
+
+    fn text(chunks: &Chunks) -> String {
+        chunks.0.iter().map(|c| c.0.as_str()).collect()
+    }
+
+    /// Every chunk's entries spell exactly its text, byte for byte, and none is left over.
+    fn assert_aligned(route: &str, chunks: &Chunks) {
+        for (text, lps) in &chunks.0 {
+            let bytes: Vec<u8> = lps.iter().flat_map(|lp| lp.bytes.clone()).collect();
+            assert_eq!(
+                bytes,
+                text.as_bytes(),
+                "{route}: chunk {text:?} has {lps:?}"
+            );
+        }
+        assert!(chunks.1.is_empty(), "{route}: left over {:?}", chunks.1);
+    }
+
+    /// A stop sequence spanning tokens: the reply ends before it, and so do the entries — the
+    /// stop's own tokens, and the one after it, report nothing. Both routes.
+    #[test]
+    fn logprobs_stop_with_the_text_at_a_stop_sequence() {
+        let be = TokenScript::new(
+            &[
+                (1, b"The", "The"),
+                (2, b" cat", " cat"),
+                (3, b"EN", "EN"),
+                (4, b"D", "D"),
+                (5, b" x", " x"),
+            ],
+            &[],
+        );
+        let params = logprob_params(&["END"]);
+        for (route, chunks) in [
+            ("completions", completion_chunks(&be, &params)),
+            ("chat", chat_chunks(&be, &params)),
+        ] {
+            assert_eq!(text(&chunks), "The cat", "{route}");
+            assert_eq!(ids(&chunks), [1, 2], "{route}");
+            assert_aligned(route, &chunks);
+        }
+    }
+
+    /// A stop sequence that starts inside a token: the token's head is returned, so its entry is
+    /// too — the whole sampled token, as every entry is. Both routes.
+    #[test]
+    fn a_token_cut_by_a_stop_keeps_its_entry() {
+        let be = TokenScript::new(
+            &[
+                (1, b"The", "The"),
+                (2, b" ca", " ca"),
+                (3, b"tEND", "tEND"),
+                (4, b" x", " x"),
+            ],
+            &[],
+        );
+        let params = logprob_params(&["END"]);
+        for (route, chunks) in [
+            ("completions", completion_chunks(&be, &params)),
+            ("chat", chat_chunks(&be, &params)),
+        ] {
+            assert_eq!(text(&chunks), "The cat", "{route}");
+            assert_eq!(ids(&chunks), [1, 2, 3], "{route}");
+            // The cut token's entry rides the chunk that ends with what it returned.
+            let last = chunks.0.last().expect("a chunk");
+            assert!(last.0.ends_with('t'), "{route}: {last:?}");
+            assert_eq!(last.1.last().map(|lp| lp.text.as_str()), Some("tEND"));
+            assert!(chunks.1.is_empty(), "{route}: left over {:?}", chunks.1);
+        }
+    }
+
+    /// A special token the stream skips, in the middle of a reply, and a character split across
+    /// two tokens: the special token has no text in the reply and reports nothing, and every
+    /// entry after it still rides the chunk with its own text. Both routes.
+    #[test]
+    fn a_hidden_token_mid_reply_neither_stalls_nor_shifts_entries() {
+        let be = TokenScript::new(
+            &[
+                (1, b"Hi", "Hi"),
+                (2, b"<|im_start|>", ""),
+                (3, b" there", " there"),
+                (4, &[0xE4, 0xB8], ""),
+                (5, &[0xAD], "\u{4E2D}"),
+                (6, b"!", "!"),
+            ],
+            &[2],
+        );
+        let params = logprob_params(&[]);
+        for (route, chunks) in [
+            ("completions", completion_chunks(&be, &params)),
+            ("chat", chat_chunks(&be, &params)),
+        ] {
+            assert_eq!(text(&chunks), "Hi there\u{4E2D}!", "{route}");
+            assert_eq!(ids(&chunks), [1, 3, 4, 5, 6], "{route}");
+            assert_aligned(route, &chunks);
+        }
+    }
+
+    /// The renderer's hidden-token test reads the tokenizer's special flag: a control token is
+    /// left out of streamed text, a marker the stream keeps is not, and neither is plain text.
+    #[test]
+    fn control_tokens_are_hidden_and_markers_are_not() {
+        let be = ScriptBackend::new(false, &[]);
+        let r = &be.renderer;
+        let id = |t: &str| {
+            (0..1024)
+                .find(|&i| r.decode_ids(&[i]).is_ok_and(|d| d == t))
+                .unwrap_or_else(|| panic!("no token {t:?}"))
+        };
+        assert!(r.token_is_hidden(id("<|im_start|>")));
+        assert!(!r.token_is_hidden(id("<think>")));
+        assert!(!r.token_is_hidden(id("a")));
+    }
+
+    // --- /v1/completions on a real model ----------------------------------------------------
+
+    /// The served model these tests load when it is in the HF cache. With
+    /// `INFR_TEST_REQUIRE_MODELS` set a missing file fails the test instead of skipping it: a
+    /// skip passes, so a wrong cache path would otherwise report green without running anything.
+    fn cached_qwen3_0_6b() -> Option<PathBuf> {
+        let (repo, file) = ("unsloth/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q4_K_M.gguf");
+        let found = infr_hub::Store::discover()
+            .ok()
+            .and_then(|s| s.snapshot_file(repo, file));
+        assert!(
+            found.is_some() || std::env::var_os("INFR_TEST_REQUIRE_MODELS").is_none(),
+            "{repo}/{file} is not in the HF cache, and INFR_TEST_REQUIRE_MODELS requires it"
+        );
+        if found.is_none() {
+            eprintln!("skip: {repo}/{file} not in the HF cache");
+        }
+        found
+    }
+
+    /// One HTTP/1.1 request to `port`, read to the end; the status and the body.
+    async fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        conn.write_all(req.as_bytes()).await.expect("write");
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).await.expect("read");
+        let (head, body) = raw.split_once("\r\n\r\n").expect("an HTTP response");
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("a status line");
+        (status, body.to_string())
+    }
+
+    /// `/v1/completions` served by the real serve adapter on the CPU reference backend continues a
+    /// prompt exactly as the engine does when given the same prompt directly (greedy, so the two
+    /// must agree token for token), counts the whole prompt and the reply in `usage`, and reports
+    /// a reply cut by `max_tokens` as `length`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completions_route_matches_the_engine_on_a_real_model() {
+        let Some(gguf) = cached_qwen3_0_6b() else {
+            return;
+        };
+        const MAX_TOKENS: usize = 8;
+        let prompt = "The capital of France is";
+        let cfg = Arc::new(resolve_cfg(
+            &[("INFR_DEV", "cpu"), ("INFR_CTX", "512")],
+            PartialConfig::default(),
+            &[],
+        ));
+        let renderer = infr_llama::chat::OaiRenderer::open_with_tokenizer(&gguf, None, cfg.clone())
+            .expect("renderer");
+        let seen = renderer.with_bos(prompt);
+
+        // The engine directly, on its own instance so no KV state is shared with the server's.
+        let mut direct = build_chat_model(&gguf, None, false, &cfg).expect("load");
+        let req = infr_llama::sampling::RequestCtx::new(infr_llama::sampling::RequestSampling {
+            temp: Some(0.0),
+            ..Default::default()
+        });
+        let mut expected = String::new();
+        let stats = direct
+            .generate(&seen, MAX_TOKENS, Some(&req), &mut |p| expected.push_str(p))
+            .expect("direct generation");
+        drop(direct);
+        assert!(
+            stats.n_gen == MAX_TOKENS && !stats.natural_stop,
+            "the prompt must run to the budget for the `length` check: {stats:?}"
+        );
+
+        let served = build_chat_model(&gguf, None, false, &cfg).expect("load");
+        let generator: Arc<dyn infr_server::ChatGenerator> = Arc::new(
+            SeamGenerator::new(&gguf, None, served, "cpu", cfg.clone()).expect("generator"),
+        );
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+        let server = tokio::spawn(infr_server::serve(
+            generator,
+            "qwen3".into(),
+            addr,
+            1,
+            cfg.clone(),
+        ));
+        let mut ready = false;
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ready, "the server never accepted a connection");
+
+        let body = serde_json::json!({
+            "prompt": prompt,
+            "max_tokens": MAX_TOKENS,
+            "temperature": 0,
+        })
+        .to_string();
+        let (status, out) = http_post(port, "/v1/completions", &body).await;
+        server.abort();
+        assert_eq!(status, 200, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("a JSON body");
+        assert_eq!(v["object"], "text_completion");
+        assert_eq!(v["choices"][0]["text"], expected.as_str());
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        let prompt_tokens = renderer.count_tokens(&seen).expect("count");
+        assert_eq!(prompt_tokens, stats.n_prompt + stats.n_cached);
+        assert_eq!(v["usage"]["prompt_tokens"], prompt_tokens);
+        assert_eq!(v["usage"]["completion_tokens"], MAX_TOKENS);
+        assert_eq!(v["usage"]["total_tokens"], prompt_tokens + MAX_TOKENS);
+    }
+
+    /// `logprobs` on `/v1/completions`, served by the real serve adapter on the CPU backend, are the
+    /// model's: the first reply token's entry equals the log-softmax of the engine's own logits row
+    /// for that step (within [`LOGPROB_BOUND`]), the alternatives are that row's most likely
+    /// tokens, and none of it moves with `temperature` — the numbers are taken before it. The
+    /// entries' bytes spell the returned text, and `logprobs: 0` returns entries with no
+    /// alternatives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completions_logprobs_are_the_models_on_a_real_model() {
+        /// How far a reported log probability may sit from the reference's: the report is a
+        /// binary32 value with a binary64 normalizer, the reference a binary64 log-softmax of
+        /// the same row.
+        const LOGPROB_BOUND: f64 = 1e-5;
+        const MAX_TOKENS: usize = 6;
+        const TOP: usize = 5;
+        let Some(gguf) = cached_qwen3_0_6b() else {
+            return;
+        };
+        let prompt = "The capital of France is";
+        let cfg = Arc::new(resolve_cfg(
+            &[("INFR_DEV", "cpu"), ("INFR_CTX", "512")],
+            PartialConfig::default(),
+            &[],
+        ));
+        let renderer = infr_llama::chat::OaiRenderer::open_with_tokenizer(&gguf, None, cfg.clone())
+            .expect("renderer");
+
+        // The reference: the engine's logits row for the first reply token, on its own instance.
+        let direct = build_chat_model(&gguf, None, false, &cfg).expect("load");
+        let ids = direct
+            .render_model()
+            .encode(&renderer.with_bos(prompt))
+            .expect("encode");
+        let row = direct
+            .render_model()
+            .prefill_logits_cpu(&ids)
+            .expect("logits");
+        drop(direct);
+        let max = row
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &l| m.max(f64::from(l)));
+        let lse = max
+            + row
+                .iter()
+                .map(|&l| (f64::from(l) - max).exp())
+                .sum::<f64>()
+                .ln();
+        let reference = |id: u64| f64::from(row[id as usize]) - lse;
+        let greedy = (0..row.len())
+            .max_by(|&a, &b| row[a].total_cmp(&row[b]))
+            .expect("a row") as u64;
+
+        let served = build_chat_model(&gguf, None, false, &cfg).expect("load");
+        let generator: Arc<dyn infr_server::ChatGenerator> = Arc::new(
+            SeamGenerator::new(&gguf, None, served, "cpu", cfg.clone()).expect("generator"),
+        );
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+        let server = tokio::spawn(infr_server::serve(
+            generator,
+            "qwen3".into(),
+            addr,
+            1,
+            cfg.clone(),
+        ));
+        let mut ready = false;
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ready, "the server never accepted a connection");
+
+        let complete = |body: serde_json::Value| async move {
+            let (status, out) = http_post(port, "/v1/completions", &body.to_string()).await;
+            assert_eq!(status, 200, "{body}: {out}");
+            let v: serde_json::Value = serde_json::from_str(&out).expect("a JSON body");
+            let text = v["choices"][0]["text"].as_str().expect("text").to_owned();
+            let entries = v["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .expect("logprobs.content")
+                .clone();
+            let finish = v["choices"][0]["finish_reason"]
+                .as_str()
+                .expect("finish_reason")
+                .to_owned();
+            (text, entries, finish)
+        };
+        let num = |e: &serde_json::Value| e["logprob"].as_f64().expect("a numeric logprob");
+        // The entries cover the returned text byte for byte, one per generated token: all of
+        // the budget unless the model ended the reply. Bytes rather than each token's text, since
+        // a sampled character may be split across two tokens.
+        let covers = |at: &str, text: &str, entries: &[serde_json::Value], finish: &str| {
+            match finish {
+                "length" => assert_eq!(entries.len(), MAX_TOKENS, "{at}"),
+                "stop" => assert!((1..=MAX_TOKENS).contains(&entries.len()), "{at}"),
+                other => panic!("{at}: finish_reason {other}"),
+            }
+            let bytes: Vec<u8> = entries
+                .iter()
+                .flat_map(|e| e["bytes"].as_array().expect("bytes").clone())
+                .map(|b| b.as_u64().expect("a byte") as u8)
+                .collect();
+            assert_eq!(bytes, text.as_bytes(), "{at}");
+        };
+
+        let mut first: Option<serde_json::Value> = None;
+        for temperature in [0.0, 0.1, 1.5] {
+            let (text, entries, finish) = complete(serde_json::json!({
+                "prompt": prompt,
+                "max_tokens": MAX_TOKENS,
+                "temperature": temperature,
+                "seed": 7,
+                "logprobs": true,
+                "top_logprobs": TOP,
+            }))
+            .await;
+            let at = format!("temperature {temperature}");
+            covers(&at, &text, &entries, &finish);
+            for e in &entries {
+                let top = e["top_logprobs"].as_array().expect("top_logprobs");
+                assert_eq!(top.len(), TOP, "{at}");
+                for lp in std::iter::once(num(e)).chain(top.iter().map(num)) {
+                    assert!(lp.is_finite() && lp <= 0.0, "{at}: {e}");
+                }
+                assert!(
+                    top.windows(2).all(|w| num(&w[0]) >= num(&w[1])),
+                    "{at}: not descending: {e}"
+                );
+                if num(e) > num(&top[TOP - 1]) {
+                    assert!(
+                        top.iter().any(|a| a["id"] == e["id"]),
+                        "{at}: the chosen token is in the top {TOP} but not listed: {e}"
+                    );
+                }
+            }
+
+            // The first reply token: its alternatives, and its own value when it is the same
+            // token, are the reference row's and do not move with temperature.
+            let e = &entries[0];
+            let id = e["id"].as_u64().expect("an id");
+            assert!(
+                (num(e) - reference(id)).abs() <= LOGPROB_BOUND,
+                "{at}: token {id} reported {} against {}",
+                num(e),
+                reference(id)
+            );
+            for a in e["top_logprobs"].as_array().expect("top") {
+                let aid = a["id"].as_u64().expect("an id");
+                assert!(
+                    (num(a) - reference(aid)).abs() <= LOGPROB_BOUND,
+                    "{at}: alternative {aid} reported {} against {}",
+                    num(a),
+                    reference(aid)
+                );
+            }
+            assert_eq!(e["top_logprobs"][0]["id"], greedy, "{at}");
+            match &first {
+                None => {
+                    assert_eq!(id, greedy, "temperature 0 is greedy");
+                    first = Some(e.clone());
+                }
+                Some(f) => {
+                    assert_eq!(e["top_logprobs"], f["top_logprobs"], "{at}");
+                    if e["id"] == f["id"] {
+                        assert_eq!(e["logprob"], f["logprob"], "{at}");
+                    }
+                }
+            }
+        }
+
+        // The legacy count `0`: the chosen tokens' entries, with no alternatives.
+        let (text, entries, finish) = complete(serde_json::json!({
+            "prompt": prompt,
+            "max_tokens": MAX_TOKENS,
+            "temperature": 0,
+            "logprobs": 0,
+        }))
+        .await;
+        server.abort();
+        covers("logprobs 0", &text, &entries, &finish);
+        let first = first.expect("the greedy run");
+        assert_eq!(entries[0]["logprob"], first["logprob"]);
+        for e in &entries {
+            assert_eq!(e["top_logprobs"], serde_json::json!([]), "{e}");
+        }
     }
 }

@@ -19,6 +19,14 @@
 - Pull the latest changes before continuing each slice of work, preserving local
   changes when integrating upstream work.
 - Commit and push each completed slice to `main`.
+- Keep the docs up to date in the same commit as the change, whether it lands on
+  `main` directly or through a pull request. Every doc that describes what
+  changed is updated: `README.md`, `docs/config.md`, `infr.example.toml`, the
+  tuning docs, `docs/perf/`, `docs/gpu-tolerance.md`, the plans under
+  `docs/plan/`, and code doc comments. A doc that no longer matches the code is
+  a defect, the same as a failing test; grep the docs for the names a change
+  touches before committing. The list in "Changelog and docs, in the same pull
+  request" below applies to direct commits too.
 - Run what CI runs before pushing: `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
   `cargo nextest run --workspace --locked`, and
@@ -28,6 +36,10 @@
   considering the slice complete. A successful push alone is not verification. A
   push cancels the run before it, so let a run finish before pushing the next
   slice when its verdict is still owed.
+- macOS CI blocks a release, not a slice. On a push to `main`, a macOS job that
+  fails or never gets a runner does not hold the slice back unless the change is
+  macOS- or Metal-specific; do not wait for it or rerun it. On a `v*` tag every
+  macOS job must pass before anything is published.
 
 ## How work is run
 
@@ -35,6 +47,14 @@
   separate reviewer agent that reads the diff without being told what to
   conclude; the orchestrator re-checks both reports against the tree before
   committing.
+- Between review rounds the coder runs a light gate:
+  `cargo fmt --all -- --check`, clippy, and the tests of the crates the change
+  touches. The full gate above (what CI runs) runs once, on the final tree,
+  before the slice is pushed.
+- Keep incremental builds on, and reuse one checkout per stream of work, reset
+  to `origin/main` between slices, rather than a fresh worktree per slice: a
+  cold build costs minutes and tens of gigabytes. A target that a full disk or a
+  crash corrupted gets one `cargo clean`.
 - While sub-agents are working, the orchestrator plans what comes next rather
   than waiting: plans under `docs/plan/`, findings as tasks on the Vikunja
   board.
@@ -75,16 +95,63 @@ attach existing ones, so the REST API is the way and the token is already in
 
 ## What to work on
 
-- Correctness is the top priority, and performance matters just as much: a
-  change that buys one must not quietly cost the other. Both come before
-  anything else in improvement work.
+- Accuracy comes first. A performance change is accepted when its output stays
+  within the accuracy bounds: unchanged (shown by a bit-identity check), or held
+  to the CPU reference within the tolerance harness's rows on every model and
+  configuration it touches. Moving closer to the reference is not required, but
+  the change states what moved and by how much, and it never widens a bound to
+  fit. Fast and wrong, past a bound, is not an option.
+- Performance comes next, ahead of everything else in improvement work. Where
+  accuracy costs speed, take the accuracy, then look for a way to win the speed
+  back without giving it up. An accuracy gap that exists today is a defect to
+  investigate and close, not a cost that was accepted.
+- Depth outweighs shallow work. A performance change that makes shallow prefill
+  or decode (short prompts, small KV depth) slower is acceptable when it makes
+  long or deep prefill and decode (long prompts, deep KV) faster: coding agents
+  run at depth, and that is where speed matters most. Take wins where they are:
+  a change that matches at depth (within the run-to-run spread) and is faster
+  shallow is accepted too. Measure both ends, state the trade-off in the change,
+  and keep the accuracy rule above.
+- Keep a correct kernel even when it is not faster on the devices we have. A
+  kernel that passes its accuracy checks (bit identity, or the tolerance rows)
+  lands behind its tuning parameter, off by default where it does not win, so
+  users on hardware we do not have can try it and report back. Record what was
+  measured and on which devices, in the parameter's docs and the backlog. A
+  kernel is removed only once the hardware it could serve is well covered and it
+  is known for a fact to be of no use there.
+- Make kernel shapes and tiers tunable per hardware. Every new GPU kernel
+  variant, tile geometry, split-K / chunking policy, or dispatch threshold must
+  be exposed through `crates/infr-vulkan/src/tuning/` (`families.rs` +
+  `table.toml` + `.toml` fixture snapshots + `docs/config.md` and
+  `infr.example.toml`) rather than hardcoded to one device class. Keep safe
+  defaults for untested GPUs and enable hardware-specific shapes via device or
+  class rows in `table.toml` once verified and measured on that hardware.
+- Promote cross-tier tuning wins to defaults. When a tuning parameter is
+  measured as a win on both slow GPUs (such as integrated GPUs or entry-level
+  discrete cards) and fast discrete GPUs (such as the RX 7900 XTX), it scales
+  across hardware classes and should have its default flipped in
+  `crates/infr-vulkan/src/tuning/families.rs` rather than staying opt-in per
+  device. Remove now-redundant opt-in rows from `table.toml` and keep explicit
+  overrides only for hardware where the parameter was measured to lose or must
+  stay off.
+- Only hardware-accelerated compute and math features belong in `Capabilities`.
+  Mark a Vulkan compute or math feature (`i8_dot`, `f16`, `bf16`, `f8`,
+  cooperative matrix, etc.) as available in `Capabilities` only when the driver
+  reports it as hardware-accelerated — never treat a software-emulated driver
+  extension (such as `VK_KHR_shader_integer_dot_product` when
+  `integerDotProduct4x8BitPackedSignedAccelerated` is false) as available,
+  because emulated paths are slower than native float.
 - Do not shy away from a large refactor when it is worth it for correctness, for
   performance, or for both. Say what it buys, and verify it: a test that can
   fail for correctness, a measurement for performance.
 - New model families and planned features are in scope. Support recent models
   people will actually run; an older or less useful family gets support only
   when it is genuinely little work. The reference for a port is the llama.cpp
-  checkout at `~/Projects/mxaddict/llama.cpp`.
+  checkout at `ref/llama.cpp` (gitignored: clone
+  https://github.com/ggml-org/llama.cpp there), and for Prism ML Bonsai models
+  (ternary/1-bit formats, `Q2_0`/`PQ2_0`/`PTQ1_0`, Bonsai 2/2.5) the fork at
+  `ref/llama.cpp-bonsai` (gitignored: clone
+  https://github.com/PrismML-Eng/llama.cpp there) for perf testing and research.
 - Streaming is a standing goal: disk to DRAM to VRAM, so that any model size
   runs on any hardware. That includes the cache eviction logic in every tier,
   which should be as fast as it can be made.
@@ -92,3 +159,149 @@ attach existing ones, so the REST API is the way and the token is already in
   on GHA. Merge/push once the fast signal is green (platform `cargo test` jobs,
   clippy, fmt, plus a local run of the directly-affected tests), then check back
   on the slow jobs and resolve any failures as a follow-up slice.
+- `infr bench`'s default workload stays llama-bench compatible:
+  `rand() % n_vocab` ids for prefill, the depth fill and decode, as llama-bench
+  does, so numbers compare directly. Real text in and the model's own decoded
+  tokens out is an opt-in mode.
+
+- No backward compatibility before 1.0. A change may rename or remove a config
+  key, `INFR_*` variable, CLI flag, tuning parameter, public API or file format
+  outright: do not keep the old name as an alias, a deprecated path or a
+  fallback. Remove it, update every caller, test and doc that used it, and list
+  the change under `Breaking` in `CHANGELOG.md`.
+
+## Naming
+
+Name new things the way the code around them already is; these are the
+conventions in use.
+
+- **Rust:** rustfmt and clippy's: `snake_case` functions and modules,
+  `CamelCase` types, `SCREAMING_SNAKE_CASE` constants.
+- **Tests:** a sentence stating the property checked, so a failure reads as the
+  broken claim: `attention_prefill_nc_fa_matches_cpu`,
+  `a_short_per_layer_table_is_refused`.
+- **Shaders:** a kernel is `<op>.comp`, a shared include `<topic>.glsl`. A
+  kernel name is the op followed by its variant suffixes
+  (`native_gemm_warp_bf16`, `attn_flash_warp_bm32`, `attn_nc_fa_hd128_g2`,
+  `_bda`, `_pvfull`). Use `attn_` (not `attention_`) for attention kernels, and
+  keep quant suffixes consistent within a family (preferring the canonical
+  lowercase dtype spelling like `q4_k`, `q2_0`). GLSL has no namespaces, so
+  every helper function carries its domain as a prefix (`rope_sincos`). Shared
+  numeric functions are `math_<name>` in `math.glsl`, with `<name>` the name of
+  the CPU function in `infr_core::math` they port (`math_tanh`, `math_ln_1p`),
+  so each GPU function names the CPU one its test holds it to.
+- **Settings:** a tuning parameter is `family.param` (`gemm.kq_fma`,
+  `attn_nc_fa.gqa_heads`), with `@format` for a per-format value
+  (`mmv_mw.decode_int8@q4_k`); a config key is a dotted path
+  (`kernels.cpu.packed_tile`); an environment variable is `INFR_` plus upper
+  snake case (`INFR_DEV`).
+- **Docs:** a backlog entry's id is `B-UPPER-KEBAB` with its date in the
+  heading; a plan is `docs/plan/NN-kebab-name.md`, numbered in build order and
+  listed in `docs/plan/00-index.md`.
+- **Branches and commits:** a session that hands work over pushes
+  `<machine-or-vendor>/<slice>` (`rdna4-linux/…`, `intel/…`, `nvidia/…`);
+  commits follow Conventional Commits, as below.
+
+## Before opening a pull request
+
+Outside contributions come as pull requests against `main`. Each of these was
+missed in a pull request we then had to correct by hand:
+
+**Shape**
+
+- One change per pull request, based on current `main`. A stacked pull request
+  names the one it is stacked on.
+- Tick every box in the pull request template's checklist. An item that does not
+  apply is ticked too, with "N/A" and the reason after it, so the list reads
+  complete and an unticked box always means work still owed.
+- Describe behaviour as it is on `main`, not on a fork: check every claim about
+  which kernel or path a device takes against this tree.
+- A new dependency is agreed in an issue first and lands as an optional cargo
+  feature. `Cargo.lock` changes only by what the manifest change requires.
+- New model work goes through the seam, so it runs on CPU, Vulkan and Metal and
+  has a CPU reference. A separate forward pass beside the backends is not taken.
+
+**Commits**
+
+- Conventional Commits: `type(scope): subject`, at most 72 characters, then a
+  blank line and a body wrapped at 72 columns that says what changed and why.
+
+**Changelog and docs, in the same pull request**
+
+- A `CHANGELOG.md` entry under `[Unreleased]`, in the matching section, naming
+  the key, flag or behaviour that changed.
+- A changed public API is a `Breaking` entry: a new enum variant, a new public
+  struct field, a changed signature.
+- A new config key updates `docs/config.md` and `infr.example.toml`; a new
+  server route or request field updates the README's server section; a new
+  tuning parameter updates the tuning docs.
+- Markdown goes through `npx prettier --write`.
+
+**Tests**
+
+- A performance change shows that its output did not change, or stays within the
+  tolerance rows on every model and configuration it touches, and states which
+  checks moved away from the CPU reference and by how much. See "What to work
+  on".
+- A fix comes with a test that fails without it, and the test exercises the line
+  that changed. Say in the pull request that you saw it fail.
+- GPU tests are `#[ignore]`d and CI has no GPU, so a green run says nothing
+  about a shader or kernel change. Say which ignored tests you ran and on which
+  device.
+- GPU tests use tolerance testing, not hash goldens. A new test of what a GPU
+  kernel or a GPU run of a model produces compares it with a reference within a
+  stated bound: the tolerance harness
+  (`crates/infr-llama/tests/gpu_tolerance.rs`, scored against the CPU reference)
+  for a model, a host reference for a single op. Do not add a GPU test that pins
+  a stored hash, digest or byte-exact golden value, and do not add or re-bless a
+  golden file: GPUs and drivers legitimately differ in the last bits, so such a
+  test fails on hardware that is right. Comparing two kernels bit for bit inside
+  one test, on the same device and input, is fine, and is how "this change keeps
+  the output identical" is shown.
+- The tolerance gate keeps its CPU reference in an on-disk cache
+  (`INFR_TOL_REFCACHE`: `on` by default, `off`, `verify`, `refresh`, `clear`;
+  off when `CI` is set). Say which mode a reported run used; `verify` recomputes
+  every reference and fails on a stored entry that differs. See
+  `docs/gpu-tolerance.md`, "The reference cache".
+- Model math is compared with a reference: llama.cpp's embeddings or logits on
+  the same input. Output that reads well is not evidence.
+- A server feature has a test against a real small model, not only the stub
+  generator.
+
+**Code**
+
+- Fix every site with the same defect: grep for the pattern before opening the
+  pull request.
+- Reuse the shared path instead of copying it. A copied handler loses the error
+  mapping and cancellation the original has.
+- Comments say why. Measurements and history go in the pull request's
+  description and the changelog, never in code or shader comments.
+
+**Performance claims**
+
+- State the device, the driver, the exact command and the number of runs, with
+  the two builds alternated. Say which kernels and device classes the change
+  reaches, and which you could not measure.
+- **Record the raw tokens per second beside every ratio.** A ratio is relative
+  to whichever oracle build, driver and tree ran that day, so once any of them
+  moves the ratio can no longer be re-read, re-derived or compared across
+  snapshots — only the absolute figures survive. Every recorded result carries
+  both tools' `t/s` next to the ratio (a column each, in the same table), and
+  names which tool each column is. `infr compare` prints both; do not drop the
+  absolute columns when copying its output into `docs/perf/`, a plan or the
+  backlog.
+- **Record both ends of the context range.** A sweep covers short prompts AND
+  long context: the `pp512`/`tg128` cells, and decode and prefill cells at
+  **depth 16384 and 32768**, not only at 4096. The project competes on
+  coding-agent workloads — long context with replies at depth — so a table that
+  only shows shallow numbers cannot say whether a change helps or hurts where it
+  matters, and a shallow win that costs deep throughput is not a win.
+  `infr compare`'s single-model mode already runs context loads and replies at
+  8k/16k/32k; use it (or `infr bench -d` for a single cell), and record each
+  depth's raw `t/s` with its ratio like every other column.
+- **Re-run the full hardware sweep periodically (every 3–5 stacked perf
+  changes).** Individual slices verify their own A/B cells to isolate one lever
+  at a time, but stacked changes interact across models, depths, and memory
+  tiers. Once 3–5 perf changes have landed on a device, run a fresh full
+  hardware sweep (`infr compare --sweep` plus the 16k/32k deep cells) and update
+  the device's table in `docs/perf/devices/` and `docs/perf/results.md`.

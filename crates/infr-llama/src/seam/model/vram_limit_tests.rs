@@ -7,6 +7,11 @@
 //! A limit is set as the memory already in use on the device plus the room a test wants, so what
 //! other processes hold does not change what a test means.
 
+// The settled reading of the device's memory in use, which the integration tests take too.
+#[cfg(test)]
+#[path = "../../../tests/support/vram_settle.rs"]
+mod vram_settle;
+
 // Wrapped in its own `#[cfg(test)]` module, like every in-crate test, so the bare-print guard
 // (`infr-core/tests/no_bare_print.rs`) reads its per-run notices as test output.
 #[cfg(test)]
@@ -15,13 +20,16 @@ mod tests {
 
     use infr_core::backend::Backend;
     use infr_core::{DType, SizeSpec};
+    use infr_gguf::Gguf;
 
     use super::super::{open_backend, DenseVulkanSession, SeamModel};
+    use super::vram_settle::settled_use;
     use crate::seam::{
         dense_act_reserve_at, kv_bytes_estimate_fmt, kv_recurrent_alloc_bytes, kv_spill_reserve,
         kv_spill_split, KvAlign, SeamKv, MIN_SESSION_CTX,
     };
     use crate::EngineConfig;
+    use infr_testkit::settle::SETTLE_SLACK;
 
     const MIB: u64 = 1 << 20;
 
@@ -33,7 +41,8 @@ mod tests {
     const RESIDUAL_SLACK: u64 = 16 * 1024;
 
     /// The room the B12 tests leave Qwen3-0.6B: its trained window fits in neither cache format
-    /// beside its weights there, and part of it fits in each.
+    /// beside its weights there, and part of it fits in each. A test run at it skips on a device
+    /// without that much free ([`reader_with_room`]).
     const B12_ROOM: u64 = 1880 * MIB;
 
     /// Rooms drawn per sweep between its tightest and loosest, besides those two.
@@ -54,12 +63,7 @@ mod tests {
         ctx: Option<usize>,
         edit: impl FnOnce(&mut EngineConfig),
     ) -> Arc<EngineConfig> {
-        let env = EngineConfig::load_from_layers(&[
-            infr_core::config::ConfigLayer::env().expect("test environment config")
-        ]);
-        let mut cfg = EngineConfig::default();
-        cfg.device.dev = env.device.dev;
-        infr_testkit::honour_env(&mut cfg);
+        let mut cfg = infr_testkit::env_device_config();
         cfg.kernels.vulkan.vram_limit = Some(SizeSpec::Bytes(limit));
         cfg.device.ctx = ctx.map(|c| SizeSpec::Bytes(c as u64));
         edit(&mut cfg);
@@ -71,19 +75,6 @@ mod tests {
         SeamModel::load_with(path, None, limited_cfg(limit, ctx)).expect("model load")
     }
 
-    /// How far apart [`in_use`]'s readings are taken.
-    const IN_USE_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
-
-    /// Consecutive readings within [`IN_USE_SLACK`] of each other that [`in_use`] takes as settled.
-    const IN_USE_STEADY: usize = 5;
-
-    /// How far two readings may differ and still count as the same figure: what the desktop
-    /// sharing the device moves by between readings.
-    const IN_USE_SLACK: u64 = 16 * MIB;
-
-    /// The longest [`in_use`] waits for the figure to settle before it fails.
-    const IN_USE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
     /// The backend this test process reads the device's memory in use with, or `None` (with the
     /// skip line printed) when no backend opens on the test environment's device. Opened once and
     /// never dropped, so every reading and every session counts it alike, and no reader's own
@@ -93,53 +84,14 @@ mod tests {
             std::sync::OnceLock::new();
         READER
             .get_or_init(|| {
-                infr_testkit::gpu_or_skip_noted(open_backend(None, limited_cfg(u64::MAX, None)))
+                // Never dropped, so its disk pipeline cache would exit with the crash tripwire
+                // armed and the next process would discard the shared blob.
+                let cfg = limited_cfg_with(u64::MAX, None, |c| {
+                    c.kernels.vulkan.pipeline_cache_disk = false;
+                });
+                infr_testkit::gpu_or_skip_noted(open_backend(None, cfg))
             })
             .as_ref()
-    }
-
-    /// The device memory in use on the test environment's device, by this process and every other,
-    /// as `vk` reads it once the figure has settled.
-    ///
-    /// Memory this process freed keeps counting in the driver's reported usage for a while after
-    /// the free: measured on the RX 7900 XTX, the first reading after gemma-4-12b's session was
-    /// dropped was 4 456 771 584 bytes and settled at 1 832 218 624 half a second later. A limit
-    /// built on such a reading leaves far more room than the test meant, and a figure taken on
-    /// one backend and used on the next misses what the first one freed. Settled is
-    /// [`IN_USE_STEADY`] consecutive readings, [`IN_USE_PERIOD`] apart, within [`IN_USE_SLACK`]
-    /// of each other; one that does not settle within [`IN_USE_WAIT`] fails the test, since no
-    /// limit built on it would mean what the test says.
-    fn settled_use(vk: &infr_vulkan::VulkanBackend) -> u64 {
-        let used = || {
-            let v = vk.vram();
-            v.total - v.available
-        };
-        let start = std::time::Instant::now();
-        let first = used();
-        let mut window = vec![first];
-        loop {
-            let (lo, hi) = window
-                .iter()
-                .fold((u64::MAX, 0), |(lo, hi), &u| (lo.min(u), hi.max(u)));
-            if window.len() >= IN_USE_STEADY && hi - lo <= IN_USE_SLACK {
-                let settled = *window.last().expect("a reading");
-                eprintln!(
-                    "in use: {settled} bytes, settled after {} ms from a first reading of {first}",
-                    start.elapsed().as_millis()
-                );
-                return settled;
-            }
-            assert!(
-                start.elapsed() < IN_USE_WAIT,
-                "the device's memory in use did not settle within {IN_USE_WAIT:?}: first {first}, \
-                 last readings {window:?}"
-            );
-            std::thread::sleep(IN_USE_PERIOD);
-            window.push(used());
-            if window.len() > IN_USE_STEADY {
-                window.remove(0);
-            }
-        }
     }
 
     /// [`settled_use`] on the process's [`reader`], or `None` (with the skip line printed) when no
@@ -147,6 +99,38 @@ mod tests {
     /// one, so what the session before it freed has landed.
     fn in_use() -> Option<u64> {
         Some(settled_use(reader()?))
+    }
+
+    /// `Err`, naming the device and what it has free, when the device has no more than `room`
+    /// bytes free above the memory in use, read once settled. A limit is the memory in use plus a
+    /// room, and a limit at or past the device's own total caps nothing (`VramInfo::capped`), so
+    /// a test there would run at the device's smaller room, not at the one it says.
+    fn device_holds(reader: &infr_vulkan::VulkanBackend, room: u64) -> Result<(), String> {
+        settled_use(reader);
+        let free = reader.driver_vram().available;
+        if room < free {
+            return Ok(());
+        }
+        Err(format!(
+            "{} MiB of room above what is in use: {} has {} MiB free, so a limit there caps \
+             nothing",
+            room / MIB,
+            reader.capabilities().name,
+            free / MIB
+        ))
+    }
+
+    /// [`reader`], or `None`, with a `skip:` line, when no backend opens or when the device does
+    /// not hold `room` above what is in use ([`device_holds`]).
+    fn reader_with_room(room: u64) -> Option<&'static infr_vulkan::VulkanBackend> {
+        let reader = reader()?;
+        match device_holds(reader, room) {
+            Ok(()) => Some(reader),
+            Err(why) => {
+                eprintln!("skip: {why}");
+                None
+            }
+        }
     }
 
     /// How far the device's memory in use may move across a failed run before
@@ -243,6 +227,25 @@ mod tests {
 
     fn qwen35_08b() -> Option<std::path::PathBuf> {
         crate::util::test_hub_gguf("unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf")
+    }
+
+    /// Qwen3-30B-A3B Q4_K_M, the expert-heavy MoE the paged-default-context tests use: 16.35 GiB
+    /// of stacked expert banks and 0.93 GiB of always-resident weights. Deliberately outside the CI
+    /// golden set (it is far too big for a runner to download), so it stays optional under
+    /// `INFR_TEST_REQUIRE_MODELS`: a test using it self-skips where the model is not cached, and
+    /// runs wherever it is.
+    fn qwen3_30b() -> Option<std::path::PathBuf> {
+        crate::util::test_hub_gguf_optional(
+            "unsloth/Qwen3-30B-A3B-GGUF",
+            "Qwen3-30B-A3B-Q4_K_M.gguf",
+        )
+    }
+
+    /// Qwen3-8B Q6_K, the dense model B-VRAM-LIMIT-REFUSES-STREAM refused at a 3 GiB limit: 6.28
+    /// GiB as loaded, larger than the limit. Deliberately outside the CI golden set, so it stays
+    /// optional under `INFR_TEST_REQUIRE_MODELS` like [`qwen3_30b`].
+    fn qwen3_8b() -> Option<std::path::PathBuf> {
+        crate::util::test_hub_gguf_optional("unsloth/Qwen3-8B-GGUF", "Qwen3-8B-Q6_K.gguf")
     }
 
     /// The rooms a sweep runs, in MiB, ascending: `lo`, `hi` and [`SEEDED_ROOMS`] drawn between.
@@ -804,7 +807,7 @@ mod tests {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
             return;
         };
-        let Some(reader) = reader() else {
+        let Some(reader) = reader_with_room(B12_ROOM) else {
             return;
         };
         let run = || -> Result<(), String> {
@@ -868,7 +871,7 @@ mod tests {
     /// footprint: with the cache format set to f16, so neither q8_0 rung can take it, such a window
     /// loads and is refused between the weight upload and the KV allocation, with the sizes — not
     /// by the allocation guard on one layer's buffer (docs/backlog.md B-PRELOAD-CLAMP). Both
-    /// windows are the largest at [`IN_USE_SLACK`] less room than the sessions get: each session
+    /// windows are the largest at [`SETTLE_SLACK`] less room than the sessions get: each session
     /// reads the room again, and at the exact edge the desktop sharing the device moving a few
     /// MiB between the readings was observed to send the fit's window to q8_0 and placement's to
     /// streaming.
@@ -879,17 +882,17 @@ mod tests {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
             return;
         };
-        let Some(reader) = reader() else {
+        let Some(reader) = reader_with_room(B12_ROOM) else {
             return;
         };
         let run = || -> Result<(), String> {
             let used = settled_use(reader);
             let limit = used + B12_ROOM;
             let probe = load(&path, limit, None);
-            // Both windows are taken at the edge of a room `IN_USE_SLACK` smaller than the
+            // Both windows are taken at the edge of a room `SETTLE_SLACK` smaller than the
             // sessions get, so the desktop moving between this reading and theirs cannot push
             // either one past its edge.
-            let vk = open_backend(None, limited_cfg(limit - IN_USE_SLACK, None)).expect("backend");
+            let vk = open_backend(None, limited_cfg(limit - SETTLE_SLACK, None)).expect("backend");
             let _scope = crate::seam::enter_backend_scope(&vk);
             let fits = probe
                 .kv_fit_ctx_fmt(&vk, false)
@@ -897,14 +900,17 @@ mod tests {
             let placed = crate::seam::kv_fit_ctx_for(
                 &probe.cfg,
                 &probe.ecfg,
-                probe.footprint().total(),
+                crate::weights::weight_footprint(&probe.gguf).total(),
                 &vk.vram(),
                 KvAlign::of(&vk),
                 DType::F16,
                 DType::F16,
             )
             .expect("an attention model");
-            drop(vk);
+            // The sessions measure their room with one model loaded, their own, as the windows
+            // were measured with the probe's: on a unified-memory device a second model's host
+            // memory would come out of the room.
+            drop((vk, probe));
             // What the probe backend freed lands before the session's own backend measures the
             // room.
             settled_use(reader);
@@ -929,7 +935,9 @@ mod tests {
             ensure((kv.k_fmt, kv.v_fmt) == (DType::F16, DType::F16), || {
                 format!("served in {:?}/{:?}, not f16", kv.k_fmt, kv.v_fmt)
             })?;
-            drop(sess);
+            // Its model too, so the second session measures with one model loaded, as `placed`
+            // was measured.
+            drop((sess, model));
             // What the first session freed lands before the second one's placement measures the
             // room.
             settled_use(reader);
@@ -986,7 +994,7 @@ mod tests {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
             return;
         };
-        let Some(reader) = reader() else {
+        let Some(reader) = reader_with_room(B12_ROOM) else {
             return;
         };
         let run = || -> Result<(), String> {
@@ -1204,7 +1212,7 @@ mod tests {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
             return;
         };
-        let Some(reader) = reader() else {
+        let Some(reader) = reader_with_room(B12_ROOM) else {
             return;
         };
         let unified = reader.capabilities().unified_memory;
@@ -1487,8 +1495,8 @@ mod tests {
             .n_ctx_train;
         // Every leg: the trained window set explicitly (so no leg clamps it), the chunk pinned,
         // EOS ignored, and f16 set on both sides (so no leg's placement may pick q8_0).
-        let leg = |limit: u64, edit: &dyn Fn(&mut EngineConfig)| {
-            let cfg = limited_cfg_with(limit, Some(trained), |c| {
+        let leg_cfg = |limit: u64, edit: &dyn Fn(&mut EngineConfig)| {
+            limited_cfg_with(limit, Some(trained), |c| {
                 c.device.ubatch = Some(SPILL_UBATCH);
                 c.device.ubatch_specified = true;
                 c.sampling.ignore_eos = true;
@@ -1497,10 +1505,38 @@ mod tests {
                 c.kv.type_v = Some(DType::F16);
                 c.kv.type_v_specified = true;
                 edit(c);
-            });
+            })
+        };
+        let leg = |limit: u64, edit: &dyn Fn(&mut EngineConfig)| {
+            let cfg = leg_cfg(limit, edit);
             settled_use(reader);
             spill_logits(&path, cfg)
         };
+        // Both spilled legs compare with the resident run, which must hold the whole trained
+        // window beside the weights: priced by the fit the session opens with, on the device
+        // unlimited. The second runs at a limit of the memory in use plus the room itself, which
+        // the device must have free for the limit to cap it (`device_holds`).
+        let fits = {
+            let probe =
+                SeamModel::load_with(&path, None, leg_cfg(u64::MAX, &|_| {})).expect("model load");
+            let vk = open_backend(None, probe.ecfg.clone()).expect("backend");
+            let _scope = crate::seam::enter_backend_scope(&vk);
+            probe
+                .kv_fit_ctx_fmt(&vk, false)
+                .expect("an attention model")
+        };
+        if fits < trained {
+            eprintln!(
+                "skip: {} holds {fits} tokens of f16 cache beside the weights, short of the \
+                 trained {trained} the resident run keeps",
+                reader.capabilities().name
+            );
+            return;
+        }
+        if let Err(why) = device_holds(reader, B12_ROOM) {
+            eprintln!("skip: {why}");
+            return;
+        }
         let (want_logits, want_ids, resident) =
             leg(u64::MAX, &|_| {}).unwrap_or_else(|e| panic!("the resident run: {e}"));
         assert_eq!(
@@ -1586,7 +1622,7 @@ mod tests {
                         Err(e) => e.to_string(),
                     };
                     let after = sess.be.alloc_room();
-                    ensure(after + IN_USE_SLACK >= before, || {
+                    ensure(after + SETTLE_SLACK >= before, || {
                         format!("the refusal came after {} bytes were taken", before - after)
                     })?;
                     err
@@ -1622,7 +1658,7 @@ mod tests {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
             return;
         };
-        let Some(reader) = reader() else {
+        let Some(reader) = reader_with_room(B12_ROOM) else {
             return;
         };
         if reader.capabilities().unified_memory {
@@ -1705,14 +1741,17 @@ mod tests {
     /// at `path` resident with `want` tokens spilled, priced as the rung prices it: the weights at
     /// the least the arena commits for them and the upload staging (`resident_load_held`), and the
     /// spill reserve at the spilled chunk. Read off one limited backend: what its room holds less
-    /// what the rung needs.
+    /// what the rung needs. The probe's room is held to what the device has free, since a limit
+    /// past it caps nothing and the backend would hold less than the room the sum assumes.
     fn spill_resident_room(
         path: &std::path::Path,
         reader: &infr_vulkan::VulkanBackend,
         want: usize,
     ) -> u64 {
         const PROBE_ROOM: u64 = 2048 * MIB;
-        let limit = settled_use(reader) + PROBE_ROOM;
+        let used = settled_use(reader);
+        let probe_room = PROBE_ROOM.min(reader.driver_vram().available);
+        let limit = used + probe_room;
         let model = SeamModel::load_with(path, None, overflow_cfg(limit, Some(want), None))
             .expect("model load");
         let vk = open_backend(None, model.ecfg.clone()).expect("backend");
@@ -1722,7 +1761,7 @@ mod tests {
         let ubatch = crate::seam::spill_ubatch(&model.ecfg);
         let need = held + staging + kv_spill_reserve(&model.cfg, &model.ecfg, want, ubatch, false);
         let room = vk.alloc_room();
-        (PROBE_ROOM + need).saturating_sub(room) / MIB
+        (probe_room + need).saturating_sub(room) / MIB
     }
 
     /// A model whose weights do not fit the device even without its cache streams them, with the
@@ -1730,8 +1769,9 @@ mod tests {
     /// floor: Qwen3-1.7B under `kv.overflow`, its trained window set explicitly, the spill prompt
     /// and a short decode, at [`STREAM_SPILL_BELOW_RESIDENT`] below the room where the weights
     /// would stay resident ([`spill_resident_room`]). Skips, saying so, where that room leaves the
-    /// arenas short of their floor too (no streamed spill exists between the two on that device).
-    /// Not on a unified-memory device, where nothing spills.
+    /// arenas short of their floor too (no streamed spill exists between the two on that device),
+    /// and where the device does not have that room free ([`device_holds`]). Not on a
+    /// unified-memory device, where nothing spills.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
     fn overflow_streams_weights_beside_a_wholly_spilled_cache() {
@@ -1758,6 +1798,10 @@ mod tests {
             "weights resident from {resident} MiB of room; running at {} MiB",
             room / MIB
         );
+        if let Err(why) = device_holds(reader, room) {
+            eprintln!("skip: {why}");
+            return;
+        }
         let run = || -> Result<bool, String> {
             let limit = settled_use(reader) + room;
             let model = SeamModel::load_with(&path, None, overflow_cfg(limit, Some(want), None))
@@ -1780,6 +1824,790 @@ mod tests {
             Ok(true)
         };
         retry_if_moved("the streamed spill", run).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Set in the child process [`a_streamed_spill_is_priced_before_an_automatic_host_tier`] runs
+    /// itself in, under a host memory limit.
+    const SPILL_BESIDE_TIER_CHILD: &str = "INFR_TEST_SPILL_BESIDE_TIER_CHILD";
+
+    /// The line the child prints when it ran the whole check, which the parent requires.
+    const SPILL_BESIDE_TIER_RAN: &str = "spill beside tier: the child ran the check";
+
+    /// The prefix of the line the child prints, with the reason, when it skipped.
+    const SPILL_BESIDE_TIER_SKIP: &str = "spill beside tier: the child skipped: ";
+
+    /// The memory limit of the child's cgroup: what makes the host's spare memory small enough for
+    /// a spilled Qwen3-1.7B window to need most of it, on a machine with far more free.
+    const SPILL_BESIDE_TIER_HOST: u64 = 8 << 30;
+
+    /// How much of what the host can spare the child leaves to the weights' host tier beside the
+    /// spill: the automatic arena it should build, above `infr_core::hostmem`'s worth-building
+    /// floor, and the drift in host memory between the child's reading and placement's it absorbs
+    /// (half of a drop in available memory comes off the spare).
+    const SPILL_BESIDE_TIER_ARENA: u64 = 512 * MIB;
+
+    /// Plan 15 R0: a session whose weights stream with the whole cache in system RAM
+    /// (`kv.overflow`) prices the spill before the weights' automatic host tier, so a spill that
+    /// fits what the host can spare loads beside an arena sized from what it leaves. Qwen3-1.7B,
+    /// as [`overflow_streams_weights_beside_a_wholly_spilled_cache`] runs it, at the window whose
+    /// spill leaves [`SPILL_BESIDE_TIER_ARENA`] of the spare, where sizing the arena first takes the
+    /// spill's room and refuses the load. The host's memory is made small by running the test
+    /// again in a child process under a cgroup limit (`systemd-run --user --scope`,
+    /// [`SPILL_BESIDE_TIER_HOST`]); skips, saying so, where that cannot start, where the limit does
+    /// not reach the host-memory probe, or where the device does not have the room the window runs
+    /// at free ([`device_holds`]). Not on a unified-memory device, where nothing spills. The
+    /// parent passes only when the child says it ran the check ([`SPILL_BESIDE_TIER_RAN`]), and
+    /// reports a child's skip as a skip.
+    #[test]
+    #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    fn a_streamed_spill_is_priced_before_an_automatic_host_tier() {
+        const NAME: &str = "seam::model::vram_limit_tests::tests::\
+                            a_streamed_spill_is_priced_before_an_automatic_host_tier";
+        let Some(path) =
+            crate::util::test_hub_gguf("unsloth/Qwen3-1.7B-GGUF", "Qwen3-1.7B-Q4_K_M.gguf")
+        else {
+            eprintln!("skip: Qwen3-1.7B is not in the HF cache");
+            return;
+        };
+        if std::env::var_os(SPILL_BESIDE_TIER_CHILD).is_none() {
+            let exe = std::env::current_exe().expect("the test binary");
+            let limit = format!("MemoryMax={SPILL_BESIDE_TIER_HOST}");
+            let out = std::process::Command::new("systemd-run")
+                .args(["--user", "--scope", "--quiet", "-p", &limit, "--"])
+                .arg(exe)
+                .args([NAME, "--exact", "--include-ignored", "--nocapture"])
+                .args(["--test-threads", "1"])
+                .env(SPILL_BESIDE_TIER_CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output();
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    eprintln!("skip: systemd-run did not start ({e}), so no host limit");
+                    return;
+                }
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            eprintln!("child stdout:\n{stdout}\nchild stderr:\n{stderr}");
+            assert!(
+                !stdout.contains("running 0 tests"),
+                "the child's filter {NAME} matched no test"
+            );
+            if let Some(reason) = stderr
+                .lines()
+                .find_map(|l| l.strip_prefix(SPILL_BESIDE_TIER_SKIP))
+            {
+                eprintln!("skip: the child under {limit} skipped: {reason}");
+                return;
+            }
+            if stdout.contains("running 1 test") {
+                assert!(
+                    stdout.contains("test result: ok. 1 passed")
+                        && stderr.lines().any(|l| l == SPILL_BESIDE_TIER_RAN),
+                    "the child under {limit} failed, or passed without running the check: {}",
+                    out.status
+                );
+                return;
+            }
+            eprintln!(
+                "skip: systemd-run did not start the child under {limit}: {}",
+                out.status
+            );
+            return;
+        }
+        let skip = |reason: &str| eprintln!("{SPILL_BESIDE_TIER_SKIP}{reason}");
+        let Some(reader) = reader() else {
+            skip("no Vulkan backend opened on the test environment's device");
+            return;
+        };
+        if reader.capabilities().unified_memory {
+            skip("nothing spills on a unified-memory device");
+            return;
+        }
+        // `MemoryMax` is ignored where the user's systemd does not delegate the memory
+        // controller; the probe then reads the whole host, and nothing here would mean anything.
+        match infr_plat::mem::available() {
+            Some(a)
+                if a.source == infr_plat::mem::Source::LinuxCgroupClamped
+                    && a.bytes <= SPILL_BESIDE_TIER_HOST => {}
+            other => {
+                skip(&format!(
+                    "the cgroup limit did not reach the host-memory probe ({other:?}); is the \
+                     memory controller delegated to the user's systemd?"
+                ));
+                return;
+            }
+        }
+        let probe = SeamModel::load_with(&path, None, overflow_cfg(u64::MAX, None, None))
+            .expect("model load");
+        let trained = probe.cfg.n_ctx_train;
+        let align = KvAlign::of(reader);
+        let (k, v) = (DType::F16, DType::F16);
+        let ring = crate::seam::placement_ring(&probe.cfg, &probe.ecfg, k, v);
+        // The whole cache in system RAM, as placement prices a streamed spill.
+        let host_part = |ctx: usize| {
+            kv_spill_split(
+                &probe.cfg,
+                ctx,
+                ring,
+                SPILL_UBATCH,
+                align,
+                k,
+                v,
+                1,
+                0,
+                0,
+                None,
+            )
+            .host
+        };
+        // The streamed weights, near enough to say whether an arena sized before the spill takes
+        // its room: every layer tensor.
+        let streamable: u64 = infr_core::WeightSource::tensors(&probe.gguf)
+            .iter()
+            .filter(|t| t.name.starts_with("blk."))
+            .map(|t| t.nbytes as u64)
+            .sum();
+        let available = infr_core::hostmem::available_bytes().expect("a host-memory probe");
+        let spare = infr_core::hostmem::spare_bytes(available, 0);
+        let target = spare.saturating_sub(SPILL_BESIDE_TIER_ARENA);
+        // The longest window whose spill is at most the target.
+        let want = {
+            let (mut lo, mut hi) = (MIN_SESSION_CTX, trained);
+            assert!(
+                host_part(lo) <= target && host_part(hi) > target,
+                "{available} bytes available: no window between {lo} and {hi} spills {target}"
+            );
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if host_part(mid) <= target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let spill = host_part(want);
+        let old_arena = spare.min(streamable);
+        eprintln!(
+            "{available} bytes available, {spare} spare; ctx {want} spills {spill}; an arena sized \
+             first would take {old_arena} and leave {}",
+            infr_core::hostmem::spare_bytes(available, old_arena)
+        );
+        assert!(
+            infr_core::hostmem::spare_bytes(available, old_arena) < spill,
+            "this window would load with the arena sized first: it tests nothing"
+        );
+        drop(probe);
+        let resident = spill_resident_room(&path, reader, want);
+        let room = resident * MIB - STREAM_SPILL_BELOW_RESIDENT;
+        if let Err(why) = device_holds(reader, room) {
+            skip(&why);
+            return;
+        }
+        let run = || -> Result<(), String> {
+            let limit = settled_use(reader) + room;
+            let model = SeamModel::load_with(&path, None, overflow_cfg(limit, Some(want), None))
+                .expect("model load");
+            let ran = spilled_run(&model, |m| m.vulkan_session(want))?;
+            ensure(ran.ctx == want, || {
+                format!("asked {want}, served {}", ran.ctx)
+            })?;
+            ensure(ran.streamed, || "the weights did not stream".to_string())?;
+            ensure(
+                ran.counts.vram_bytes == 0 && ran.counts.host_bytes == spill,
+                || {
+                    format!(
+                        "placement priced {spill} bytes in system RAM: {:?}",
+                        ran.counts
+                    )
+                },
+            )
+        };
+        retry_if_moved("the spill beside the host tier", run).unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("{SPILL_BESIDE_TIER_RAN}");
+    }
+
+    /// The device room the paged-default-context tests limit to: below Qwen3-30B-A3B's 17.28 GiB
+    /// footprint, above its 0.93 GiB of always-resident weights plus a paged expert tier.
+    const PAGED_ROOM: u64 = 10 << 30;
+
+    /// The device room the streamed-default-context tests limit to: below Qwen3-8B Q6_K's 6.28
+    /// GiB footprint, above its always-resident weights plus the dense streaming arenas and a
+    /// usable window.
+    const STREAMED_ROOM: u64 = 3 << 30;
+
+    /// The refusal retake's footprint flag: only the streamed-layers branch prices the layer-major
+    /// residual stream the post-load re-clamp prices. A paged MoE keeps its dense half chunk-major,
+    /// and the resident retake follows `preload_held`. This is the flag `clamp_default_ctx` hands
+    /// `refuse_unhostable_ctx` (and so `preload_spill_split`).
+    #[test]
+    fn only_the_streamed_retake_prices_the_residual_stream() {
+        assert!(super::super::PreloadRetake::StreamedLayers.streams());
+        assert!(!super::super::PreloadRetake::Resident.streams());
+        assert!(!super::super::PreloadRetake::PagedExperts.streams());
+    }
+
+    /// A default context the whole footprint leaves no usable cache for is still servable when the
+    /// model's expert banks can page, and the default-context fit now prices that before it
+    /// refuses (`SeamModel::paged_preload_fit`). Qwen3-30B-A3B at the 10 GiB room: pricing every
+    /// expert resident leaves 0 tokens (the refusal B-VRAM-LIMIT-REFUSES-STREAM saw), while
+    /// pricing what stays resident beside the pager's arenas and upload ring leaves a usable
+    /// window.
+    ///
+    /// The paged fit is priced exactly as `paged_load_held` prices it: the resident tensors the
+    /// binder does not page (`moe_bank_pages`, the arena floor's units), the pager's arena floor
+    /// and upload ring, the upload staging and the post-load reserve.
+    ///
+    /// GPU-free: the arithmetic only, from the model's real geometry.
+    #[test]
+    fn a_paged_expert_tier_leaves_a_usable_default_context() {
+        let Some(path) = qwen3_30b() else {
+            eprintln!("skip: Qwen3-30B-A3B is not in the HF cache");
+            return;
+        };
+        let g = Gguf::open(&path).expect("open Qwen3-30B-A3B");
+        let cfg = crate::Config::from_gguf(&g).expect("its config");
+        let ec = crate::EngineConfig::default();
+        let fp = crate::weights::weight_footprint(&g);
+        assert!(fp.expert > fp.dense, "not an expert-heavy MoE: {fp:?}");
+        let floor = crate::seam::moe_page_floor(&g, &cfg).expect("pageable expert banks");
+        assert!(
+            floor > 0 && floor < fp.expert,
+            "a {floor}-byte pager floor against {} expert bytes",
+            fp.expert
+        );
+        // The binder pages an expert bank in a model layer and nothing else; a bank past the
+        // model's layers is uploaded resident, so the fit must price it there.
+        assert!(crate::seam::moe_bank_pages(
+            "blk.0.ffn_gate_exps.weight",
+            &cfg
+        ));
+        assert!(!crate::seam::moe_bank_pages("blk.0.attn_q.weight", &cfg));
+        assert!(!crate::seam::moe_bank_pages(
+            &format!("blk.{}.ffn_gate_exps.weight", cfg.n_layer),
+            &cfg
+        ));
+        // A Vulkan load's `weight_load_cost`, whose `staging` is the 4 x 32 MiB upload ring.
+        let cost = infr_vulkan::WeightLoadCost {
+            align: 256,
+            block_min: 64 << 20,
+            staging: (4 * 32) << 20,
+        };
+        let reserve = crate::seam::POST_KV_DEVICE_RESERVE;
+        let vram = infr_vulkan::VramInfo {
+            total: PAGED_ROOM,
+            available: PAGED_ROOM - MIB,
+            live: false,
+            uma: false,
+            limited_from: Some(PAGED_ROOM),
+        };
+        let fit = |held: u64| {
+            crate::seam::kv_fit_ctx_for(
+                &cfg,
+                &ec,
+                held,
+                &vram,
+                KvAlign::NONE,
+                DType::F16,
+                DType::F16,
+            )
+            .expect("an attention model")
+        };
+        // The resident fit: every tensor, as the arena commits them plus pre-load overhead, plus
+        // staging and reserve.
+        let resident_units = crate::seam::weight_upload_units(&g, &cfg, &ec, true);
+        let resident = fit(crate::seam::with_preload_weight_overhead(
+            crate::seam::weight_arena_floor(&resident_units, cost),
+        )
+        .saturating_add(cost.staging)
+        .saturating_add(reserve));
+        // The paged fit: exactly `paged_load_held`'s bytes, at the session's chunk only — the one
+        // the paged placement prices (`SeamModel::paged_preload_fit`).
+        let paged_units = crate::seam::weight_upload_units_of(&g, &cfg, &ec, true, |name| {
+            !crate::seam::moe_bank_pages(name, &cfg)
+        });
+        let pager_min = floor.saturating_add(crate::seam::pager_ring_over(
+            floor,
+            ec.paging.ring,
+            crate::seam::moe_max_slot(&g, &cfg),
+        ));
+        let paged_held = crate::seam::with_preload_weight_overhead(
+            crate::seam::weight_arena_floor(&paged_units, cost),
+        )
+        .saturating_add(crate::seam::with_preload_weight_overhead(pager_min))
+        .saturating_add(cost.staging)
+        .saturating_add(reserve);
+        let paged = crate::seam::paged_fit_ctx(
+            &cfg,
+            &ec,
+            paged_held,
+            &vram,
+            KvAlign::NONE,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("an attention model");
+        eprintln!(
+            "{} expert + {} dense bytes: resident fit {resident}, paged fit {paged} \
+             ({} held)",
+            fp.expert, fp.dense, paged_held
+        );
+        assert!(
+            resident < MIN_SESSION_CTX,
+            "pricing every expert resident leaves {resident} tokens, not the refusal this test \
+             guards"
+        );
+        assert!(
+            paged >= MIN_SESSION_CTX,
+            "pricing the resident weights, the {floor}-byte pager floor and the pager's ring \
+             leaves only {paged} tokens"
+        );
+    }
+
+    /// A dense default context the whole footprint leaves no usable cache for is still servable
+    /// when the model's per-layer weights can stream, and the default-context fit now prices that
+    /// before it refuses (`SeamModel::streamed_preload_fit`). Qwen3-8B Q6_K at the 3 GiB room:
+    /// pricing its 6.28 GiB resident leaves 0 tokens (the refusal B-VRAM-LIMIT-REFUSES-STREAM saw
+    /// for the dense half), while pricing what stays resident beside the streaming arenas leaves a
+    /// usable window.
+    ///
+    /// The streamed fit is priced exactly as `dense_stream_load_held` prices it: the tensors no
+    /// streamable group covers (`dense_stream_groups`, at their arena floor), the arenas' slot
+    /// floor and upload ring (widened to the largest slot), the upload staging and the post-load
+    /// reserve. GPU-free: the arithmetic only, from the model's real geometry.
+    #[test]
+    fn a_streamed_dense_tier_leaves_a_usable_default_context() {
+        let Some(path) = qwen3_8b() else {
+            eprintln!("skip: Qwen3-8B is not in the HF cache");
+            return;
+        };
+        let g = Gguf::open(&path).expect("open Qwen3-8B");
+        let cfg = crate::Config::from_gguf(&g).expect("its config");
+        assert!(cfg.moe.is_none(), "Qwen3-8B is not a dense model");
+        let ec = crate::EngineConfig::default();
+        let fp = crate::weights::weight_footprint(&g);
+        let groups = crate::seam::dense_stream_groups(&g, &cfg, &ec, true);
+        assert!(
+            !groups.is_empty(),
+            "Qwen3-8B has no streamable weight group"
+        );
+        let pools = crate::seam::dense_stream_pools(&groups);
+        let floor = crate::seam::dense_stream_floor(&pools);
+        let max_slot = crate::seam::dense_stream_max_slot(&pools);
+        assert!(
+            floor > 0 && floor < fp.total(),
+            "a {floor}-byte arena floor against {} weight bytes",
+            fp.total()
+        );
+        // A Vulkan load's `weight_load_cost`, whose `staging` is the 4 x 32 MiB upload ring.
+        let cost = infr_vulkan::WeightLoadCost {
+            align: 256,
+            block_min: 64 << 20,
+            staging: (4 * 32) << 20,
+        };
+        let staging = cost.staging;
+        let reserve = crate::seam::POST_KV_DEVICE_RESERVE;
+        let vram = infr_vulkan::VramInfo {
+            total: STREAMED_ROOM,
+            available: STREAMED_ROOM - MIB,
+            live: false,
+            uma: false,
+            limited_from: Some(STREAMED_ROOM),
+        };
+        let fit = |held: u64| {
+            crate::seam::kv_fit_ctx_for(
+                &cfg,
+                &ec,
+                held,
+                &vram,
+                KvAlign::NONE,
+                DType::F16,
+                DType::F16,
+            )
+            .expect("an attention model")
+        };
+        // The resident fit: every tensor, as the arena commits them plus pre-load overhead, plus
+        // staging and reserve.
+        let resident_units = crate::seam::weight_upload_units(&g, &cfg, &ec, true);
+        let resident = fit(crate::seam::with_preload_weight_overhead(
+            crate::seam::weight_arena_floor(&resident_units, cost),
+        )
+        .saturating_add(staging)
+        .saturating_add(reserve));
+        // The streamed fit: exactly `dense_stream_load_held`'s bytes.
+        let streamed: std::collections::HashSet<&str> = groups
+            .iter()
+            .flat_map(|grp| grp.comps.iter().map(String::as_str))
+            .collect();
+        let streamed_units = crate::seam::weight_upload_units_of(&g, &cfg, &ec, true, |name| {
+            !streamed.contains(name)
+        });
+        let resident_floor = crate::seam::with_preload_weight_overhead(
+            crate::seam::weight_arena_floor(&streamed_units, cost),
+        );
+        let ring = crate::seam::pager_ring_over(floor, ec.paging.ring, max_slot);
+        let streamed_held = resident_floor
+            .saturating_add(crate::seam::with_preload_weight_overhead(
+                floor.saturating_add(ring),
+            ))
+            .saturating_add(staging)
+            .saturating_add(reserve);
+        let streamed_fit = crate::seam::dense_stream_fit_ctx(
+            &cfg,
+            &ec,
+            streamed_held,
+            &vram,
+            KvAlign::NONE,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("an attention model");
+        // The rung the fit was admitted at, and the grant placement prices once it is pinned:
+        // the streaming budget at that rung must still hold the arenas' slot floor.
+        let rung = crate::seam::dense_stream_fit_rung(
+            &cfg,
+            &ec,
+            streamed_held,
+            streamed_fit,
+            &vram,
+            KvAlign::NONE,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("the streamed fit holds at a rung");
+        let grant = crate::seam::dense_stream_budget_at(
+            &cfg,
+            &ec,
+            resident_floor,
+            staging,
+            &vram,
+            streamed_fit,
+            rung,
+            KvAlign::NONE,
+            DType::F16,
+            DType::F16,
+        );
+        let ring_grant = crate::seam::pager_ring_bytes(grant, ec.paging.ring, max_slot);
+        assert!(
+            grant.saturating_sub(ring_grant) >= floor,
+            "the grant at the fit's {rung}-row rung is {grant} bytes, less a {ring_grant}-byte \
+             ring: not the {floor}-byte arena floor the fit held back"
+        );
+        eprintln!(
+            "{} weight bytes: resident fit {resident}, streamed fit {streamed_fit} \
+             ({streamed_held} held: {resident_floor} resident + {floor} arena floor + {ring} ring \
+             + {staging} staging + {reserve} reserve)",
+            fp.total()
+        );
+        assert!(
+            resident < MIN_SESSION_CTX,
+            "pricing every weight resident leaves {resident} tokens, not the refusal this test \
+             guards"
+        );
+        assert!(
+            streamed_fit >= MIN_SESSION_CTX,
+            "pricing the resident weights, the {floor}-byte arena floor (widest slot {max_slot}, \
+             {ring}-byte ring), the {staging}-byte staging and the {reserve}-byte reserve leaves \
+             only {streamed_fit} tokens against a {streamed_held}-byte held total"
+        );
+    }
+
+    /// The "no usable KV cache fits" message names why the q8_0 fit was not priced: an MoE model
+    /// never gets the auto-q8 rung, a session already pinned to q8_0 prices nothing separately, a
+    /// dense model with a type named names that, and a model whose cache cannot be a q8_0 one (an
+    /// MLA model, or unaligned rows) says so instead of blaming an explicit type. Every gate of
+    /// `auto_q8_unavailable` is exercised, in its own order.
+    #[test]
+    fn the_refusal_names_why_q8_was_not_priced() {
+        let Some(dense) = qwen3_06b() else {
+            eprintln!("skip: Qwen3-0.6B is not in the HF cache");
+            return;
+        };
+        let g = Gguf::open(&dense).expect("open Qwen3-0.6B");
+        let cfg = crate::Config::from_gguf(&g).expect("its config");
+        // A scope of this test's own: another test thread must not leave a process-wide auto-q8
+        // pin behind that this reads as "already q8_0".
+        let pins = std::sync::Arc::new(crate::seam::PlacementPins::for_model(
+            &infr_core::backend::Capabilities::default(),
+            &cfg,
+        ));
+        let _scope = crate::seam::PlacementScope::enter(pins);
+        let ec = crate::EngineConfig::default();
+        assert_eq!(
+            crate::seam::auto_q8_unavailable(&cfg, &ec),
+            None,
+            "a dense model with no type set may auto-q8"
+        );
+        let mut explicit = ec.clone();
+        explicit.kv.type_k = Some(DType::F16);
+        explicit.kv.type_k_specified = true;
+        assert_eq!(
+            crate::seam::auto_q8_unavailable(&cfg, &explicit),
+            Some("an explicit INFR_KV_TYPE_K/V wins")
+        );
+
+        // Gate 2: a session whose cache is already pinned to q8_0 prices no q8_0 fit.
+        {
+            let q8_pins = std::sync::Arc::new(crate::seam::PlacementPins::for_model(
+                &infr_core::backend::Capabilities::default(),
+                &cfg,
+            ));
+            let _q8_scope = crate::seam::PlacementScope::enter(q8_pins);
+            crate::seam::pin_kv_auto_q8();
+            assert_eq!(
+                crate::seam::auto_q8_unavailable(&cfg, &ec),
+                Some("not priced separately: this session's cache is already q8_0")
+            );
+        }
+
+        // Gate 4: a cache that cannot be q8_0 at all — an MLA model, whose rows are aligned but
+        // whose kernels read f16.
+        let mla = crate::Config {
+            deepseek2: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::seam::auto_q8_unavailable(&mla, &ec),
+            Some(
+                "this model's KV cache cannot use q8_0 (rows not 32-block aligned, or MLA, \
+                 which reads f16)"
+            )
+        );
+
+        let Some(moe) = qwen3_30b() else {
+            eprintln!("skip: Qwen3-30B-A3B is not in the HF cache");
+            return;
+        };
+        let g = Gguf::open(&moe).expect("open Qwen3-30B-A3B");
+        let cfg = crate::Config::from_gguf(&g).expect("its config");
+        assert_eq!(
+            crate::seam::auto_q8_unavailable(&cfg, &ec),
+            Some("not applied to an MoE model")
+        );
+        // The MoE gate comes first: an explicit type does not change the reason.
+        assert_eq!(
+            crate::seam::auto_q8_unavailable(&cfg, &explicit),
+            Some("not applied to an MoE model")
+        );
+    }
+
+    /// The regression B-VRAM-LIMIT-REFUSES-STREAM reports: a model larger than the device at
+    /// `INFR_VRAM_LIMIT` is refused at its DEFAULT context instead of streamed, while an explicit
+    /// `--ctx` of the same model pages and runs. Qwen3-30B-A3B at [`PAGED_ROOM`] opens and
+    /// generates with its expert banks paged, the same way the explicit window does, and its
+    /// default window is at least [`MIN_SESSION_CTX`].
+    ///
+    /// Heavy (loads a 17 GiB model twice, sequentially) and model-gated: run it with
+    /// `--include-ignored` on a GPU box that has the model.
+    #[test]
+    #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    fn default_ctx_pages_a_model_past_the_limit_instead_of_refusing() {
+        let Some(path) = qwen3_30b() else {
+            eprintln!("skip: Qwen3-30B-A3B is not in the HF cache");
+            return;
+        };
+        let Some(reader) = reader_with_room(PAGED_ROOM) else {
+            return;
+        };
+        let run = || -> Result<(), String> {
+            let used = settled_use(reader);
+            let model = load(&path, used + PAGED_ROOM, None);
+            let mut default = model
+                .vulkan_session_default()
+                .map_err(|e| format!("the default session was refused instead of streamed: {e}"))?;
+            ensure(default.max_ctx >= MIN_SESSION_CTX, || {
+                format!("the default session opened with {} tokens", default.max_ctx)
+            })?;
+            model
+                .generate_vulkan_session(&mut default, "The capital of France is", 4, None, |_| {})
+                .map_err(|e| format!("the default session did not run: {e}"))?;
+            ensure(default.be.moe_paged(), || {
+                "the default session kept every expert resident".to_string()
+            })?;
+            // The post-load re-clamp's window, not only the pre-load clamp's: a re-clamp that
+            // cut the accepted context below the minimum would refuse here.
+            let ctx = slot(&default).1.max_ctx;
+            ensure(ctx >= MIN_SESSION_CTX, || {
+                format!(
+                    "the re-clamp left a {ctx}-token slot (the clamp opened {})",
+                    default.max_ctx
+                )
+            })?;
+            eprintln!(
+                "default ctx {ctx} (clamped to {}): experts paged, 4 tokens decoded",
+                default.max_ctx
+            );
+            drop(default);
+
+            let mut explicit = model
+                .vulkan_session(4096)
+                .map_err(|e| format!("the explicit 4096-token session did not open: {e}"))?;
+            model
+                .generate_vulkan_session(&mut explicit, "The capital of France is", 4, None, |_| {})
+                .map_err(|e| format!("the explicit session did not run: {e}"))?;
+            ensure(explicit.be.moe_paged(), || {
+                "the explicit session kept every expert resident".to_string()
+            })
+        };
+        retry_if_moved("the paged default context", run).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// The dense half of B-VRAM-LIMIT-REFUSES-STREAM: a model larger than the device at
+    /// `INFR_VRAM_LIMIT` was refused at its DEFAULT context instead of streamed, while an explicit
+    /// `--ctx` of the same model streamed and ran. Qwen3-8B Q6_K at [`STREAMED_ROOM`] opens and
+    /// generates with its per-layer weights streamed, the same way the explicit window does, and
+    /// its default window is at least [`MIN_SESSION_CTX`].
+    ///
+    /// Heavy (loads a 6.28 GiB model) and model-gated: run it with `--include-ignored` on a GPU box
+    /// that has the model.
+    #[test]
+    #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    fn default_ctx_streams_a_dense_model_past_the_limit_instead_of_refusing() {
+        let Some(path) = qwen3_8b() else {
+            eprintln!("skip: Qwen3-8B is not in the HF cache");
+            return;
+        };
+        let Some(reader) = reader_with_room(STREAMED_ROOM) else {
+            return;
+        };
+        let run = || -> Result<(), String> {
+            let used = settled_use(reader);
+            let model = load(&path, used + STREAMED_ROOM, None);
+            let mut default = model
+                .vulkan_session_default()
+                .map_err(|e| format!("the default session was refused instead of streamed: {e}"))?;
+            ensure(default.max_ctx >= MIN_SESSION_CTX, || {
+                format!("the default session opened with {} tokens", default.max_ctx)
+            })?;
+            model
+                .generate_vulkan_session(&mut default, "The capital of France is", 4, None, |_| {})
+                .map_err(|e| format!("the default session did not run: {e}"))?;
+            ensure(default.dense_pager_totals().is_some(), || {
+                "the default session kept every layer resident".to_string()
+            })?;
+            // The post-load re-clamp's window, not only the pre-load clamp's: a re-clamp that
+            // cut the accepted context below the minimum would refuse here.
+            let ctx = slot(&default).1.max_ctx;
+            ensure(ctx >= MIN_SESSION_CTX, || {
+                format!(
+                    "the re-clamp left a {ctx}-token slot (the clamp opened {})",
+                    default.max_ctx
+                )
+            })?;
+            eprintln!(
+                "default ctx {ctx} (clamped to {}): layer weights streamed, 4 tokens decoded",
+                default.max_ctx
+            );
+            Ok(())
+        };
+        retry_if_moved("the streamed default context", run).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// A default context whose PAGED fit lands just above [`MIN_SESSION_CTX`] is accepted by the
+    /// pre-load clamp, and the post-load re-clamp keeps it: the room is chosen from the same
+    /// arithmetic `paged_load_held` prices, and the generation — where the re-clamp runs, after
+    /// the weights are resident — must reach its end.
+    ///
+    /// The re-clamp only shrinks, so this end-to-end run cannot separate the fit from the
+    /// re-clamp's measurement on its own: on Qwen3-30B-A3B the arena floor's conservative estimate
+    /// (tensors the run never uploads) absorbs the old budget's missed holdbacks. What this adds is
+    /// the whole path at a room near the minimum, where a re-clamp refusal would arrive only after
+    /// the full weight load; the fit-vs-measurement agreement is pinned arithmetically by
+    /// `seam_helper_tests::the_pager_grant_leaves_the_fitted_context_its_room`. Heavy (loads the
+    /// model once) and model-gated: run it with `--include-ignored` on a GPU box.
+    #[test]
+    #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    fn a_paged_default_context_just_above_the_minimum_generates() {
+        let Some(path) = qwen3_30b() else {
+            eprintln!("skip: Qwen3-30B-A3B is not in the HF cache");
+            return;
+        };
+        let Some(reader) = reader() else {
+            return;
+        };
+        let g = Gguf::open(&path).expect("open Qwen3-30B-A3B");
+        let cfg = crate::Config::from_gguf(&g).expect("its config");
+        let ec = limited_cfg(u64::MAX, None);
+        let (weights, staging) = crate::seam::paged_load_held(reader, &g, &cfg, &ec)
+            .expect("Qwen3-30B-A3B's expert banks page");
+        let held = weights
+            .saturating_add(staging)
+            .saturating_add(crate::seam::POST_KV_DEVICE_RESERVE);
+        // The room that makes the paged default fit `target` tokens: the fit is monotone in the
+        // allocator's room, so bisect it. Two minimums is just above `MIN_SESSION_CTX` and still
+        // inside the band the staging-and-reserve overstatement used to cost.
+        let target = 2 * MIN_SESSION_CTX;
+        let align = crate::seam::KvAlign::of(reader);
+        let fit = |room: u64| {
+            crate::seam::kv_fit_ctx_for(
+                &cfg,
+                &ec,
+                held,
+                &infr_vulkan::VramInfo {
+                    total: room,
+                    available: room,
+                    live: false,
+                    uma: false,
+                    limited_from: None,
+                },
+                align,
+                DType::F16,
+                DType::F16,
+            )
+            .expect("an attention model")
+        };
+        let (mut lo, mut hi) = (1u64 << 30, 64u64 << 30);
+        assert!(
+            fit(lo) < target && fit(hi) >= target,
+            "the paged fit never reaches {target} tokens: {} .. {}",
+            fit(lo),
+            fit(hi)
+        );
+        while hi - lo > MIB {
+            let mid = lo + (hi - lo) / 2;
+            if fit(mid) >= target {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let room = hi;
+        if let Err(why) = device_holds(reader, room) {
+            eprintln!("skip: {why}");
+            return;
+        }
+        let run = || -> Result<(), String> {
+            let used = settled_use(reader);
+            let model = load(&path, used + room, None);
+            let mut default = model.vulkan_session_default().map_err(|e| {
+                format!("the {target}-token paged default session was refused: {e}")
+            })?;
+            let clamped = default.max_ctx;
+            ensure(clamped >= MIN_SESSION_CTX, || {
+                format!("the clamp accepted only {clamped} tokens")
+            })?;
+            model
+                .generate_vulkan_session(&mut default, "Say hi.", 8, None, |_| {})
+                .map_err(|e| {
+                    format!(
+                        "the {target}-token paged default session was refused after the load: {e}"
+                    )
+                })?;
+            ensure(default.be.moe_paged(), || {
+                "the default session kept every expert resident".to_string()
+            })?;
+            let ctx = slot(&default).1.max_ctx;
+            ensure(ctx >= MIN_SESSION_CTX, || {
+                format!("the re-clamp served {ctx} tokens (the clamp opened {clamped})")
+            })?;
+            eprintln!("paged fit {target}, clamped {clamped}, served {ctx}: 8 tokens decoded");
+            Ok(())
+        };
+        retry_if_moved("the just-above-minimum paged default context", run)
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// gemma-4-12b-it Q4_K_M, the largest dense model the GPU tests use, or `None` (saying so)

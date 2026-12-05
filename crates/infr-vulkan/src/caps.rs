@@ -46,6 +46,74 @@ pub(crate) fn select_coopmat_shape(
     (allow_8x8x16 && has_8x8x16).then_some(COOPMAT_TILE_8)
 }
 
+/// Extension-added `VkComponentTypeKHR` raw values (ash 0.38 predates these variants, so match by
+/// raw `i32`). All core types are `0..=10`; these are the KHR-standard extension values.
+pub(crate) const CT_E4M3: i32 = 1_000_491_002; // VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT
+#[cfg(test)]
+pub(crate) const CT_E5M2: i32 = 1_000_491_003; // VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT
+pub(crate) const CT_BF16: i32 = 1_000_141_000; // VK_COMPONENT_TYPE_BFLOAT16_KHR
+pub(crate) const CT_E2M1: i32 = 1_000_672_002; // VK_COMPONENT_TYPE_FLOAT4_E2M1_EXT
+
+/// Pick the 16x16x16 fp8 E4M3 cooperative-matrix tile from trusted `(M, N, K, a_raw, b_raw)`
+/// configs. `native_gemm_f8cm_q8_0.comp` declares `floate4m3_t` A and B operands, so E5M2-only
+/// (or mixed E4M3/E5M2) configs are rejected rather than advertising a tier whose shader would
+/// fail pipeline creation.
+pub(crate) fn select_coopmat_f8_shape(
+    configs: impl IntoIterator<Item = (u32, u32, u32, i32, i32)>,
+) -> Option<(u32, u32, u32)> {
+    select_coopmat_shape(
+        configs
+            .into_iter()
+            .filter(|&(_, _, _, a, b)| a == CT_E4M3 && b == CT_E4M3)
+            .map(|(m, n, k, _, _)| (m, n, k)),
+        false,
+    )
+}
+
+/// Pick a subgroup-scoped cooperative-matrix tile for FP4 (`E2M1`,
+/// `VK_COMPONENT_TYPE_FLOAT4_E2M1_EXT`) with `FLOAT32` accumulator and result from trusted
+/// `(M, N, K, a_raw, b_raw, c_type, result_type, scope)` configs, requiring `CT_E2M1` for both A
+/// and B operands, `FLOAT32` for both C and Result, and `ScopeKHR::SUBGROUP`.
+///
+/// Prefers [`COOPMAT_TILE_16`] (16x16x16) when advertised; otherwise returns the first trusted
+/// non-zero matching tile (FP4 hardware tiles commonly use wider K, e.g. 16x16x32 or 16x16x64).
+pub(crate) fn select_coopmat_f4_shape(
+    configs: impl IntoIterator<
+        Item = (
+            u32,
+            u32,
+            u32,
+            i32,
+            i32,
+            vk::ComponentTypeKHR,
+            vk::ComponentTypeKHR,
+            vk::ScopeKHR,
+        ),
+    >,
+) -> Option<(u32, u32, u32)> {
+    let mut first = None;
+    for (m, n, k, a, b, c, r, scope) in configs {
+        if scope == vk::ScopeKHR::SUBGROUP
+            && a == CT_E2M1
+            && b == CT_E2M1
+            && c == vk::ComponentTypeKHR::FLOAT32
+            && r == vk::ComponentTypeKHR::FLOAT32
+            && m > 0
+            && n > 0
+            && k > 0
+        {
+            let shape = (m, n, k);
+            if shape == COOPMAT_TILE_16 {
+                return Some(COOPMAT_TILE_16);
+            }
+            if first.is_none() {
+                first = Some(shape);
+            }
+        }
+    }
+    first
+}
+
 // ── architecture bucket ──────────────────────────────────────────────────────────────────────────
 
 /// The raw device facts the architecture, trust and shader-core-count decisions key on. Every field
@@ -70,9 +138,9 @@ pub(crate) struct DeviceProbe {
     /// subgroup-size control (then no architecture below AMD/Intel can be identified).
     pub subgroup_min: u32,
     pub subgroup_max: u32,
-    /// `VkPhysicalDeviceProperties::deviceID` — the PCI device id. Read for exactly one decision:
-    /// Intel exposes no shader-core count in any property struct, so [`shader_core_count`] has to
-    /// look the part up in a table (see [`intel_shader_core_count`]).
+    /// `VkPhysicalDeviceProperties::deviceID` — the PCI device id. Read for Intel shader-core
+    /// lookup ([`intel_shader_core_count`]) and NVIDIA post-Turing architecture bucketing
+    /// ([`device_architecture`]).
     pub device_id: u32,
     /// `VkPhysicalDeviceShaderCorePropertiesAMD::wavefrontsPerSimd`, 0 when the AMD extension is
     /// absent (which is itself the signal that the AMD probe cannot classify).
@@ -89,14 +157,21 @@ pub(crate) struct DeviceProbe {
     /// `VkPhysicalDeviceShaderCoreProperties2AMD::activeComputeUnitCount` — the count with harvested
     /// CUs already excluded, which the v1 product above does not do. 0 when the extension is absent.
     pub active_compute_unit_count: u32,
-    /// `VK_KHR_shader_integer_dot_product` advertised (the properties struct is core in 1.3, but
-    /// upstream keys off the extension string and so does this).
+    /// The integer-dot properties struct could be queried: the device reports Vulkan 1.3, where
+    /// it is core, or advertises `VK_KHR_shader_integer_dot_product`. Upstream keys off the
+    /// extension string alone, so on a 1.3 driver that omits the string it never reads the dot bit
+    /// and cannot reach RDNA3: a part this calls `AmdRdna3` is RDNA2 there (see
+    /// [`device_architecture`]).
     pub has_integer_dot: bool,
     /// `VkPhysicalDeviceShaderIntegerDotProductProperties::integerDotProduct4x8BitPackedSignedAccelerated`.
     pub dot4x8_signed_accelerated: bool,
     /// …`integerDotProduct4x8BitPackedMixedSignednessAccelerated` — the bit that separates RDNA3
     /// from RDNA2 upstream.
     pub dot4x8_mixed_accelerated: bool,
+    /// `VK_EXT_shader_float8` advertised — the string, as upstream's architecture probe reads it,
+    /// and the bit that separates RDNA4 from RDNA3. Read from the device's extension list, never
+    /// from the f8 capability, so a user mask cannot move the architecture bucket.
+    pub has_shader_float8: bool,
     /// `VK_KHR_cooperative_matrix` advertised (the STRING; the feature bit is a separate gate).
     pub has_coopmat_ext: bool,
     /// `VK_NV_shader_sm_builtins` advertised.
@@ -115,13 +190,15 @@ pub(crate) const VENDOR_AMD: u32 = 0x1002;
 pub(crate) const VENDOR_INTEL: u32 = 0x8086;
 pub(crate) const VENDOR_NVIDIA: u32 = 0x10de;
 
-/// The GPU architecture generation, bucketed the way llama.cpp's `get_device_architecture` buckets
-/// it (`ggml/src/ggml-vulkan/ggml-vulkan.cpp:404`, read at pin 030ebb5) — from PROBES, never from
-/// PCI device ids. infr uses it for one thing today: deciding whether a driver's cooperative-matrix
-/// enumeration can be believed ([`coopmat_trust`]).
+/// The GPU architecture generation, bucketed by llama.cpp's `get_device_architecture` rule (see
+/// [`device_architecture`] for where infr differs) — from PROBES, never from PCI device ids. Read
+/// by the cooperative-matrix trust rule ([`coopmat_trust`]) and by a tuning row's `match.arch`;
+/// its name is printed by the `infr tune` report, the startup banner and the cooperative-matrix
+/// refusal warnings.
 ///
-/// `AmdRdna3` is upstream's `AMD_RDNA3` and means "RDNA3 **or newer**": the discriminator is the
-/// mixed-signedness packed-dot bit, which RDNA4 also sets, and there is no RDNA4 bucket upstream.
+/// `AmdRdna4` is told apart from `AmdRdna3` by `VK_EXT_shader_float8`, checked first because RDNA4
+/// also sets the mixed-signedness packed-dot bit that identifies RDNA3. A rule meaning "RDNA3 or
+/// newer" names both ([`DeviceArch::rdna3_or_newer`]), so a later bucket cannot fall into "older".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeviceArch {
     /// Not identified — every vendor this has no probe for, and any device whose probe extensions
@@ -133,29 +210,62 @@ pub(crate) enum DeviceArch {
     AmdGcn,
     AmdRdna1,
     AmdRdna2,
-    /// RDNA3 or newer (see the type note).
+    /// RDNA3: dual wave mode and the mixed-signedness packed dot, without `VK_EXT_shader_float8`.
     AmdRdna3,
+    /// RDNA4: dual wave mode with `VK_EXT_shader_float8` (see the type note).
+    AmdRdna4,
     /// Xe1/Gen (SIMD8) — Alchemist/Arc A-series and the Xe iGPUs.
     IntelXe1,
     /// Xe2 or newer (SIMD16) — Battlemage/Lunar Lake.
     IntelXe2,
-    /// No cooperative matrix at all (pre-Turing).
+    /// No cooperative matrix at all (pre-Turing, or Turing dies without tensor cores like MX550).
     NvidiaPreTuring,
-    /// Turing exactly (32 warps/SM).
+    /// Turing (32 warps/SM, or Turing PCI ID with cooperative matrix).
     NvidiaTuring,
+    /// Ampere (GA100 / GA102 / GA104 / GA106 / GA107 — RTX 30xx, A100).
+    NvidiaAmpere,
+    /// Ada Lovelace (AD102..AD107 — RTX 40xx, L4, L40/L40S).
+    NvidiaAda,
+    /// Blackwell (GB100 / GB20x — RTX 50xx, B100/B200).
+    NvidiaBlackwell,
 }
 
-/// Bucket the device into a [`DeviceArch`] from probed properties.
+impl DeviceArch {
+    /// An AMD part with RDNA3's matrix unit or a newer one: the generations whose cooperative-matrix
+    /// enumeration the proprietary drivers report truthfully ([`coopmat_trust`]).
+    pub(crate) fn rdna3_or_newer(self) -> bool {
+        matches!(self, DeviceArch::AmdRdna3 | DeviceArch::AmdRdna4)
+    }
+}
+
+/// Bucket the device into a [`DeviceArch`] from probed properties (with PCI device-ID bucketing
+/// for NVIDIA post-Turing generations, where Vulkan probes do not distinguish Ampere, Ada, and
+/// Blackwell).
 ///
-/// A transcription of llama.cpp's `get_device_architecture` (verified line-by-line against
-/// `ggml-vulkan.cpp:404-522` at pin 030ebb5), with upstream's fall-throughs preserved exactly:
-/// a missing probe extension yields [`DeviceArch::Other`] rather than a guess, an Ampere-or-newer
-/// NVIDIA part is `Other` (only Turing is singled out), and an NVIDIA part without
-/// `VK_NV_shader_sm_builtins` is `Other` even if it is a Turing.
+/// Follows llama.cpp's `get_device_architecture` rule for AMD and Intel (an AMD driver too old to
+/// advertise `VK_EXT_shader_float8` leaves an RDNA4 card in `AmdRdna3`, as upstream does). For
+/// NVIDIA, `!has_coopmat_ext` still classifies as `NvidiaPreTuring` (including tensor-core-less
+/// Turing dies such as MX550), `warps_per_sm == 32` classifies as `NvidiaTuring`, and post-Turing
+/// generations are split into `NvidiaAmpere` / `NvidiaAda` / `NvidiaBlackwell` by PCI device ID
+/// range (falling back to `Other` for unrecognized IDs such as Hopper or future parts). Where infr
+/// differs from upstream:
+///
+/// - AMD needs the integer-dot properties ([`DeviceProbe::has_integer_dot`]) before any part is
+///   classified, and is `Other` without them; upstream reads the dot bit only for RDNA3, so
+///   without it an RDNA part is RDNA1, RDNA2 or RDNA4 there.
+/// - Subgroup-size control counts as present on a Vulkan 1.3 device or with
+///   `VK_EXT_subgroup_size_control`, where upstream keys on the string alone. An AMD part without
+///   either is `Other` here and `AMD_GCN` upstream; a 1.3 driver that omits the string is
+///   classified by its subgroup range here and is `AMD_GCN` upstream.
+/// - `has_integer_dot` likewise is true on a Vulkan 1.3 device without the extension string,
+///   where upstream's flag is the string alone, so such a part can be `AmdRdna3` here and RDNA2
+///   upstream.
+/// - Upstream's Qualcomm Adreno bucket has no counterpart here: such a part is `Other`.
 pub(crate) fn device_architecture(p: &DeviceProbe) -> DeviceArch {
     match p.vendor_id {
         VENDOR_AMD => {
-            // Upstream requires all three probe extensions before classifying at all.
+            // All three probes must be present before any AMD part is classified (the function doc
+            // lists where this is stricter than upstream).
             if !(p.has_amd_shader_core && p.has_integer_dot && p.subgroup_min > 0) {
                 return DeviceArch::Other;
             }
@@ -164,9 +274,14 @@ pub(crate) fn device_architecture(p: &DeviceProbe) -> DeviceArch {
             }
             if p.subgroup_max == 64 && p.subgroup_min == 32 {
                 // RDNA (dual wave mode). RDNA1 is the only generation with 20 wavefronts/SIMD;
-                // RDNA3+ is the only one accelerating the MIXED-SIGNEDNESS packed dot product.
+                // RDNA4 is the only one with float8, and it also sets the dot bit below, so float8
+                // is checked first; RDNA3 is then the only one accelerating the MIXED-SIGNEDNESS
+                // packed dot product.
                 if p.wavefronts_per_simd == 20 {
                     return DeviceArch::AmdRdna1;
+                }
+                if p.has_shader_float8 {
+                    return DeviceArch::AmdRdna4;
                 }
                 if p.dot4x8_mixed_accelerated {
                     return DeviceArch::AmdRdna3;
@@ -195,7 +310,19 @@ pub(crate) fn device_architecture(p: &DeviceProbe) -> DeviceArch {
             if p.has_nv_sm_builtins && p.warps_per_sm == 32 {
                 return DeviceArch::NvidiaTuring;
             }
-            DeviceArch::Other
+            match p.device_id {
+                // Turing: TU102/TU104/TU106/TU117 (0x1E00..=0x1FFF), TU116 (0x2180..=0x21FF).
+                0x1E00..=0x1FFF | 0x2180..=0x21FF => DeviceArch::NvidiaTuring,
+                // Ampere: GA100 (0x2080..=0x20FF, A100), GA102 (0x2200..=0x22FF, RTX 3080/3090),
+                // GA104/GA106/GA107 (0x2400..=0x25FF, RTX 3050..3070). Excludes 0x23xx (Hopper).
+                0x2080..=0x20FF | 0x2200..=0x22FF | 0x2400..=0x25FF => DeviceArch::NvidiaAmpere,
+                // Ada Lovelace: AD102..AD107 (RTX 40xx, L4/L40/L40S).
+                0x2600..=0x28FF => DeviceArch::NvidiaAda,
+                // Blackwell: GB100/GB102 (0x2900..=0x29FF, B100/B200), GB20x (0x2B00..=0x2FFF,
+                // RTX 50xx).
+                0x2900..=0x29FF | 0x2B00..=0x2FFF => DeviceArch::NvidiaBlackwell,
+                _ => DeviceArch::Other,
+            }
         }
         _ => DeviceArch::Other,
     }
@@ -307,14 +434,15 @@ pub(crate) enum CoopmatTrust {
 
 /// Decide how far to trust `probe`'s cooperative-matrix enumeration.
 ///
-/// The two rules are llama.cpp's, from `ggml_vk_khr_cooperative_matrix_support`
-/// (`ggml-vulkan.cpp:18788-18803`, read at pin 030ebb5), which is the evidence that both cases are
-/// real regressions upstream hit on hardware:
+/// The two rules are llama.cpp's, from `ggml_vk_khr_cooperative_matrix_support`, which is the
+/// evidence that both cases are real regressions upstream hit on hardware (its Qualcomm rule has no
+/// counterpart here, since [`DeviceArch`] has no Adreno bucket):
 ///
 /// * **AMD's proprietary drivers report cooperative matrix on all GPUs** (upstream's own comment).
 ///   `AMD_PROPRIETARY` (amdgpu-pro/Windows) and `AMD_OPEN_SOURCE` (AMDVLK) are therefore believed
-///   only on RDNA3+. `MESA_RADV` — this box — is believed on any architecture, exactly as upstream
-///   does, so RADV behaviour is unchanged by this rule.
+///   only on RDNA3 or newer ([`DeviceArch::rdna3_or_newer`]). `MESA_RADV` — this box — is
+///   believed on any architecture, exactly as upstream does, so RADV behaviour is unchanged by this
+///   rule.
 /// * **Intel pre-Xe2 regresses on cooperative matrix** (upstream allows Xe2, plus an INTEGRATED Xe1
 ///   on the Windows proprietary driver). infr refuses only the 16x16x16 tier there rather than all
 ///   coopmat: the 8x8x16 tile Alchemist actually enumerates is already behind a default-off opt-in
@@ -354,7 +482,7 @@ pub(crate) fn coopmat_trust(p: &DeviceProbe, arch: DeviceArch) -> CoopmatTrust {
                     p.driver_id,
                     vk::DriverId::AMD_PROPRIETARY | vk::DriverId::AMD_OPEN_SOURCE
                 );
-            if proprietary && arch != DeviceArch::AmdRdna3 {
+            if proprietary && !arch.rdna3_or_newer() {
                 return CoopmatTrust::Refused(
                     "AMD proprietary/AMDVLK driver: it reports cooperative-matrix support on ALL \
                      GPUs, and only RDNA3+ actually has the unit (llama.cpp restricts the same two \
@@ -456,13 +584,14 @@ const COOPMAT2_MIN_MAX_DIMENSION: u32 = 512;
 /// a `maxDimension` the device did not report (0 < 512). "Unknown" is never "supported".
 ///
 /// infr does NOT copy upstream's optional bf16 probe: that only sets a separate
-/// `coopmat2_bf16_support` flag feeding bf16 coopmat2 shaders, and infr has no coopmat2 shader of any
-/// kind yet.
+/// `coopmat2_bf16_support` flag feeding bf16 coopmat2 shaders, and infr has no bf16 coopmat2
+/// shader yet (currently only the opt-in `gemm_f8cm.coopmat2` per-element epilogue).
 ///
 /// **NEVER EXERCISED ON QUALIFYING HARDWARE.** This machine has an RX 7900 XTX (RADV, which does not
 /// advertise the extension) and a lavapipe software device (which does). What has actually been run
-/// here is the refusal path; no device on this box has ever reached `Ok`, so the accept side is
-/// checked by the unit tests below and by nothing else.
+/// here is the refusal path, on lavapipe; no device on this box has ever reached `Ok`, so the
+/// accept side is checked by the unit tests below and by nothing else. lavapipe is no longer
+/// listed (CPU devices take no `VulkanN` index), so the refusal path is not exercised any more.
 pub(crate) fn check_coopmat2_support(p: &Coopmat2Probe) -> Result<(), String> {
     if !p.has_ext {
         return Err("VK_NV_cooperative_matrix2 is not in this device's extension list".into());
@@ -539,19 +668,21 @@ const FRAG_ELEMS_PER_LANE: i32 = 8;
 /// The subgroup size the int8 coopmat kernel is pinned to (`kernel_sg(..., 32)`) and whose lane
 /// numbering its `lane>>4` / `lane&15` mapping is written for.
 const FRAG_SUBGROUP: i32 = 32;
-/// Header words the layout probe writes before the matrix: `[0]` elements per lane, `[1]` subgroup
-/// size.
+/// Header words the layout probe writes before the accumulator components: `[0]` elements per
+/// lane, `[1]` subgroup size.
 pub(crate) const FRAG_PROBE_HEADER: usize = 2;
-/// Total i32 words the layout probe's output buffer holds.
-pub(crate) const FRAG_PROBE_WORDS: usize = FRAG_PROBE_HEADER + 16 * 16;
+/// Total i32 words the layout probe's output buffer holds: the header, then every lane's
+/// components, lane-major.
+pub(crate) const FRAG_PROBE_WORDS: usize =
+    FRAG_PROBE_HEADER + (FRAG_SUBGROUP * FRAG_ELEMS_PER_LANE) as usize;
 
 /// The known-answer inputs for the accumulator-layout probe: `(A row-major, B column-major)`, each
 /// 16x16 int8, laid out exactly as `coopmat_i8_layout.comp` loads them.
 ///
 /// `A[r][k] = [1, r, 0…]`, `B[k][c] = [c+1, 16, 0…]`, so the product is
-/// `C[r][c] = 16*r + c + 1` — every element DISTINCT (a scrambled fragment layout cannot
-/// accidentally reproduce it) and every element NON-ZERO (an element the layout never writes stays
-/// at the output buffer's zero-init and is therefore caught too).
+/// `C[r][c] = 16*r + c + 1` — every element DISTINCT (so a component's value names the element it
+/// holds) and every element NON-ZERO (a component the probe never writes stays at the output
+/// buffer's zero-init and is therefore caught too).
 pub(crate) fn frag_probe_inputs() -> (Vec<i8>, Vec<i8>) {
     let mut a = vec![0i8; 16 * 16];
     let mut b = vec![0i8; 16 * 16];
@@ -571,17 +702,59 @@ pub(crate) fn frag_probe_expected(row: usize, col: usize) -> i32 {
     16 * row as i32 + col as i32 + 1
 }
 
-/// Verify a layout-probe readback: does this device lay its int8 coopmat accumulator out the way
-/// `native_gemm_i8cm_q8_0.comp` assumes?
+/// How a device lays out the 16x16 SINT32 accumulator fragment of an int8 cooperative matrix at
+/// subgroup size 32: which matrix element accumulator component `csub[i]` of lane `lane` holds.
+/// In both layouts the column is `lane & 15` and each half of the subgroup (`lane >> 4`) owns
+/// eight rows; they differ in which eight.
 ///
-/// The kernel reads accumulator element `csub[i]` as matrix element
-/// `(row, col) = (2*i + (lane>>4), lane&15)` — a mapping `KHR_cooperative_matrix` fixes per
-/// IMPLEMENTATION, not across implementations, and which was derived empirically on RADV/RDNA3.
-/// The probe shader multiplies [`frag_probe_inputs`] and writes each element back through that same
-/// assumed mapping, so a device that lays the fragment out differently produces a matrix that is
-/// not the known product. Returns the reason on mismatch, for a log line and a refused tier — the
-/// alternative is plausible wrong numbers on hardware nobody here can test.
-pub(crate) fn check_i8_coopmat_layout(out: &[i32]) -> Result<(), String> {
+/// The int8 coopmat GEMMs (`native_gemm_i8cm_q8_0.comp`, `native_gemm_i8cm_kq.comp`) have one
+/// build per layout: the default one for [`Self::Rdna3Interleaved`] and the `-DI8CM_GFX12` one for
+/// [`Self::Gfx12Blocked`]. The probe ([`check_i8_coopmat_layout`]) decides which a device gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum I8cmLayout {
+    /// `row = 2*i + (lane >> 4)`: the two halves interleave row by row. RDNA3, under RADV and the
+    /// AMD proprietary driver.
+    Rdna3Interleaved,
+    /// `row = 8*(lane >> 4) + i`: each half owns a contiguous block of eight rows. gfx12 (RDNA4),
+    /// under RADV and the AMD proprietary driver.
+    Gfx12Blocked,
+}
+
+impl I8cmLayout {
+    /// Every layout a GEMM build exists for, in the order the probe tries them.
+    pub(crate) const ALL: [I8cmLayout; 2] =
+        [I8cmLayout::Rdna3Interleaved, I8cmLayout::Gfx12Blocked];
+
+    /// The `(row, col)` of accumulator component `i` of `lane` under this layout.
+    pub(crate) fn element(self, lane: usize, i: usize) -> (usize, usize) {
+        let half = lane >> 4;
+        let row = match self {
+            I8cmLayout::Rdna3Interleaved => 2 * i + half,
+            I8cmLayout::Gfx12Blocked => 8 * half + i,
+        };
+        (row, lane & 15)
+    }
+
+    /// A short name for log lines.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            I8cmLayout::Rdna3Interleaved => "RDNA3 interleaved (row = 2*i + (lane>>4))",
+            I8cmLayout::Gfx12Blocked => "gfx12 blocked (row = 8*(lane>>4) + i)",
+        }
+    }
+}
+
+/// Classify a layout-probe readback: which [`I8cmLayout`] does this device lay its int8 coopmat
+/// accumulator out in, if any?
+///
+/// The probe shader multiplies [`frag_probe_inputs`] and writes each lane's raw `csub[i]` to
+/// word `FRAG_PROBE_HEADER + lane*8 + i`. Every product element is distinct and non-zero
+/// ([`frag_probe_expected`]), so a value names the `(row, col)` it came from, and the readback is
+/// the device's whole component-to-element map. `KHR_cooperative_matrix` fixes that map per
+/// IMPLEMENTATION, not across implementations, so a map that matches no layout a GEMM build exists
+/// for refuses the tier with the reason: the alternative is plausible wrong numbers on hardware
+/// nobody here has tested.
+pub(crate) fn check_i8_coopmat_layout(out: &[i32]) -> Result<I8cmLayout, String> {
     if out.len() < FRAG_PROBE_WORDS {
         return Err(format!(
             "layout probe returned {} words, expected {FRAG_PROBE_WORDS}",
@@ -602,21 +775,53 @@ pub(crate) fn check_i8_coopmat_layout(out: &[i32]) -> Result<(), String> {
             out[1]
         ));
     }
-    for row in 0..16usize {
-        for col in 0..16usize {
-            let got = out[FRAG_PROBE_HEADER + row * 16 + col];
-            let want = frag_probe_expected(row, col);
-            if got != want {
+    // Decode every component to the element it holds.
+    let lanes = FRAG_SUBGROUP as usize;
+    let per_lane = FRAG_ELEMS_PER_LANE as usize;
+    let mut held = Vec::with_capacity(lanes * per_lane);
+    for lane in 0..lanes {
+        for i in 0..per_lane {
+            let v = out[FRAG_PROBE_HEADER + lane * per_lane + i];
+            if !(1..=256).contains(&v) {
                 return Err(format!(
-                    "accumulator element ({row},{col}) read back as {got}, expected {want} — this \
-                     driver does not lay a 16x16 SINT32 accumulator fragment out as \
-                     (2*i + (lane>>4), lane&15), which is what the int8 coopmat GEMM's in-fragment \
-                     descale assumes"
+                    "lane {lane} accumulator element {i} read back as {v}, which is no element of \
+                     the probe's 16x16 product: this driver's int8 coopmat multiply is wrong or \
+                     the element was never written"
                 ));
             }
+            let at = (v as usize - 1) / 16;
+            held.push((at, (v as usize - 1) % 16));
         }
     }
-    Ok(())
+    for layout in I8cmLayout::ALL {
+        if (0..lanes * per_lane).all(|k| held[k] == layout.element(k / per_lane, k % per_lane)) {
+            return Ok(layout);
+        }
+    }
+    // Name the first component that departs from the layout closest to the readback.
+    let mismatches = |l: I8cmLayout| {
+        (0..lanes * per_lane)
+            .filter(|&k| held[k] != l.element(k / per_lane, k % per_lane))
+            .count()
+    };
+    let closest = I8cmLayout::ALL
+        .into_iter()
+        .min_by_key(|&l| mismatches(l))
+        .expect("at least one layout");
+    let k = (0..lanes * per_lane)
+        .find(|&k| held[k] != closest.element(k / per_lane, k % per_lane))
+        .expect("a mismatch, or the layout would have matched");
+    let (lane, i) = (k / per_lane, k % per_lane);
+    let (row, col) = held[k];
+    let (want_row, want_col) = closest.element(lane, i);
+    Err(format!(
+        "lane {lane} accumulator element {i} holds C[{row}][{col}], where the closest known \
+         layout, {}, puts C[{want_row}][{want_col}] ({} of {} elements differ) — this driver \
+         lays a 16x16 SINT32 accumulator fragment out in a way no int8 coopmat GEMM build reads",
+        closest.name(),
+        mismatches(closest),
+        lanes * per_lane,
+    ))
 }
 
 // ── device limits ────────────────────────────────────────────────────────────────────────────────
@@ -758,6 +963,18 @@ pub(crate) const REQUIRED_SUBGROUP_OPS: vk::SubgroupFeatureFlags =
             | vk::SubgroupFeatureFlags::CLUSTERED.as_raw(),
     );
 
+/// Subgroup operations `attn_flash_sg` adds to [`REQUIRED_SUBGROUP_OPS`]; a device without them
+/// keeps `attn_flash.sg_rows` off.
+pub(crate) const FLASH_SG_SUBGROUP_OPS: vk::SubgroupFeatureFlags =
+    vk::SubgroupFeatureFlags::from_raw(
+        vk::SubgroupFeatureFlags::SHUFFLE.as_raw() | vk::SubgroupFeatureFlags::VOTE.as_raw(),
+    );
+
+/// Whether a device reporting `ops` in compute shaders can run `attn_flash_sg`.
+pub(crate) fn flash_sg_supported(ops: vk::SubgroupFeatureFlags) -> bool {
+    ops.contains(FLASH_SG_SUBGROUP_OPS)
+}
+
 /// Decide the [`SubgroupMode`], or refuse the device with the reason.
 ///
 /// A device that can pin 32 runs natively; one that can pin only 64 (AMD GCN: Polaris, Vega) runs
@@ -825,11 +1042,42 @@ pub(crate) fn check_wave64_layout(out: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
+// ── packed int8 dot product ──────────────────────────────────────────────────────────────────────
+
+/// Whether the device has hardware-accelerated 4x8-bit packed signed integer dot product (dp4a).
+///
+/// Drivers may advertise `VK_KHR_shader_integer_dot_product` and set `shaderIntegerDotProduct`
+/// while emulating the dot product in software (leaving
+/// `integerDotProduct4x8BitPackedSignedAccelerated` false — e.g., AMD GCN/Polaris). Emulated dp4a
+/// is slower than native float, so `Capabilities::i8_dot` requires all three: the extension, the
+/// feature bit, and the hardware-acceleration property.
+pub(crate) fn i8_dot_available(
+    has_ext: bool,
+    feat_enabled: bool,
+    signed_4x8_accelerated: bool,
+) -> bool {
+    has_ext && feat_enabled && signed_4x8_accelerated
+}
+
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── packed int8 dot product ─────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn i8_dot_requires_ext_feature_and_hardware_acceleration() {
+        // Hardware-accelerated dp4a: extension + feature + accelerated property all true.
+        assert!(i8_dot_available(true, true, true));
+        // Software-emulated dp4a (ext + feature present, accelerated bit false) is refused.
+        assert!(!i8_dot_available(true, true, false));
+        // Missing feature bit or extension string is refused even if accelerated were set.
+        assert!(!i8_dot_available(true, false, true));
+        assert!(!i8_dot_available(false, true, true));
+        assert!(!i8_dot_available(false, false, false));
+    }
 
     // ── tile selection ──────────────────────────────────────────────────────────────────────────
 
@@ -882,6 +1130,7 @@ mod tests {
             has_integer_dot: true,
             dot4x8_signed_accelerated: true,
             dot4x8_mixed_accelerated: true,
+            has_shader_float8: false,
             has_coopmat_ext: true,
             has_nv_sm_builtins: false,
             warps_per_sm: 0,
@@ -908,6 +1157,7 @@ mod tests {
             has_integer_dot: true,
             dot4x8_signed_accelerated: true,
             dot4x8_mixed_accelerated: false,
+            has_shader_float8: false,
             has_coopmat_ext: true,
             has_nv_sm_builtins: false,
             warps_per_sm: 0,
@@ -934,6 +1184,7 @@ mod tests {
             has_integer_dot: true,
             dot4x8_signed_accelerated: true,
             dot4x8_mixed_accelerated: true,
+            has_shader_float8: false,
             has_coopmat_ext: coopmat,
             has_nv_sm_builtins: warps > 0,
             warps_per_sm: warps,
@@ -970,6 +1221,36 @@ mod tests {
         assert_eq!(device_architecture(&no_sgctl), DeviceArch::Other);
     }
 
+    /// An RX 9060 XT (GFX1200): RDNA's wave mode, the mixed-signedness dot bit RDNA3 also sets,
+    /// and `VK_EXT_shader_float8`, which RADV and AMD's Windows driver both advertise on it.
+    fn rdna4() -> DeviceProbe {
+        DeviceProbe {
+            device_id: 0x7590,
+            has_shader_float8: true,
+            ..rdna3_radv()
+        }
+    }
+
+    #[test]
+    fn float8_separates_rdna4_from_rdna3() {
+        assert_eq!(device_architecture(&rdna4()), DeviceArch::AmdRdna4);
+        let mut no_f8 = rdna4();
+        no_f8.has_shader_float8 = false;
+        assert_eq!(device_architecture(&no_f8), DeviceArch::AmdRdna3);
+        // Float8 decides on its own: the mixed-signedness dot bit is not needed for RDNA4.
+        let mut no_mixed = rdna4();
+        no_mixed.dot4x8_mixed_accelerated = false;
+        assert_eq!(device_architecture(&no_mixed), DeviceArch::AmdRdna4);
+        // RDNA1's wavefront count is checked before float8, as upstream orders it.
+        let mut rdna1 = rdna4();
+        rdna1.wavefronts_per_simd = 20;
+        assert_eq!(device_architecture(&rdna1), DeviceArch::AmdRdna1);
+        // Float8 alone is not RDNA without RDNA's wave mode.
+        let mut gcn = rdna4();
+        gcn.subgroup_min = 64;
+        assert_eq!(device_architecture(&gcn), DeviceArch::AmdGcn);
+    }
+
     #[test]
     fn intel_architectures_split_on_simd_width() {
         assert_eq!(device_architecture(&arc_a770_anv()), DeviceArch::IntelXe1);
@@ -983,22 +1264,68 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_architectures_split_on_coopmat_and_warps() {
-        // Pre-Turing is identified by the ABSENCE of the coopmat extension.
+    fn nvidia_architectures_split_by_generation() {
+        let with_id = |device_id: u32, warps: u32, coopmat: bool| DeviceProbe {
+            device_id,
+            ..nvidia(warps, coopmat)
+        };
+        // Pre-Turing and tensor-core-less Turing dies (MX550, TU117 0x1F9F) are identified by the
+        // ABSENCE of VK_KHR_cooperative_matrix before any PCI ID lookup.
         assert_eq!(
-            device_architecture(&nvidia(0, false)),
+            device_architecture(&with_id(0x1B06, 0, false)),
             DeviceArch::NvidiaPreTuring
         );
         assert_eq!(
-            device_architecture(&nvidia(32, true)),
+            device_architecture(&with_id(0x1F9F, 32, false)),
+            DeviceArch::NvidiaPreTuring
+        );
+        // Turing: RTX 2080 Ti (0x1E07, 32 warps/SM), and Turing even without VK_NV_shader_sm_builtins.
+        assert_eq!(
+            device_architecture(&with_id(0x1E07, 32, true)),
             DeviceArch::NvidiaTuring
         );
-        // Ampere and newer report 48 warps/SM and are deliberately NOT singled out.
-        assert_eq!(device_architecture(&nvidia(48, true)), DeviceArch::Other);
-        // Turing without VK_NV_shader_sm_builtins cannot be identified (upstream's behaviour too).
-        let mut turing_no_builtins = nvidia(32, true);
+        let mut turing_no_builtins = with_id(0x1E07, 32, true);
         turing_no_builtins.has_nv_sm_builtins = false;
-        assert_eq!(device_architecture(&turing_no_builtins), DeviceArch::Other);
+        assert_eq!(
+            device_architecture(&turing_no_builtins),
+            DeviceArch::NvidiaTuring
+        );
+        // Ampere: RTX 3090 (GA102 0x2204, 48 warps/SM) and A100 (GA100 0x20B0, 64 warps/SM).
+        assert_eq!(
+            device_architecture(&with_id(0x2204, 48, true)),
+            DeviceArch::NvidiaAmpere
+        );
+        assert_eq!(
+            device_architecture(&with_id(0x20B0, 64, true)),
+            DeviceArch::NvidiaAmpere
+        );
+        // Ada Lovelace: RTX 4090 (AD102 0x2684) and L40S (AD102 0x26B9).
+        assert_eq!(
+            device_architecture(&with_id(0x2684, 48, true)),
+            DeviceArch::NvidiaAda
+        );
+        assert_eq!(
+            device_architecture(&with_id(0x26B9, 48, true)),
+            DeviceArch::NvidiaAda
+        );
+        // Blackwell: RTX 5090 (GB202 0x2B85) and B200 (GB100 0x2901).
+        assert_eq!(
+            device_architecture(&with_id(0x2B85, 48, true)),
+            DeviceArch::NvidiaBlackwell
+        );
+        assert_eq!(
+            device_architecture(&with_id(0x2901, 64, true)),
+            DeviceArch::NvidiaBlackwell
+        );
+        // Unrecognized post-Turing PCI IDs (e.g. unknown 0x0 or Hopper 0x2330) stay Other.
+        assert_eq!(
+            device_architecture(&with_id(0x0, 48, true)),
+            DeviceArch::Other
+        );
+        assert_eq!(
+            device_architecture(&with_id(0x2330, 64, true)),
+            DeviceArch::Other
+        );
     }
 
     // ── shader core count ───────────────────────────────────────────────────────────────────────
@@ -1112,14 +1439,21 @@ mod tests {
     }
 
     #[test]
-    fn amd_proprietary_drivers_are_believed_only_on_rdna3() {
+    fn amd_proprietary_drivers_are_believed_only_on_rdna3_or_newer() {
         for driver in [vk::DriverId::AMD_PROPRIETARY, vk::DriverId::AMD_OPEN_SOURCE] {
             let mut rdna3 = rdna3_radv();
             rdna3.driver_id = driver;
             assert_eq!(
                 trust_of(&rdna3),
                 CoopmatTrust::Enumerated,
-                "{driver:?} on RDNA3 is the one case upstream allows"
+                "{driver:?} on RDNA3 is believed"
+            );
+            let mut rdna4 = rdna4();
+            rdna4.driver_id = driver;
+            assert_eq!(
+                trust_of(&rdna4),
+                CoopmatTrust::Enumerated,
+                "{driver:?} on RDNA4 is believed: it is newer than RDNA3, not older"
             );
             // RDNA2 / RDNA1 / GCN / unidentified: the driver claims a unit the part lacks.
             let mut rdna2 = rdna3;
@@ -1359,65 +1693,271 @@ mod tests {
     // ── int8 coopmat fragment layout ────────────────────────────────────────────────────────────
 
     /// Replay what the probe shader does on a device whose TRUE accumulator layout is `truth`:
-    /// every lane writes the element it owns into the slot the kernel's ASSUMED mapping names.
-    /// `truth(lane, i) -> (row, col)` is the driver's real fragment layout.
+    /// every lane writes each component it holds, raw, to its own slot.
+    /// `truth(lane, i) -> (row, col)` is the device's real fragment layout.
     fn simulate_probe(truth: impl Fn(usize, usize) -> (usize, usize)) -> Vec<i32> {
         let mut out = vec![0i32; FRAG_PROBE_WORDS];
         out[0] = FRAG_ELEMS_PER_LANE;
         out[1] = FRAG_SUBGROUP;
+        let per_lane = FRAG_ELEMS_PER_LANE as usize;
         for lane in 0..FRAG_SUBGROUP as usize {
-            for i in 0..FRAG_ELEMS_PER_LANE as usize {
-                let (true_row, true_col) = truth(lane, i);
-                // The value this lane actually holds is the product element at its TRUE position…
-                let value = frag_probe_expected(true_row, true_col);
-                // …and the shader stores it at the ASSUMED position.
-                let (row, col) = (2 * i + (lane >> 4), lane & 15);
-                if row < 16 {
-                    out[FRAG_PROBE_HEADER + row * 16 + col] = value;
-                }
+            for i in 0..per_lane {
+                let (row, col) = truth(lane, i);
+                out[FRAG_PROBE_HEADER + lane * per_lane + i] = frag_probe_expected(row, col);
             }
         }
         out
     }
 
-    /// The layout `native_gemm_i8cm_q8_0.comp` assumes, and which RADV/RDNA3 was measured to have.
-    fn radv_layout(lane: usize, i: usize) -> (usize, usize) {
+    /// RADV and the AMD proprietary driver on RDNA3.
+    fn rdna3_layout(lane: usize, i: usize) -> (usize, usize) {
         (2 * i + (lane >> 4), lane & 15)
     }
 
+    /// The RX 9060 XT (gfx1200) under Mesa RADV 25.3.5, as the probe read it back before it wrote
+    /// raw components: each lane's `csub[i]` stored at the RDNA3 position `(2*i + (lane>>4),
+    /// lane&15)`, one probed row per line. The AMD proprietary driver refused that probe at the
+    /// same element.
+    const RX9060XT_RADV_READBACK: &str = "\
+        I8CM_READBACK row  0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n\
+        I8CM_READBACK row  1: 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144\n\
+        I8CM_READBACK row  2: 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32\n\
+        I8CM_READBACK row  3: 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160\n\
+        I8CM_READBACK row  4: 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48\n\
+        I8CM_READBACK row  5: 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176\n\
+        I8CM_READBACK row  6: 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64\n\
+        I8CM_READBACK row  7: 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192\n\
+        I8CM_READBACK row  8: 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80\n\
+        I8CM_READBACK row  9: 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208\n\
+        I8CM_READBACK row 10: 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96\n\
+        I8CM_READBACK row 11: 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224\n\
+        I8CM_READBACK row 12: 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112\n\
+        I8CM_READBACK row 13: 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240\n\
+        I8CM_READBACK row 14: 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128\n\
+        I8CM_READBACK row 15: 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 256\n";
+
+    /// That readback, turned back into the raw component form the probe writes now: component
+    /// `i` of `lane` is the value the old probe stored at `(2*i + (lane>>4), lane&15)`.
+    fn rx9060xt_radv_raw() -> Vec<i32> {
+        let probed: Vec<Vec<i32>> = RX9060XT_RADV_READBACK
+            .lines()
+            .map(|l| {
+                let (_, vals) = l.split_once(':').expect("a row line");
+                vals.split_whitespace()
+                    .map(|v| v.parse().expect("an integer"))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(probed.len(), 16);
+        assert!(probed.iter().all(|r| r.len() == 16));
+        let mut out = vec![0i32; FRAG_PROBE_WORDS];
+        out[0] = FRAG_ELEMS_PER_LANE;
+        out[1] = FRAG_SUBGROUP;
+        let per_lane = FRAG_ELEMS_PER_LANE as usize;
+        for lane in 0..FRAG_SUBGROUP as usize {
+            for i in 0..per_lane {
+                let (r, c) = rdna3_layout(lane, i);
+                out[FRAG_PROBE_HEADER + lane * per_lane + i] = probed[r][c];
+            }
+        }
+        out
+    }
+
     #[test]
-    fn layout_check_accepts_the_layout_the_kernel_assumes() {
+    fn layout_check_names_rdna3() {
         assert_eq!(
-            check_i8_coopmat_layout(&simulate_probe(radv_layout)),
-            Ok(())
+            check_i8_coopmat_layout(&simulate_probe(rdna3_layout)),
+            Ok(I8cmLayout::Rdna3Interleaved)
         );
     }
 
     #[test]
-    fn layout_check_rejects_a_different_fragment_layout() {
-        // A plausible alternative an implementation is free to have: lanes own a contiguous
-        // 8-element run of one row-pair block, i.e. row = i + 8*(lane>>4), col = lane&15.
-        let alt = |lane: usize, i: usize| (i + 8 * (lane >> 4), lane & 15);
-        let err = check_i8_coopmat_layout(&simulate_probe(alt)).unwrap_err();
-        assert!(err.contains("accumulator element"), "{err}");
-        // Column-major-ish: the lane indexes the ROW and i the column block.
+    fn layout_check_names_the_gfx12_readback() {
+        assert_eq!(
+            check_i8_coopmat_layout(&rx9060xt_radv_raw()),
+            Ok(I8cmLayout::Gfx12Blocked)
+        );
+        let gfx12 = |lane: usize, i: usize| (8 * (lane >> 4) + i, lane & 15);
+        assert_eq!(simulate_probe(gfx12), rx9060xt_radv_raw());
+    }
+
+    /// The two definitions of the row macro `name` in `src`, `(gfx12, default)`: the `#define`
+    /// lines under `#ifdef I8CM_GFX12` and under its `#else`. Each is `(parameters, body)`, the
+    /// body with its whitespace removed.
+    fn frag_row_macro(src: &str, name: &str) -> [(Vec<String>, String); 2] {
+        let lines: Vec<&str> = src.lines().map(str::trim).collect();
+        let start = lines
+            .iter()
+            .position(|l| *l == "#ifdef I8CM_GFX12")
+            .expect("an #ifdef I8CM_GFX12 block");
+        let block = &lines[start..];
+        let at = |end: &str| block.iter().position(|l| *l == end).expect(end);
+        let (else_at, end_at) = (at("#else"), at("#endif"));
+        let def = |part: &[&str]| {
+            let prefix = format!("#define {name}(");
+            let line = part
+                .iter()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("no `#define {name}` in the branch"));
+            let rest = &line[prefix.len()..];
+            let close = rest.find(')').expect("a parameter list");
+            let params = rest[..close]
+                .split(',')
+                .map(|p| p.trim().to_string())
+                .collect();
+            let body: String = rest[close + 1..].split_whitespace().collect();
+            (params, body)
+        };
+        [def(&block[1..else_at]), def(&block[else_at + 1..end_at])]
+    }
+
+    /// Evaluate a macro body of unsigned literals (`8u`), parameters, `+`, `*` and parentheses,
+    /// with `args` bound to the parameters.
+    fn eval_frag_row(body: &str, params: &[String], args: &[usize]) -> usize {
+        fn sum(s: &[u8], p: &mut usize, env: &dyn Fn(&str) -> usize) -> usize {
+            let mut v = product(s, p, env);
+            while *p < s.len() && s[*p] == b'+' {
+                *p += 1;
+                v += product(s, p, env);
+            }
+            v
+        }
+        fn product(s: &[u8], p: &mut usize, env: &dyn Fn(&str) -> usize) -> usize {
+            let mut v = atom(s, p, env);
+            while *p < s.len() && s[*p] == b'*' {
+                *p += 1;
+                v *= atom(s, p, env);
+            }
+            v
+        }
+        fn atom(s: &[u8], p: &mut usize, env: &dyn Fn(&str) -> usize) -> usize {
+            if s[*p] == b'(' {
+                *p += 1;
+                let v = sum(s, p, env);
+                assert_eq!(s[*p], b')', "unbalanced macro body");
+                *p += 1;
+                return v;
+            }
+            let start = *p;
+            while *p < s.len() && (s[*p].is_ascii_alphanumeric() || s[*p] == b'_') {
+                *p += 1;
+            }
+            let tok = std::str::from_utf8(&s[start..*p]).unwrap();
+            assert!(
+                !tok.is_empty(),
+                "unexpected `{}` in a macro body",
+                s[*p] as char
+            );
+            match tok.strip_suffix('u').and_then(|n| n.parse().ok()) {
+                Some(n) => n,
+                None => env(tok),
+            }
+        }
+        let env = |name: &str| {
+            let k = params
+                .iter()
+                .position(|p| p == name)
+                .unwrap_or_else(|| panic!("`{name}` is no macro parameter"));
+            args[k]
+        };
+        let s = body.as_bytes();
+        let mut p = 0;
+        let v = sum(s, &mut p, &env);
+        assert_eq!(p, s.len(), "trailing text in macro body `{body}`");
+        v
+    }
+
+    #[test]
+    fn layout_element_matches_the_shaders() {
+        // The row macros the two GEMMs index their accumulator with, per build, must give the row
+        // `I8cmLayout::element` gives: the probe's answer only picks the right build if the build
+        // reads the layout the probe named.
+        let q8_0 = include_str!("../shaders/native_gemm_i8cm_q8_0.comp");
+        let kq = include_str!("../shaders/native_gemm_i8cm_kq.comp");
+        let [q8_gfx12, q8_rdna3] = frag_row_macro(q8_0, "FRAG_ROW");
+        let [kq_gfx12, kq_rdna3] = frag_row_macro(kq, "FRAG_ROW_AT");
+        for (layout, (q8_params, q8_body), (kq_params, kq_body)) in [
+            (I8cmLayout::Gfx12Blocked, &q8_gfx12, &kq_gfx12),
+            (I8cmLayout::Rdna3Interleaved, &q8_rdna3, &kq_rdna3),
+        ] {
+            for lane in 0..32 {
+                for i in 0..8 {
+                    let (row, col) = layout.element(lane, i);
+                    assert_eq!(col, lane & 15);
+                    let h = lane >> 4;
+                    assert_eq!(
+                        eval_frag_row(q8_body, q8_params, &[i, h]),
+                        row,
+                        "native_gemm_i8cm_q8_0.comp FRAG_ROW `{q8_body}` for {layout:?}"
+                    );
+                    // FRAG_ROW_AT(base, e, h) counts from fragment row `base`.
+                    assert_eq!(
+                        eval_frag_row(kq_body, kq_params, &[48, i, h]),
+                        48 + row,
+                        "native_gemm_i8cm_kq.comp FRAG_ROW_AT `{kq_body}` for {layout:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_check_refuses_an_unknown_layout() {
+        // The lane indexes the row and `i` the column block.
         let transposed = |lane: usize, i: usize| (lane & 15, 2 * i + (lane >> 4));
-        assert!(check_i8_coopmat_layout(&simulate_probe(transposed)).is_err());
+        let err = check_i8_coopmat_layout(&simulate_probe(transposed)).unwrap_err();
+        assert!(err.contains("no int8 coopmat GEMM build"), "{err}");
+        // The halves swapped: every column right, the rows a permutation neither build reads.
+        let swapped = |lane: usize, i: usize| (2 * i + 1 - (lane >> 4), lane & 15);
+        assert!(check_i8_coopmat_layout(&simulate_probe(swapped)).is_err());
+        // One pair of components exchanged in an otherwise RDNA3 map.
+        let mut one_off = simulate_probe(rdna3_layout);
+        one_off.swap(FRAG_PROBE_HEADER + 3, FRAG_PROBE_HEADER + 4);
+        let err = check_i8_coopmat_layout(&one_off).unwrap_err();
+        assert!(err.contains("lane 0 accumulator element 3"), "{err}");
+        assert!(err.contains("RDNA3"), "{err}");
+        // A value outside the product: a wrong multiply, not a layout.
+        let mut wrong = simulate_probe(rdna3_layout);
+        wrong[FRAG_PROBE_HEADER + 9] = 999;
+        assert!(check_i8_coopmat_layout(&wrong)
+            .unwrap_err()
+            .contains("no element"));
+        // The all-zero buffer a never-dispatched probe leaves behind, and a valid header over
+        // components nobody wrote.
+        assert!(check_i8_coopmat_layout(&vec![0i32; FRAG_PROBE_WORDS]).is_err());
+        let mut unwritten = vec![0i32; FRAG_PROBE_WORDS];
+        unwritten[0] = FRAG_ELEMS_PER_LANE;
+        unwritten[1] = FRAG_SUBGROUP;
+        assert!(check_i8_coopmat_layout(&unwritten)
+            .unwrap_err()
+            .contains("never written"));
+    }
+
+    #[test]
+    fn layout_check_refuses_a_header_mismatch() {
         // A device that hands each lane a different element COUNT, or ran at another width.
-        let mut short = simulate_probe(radv_layout);
-        short[0] = 4;
-        assert!(check_i8_coopmat_layout(&short)
-            .unwrap_err()
-            .contains("elements"));
-        let mut wide = simulate_probe(radv_layout);
-        wide[1] = 64;
-        assert!(check_i8_coopmat_layout(&wide)
-            .unwrap_err()
-            .contains("subgroup size"));
+        for layout in [
+            rdna3_layout as fn(usize, usize) -> (usize, usize),
+            |l, i| (8 * (l >> 4) + i, l & 15),
+        ] {
+            let mut short = simulate_probe(layout);
+            short[0] = 4;
+            assert!(check_i8_coopmat_layout(&short)
+                .unwrap_err()
+                .contains("elements"));
+            let mut wide = simulate_probe(layout);
+            wide[1] = 64;
+            assert!(check_i8_coopmat_layout(&wide)
+                .unwrap_err()
+                .contains("subgroup size"));
+        }
         // A truncated readback is a failure, not a panic.
         assert!(check_i8_coopmat_layout(&[]).is_err());
-        // The all-zero buffer an unwritten (or never-dispatched) probe leaves behind.
-        assert!(check_i8_coopmat_layout(&vec![0i32; FRAG_PROBE_WORDS]).is_err());
+        assert!(
+            check_i8_coopmat_layout(&simulate_probe(rdna3_layout)[..FRAG_PROBE_WORDS - 1])
+                .unwrap_err()
+                .contains("words")
+        );
     }
 
     #[test]
@@ -1485,6 +2025,17 @@ mod tests {
             err.contains("native_gemv") && err.contains("132") && err.contains("128"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn flash_sg_needs_shuffle_and_vote() {
+        let all = REQUIRED_SUBGROUP_OPS | FLASH_SG_SUBGROUP_OPS;
+        assert!(flash_sg_supported(all));
+        assert!(!flash_sg_supported(REQUIRED_SUBGROUP_OPS));
+        assert!(!flash_sg_supported(
+            all & !vk::SubgroupFeatureFlags::SHUFFLE
+        ));
+        assert!(!flash_sg_supported(all & !vk::SubgroupFeatureFlags::VOTE));
     }
 
     fn sg(min: u32, max: u32) -> SubgroupProbe {
@@ -1598,5 +2149,74 @@ mod tests {
         for bad in [split, reordered, good[..3].to_vec()] {
             assert!(check_wave64_layout(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn coopmat_f8_selects_16x16x16_e4m3_only() {
+        assert_eq!(
+            select_coopmat_f8_shape([(16, 16, 16, CT_E4M3, CT_E4M3)]),
+            Some(COOPMAT_TILE_16)
+        );
+        // E5M2-only and mixed E4M3/E5M2 configs must be rejected: the shader declares floate4m3_t.
+        assert_eq!(
+            select_coopmat_f8_shape([(16, 16, 16, CT_E5M2, CT_E5M2)]),
+            None
+        );
+        assert_eq!(
+            select_coopmat_f8_shape([
+                (16, 16, 16, CT_E4M3, CT_E5M2),
+                (16, 16, 16, CT_E5M2, CT_E4M3),
+            ]),
+            None
+        );
+        // BF16 and non-16x16x16 E4M3 shapes must also be rejected.
+        assert_eq!(
+            select_coopmat_f8_shape(
+                [(16, 16, 16, CT_BF16, CT_BF16), (8, 8, 16, CT_E4M3, CT_E4M3),]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn coopmat_f4_selects_e2m1_operands_only() {
+        let f32c = vk::ComponentTypeKHR::FLOAT32;
+        let f16c = vk::ComponentTypeKHR::FLOAT16;
+        let sg = vk::ScopeKHR::SUBGROUP;
+        let wg = vk::ScopeKHR::WORKGROUP;
+
+        assert_eq!(
+            select_coopmat_f4_shape([(16, 16, 16, CT_E2M1, CT_E2M1, f32c, f32c, sg)]),
+            Some(COOPMAT_TILE_16)
+        );
+        // Wider-K FP4 tiles (e.g. 16x16x32 / 16x16x64 on Blackwell/CDNA4) are accepted,
+        // while 16x16x16 is preferred if also advertised.
+        assert_eq!(
+            select_coopmat_f4_shape([(16, 16, 32, CT_E2M1, CT_E2M1, f32c, f32c, sg)]),
+            Some((16, 16, 32))
+        );
+        assert_eq!(
+            select_coopmat_f4_shape([
+                (16, 16, 64, CT_E2M1, CT_E2M1, f32c, f32c, sg),
+                (16, 16, 16, CT_E2M1, CT_E2M1, f32c, f32c, sg),
+            ]),
+            Some(COOPMAT_TILE_16)
+        );
+        // Mixed, non-E2M1, non-FLOAT32 c/result, non-SUBGROUP scope, and zero-dim configs must be
+        // rejected.
+        assert_eq!(
+            select_coopmat_f4_shape([
+                (16, 16, 32, CT_E2M1, CT_E4M3, f32c, f32c, sg),
+                (16, 16, 32, CT_E4M3, CT_E2M1, f32c, f32c, sg),
+                (16, 16, 16, CT_E4M3, CT_E4M3, f32c, f32c, sg),
+                (16, 16, 16, CT_BF16, CT_BF16, f32c, f32c, sg),
+                (16, 16, 32, CT_E2M1, CT_E2M1, f16c, f32c, sg),
+                (16, 16, 32, CT_E2M1, CT_E2M1, f32c, f16c, sg),
+                (16, 16, 32, CT_E2M1, CT_E2M1, f16c, f16c, sg),
+                (16, 16, 32, CT_E2M1, CT_E2M1, f32c, f32c, wg),
+                (0, 16, 32, CT_E2M1, CT_E2M1, f32c, f32c, sg),
+            ]),
+            None
+        );
     }
 }

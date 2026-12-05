@@ -120,9 +120,10 @@ impl Float {
     }
 }
 
+/// Loads on the device the environment names (`INFR_DEV`; unset keeps the backend's default), the
+/// one `check` reads the capabilities of, with its GPU knobs ([`infr_testkit::env_device_config`]).
 fn load(tmp: &TempGguf, edit: impl FnOnce(&mut infr_llama::EngineConfig)) -> infr_llama::SeamModel {
-    let mut cfg = infr_llama::EngineConfig::default();
-    infr_testkit::honour_env(&mut cfg);
+    let mut cfg = infr_testkit::env_device_config();
     edit(&mut cfg);
     infr_llama::SeamModel::load_with(tmp.path(), None, std::sync::Arc::new(cfg))
         .expect("synthetic model load")

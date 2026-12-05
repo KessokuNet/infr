@@ -180,12 +180,20 @@ void dqblk(uint gstart, out float v[32]) {
 // BF16: contiguous 16-bit truncated-f32 (no blocks/scale). y = bitcast(bits << 16) — EXACT (bf16 is
 // the top 16 bits of an f32). Element e lives at byte e*2 (packed 2-per-u32).
 float dq(uint g) {
-    return uintBitsToFloat(ru16(g * 2u) << 16u);
+    uint word = NW(g >> 1u);
+    return uintBitsToFloat(((g & 1u) != 0u) ? (word & 0xFFFF0000u) : (word << 16u));
 }
 #define HAVE_DQBLK
 void dqblk(uint gstart, out float v[32]) {
     uint bo = gstart * 2u;
-    for (uint w = 0u; w < 32u; w++) { v[w] = uintBitsToFloat(ru16(bo + w * 2u) << 16u); }
+    for (uint q = 0u; q < 4u; q++) {
+        uvec4 w4 = rw4(bo + q * 16u);
+        for (uint i = 0u; i < 4u; i++) {
+            uint word = w4[i];
+            v[q * 8u + i * 2u]      = uintBitsToFloat(word << 16u);
+            v[q * 8u + i * 2u + 1u] = uintBitsToFloat(word & 0xFFFF0000u);
+        }
+    }
 }
 #endif
 
@@ -622,10 +630,15 @@ float e8m0_half(uint x) {
 }
 #endif
 #if defined(FMT_NVFP4)
+#include "math.glsl"
+// The CPU's `ue4m3_to_fp32` (`infr_gguf::dequant`), bit for bit: the powers of two come from
+// math_exp2 (exact for the integer exponents) and the mantissa's / 8 is the exact * 0.125, where
+// the driver's exp2 and `/` are only loose.
 float ue4m3(uint x) {
     if (x == 0u || x == 0x7Fu) { return 0.0; }
     uint e = (x >> 3u) & 0xFu; float man = float(x & 7u);
-    float raw = (e == 0u) ? (man * exp2(-9.0)) : ((1.0 + man / 8.0) * exp2(float(int(e) - 7)));
+    float raw = (e == 0u) ? (man * math_exp2(-9.0))
+                          : ((1.0 + man * 0.125) * math_exp2(float(int(e) - 7)));
     return raw * 0.5;
 }
 #endif

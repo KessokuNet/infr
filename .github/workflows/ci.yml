@@ -105,6 +105,22 @@ jobs:
           RUSTDOCFLAGS:
             "-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
 
+  # RustSec advisories against `Cargo.lock`, on every change. `cargo audit`
+  # fetches the advisory DB itself and fails only on a vulnerability: an
+  # unmaintained or yanked crate is a warning. `cron.yml`'s cargo-deny run
+  # rechecks a quiet tree weekly.
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # A prebuilt binary rather than `cargo install`, as for cargo-deny.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
   test:
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -197,6 +213,12 @@ jobs:
           cargo nextest run -p infr-llama --test cpu_backend --locked --color never \
             -E 'test(=cpu_golden_qwen3) | test(=cpu_golden_qwen35)' 2>&1 | tee goldens.log
           grep -E "Summary .* 2 tests run: 2 passed" goldens.log
+          # `/v1/completions` served from Qwen3-0.6B and checked against the engine:
+          # its text, and its `logprobs` against the engine's own logits.
+          cargo nextest run -p infr-cli --locked --color never \
+            -E 'test(=tests::completions_route_matches_the_engine_on_a_real_model) | test(=tests::completions_logprobs_are_the_models_on_a_real_model)' 2>&1 \
+            | tee completions.log
+          grep -E "Summary .* 2 tests run: 2 passed" completions.log
       # The int8 kernels' speed at each SIMD tier this runner has, scalar
       # against the NEON `dotprod` kernels (`infr-cpu`'s `kernels/bench.rs`):
       # one release test binary, the tiers interleaved round by round, medians
@@ -303,6 +325,19 @@ jobs:
           cargo test --release -p infr-llama --test cpu_backend --locked -- --test-threads=1 --color never 2>&1 | tee goldens.log
           for t in cpu_golden_qwen3 cpu_golden_gemma3 cpu_golden_qwen35; do
             grep -E "^test $t \.\.\. ok$" goldens.log
+          done
+      # `/v1/completions` served from Qwen3-0.6B through the real serve adapter and
+      # checked against the engine, its text and its `logprobs`; these live in the
+      # `infr` binary's tests, which the model-less matrix only ever runs as a skip.
+      - name: The completions route on a real model
+        shell: bash
+        env:
+          INFR_TEST_REQUIRE_MODELS: "1"
+        run: |
+          tests="tests::completions_route_matches_the_engine_on_a_real_model tests::completions_logprobs_are_the_models_on_a_real_model"
+          cargo test --release -p infr-cli --bin infr --locked -- --exact $tests --color never 2>&1 | tee completions.log
+          for t in $tests; do
+            grep -E "^test $t \.\.\. ok$" completions.log
           done
       # The library's model-gated tests (forced-tool grammar masking, special-token
       # handling in user text) return early without a model, so the model-less

@@ -50,7 +50,7 @@ impl Plan for VkDecodePlan {
 
 /// A recorded, replayable decode command buffer plus the persistent buffers its descriptor sets
 /// reference. The recording reads `pos`/`kv_len` from `params` (the `_dyn` kernels) and the
-/// `attention_kv_dyn` dispatch is fixed regardless of `kv_len`, so ONE recording stays valid across
+/// `attn_kv_dyn` dispatch is fixed regardless of `kv_len`, so ONE recording stays valid across
 /// the whole decode — only `params` (and the runner's per-token embedding/position uploads) change.
 struct DecodeReplay {
     /// Persistent `Internal` scratch (activations), allocated ONCE. The recorded descriptor sets bind
@@ -84,6 +84,16 @@ struct DecodeReplay {
     /// (page ids are token-granular and identical across layers) and the buffer is allocated once
     /// at session setup, so the address stays valid for every replay without a per-token write.
     page_table: Option<(u64, u32)>,
+    /// The `WeightAliases::revision` this recording resolved its expert banks at (plan 14, slice
+    /// D). An alias install after it replaced a buffer its descriptors baked, so the tape is
+    /// replayable only while the map still admits this revision (see [`replays`]); `0` for every
+    /// run that never promotes a layer.
+    aliases_rev: u64,
+    /// The decode attention group decisions the tape was recorded with (the lowering call inside
+    /// the recorder's `attn_decode_replay_kernel` records them), so `execute` can record the tape
+    /// again when the live depth moves a layer into another band of
+    /// `attn_split.decode_gqa_heads`'s ladder.
+    gqa: Vec<crate::gemm::DecodeGqa>,
     /// Transient GEMM/attention scratch the recording references. Empty for an eligible decode (all
     /// ops are GEMV/silu/dyn kernels with no transient), held anyway so a stray one can't dangle.
     _transient: Vec<Box<dyn Buffer>>,
@@ -168,14 +178,13 @@ fn is_kv_inline_decode(dt: infr_core::DType) -> bool {
 /// path re-reads a shared expert's weight once per occurrence, so it degrades faster). `8` sits
 /// right at the edge of the small path's win region with headroom to spare.
 ///
-/// The threshold is the `moe.small_m` tuning parameter (alias `INFR_MOE_SMALL_M`), whose range
+/// The threshold is the `moe.small_m` tuning parameter, whose range
 /// stops at 64: the small path's GEMV dispatches one workgroup PER (row, slot, out-column) with no
 /// row-tile batching, so at the seam's normal prefill chunk size (`INFR_UBATCH`, 1024 rows by
 /// default) an UNBOUNDED value turns every prefill chunk into a multi-second single dispatch — this
 /// isn't just slow, it trips the amdgpu ring watchdog and device-losts the whole process
 /// (reproduced: `INFR_MOE_SMALL_M=100000` on a 1024-row chunk hangs the GPU; see `runner.rs`'s
-/// UBATCH doc for the same failure class with an unchunked prefill). The alias still clamps an
-/// over-range value to 64, as the old read site did.
+/// UBATCH doc for the same failure class with an unchunked prefill). A value past 64 is refused.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn moe_small_m_threshold(be_: &VulkanBackend) -> usize {
     be_.tuning().moe_small_m
@@ -280,6 +289,13 @@ fn decode_refusal(be_: &VulkanBackend, graph: &Graph) -> Option<DecodeRefusal> {
     if be_.cfg().kernels.vulkan.no_replay {
         return Some(DecodeRefusal::NoReplayKnob);
     }
+    graph_decode_refusal(graph)
+}
+
+/// Why `graph` itself could not replay, whatever the configuration says: [`decode_refusal`] less
+/// the `no_replay` knob. `None` for a single-token decode the replay lowering serves, which
+/// [`execute_static`] then lowers the same way when it runs one.
+fn graph_decode_refusal(graph: &Graph) -> Option<DecodeRefusal> {
     // Producer opt-out (see `Graph::no_decode_replay`): the replay tape's `_dyn` kernels are only
     // reassociation-equivalent to the static recording, and some consumers (DiffusionGemma's
     // entropy-bound denoise, which chaotically amplifies a 1-ULP KV delta on the prefill frontier
@@ -372,7 +388,7 @@ fn decode_refusal(be_: &VulkanBackend, graph: &Graph) -> Option<DecodeRefusal> {
                     });
                 }
                 // Attention sinks, key_bias and the compressed segment have ONE kernel family
-                // (`attention_kv.comp`'s -DSINKS/-DBIAS/-DCOMP static builds) and no
+                // (`attn_kv.comp`'s -DSINKS/-DBIAS/-DCOMP static builds) and no
                 // params-driven `_dyn` twin, so a replayed tape would run the split-K family that
                 // knows none of them. Force static.
                 if sinks.is_some() || key_bias.is_some() || comp.is_some() {
@@ -391,13 +407,13 @@ fn decode_refusal(be_: &VulkanBackend, graph: &Graph) -> Option<DecodeRefusal> {
                     _ => attn_kv_len = Some(*kv_len),
                 }
                 // A COUPLED Q8_0 KV cache (K==V==Q8) replays: store_q8_dyn writes the row at
-                // params' pos and the planar-Q8 dyn attention kernels (attention_kv_dyn_q8 /
+                // params' pos and the planar-Q8 dyn attention kernels (attn_kv_dyn_q8 /
                 // attn_partial_dynac_q8) read it. (The historic "store_q8_dyn mis-decodes under
                 // replay" was actually the Attention lowering passing the ROW capacity where the
                 // Q8 kernels expect the ELEMENT capacity `cap` — the planar scales-region base —
                 // see the `cap_rows` fix at the Dynamic Attention branch.) A DECOUPLED Q8 side
                 // still forces static: the dyn kernels' q8 variant dequants BOTH sides, and the
-                // per-side mixed read only exists on the static attn_partial/attention_kv path.
+                // per-side mixed read only exists on the static attn_partial/attn_kv path.
                 // The dequant→f16 prepass dtypes (low-bit block quants, f32/bf16, turbo) force
                 // static too — their WriteKv/prepass have no dyn kernels.
                 let (kdt, vdt) = (graph.desc(*k_cache).dtype, graph.desc(*v_cache).dtype);
@@ -469,6 +485,45 @@ fn read_pos0(be_: &VulkanBackend, buf: &dyn Buffer) -> Result<u32> {
     Ok(i32::from_le_bytes(b) as u32)
 }
 
+/// The depth a decode at `positions[0] = pos` attends over: `pos + 1`, and 0 for the `-1`
+/// sentinel a positions buffer holds before any position is written.
+fn kv_len_at(pos: u32) -> usize {
+    usize::try_from(i64::from(pos as i32) + 1).unwrap_or(0)
+}
+
+/// Settle `device.llc_bytes` before this forward records a decode attention that reads it, at plan
+/// 26's quiet point: no segment of the forward is in flight, so the sweep's GPU time is charged to
+/// no forward. A fixed `attn_split.decode_gqa_heads` needs no figure, and a graph with no one-row
+/// attention never reads one.
+fn settle_llc_for_decode(be_: &VulkanBackend, graph: &Graph) {
+    if be_.tuning().attn_decode_gqa_heads.is_fixed() {
+        return;
+    }
+    if graph
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Attention { rows: 1, .. }))
+    {
+        let _ = be_.llc();
+    }
+}
+
+/// Whether every group decision a recorded decode tape made still holds at the live depth. A
+/// ladder step that moved picks another kernel build and another prologue grid, so the tape must
+/// be recorded again (plan 26: "decisions follow the live count, not a figure frozen at load").
+fn gqa_current(be_: &VulkanBackend, replay: &DecodeReplay, kv_len: usize) -> bool {
+    let schedule = &be_.tuning().attn_decode_gqa_heads;
+    if schedule.is_fixed() {
+        return true;
+    }
+    let llc = be_.llc().bytes.unwrap_or(0);
+    replay.gqa.iter().all(|d| {
+        let bytes = crate::gemm::decode_kv_bytes(kv_len, d.nkv, d.hd, d.element);
+        crate::gemm::attn_decode_gqa_heads(schedule, d.nh, d.nkv, d.hd, d.window, bytes, llc)
+            == d.heads
+    })
+}
+
 /// The identity of a bound buffer, as a recording sees it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoundId {
@@ -513,18 +568,30 @@ fn bindings_unchanged(replay: &DecodeReplay, bindings: &Bindings) -> bool {
 }
 
 /// Resolve a graph tensor to its device buffer: `Internal` from the scratch, everything else
-/// (`Input`/`Weight`/`Output`) from the model-provided `Bindings`.
+/// (`Input`/`Weight`/`Output`) from the model-provided `Bindings` — through `aliases` when the
+/// bound buffer is a paged expert placeholder whose layer was promoted into resident VRAM (plan
+/// 14, slice A), so the resident kernels read the promoted bank.
+///
+/// `aliases` is `None` on every run that never promotes a layer, which is the whole hot path's
+/// cost here: one `None` branch per resolved tensor, no lock and no allocation.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn resolve<'a>(
     scratch: &'a [Option<Box<dyn Buffer>>],
     bindings: &'a Bindings,
+    aliases: Option<&'a crate::pager::WeightAliases>,
     id: TensorId,
 ) -> Result<&'a dyn Buffer> {
     match &scratch[id.0 as usize] {
         Some(b) => Ok(b.as_ref()),
-        None => bindings
-            .get(id)
-            .ok_or_else(|| be(format!("vulkan adapter: unbound tensor {}", id.0))),
+        None => {
+            let bound = bindings
+                .get(id)
+                .ok_or_else(|| be(format!("vulkan adapter: unbound tensor {}", id.0)))?;
+            match aliases {
+                Some(a) => Ok(a.get(crate::pager::buffer_identity(bound)).unwrap_or(bound)),
+                None => Ok(bound),
+            }
+        }
     }
 }
 
@@ -657,27 +724,42 @@ const MMV_MIN_ELEMS: usize = 48 << 20;
 /// at the `Op::Linear` arm, which is where the measured rationale for each number is written up.
 ///
 /// - [`MROW_BAND`] (m = 2..=8): the small multi-row batch — spec-decode verify rows, a short
-///   chat-turn suffix prefill. m=5..8 gates on `out_f <= 8192` (past that the GEMM's tile grid
-///   fills the device and wins).
+///   chat-turn suffix prefill. m=5..8 gates on `out_f <= mmv_mrow.wide_out_f_max` (default 65536).
 /// - [`MROW16_BAND`] (m = 9..=16): the int8-only extension for an MTP verify batch carrying
-///   committed rows on top of the drafts. Same wide-n cutoff; NO dequant fallback, hence its
-///   extra up-front capability gate.
-const MROW_BANDS: [infr_core::tier::MultiRowBand; 2] = [
-    infr_core::tier::MultiRowBand {
-        min_m: 2,
-        max_m: 8,
-        narrow_max_m: 4,
-        wide_out_f_max: 8192,
-        out_f_max: usize::MAX,
-    },
-    infr_core::tier::MultiRowBand {
-        min_m: 9,
-        max_m: 16,
-        narrow_max_m: 0,
-        wide_out_f_max: 8192,
-        out_f_max: usize::MAX,
-    },
-];
+///   committed rows on top of the drafts. Gates on `out_f <= mmv_mrow.m16_wide_out_f_max`
+///   (default 65536); NO dequant fallback, hence its extra up-front capability gate.
+const fn mrow_bands(
+    wide_out_f_max: usize,
+    m16_wide_out_f_max: usize,
+    narrow_max_m: usize,
+    max_m: usize,
+) -> [infr_core::tier::MultiRowBand; 2] {
+    let band0_max = if max_m < 8 { max_m } else { 8 };
+    let band0_narrow = if narrow_max_m < band0_max {
+        narrow_max_m
+    } else {
+        band0_max
+    };
+    let band1_narrow = if narrow_max_m >= 9 { narrow_max_m } else { 0 };
+    [
+        infr_core::tier::MultiRowBand {
+            min_m: 2,
+            max_m: band0_max,
+            narrow_max_m: band0_narrow,
+            wide_out_f_max,
+            out_f_max: usize::MAX,
+        },
+        infr_core::tier::MultiRowBand {
+            min_m: 9,
+            max_m,
+            narrow_max_m: band1_narrow,
+            wide_out_f_max: m16_wide_out_f_max,
+            out_f_max: usize::MAX,
+        },
+    ]
+}
+
+const MROW_BANDS: [infr_core::tier::MultiRowBand; 2] = mrow_bands(65536, 65536, 4, 16);
 /// Index of the m = 2..=8 band in [`MROW_BANDS`].
 const MROW_BAND: usize = 0;
 /// Index of the m = 9..=16 int8 band in [`MROW_BANDS`].
@@ -698,137 +780,16 @@ fn mmv_decode_enabled(vk: &infr_core::config::VulkanCfg) -> bool {
     vk.mmv_decode && vk.mmv
 }
 
-/// Multi-warp int8 dp4a decode GEMV route (`native_mmv_mw.comp`, llama's mul_mat_vec_q block:
-/// warp-per-row subgroupAdd, WARPS warps/block) for wave32-native GPUs (NVIDIA/Intel — on Intel
-/// the warps are pinned SG=16 via `caps.sg_pref`). There the AMD-tuned scalar-dequant decode GEMV
-/// runs memory-LATENCY-starved (~30 GB/s of 616 on an RTX 2080 Ti) — a per-op dead end for the
-/// scalar path, since it is the f32 dequant ALU + the `v[32]` register pressure (not the
-/// reduction) that cap it (a scalar multi-warp variant measured SLOWER than the tree). Only dp4a
-/// (raw int8 blocks, no f32 dequant) breaks the ceiling: Qwen3-1.7B Q4_K_M tg128 17.9 → 61.7 t/s
-/// isolated (3.4x), 0.11x → ~0.5x of llama.cpp.
-///
-/// Per-(dtype, vendor) decode-int8 DEFAULT policy — a llama.cpp-style table
-/// (`ggml_vk_should_use_mmvq`, `ggml-vulkan.cpp:8877`), but each entry is a number MEASURED on
-/// infr's own kernels/hardware, not assumed from llama.cpp's table (their dp4a mmvq kernel and
-/// infr's mmv_mw are different code with different per-dispatch overhead, so a win on one engine
-/// doesn't imply a win on the other):
-///
-/// - **Intel**: Q4_K/Q6_K/Q2_K/Q3_K all measured wins (unchanged from before this table existed —
-///   `mmv_mw_parity`'s host-reference tests cover the numerics; the Intel A770 throughput deltas
-///   predate this doc, see git blame).
-/// - **AMD RDNA3/RADV** (this box, `llama-bench` oracle b9957): **Q2_K** measured
-///   `infr bench Qwen3-14B-GGUF:Q2_K -p0 -n64` 86.4 → 104.0 t/s (**+20.4%**) — DEFAULT-ON. **Q4_K**
-///   was measured a regression at the {4,8}-warps/block shape (78.5 → 71.0 t/s, **−9.6%**) and
-///   stayed OFF. Root-caused and the THROUGHPUT half FIXED (README footnote 3): (1) the m=1
-///   `dpsub` unpacked Q4_K quants byte-at-a-time instead of the word-parallel nibble-mask
-///   `native_mmv_mrow.comp` already used (+5.8%, bit-identical, `mmv_mw_parity`); (2) a
-///   dispatch-shape sweep over `INFR_MMV_MW_WARPS` ∈ {1,2,4,8,16} found WARPS=1 (llama.cpp's
-///   `rm_kq_int=1` shape — one output row per workgroup, single-subgroup reduce) the clear winner:
-///   `Qwen3-14B-GGUF:Q4_K_M` tg64 78.3 → 80.1 t/s (**+2.3%**), tg128 78.0 → 79.8 (+2.3%), tg64@d4096
-///   68.2 → 69.3 (+1.6%) — int8 Q4_K now genuinely beats infr's own f32 path in isolation.
-///
-///   **NOW FLIPPED ON by default on AMD** (was off): turning it on used to break
-///   `mtp_spec_matches_target_only_greedy` (`crates/infr-llama/tests/cpu_backend.rs`) — the m=1
-///   decode stream (`mmv_mw`) and the m>=3 verify stream (`mrow`, unconditionally int8 for Q4_K
-///   already — see `mrow_int8_dtype_ok`) disagreed on the occasional greedy token even though BOTH
-///   were int8. Root cause: the two kernels were different code (warp-per-row subgroupAdd vs
-///   row-tile accumulation) that both quantized activations to int8 and both dotted the same
-///   integers per sub-block, but the cross-sub-block SUMMATION ORDER differed — the same
-///   reassociation class `mmv_mw_parity` tolerates at 5e-3 for throughput purposes, but wide enough
-///   to occasionally flip a greedy argmax. "Both streams int8" is necessary but not sufficient for
-///   token-identity — it also needs the two kernels bit-identical at the same position. THE FIX:
-///   AMD's m=1 decode no longer dispatches `native_mmv_mw.comp` at all for these dtypes — it
-///   dispatches [`crate::Recorder::linear_mmv_mrow`] with `rows=1`, i.e. the literal same
-///   shader/reduction the m>=3 verify tier uses (see [`unified_mmv_row1`] and
-///   `native_mmv_mrow.comp`'s header). A row's math depends only on its own activation slice, never
-///   on `rows`, so decode and verify are bit-identical by construction — proved by
-///   `mmv_row1_bit_identical` (`tests/mmv_row1_bit_identical.rs`). Intel is UNCHANGED (still
-///   `native_mmv_mw.comp`, SG=16-pinned, WARPS-tuned) — no Intel GPU in this validation
-///   environment, so its already-shipped, already-tuned kernel is left alone rather than swapped
-///   blind; see [`unified_mmv_row1`]. **Q6_K is now ON** (`de987d7`) — the word-parallel `wdec`
-///   rewrite turned its decode loss into a win, and the `mtp_spec_matches_target_only_greedy`
-///   failure that used to block it no longer gates anything: the MTP speculative path is PARKED
-///   (`infr_llama::mtp::mtp_enabled` returns false). **Q3_K stays OFF** — not for MTP reasons but
-///   for a real coherence cliff on mixed GGUFs; see the dedicated note in the `None` arm below.
-///
-/// Symmetry (MTP-verify only): this policy set is ALSO what gates every dtype's entry into the
-/// m>=3 int8 `mrow` kernel for an MTP-VERIFY batch (`Graph::mtp_verify`, see
-/// [`mrow_int8_dtype_ok`]'s `verify` arm) — a dtype added here is int8 in BOTH the decode stream
-/// and the verify stream, or in NEITHER. That is the invariant whose violation broke Q5_K
-/// token-identity (decode int8, verify f32-exact, or vice versa: the occasional greedy argmax
-/// flips between the spec and non-spec streams). ORDINARY prefill is NOT gated by this set at all
-/// — see [`mrow_int8_prefill_dtypes`], which every dtype below is also a member of (this decode
-/// set is always a subset of the prefill set: prefill has no bit-identity partner to protect, so
-/// it never needs to be MORE conservative than decode). Concretely on AMD today: Q2_K/Q4_K/Q6_K/
-/// Q4_0/Q5_0/Q5_1/IQ4_NL int8 in both decode AND verify (the unified kernel makes them
-/// bit-identical, not just both-int8 — see [`unified_mmv_row1`]); Q3_K/Q5_K/IQ4_XS/Q8_0/Q4_1
-/// f32-exact in both decode AND verify, while ALL of them take the int8 `mrow` kernel at ordinary
-/// prefill (every integer dtype is a measured prefill win — see [`mrow_int8_prefill_dtypes`]).
-/// NOTE: the MTP-verify half of this symmetry is currently DORMANT, not load-bearing — the
-/// speculative path is parked (`infr_llama::mtp::mtp_enabled`), so nothing dispatches a verify
-/// batch today. The invariant and its unit guard are kept green so re-enabling MTP is a policy
-/// question, not an archaeology exercise.
-///
-/// `INFR_MMV_MW=1` force-enables EVERY dtype with an int8 decode arm (all 11) on ANY vendor for
-/// A/B measurement (of the DECODE + MTP-verify tier only — ordinary prefill is
-/// already unconditionally on for these dtypes and unaffected by this env); `INFR_MMV_MW=0`
-/// force-off everywhere (decode + verify only; prefill is instead controlled by the general
-/// `INFR_NO_MMV`/`INFR_NO_MROW` kill switches, same as any other mrow dtype). Both flow through
-/// [`mmv_int8_decode_dtypes`], so the A/B escapes stay symmetric too. `INFR_MMV_MW_WARPS` ∈
-/// {1,2,4,8,16} only affects Intel now (AMD's decode tier no longer reads WARPS — see
-/// [`unified_mmv_row1`]); {1,2,16} are Q4_K-only dispatch-shape sweep builds (see
-/// `native_mmv_mw_kernel_name`), not shipped for Q6_K/Q2_K/Q3_K/Q5_K.
-///
-/// **Q5_K** — a NEW int8 arm this session; it previously had no int8 kernel in EITHER stream, which
-/// is why the historical Q5_K attempt (verify-int8 / decode-f32-exact) broke MTP token-identity.
-/// Both `native_mmv_mrow.comp` (FMT_Q5K, the unified AMD decode+verify kernel) and
-/// `native_mmv_mw.comp` (FMT_Q5K, Intel's decode kernel) now have one, mirroring Q4_K's
-/// word-parallel wdec plus a 5th-bit `qh` plane. AMD MEASUREMENTS (Qwen3-14B-Q5_K_M, r=5/r=3, this
-/// box, post-unification): decode `-p0 -n64` **66.8 int8 vs 67.8 f32 — a small LOSS, -1.4%**
-/// (reproducible across 3 alternating runs); prefill `pp4@d4096` **188 int8 vs 130 f32 — +45%**.
-/// That is the same loses-at-decode, wins-big-at-prefill split Q6_K and IQ4_XS already show
-/// (per-dispatch activation-quantize overhead is dead weight at m=1, amortized hard at m>=3). So
-/// Q5_K is **NOT** in either vendor's DECODE default set (no decode win to justify it) — but its
-/// ordinary-prefill win IS banked, unconditionally, via [`mrow_int8_prefill_dtypes`]: the
-/// MTP-verify/decode split (`Graph::mtp_verify`) is exactly the "clean way to bank it" this doc
-/// used to defer to, and it is now in place. MTP verify still runs Q5_K f32-exact (matching
-/// decode), so token-identity holds; only ordinary prefill takes the win.
-fn mmv_int8_decode_dtypes(
-    _caps: &infr_core::backend::Capabilities,
-    vk: &infr_core::config::VulkanCfg,
-) -> &'static [infr_core::DType] {
-    use infr_core::DType::{Iq4Nl, Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0, Q5_1, Q6K, Q8_0};
-    // `INFR_MMV_MW` is TRI-state — `mmv_mw: Option<bool>`, where `Some(false)` is the exact
-    // string `"0"`, `Some(true)` any other value, and `None` (unset) the unified default below.
-    match vk.mmv_mw {
-        Some(false) => &[], // force-off everywhere
-        // Explicit opt-in: every dtype with an int8 decode arm, any vendor (the A/B measurement
-        // escape). The legacy 32-block set is included so its decode tier is measurable without a
-        // rebuild — none of them are on the DEFAULT set (see the `None` arm).
-        Some(true) => &[Q4K, Q6K, Q2K, Q3K, Q5K, Q8_0, Q4_0, Q5_0, Q4_1, Q5_1, Iq4Nl],
-        // Unified default: the safe intersection of the old per-vendor sets — every dtype here is a
-        // measured win on AMD (7900 XTX, Qwen3-14B). Unmeasured on Intel/NVIDIA but the kernels exist
-        // for all vendors (unified rows=1 path) and `INFR_MMV_MW=1`/`INFR_MMV_MW=0` override for A/B.
-        //
-        // Q3_K is OFF: coherence cliff on mixed GGUFs (gpu_seam_matches_cpu_qwen3_q2k — Q2_K files
-        // carry Q3_K tensors, flipping them to int8 on a 0.6B model degrades output).
-        // Q5_K is OFF: decode -1.4% (noise) on AMD, prefill +45% is banked via mrow_int8_prefill_dtypes.
-        // Q8_0 is OFF: -4.2% decode loss, structural (8-bit weight already fits dp4a, no ALU to save).
-        // Q4_1 is OFF: ±0% wash on AMD decode.
-        None => &[Q2K, Q4K, Q6K, Q4_0, Q5_0, Q5_1, Iq4Nl],
-    }
-}
-
 /// Per-dtype int8 PREFILL policy for the m>=3 ORDINARY (non-MTP-verify) batched forward — the
 /// chunked batched-prefill path and the small-multi-row shapes (spec-decode-shaped verify batches
 /// aside, see [`mrow_int8_dtype_ok`]'s `verify` arm). Ordinary prefill has no partner dispatch it
 /// must bit-match (see `infr_core::graph::Graph::mtp_verify`'s doc) — it is one path through the
 /// model, so it is free to take whichever kernel measures fastest, independent of the m=1 decode
-/// policy ([`mmv_int8_decode_dtypes`]) entirely. Every dtype here is a MEASURED win on
-/// Qwen3-14B (AMD RDNA3/RADV, `pp4@d4096`, r=3-5): Q6_K +67% (137.9 vs 82.8) at the time this table
-/// was written — since improved further to ~183-184 vs 72.8 f32 (+~150%) by the FMT_Q6K
-/// word-parallel `wdec` rewrite (see the dedicated note in `mmv_int8_decode_dtypes`'s `None` arm;
-/// same numerics, bit-identical, just less unpack ALU per element), IQ4_XS +81% (155.1
+/// policy ([`mmv_mw_choice`], the tuning parameter `mmv_mw.decode_int8`) entirely. Every dtype
+/// here is a MEASURED win on Qwen3-14B (AMD RDNA3/RADV, `pp4@d4096`, r=3-5): Q6_K +67% (137.9 vs
+/// 82.8) at the time this table was written — since improved further to ~183-184 vs 72.8 f32
+/// (+~150%) by the FMT_Q6K word-parallel `wdec` rewrite (`docs/perf/results.md`; same
+/// numerics, bit-identical, just less unpack ALU per element), IQ4_XS +81% (155.1
 /// vs 85.6), Q5_K +45% (188 vs 130), Q3_K +29% (211 vs 161) — Q2_K/Q4_K's wins predate this table
 /// (footnote 3). Q4_K/Q6_K/IQ4_XS were already unconditional mrow dtypes before this split (this
 /// is not a behavior change for them at prefill); Q2_K/Q3_K/Q5_K are newly unconditional here
@@ -842,10 +803,10 @@ fn mmv_int8_decode_dtypes(
 /// dequant mrow — `INFR_NO_MMV=1`, which for these dtypes is exactly the pre-change behavior):
 /// **Q4_0 +66.9%** (139.1 → 232.1), **Q5_0 +64.0%** (130.7 → 214.4), **Q5_1 +42.2%** (145.3 →
 /// 206.6), **Q4_1 +32.9%** (152.2 → 202.3), **Q8_0 +28.8%** (127.5 → 164.2), **IQ4_NL +20.7%**
-/// (132.2 → 159.5). Four of them ALSO win at decode and are on the decode default; Q8_0 and Q4_1
-/// are prefill-ONLY (they lose / wash at m=1 — see [`mmv_int8_decode_dtypes`]'s legacy note for
-/// why, it is structural at 8 bits, not a fixable kernel wart). This split is the whole point of
-/// having two policies: a dtype that loses decode still banks its prefill win here.
+/// (132.2 → 159.5). All six now also default to on at decode (`mmv_mw.decode_int8` defaults to
+/// `true` for all 12 formats; see `tuning/families.rs`), while keeping the two policies separate
+/// so per-device rows or user overrides can still disable a format at decode without losing its
+/// ordinary-prefill win here.
 ///
 /// Q3_K's accuracy was ISOLATED before this default shipped, not assumed: an earlier attempt to
 /// flip Q3_K default-on tied decode AND mrow together (the pre-split policy) and broke
@@ -853,19 +814,22 @@ fn mmv_int8_decode_dtypes(
 /// MIXED and carries Q3_K tensors, so the flip moved a 0.6B model's layers to int8 where
 /// accumulated quant error is worst). This session bisected which side of the split caused it by
 /// running the SAME test three ways: (1) PREFILL-int8-only (this set has Q3_K, decode tier
-/// untouched — Q3_K stays OFF `mmv_int8_decode_dtypes`) — **coherent, matches the CPU oracle
-/// token-for-token**; (2) DECODE-int8-only (`INFR_MMV_MW=1` with Q3_K temporarily pulled out of
-/// this prefill set) — **reproduces the exact same divergent generation** as (3); (3) both-on
-/// (`INFR_MMV_MW=1` at head, unmodified) — the original historical failure. (1) alone stayed
-/// coherent; (2) alone reproduced the failure bit-for-bit identically to (3) — conclusively
-/// isolating the cliff to the DECODE tier, not this one. Ordinary prefill's int8 win for Q3_K is
-/// therefore safe to ship unconditionally; Q3_K's DECODE default stays off (its own accuracy
-/// question is still open — this only clears prefill).
+/// untouched — Q3_K stays OFF `mmv_mw.decode_int8`) — **coherent, matches the CPU oracle
+/// token-for-token**; (2) DECODE-int8-only (every format on the int8 decode tier, with Q3_K
+/// temporarily pulled out of this prefill set) — **reproduces the exact same divergent
+/// generation** as (3); (3) both-on (every format on the decode tier, at head, unmodified) — the
+/// original historical failure. (1) alone stayed coherent; (2) alone reproduced the failure
+/// bit-for-bit identically to (3) — conclusively isolating the cliff to the DECODE tier, not this
+/// one. Ordinary prefill's int8 win for Q3_K is therefore safe to ship unconditionally; Q3_K was
+/// later promoted to `true` on `mmv_mw.decode_int8` as well after re-measurement on the unified
+/// `native_mmv_mrow` kernel.
 fn mrow_int8_prefill_dtypes(dt: infr_core::DType) -> bool {
-    use infr_core::DType::{Iq4Nl, Iq4Xs, Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0, Q5_1, Q6K, Q8_0};
+    use infr_core::DType::{
+        Iq4Nl, Iq4Xs, Q2K, Q2_0, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0, Q5_1, Q6K, Q8_0,
+    };
     matches!(
         dt,
-        Q2K | Q3K | Q4K | Q5K | Q6K | Iq4Xs | Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | Iq4Nl
+        Q2K | Q3K | Q4K | Q5K | Q6K | Iq4Xs | Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | Iq4Nl | Q2_0
     )
 }
 
@@ -874,29 +838,24 @@ fn mrow_int8_prefill_dtypes(dt: infr_core::DType) -> bool {
 /// why they must differ):
 ///
 /// - **MTP-verify batch** (`verify == true`): gated to the EXACT SAME dtype set as the m=1 decode
-///   tier ([`mmv_int8_decode_dtypes`]) on this (vendor, env) combination — no exceptions, not even
+///   tier (`mmv_mw.decode_int8`, [`mmv_mw_choice`]) on this device — no exceptions, not even
 ///   for Q4_K/Q6_K/IQ4_XS. Verify's greedy output must bit-match plain decode at the same position
 ///   (`mtp_spec_matches_target_only_greedy`'s contract); letting a dtype run int8 in verify while
-///   decode stays f32-exact (or vice versa) is the exact Q5_K token-divergence bug class. On AMD,
-///   where decode dispatches the unified `linear_mmv_mrow(rows=1)` kernel (see
-///   [`unified_mmv_row1`]), a dtype on the decode set is bit-identical in both streams by
-///   construction, not merely both-int8.
+///   decode stays f32-exact (or vice versa) is the exact Q5_K token-divergence bug class. Decode
+///   dispatches the same `linear_mmv_mrow` kernel at rows=1, so a dtype on the decode set is
+///   bit-identical in both streams by construction, not merely both-int8.
 /// - **Ordinary prefill** (`verify == false`): [`mrow_int8_prefill_dtypes`] — every measured win,
 ///   independent of the decode policy.
 ///
 /// This closes a real bug: Q6_K and IQ4_XS used to take this kernel UNCONDITIONALLY at m>=3
-/// (predating this split), while their m=1 decode is f32-exact and neither is ever on the decode
-/// set (IQ4_XS has no int8 decode arm at all; Q6_K's decode is off on AMD by default) — so an MTP
-/// verify batch on either dtype could flip a greedy token vs plain decode. After this split, their
-/// MTP verify lands on the f32-exact path (matching decode) while ordinary prefill keeps the win.
-fn mrow_int8_dtype_ok(
-    caps: &infr_core::backend::Capabilities,
-    vk: &infr_core::config::VulkanCfg,
-    dt: infr_core::DType,
-    verify: bool,
-) -> bool {
+/// (predating this split), while their m=1 decode was then f32-exact (neither was on the decode
+/// set) — so an MTP verify batch on either dtype could flip a greedy token vs plain decode. After
+/// this split, verify follows the decode set: IQ4_XS, still off it, verifies on the f32-exact path
+/// (matching decode); Q6_K, on the default set since the `wdec` rewrite, verifies on int8 as its
+/// decode does. Ordinary prefill keeps the int8 win for both.
+fn mrow_int8_dtype_ok(t: &crate::tuning::Tuning, dt: infr_core::DType, verify: bool) -> bool {
     if verify {
-        mmv_int8_decode_dtypes(caps, vk).contains(&dt)
+        t.mmv_decode_int8(dt)
     } else {
         mrow_int8_prefill_dtypes(dt)
     }
@@ -1001,6 +960,195 @@ fn kq_fma_gemv(
     )
 }
 
+/// Whether a resident `Linear` of `m` rows takes the 1-warp fp32 K-quant GEMV
+/// (`native_gemv_kq_warp.comp` / `native_gemv_kq_warp_mrow.comp`), and which one. Shares the
+/// exact decode+MTP-verify symmetry contract with [`kq_fma_choice`].
+#[allow(clippy::too_many_arguments)]
+fn kq_warp_choice(
+    on: bool,
+    nr: usize,
+    dt: infr_core::DType,
+    m: usize,
+    in_f: usize,
+    w_off: usize,
+    mtp_verify: bool,
+    breaches: bool,
+) -> Option<KqFma> {
+    let shape_ok = on
+        && crate::gemm::native_gemv_kq_warp_spv(dt, false, nr).is_some()
+        && crate::gemm::native_gemv_kq_warp_mrow_spv(dt, nr).is_some()
+        && in_f.is_multiple_of(256)
+        && w_off.is_multiple_of(256)
+        && !breaches;
+    if !shape_ok {
+        None
+    } else if m == 1 {
+        Some(KqFma::Decode)
+    } else if mtp_verify && m <= MROW_BANDS[MROW16_BAND].max_m {
+        Some(KqFma::Verify)
+    } else {
+        None
+    }
+}
+
+/// [`kq_warp_choice`] for a `Linear` on `be_`.
+fn kq_warp_gemv(
+    be_: &VulkanBackend,
+    graph: &Graph,
+    dt: infr_core::DType,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    w_off: usize,
+) -> Option<KqFma> {
+    let t = be_.tuning();
+    let breaches = crate::recorder::bda_weight_breaches(dt, in_f, out_f, &be_.cfg().kernels.vulkan);
+    kq_warp_choice(
+        t.gemv_kq_warp,
+        t.gemv_kq_warp_rows,
+        dt,
+        m,
+        in_f,
+        w_off,
+        graph.mtp_verify,
+        breaches,
+    )
+}
+
+/// Dispatch arm for the 1-warp int8 dp4a `Q2_0` GEMV (`mmv_mw.q2_warp`): decode (`m == 1`) or
+/// bit-identical multi-row MTP-verify twin (`mtp_verify && m <= MROW16_BAND.max_m`), carrying the
+/// active [`crate::gemm::Q2WarpMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Q2Warp {
+    Decode(crate::gemm::Q2WarpMode),
+    Verify(crate::gemm::Q2WarpMode),
+}
+
+/// Whether a `Linear` of `m` rows takes the 1-warp int8 dp4a `Q2_0` GEMV
+/// (`native_mmv_q2_warp.comp` / `native_mmv_q2_warp_mrow.comp`), and which arm. One predicate
+/// gates both decode and MTP-verify so the two streams stay bit-identical row for row.
+#[allow(clippy::too_many_arguments)]
+fn q2_warp_choice(
+    caps: &infr_core::backend::Capabilities,
+    vk: &infr_core::config::VulkanCfg,
+    t: &crate::tuning::Tuning,
+    dt: infr_core::DType,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    w_off: usize,
+    mtp_verify: bool,
+    moe_float: bool,
+    breaches: bool,
+) -> Option<Q2Warp> {
+    let mode = t.mmv_q2_warp;
+    mode.outputs_per_wg()?;
+    let shape_ok = dt == infr_core::DType::Q2_0
+        && caps.i8_dot
+        && vk.mmv
+        && t.mmv_decode_int8(dt)
+        && !moe_float
+        && in_f.is_multiple_of(64)
+        && w_off.is_multiple_of(64)
+        && in_f.saturating_mul(out_f) >= t.mmv_mw_min_elems
+        && !breaches
+        && crate::gemm::native_mmv_q2_warp_spv(mode, false).is_some()
+        && crate::gemm::native_mmv_q2_warp_mrow_spv(mode).is_some();
+    if !shape_ok {
+        None
+    } else if m == 1 {
+        Some(Q2Warp::Decode(mode))
+    } else if mtp_verify && m <= MROW_BANDS[MROW16_BAND].max_m {
+        Some(Q2Warp::Verify(mode))
+    } else {
+        None
+    }
+}
+
+/// [`q2_warp_choice`] for a `Linear` on `be_`.
+fn q2_warp_gemv(
+    be_: &VulkanBackend,
+    graph: &Graph,
+    dt: infr_core::DType,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    w_off: usize,
+) -> Option<Q2Warp> {
+    let vk = &be_.cfg().kernels.vulkan;
+    let breaches = crate::recorder::bda_weight_breaches(dt, in_f, out_f, vk);
+    q2_warp_choice(
+        be_.caps(),
+        vk,
+        be_.tuning(),
+        dt,
+        m,
+        in_f,
+        out_f,
+        w_off,
+        graph.mtp_verify,
+        moe_decode_float(be_, graph),
+        breaches,
+    )
+}
+
+/// The tuning parameter `mmv_mw.moe_float` on a graph with routed experts (an `Op::MoeFfn`): every
+/// one-row `Linear` of it, and an MTP verify batch's (which must score as one row does), then skips
+/// the int8 decode GEMVs, exactly as `mmv_mw.decode_int8 = false` makes every graph do. Off,
+/// the graph is not asked; on, the answer is memoized on the graph
+/// (`Graph::has_routed_experts`), so a path that lowers every token does not rescan its ops.
+///
+/// The graph asked is the one compiled into the plan, which is not always the whole forward: the
+/// multi-GPU wrappers compile segments of it (`crate::multi::segment`) and the seam's
+/// layer-major prefill builds layer spans. Each sets `Graph::part_of_routed` from the whole, so a
+/// part without an `Op::MoeFfn` still answers for the model.
+fn moe_decode_float(be_: &VulkanBackend, graph: &Graph) -> bool {
+    be_.tuning().mmv_mw_moe_float && graph.has_routed_experts()
+}
+
+/// The int8 decode GEMV tier: whether a one-row `Linear` of `dt` quantizes its activations to
+/// int8 and takes `linear_mmv_mrow` at rows=1, the same kernel and reduction as the m>=3 verify
+/// tier (`native_mmv_mrow.comp`), or falls through to the dequantizing float GEMVs. `true` only on
+/// a device with an int8 dot, for a format the tuning parameter `mmv_mw.decode_int8` turns on
+/// ([`crate::tuning::Tuning::mmv_decode_int8`]), at a shape past the size floor that has a build.
+///
+/// Why an int8 decode tier: on wave32-native GPUs (NVIDIA/Intel) the scalar-dequant decode GEMV is
+/// bound by its f32 dequant ALU and register pressure, not by the reduction, so no reshaping of
+/// it reaches the memory bandwidth; dotting the raw int8 blocks does.
+///
+/// Why per format: the int8 tier pays a per-dispatch activation-quantize pass and saves the
+/// weight-unpack ALU. `mmv_mw.decode_int8`'s generic default is on for all 12 `Axis::Dtype`
+/// formats (`q4_k`, `q6_k`, `q2_k`, `q3_k`, `q5_k`, `q8_0`, `q4_0`, `q5_0`, `q4_1`, `q5_1`,
+/// `iq4_nl`, `q2_0`) after cross-tier measurements on RX 7900 XTX, Raphael iGPU, Intel Xe1, and
+/// NVIDIA MX550 showed decode wins across the board (`tuning/families.rs`). Table rows override
+/// the default per device class: `radv-rdna4-q4k-decode-float` turns Q4_K off on RDNA4 under
+/// RADV, where the float GEMV is the faster one (`tuning/table.toml`). The measurements behind
+/// each choice are in the CHANGELOG and `docs/perf/results.md`.
+///
+/// Why rows=1 of the verify kernel and not `native_mmv_mw.comp`: two int8 kernels that quantize
+/// the same activations and dot the same integers still differ when their cross-sub-block
+/// summation order differs, enough to flip an occasional greedy argmax between plain decode and
+/// an MTP verify batch. "Both streams int8" is necessary but not sufficient; the two must be
+/// bit-identical at the same position. A row's math in `native_mmv_mrow.comp` depends only on its
+/// own activation slice, never on `rows`, so decode and verify are bit-identical by construction
+/// (`mmv_row1_bit_identical`). No decode tier dispatches `native_mmv_mw.comp` on any vendor; only
+/// its parity tests do.
+///
+/// Symmetry (MTP verify only): the same parameter gates every format's entry into the m>=3 int8
+/// `mrow` kernel for an MTP-verify batch (`Graph::mtp_verify`, see [`mrow_int8_dtype_ok`]'s
+/// `verify` arm), so a format is int8 in both the decode and the verify stream or in neither; one
+/// int8 and the other float is the bug class that broke Q5_K token identity. Ordinary prefill is
+/// not gated by it at all (see [`mrow_int8_prefill_dtypes`], a superset: prefill has no
+/// bit-identity partner to protect). The MTP-verify half is dormant while the speculative path is
+/// parked (`infr_llama::mtp::mtp_enabled`); the invariant and its unit guard stay green so
+/// re-enabling MTP is a policy question.
+///
+/// `INFR_TUNE=mmv_mw.decode_int8=true` puts every format with an int8 decode arm (all 13) on the
+/// tier on any device, for A/B measurement of the decode and MTP-verify tier only (ordinary
+/// prefill is unaffected); `mmv_mw.decode_int8=false` takes every one off (prefill is controlled
+/// by the general `INFR_NO_MMV`/`INFR_NO_MROW` kill switches instead), and
+/// `mmv_mw.decode_int8@<format>` one format. Both streams read the one parameter, so the A/B
+/// escapes stay symmetric too.
 fn mmv_mw_choice(
     caps: &infr_core::backend::Capabilities,
     vk: &infr_core::config::VulkanCfg,
@@ -1009,28 +1157,20 @@ fn mmv_mw_choice(
     in_f: usize,
     out_f: usize,
     res: bool,
-) -> Option<u32> {
-    if !caps.i8_dot || !mmv_int8_decode_dtypes(caps, vk).contains(&dt) {
-        return None;
+) -> bool {
+    if !caps.i8_dot || !t.mmv_decode_int8(dt) {
+        return false;
     }
-    // Skip tiny GEMVs where per-dispatch overhead dominates (k/v projections); the projection band
-    // and lm_head are all well above 2M elements.
-    if !in_f.is_multiple_of(32) || in_f * out_f < (2usize << 20) {
-        return None;
+    // Skip tiny GEMVs where per-dispatch overhead dominates (k/v projections); the default 2M
+    // floor (`mmv_mw.min_elems`) admits the projection band and lm_head while keeping small
+    // projections on the float GEMV unless a device row or override lowers it.
+    if !in_f.is_multiple_of(32) || in_f.saturating_mul(out_f) < t.mmv_mw_min_elems {
+        return false;
     }
-    // WARPS is the per-dtype `mmv_mw.warps` tuning parameter: Q4_K defaults to 1 (llama.cpp's
-    // rm_kq_int=1 shape — one output row per workgroup / single-subgroup reduce, the
-    // dispatch-shape sweep winner on AMD), every other dtype to 8. Q4_K warps=1 beats {4,8} and
-    // beats the f32 path. `INFR_MMV_MW_WARPS` is its alias (every dtype at once). Every dtype the
-    // decode set can hold has a qualifier (`mmv_mw_dtypes_have_a_warps_qualifier`).
-    let warps = t.mmv_mw_warps(dt)?;
-    // SPIR-V existence gate: the unified rows=1 path dispatches exactly the build this lookup
-    // names (same knobs, same residual flag), so a `Some` here can never reach a variant the
-    // recorder lacks — the residual builds exist only under `mmv_m4`, and not for every dtype.
-    let have_spv =
-        crate::recorder::mmv_mrow_variant(vk, dt, 1, in_f, res, crate::recorder::MmvO4::of(t))
-            .is_some();
-    have_spv.then_some(warps)
+    // SPIR-V existence gate: the rows=1 path dispatches exactly the build this lookup names (same
+    // knobs, same residual flag), so `true` here can never reach a variant the recorder lacks —
+    // the residual builds exist only under `mmv_m4`, and not for every dtype.
+    crate::recorder::mmv_mrow_variant(vk, dt, 1, in_f, res, crate::recorder::MmvO4::of(t)).is_some()
 }
 
 /// Get-or-alloc the pool buffer for (tag, bytes); returns the map key so callers can hold several
@@ -1102,7 +1242,7 @@ fn sm_buf(
 }
 
 /// Per-execute Dynamic-attention shared state: ONE attn_live prologue + ONE pm/pl/pacc split
-/// scratch set per distinct (nh, hd, chunk, n_chunks, window) attention shape (see `lower_op`'s
+/// scratch set per distinct (nh, hd, chunk, n_chunks, window, gqa) attention shape (see `lower_op`'s
 /// `dyn_args`). Uniform models (qwen3) have exactly one; gemma alternates SWA/global layers (and
 /// gemma4-12b alternates hd 256/512), so the contexts live in a small Vec looked up by key —
 /// same-key layers share one prologue dispatch and one scratch set.
@@ -1112,6 +1252,9 @@ struct DynAttnCtx {
     n_chunks: usize,
     hd: usize,
     window: usize,
+    /// Query heads per pass-1 workgroup (`Recorder::attn_split_replay_gqa_heads`): the prologue's
+    /// grid has nh/gqa workgroups per chunk.
+    gqa: usize,
     args: Box<dyn Buffer>,
     pm: Box<dyn Buffer>,
     pl: Box<dyn Buffer>,
@@ -1157,7 +1300,9 @@ fn fusion_cfg(be_: &VulkanBackend) -> infr_core::fusion::FusionCfg<'static> {
 /// - `Static`: the classic per-execute recording — the pos is a push constant (read from the
 ///   `positions` tensor up front into `rope_pos`), the graph's baked `pos`/`kv_len` drive the rest.
 /// - `Dynamic`: the record-once path — the `_dyn` kernels read pos/kv_len from the `params` SSBO, so
-///   the SAME recording replays across tokens. Only reachable for a [`decode_eligible`] graph.
+///   the SAME recording replays across tokens. Taken for a [`decode_eligible`] graph, and by
+///   [`execute_static`] for a graph only the configuration keeps off the replay
+///   ([`graph_decode_refusal`] is `None`), so its decode has the replay's bits.
 enum RopeMode<'a> {
     Static(&'a HashMap<u32, usize>),
     Dynamic(&'a dyn Buffer),
@@ -1177,6 +1322,7 @@ const ATTN_PARTIAL_MAX_CHUNK: usize = 1024;
 /// `AttnMask::Banded`'s marker in the `window` push constant's high bit: the low bits are the band
 /// half-width. Mirrors `BANDED_FLAG` in `attn_partial.comp`.
 const BANDED_WINDOW_FLAG: usize = 1 << 31;
+pub(crate) const ATTN_PARTIAL_MAX_CHUNK: usize = 1024;
 
 /// The rows-batched split-K tier (`attn_partial_mrows_c256`) stages its chunk scores in a shared
 /// array sized by its `-DSC_MAX` build define (`build.rs`): its fixed chunk, and its bound.
@@ -1201,27 +1347,58 @@ const ATTN_SPLIT_DECODE: infr_core::tier::AttnSplitCfg = infr_core::tier::AttnSp
 /// rounding is config and not a shared constant). Decode rows, and the MTP verify rows that must
 /// match them, take the same shape with the floor of the tuning parameter
 /// `attn_split.decode_min_chunk` (`crate::attn_chunk`).
+/// Whether a prefill of `rows` query rows over a `kv_len`-deep cache takes the coopmat flash
+/// prefill, whose per-chunk cost is paid over `rows * nkv` tiles (`attn_flash.min_head_rows`,
+/// default 64 — measured on the RX 7900 XTX under RADV at a 32k depth with `attn_flash.min_rows`
+/// at 8: 8 rows of an 8-KV-head model win 8–10% while 8 rows of a 4-KV-head model lose 11% and
+/// need 16 rows) once `kv_len` reaches `attn_flash.min_kv_deep` (default 8192). The rest of
+/// `flash_geom` — head size, the KV read fitting the cache, the exact scale, the tensor kinds — is
+/// checked at the call site against the graph.
+fn flash_prefill_covers(rows: usize, nkv: usize, kv_len: usize, t: &crate::tuning::Tuning) -> bool {
+    rows >= 64
+        || (rows >= t.flash_min_rows
+            && kv_len >= t.flash_min_kv_deep
+            && rows.saturating_mul(nkv) >= t.flash_min_head_rows)
+}
+
+/// Flash-decoding split-K chunk policy: ~32 chunks/head, each 64..[`ATTN_PARTIAL_MAX_CHUNK`] keys,
+/// floor-rounded (the measured Vulkan `attn_partial` shape — see
+/// [`infr_core::tier::ChunkRounding`] for why the rounding is config and not a shared constant).
+/// Decode rows, and the MTP verify rows that must match them, take the same shape with the floor of
+/// the tuning parameter `attn_split.decode_min_chunk` and the ceiling
+/// `crate::attn_chunk::ATTN_DECODE_MAX_CHUNK` (512, matching `attn_decode.comp`'s `SC_MAX`).
+///
+/// The ceiling is the kernel's own stage bound rather than a smaller policy cap. It used to be 512,
+/// which a span of 16k keys already reaches: every deeper short prefill then ran twice as many
+/// chunks as the target asks for, and a 4/8/16-row turn at 32k spent 92% of its device time in
+/// `attn_partial_bda` at half the throughput it could reach. Letting the chunk keep growing to the
+/// bound, measured on the RX 7900 XTX under RADV on Qwen3-1.7B Q4_K_M at d=32000: pp8 180.6 ->
+/// 286.1 t/s, pp4 159 -> 300.2, pp16 202 -> 352.8, with decode (its own floor) and shallow prefill
+/// unchanged (`B-SHORT-TURN-DEPTH`).
 pub(crate) const ATTN_SPLIT: infr_core::tier::AttnSplitCfg = infr_core::tier::AttnSplitCfg {
     target_chunks: 32,
     min_chunk: 64,
-    max_chunk: 512,
+    max_chunk: ATTN_PARTIAL_MAX_CHUNK,
     rounding: infr_core::tier::ChunkRounding::Down,
 };
 
 /// Whether static attention takes the rows-batched split-K tier (`attn_partial_mrows_c256`; see
 /// the adapter's `batched_attn`). `mrows_attn` is the `kernels.vulkan.mrows_attn` tri-state:
-/// `Some(false)` forces it off, `Some(true)` bypasses the rows/kv_len heuristic. The tier's fixed
+/// `Some(false)` forces it off, `Some(true)` bypasses the `attn_mrows.*` heuristic (`enabled`,
+/// `min_rows`, `min_kv`, and the `hd == 128` `attn_flash.min_head_rows` window). The tier's fixed
 /// [`ATTN_MROWS_CHUNK`] covers at most [`ATTN_MAX_CHUNKS`] chunks, so a longer span is left to the
 /// per-row split-K grid, whose chunk grows to its own bound; past that bound too, every tier
 /// declines and the scalar kernel runs.
 fn batched_attn_ok(
     rows: usize,
+    nkv: usize,
     hd: usize,
     kv_len: usize,
     att_cap_rows: usize,
     canvas: bool,
     kv_q8: bool,
     mrows_attn: Option<bool>,
+    t: &crate::tuning::Tuning,
 ) -> bool {
     rows >= 2
         && hd <= 128
@@ -1230,7 +1407,19 @@ fn batched_attn_ok(
         && !canvas
         && !kv_q8
         && mrows_attn != Some(false)
-        && ((rows >= 12 && kv_len >= 8192) || mrows_attn == Some(true))
+        && (mrows_attn == Some(true)
+            || (t.attn_mrows_enabled
+                && kv_len >= t.attn_mrows_min_kv
+                && (rows >= t.attn_mrows_min_rows
+                    // Fewer KV heads than the flash prefill's floor wants
+                    // (`flash_prefill_covers`'s `rows * nkv >= attn_flash.min_head_rows`) leaves 8
+                    // rows on the per-row split-K grid, which re-reads the whole K/V once a row.
+                    // Measured on Qwen3-30B-A3B at d=32000, pp8: 113.8 t/s there against 139.5
+                    // with this tier (+22.6%), and the flash tier still wins where it is eligible,
+                    // so the wider floor only reaches that shape.
+                    || (rows >= 8
+                        && hd == 128
+                        && rows.saturating_mul(nkv) < t.flash_min_head_rows))))
 }
 
 /// The DiffusionGemma canvas split-K chunk: the canvas span cut into ~`n` chunks (the
@@ -1260,17 +1449,42 @@ fn split_k_chunk_count_cap(span: usize, chunk: usize) -> usize {
 ///
 /// `window` is [`split_k_window`]: a GEMM whose plain tile grid is below that many workgroups
 /// splits, aiming at twice it.
-fn split_k_plan(m: usize, in_f: usize, out_f: usize, window: usize) -> usize {
+fn split_k_plan(
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    window: usize,
+    min_k: usize,
+    max_splits: usize,
+) -> usize {
     let narrow_grid = m.div_ceil(64) * (out_f / 128).max(1);
     let below = window;
-    if out_f.is_multiple_of(128) && in_f >= 1024 && narrow_grid < below {
+    if out_f.is_multiple_of(128) && in_f >= min_k && narrow_grid < below {
         (below.saturating_mul(2) / narrow_grid)
             .checked_next_power_of_two()
             .unwrap_or(usize::MAX)
-            .clamp(1, 8)
+            .clamp(1, max_splits)
     } else {
         1
     }
+}
+
+/// [`split_k_plan`] evaluated from `t`'s resolved tuning parameters and `compute_units`.
+fn split_k_plan_for(
+    t: &crate::tuning::Tuning,
+    compute_units: u32,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+) -> usize {
+    split_k_plan(
+        m,
+        in_f,
+        out_f,
+        split_k_window(t, compute_units),
+        t.split_k_min_k,
+        t.split_k_max_splits,
+    )
 }
 
 /// [`split_k_plan`]'s window: `max(split_k.fixed_grid, split_k.fill_per_cu · compute_units)`
@@ -1290,25 +1504,21 @@ fn split_k_window(t: &crate::tuning::Tuning, compute_units: u32) -> usize {
         .max(t.split_k_fill_per_cu.saturating_mul(cu))
 }
 
-/// [`split_k_window`] on `be_`'s device.
-fn split_k_device_window(be_: &VulkanBackend) -> usize {
-    split_k_window(be_.tuning(), be_.caps().compute_units)
-}
-
 impl VulkanBackend {
     /// How many K splits the split-K warptile takes for an `m` x `in_f` → `out_f` prefill GEMM on
     /// this device (1 = none): `split_k_plan` at this device's compute-unit window, the decision
     /// the `Op::Linear` dispatch consults. Public so a route test reads it instead of restating it.
     pub fn split_k_splits(&self, m: usize, in_f: usize, out_f: usize) -> usize {
-        split_k_plan(m, in_f, out_f, split_k_device_window(self))
+        split_k_plan_for(self.tuning(), self.caps().compute_units, m, in_f, out_f)
     }
 }
 
-/// The int8 cooperative-matrix K-quant prefill GEMM tile for a Linear (`native_gemm_i8cm_kq.comp`),
-/// or `None` when the shape is off every tile and the f16 coopmat GEMM takes it. The caller has
-/// already checked the device (`VulkanBackend::i8cm_kq_ready`). The large tile reuses each staged
-/// block across four times the outputs of the medium one, so it wins once its grid alone fills
-/// the device; below that the medium tile's fourfold grid is what keeps the CUs busy.
+/// The int8 cooperative-matrix K-quant (`Q2_K`–`Q6_K`) / `Q2_0` / `IQ4_NL` / `IQ4_XS` / legacy
+/// (`Q8_0`, `Q4_0`, `Q4_1`) prefill GEMM tile for a Linear (`native_gemm_i8cm_kq.comp`), or `None`
+/// when the shape is off every tile and the f16 coopmat GEMM takes it. The caller has already
+/// checked the device (`VulkanBackend::i8cm_kq_ready`). The large tile reuses each staged block
+/// across four times the outputs of the medium one, so it wins once its grid alone fills the
+/// device; below that the medium tile's fourfold grid is what keeps the CUs busy.
 fn i8cm_kq_choice(
     dt: infr_core::DType,
     m: usize,
@@ -1319,17 +1529,27 @@ fn i8cm_kq_choice(
     l_fill_per_cu: usize,
 ) -> Option<crate::gemm::I8cmTile> {
     use crate::gemm::I8cmTile;
-    use infr_core::DType::{Q4K, Q5K, Q6K};
-    if !matches!(dt, Q4K | Q5K | Q6K) || !in_f.is_multiple_of(256) || !w_off.is_multiple_of(256) {
+    use infr_core::DType::{Iq4Nl, Iq4Xs, Q2K, Q2_0, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
+    let align = match dt {
+        Q4K | Q5K | Q6K | Q3K | Q2K | Iq4Xs => 256,
+        Q2_0 => 64,
+        Q8_0 | Q4_0 | Q4_1 | Iq4Nl => 32,
+        _ => return None,
+    };
+    if !in_f.is_multiple_of(align) || !w_off.is_multiple_of(align) {
         return None;
     }
+    let k_ok = |t: I8cmTile| (in_f / 32).is_multiple_of(t.k_blocks());
     let grid = |t: I8cmTile| m.div_ceil(t.tokens()) * (out_f / t.rows());
     let tile = if out_f.is_multiple_of(I8cmTile::L.rows())
+        && k_ok(I8cmTile::L)
         && grid(I8cmTile::L) >= l_fill_per_cu.saturating_mul(compute_units as usize)
     {
         I8cmTile::L
-    } else if out_f.is_multiple_of(I8cmTile::M.rows()) {
+    } else if out_f.is_multiple_of(I8cmTile::M.rows()) && k_ok(I8cmTile::M) {
         I8cmTile::M
+    } else if out_f.is_multiple_of(I8cmTile::L.rows()) && k_ok(I8cmTile::L) {
+        I8cmTile::L
     } else {
         return None;
     };
@@ -1366,7 +1586,7 @@ fn native_warp_gemm(
     // time with no tail guard, so an `in_f` that is only a multiple of 32 must take
     // `matmul_native_off`, which falls back to a BK=32 tile.
     let k64 = in_f.is_multiple_of(64);
-    let direct_a = be_.cfg().kernels.vulkan.gemm_direct_a;
+    let direct_a = be_.tuning().gemm_warp_direct_a || be_.cfg().kernels.vulkan.gemm_direct_a;
     let use_direct = direct_a
         && out_f.is_multiple_of(128)
         && k64
@@ -1384,7 +1604,7 @@ fn native_warp_gemm(
     } else {
         None
     };
-    let splits = split_k_plan(m, in_f, out_f, split_k_device_window(be_));
+    let splits = be_.split_k_splits(m, in_f, out_f);
     if splits > 1 && k64 && crate::gemm::native_gemm_warp_sk_kernel_name(dt).is_some() {
         let mpad = m.div_ceil(64) * 64;
         let pk = pooled(pool, be_, "splitk_part", splits * mpad * out_f * 4)?;
@@ -1474,10 +1694,10 @@ pub(crate) const MLA_MAX_KV_LORA_RANK: u32 = 512;
 /// fails if the two drift.
 pub(crate) const QK_NORM_ROPE_MAX_HD: u32 = 512;
 
-/// Widest head the scalar `attention_kv.comp` family serves: its `q_sh` shared array, and the
+/// Widest head the scalar `attn_kv.comp` family serves: its `q_sh` shared array, and the
 /// `acc` dims its 64 threads each own. MIRRORS its `#define ATTN_KV_MAX_HD`; the `Op::Attention`
 /// arm of [`lower_op`] refuses a wider head on the compressed-segment route, and
-/// `attention_kv_bound_matches_host` fails if the two drift.
+/// `attn_kv_bound_matches_host` fails if the two drift.
 pub(crate) const ATTN_KV_MAX_HD: usize = 512;
 
 /// Widest DeltaNet key head (`head_k`) the recurrence kernels' shared-memory state and row
@@ -1514,6 +1734,9 @@ fn lower_op(
     fused_kv_write: &HashMap<usize, (TensorId, usize)>,
     fused_add: &HashMap<usize, (TensorId, TensorId)>,
     mode: &RopeMode,
+    // The forward's live depth, for a ladder-valued `attn_split.decode_gqa_heads` on the replay
+    // lowering (`RopeMode::Dynamic`); the static attention arm reads its own from the op.
+    live_kv_len: usize,
     transient: &mut Vec<Box<dyn Buffer>>,
     // Per-execute Dynamic-attention contexts: the prologue args AND the pm/pl/pacc split scratch,
     // shared by every attention op of the same shape (layers are serialized by dataflow, so one
@@ -1551,9 +1774,11 @@ fn lower_op(
     // `unfuse_streamed_adds` before the loop, on both paths). An F16/F32 weight runs
     // `float_linear` — the resident float dispatch — at the slot address.
     wsub: Option<u64>,
+    // Resident replacements for promoted paged expert banks, or `None` (see `resolve`).
+    aliases: Option<&crate::pager::WeightAliases>,
 ) -> Result<()> {
     let memo_prev = mmv_memo.take();
-    let r = |id: TensorId| resolve(scratch, bindings, id);
+    let r = |id: TensorId| resolve(scratch, bindings, aliases, id);
     match op {
         Op::RmsNorm {
             x,
@@ -1759,21 +1984,59 @@ fn lower_op(
                 }
                 let (rr, yf) = (r(*residual)?, r(*final_dst)?);
                 if native_dense_supported(dt) {
+                    if kq_warp_gemv(be_, graph, dt, 1, in_f, out_f, 0) == Some(KqFma::Decode) {
+                        rec.linear_kq_warp(dt, w, 0, xb, Some(rr), yf, in_f, out_f);
+                        return Ok(());
+                    }
                     if kq_fma_gemv(be_, graph, dt, 1, in_f, out_f, 0) == Some(KqFma::Decode) {
                         rec.linear_kq_fma(dt, w, 0, xb, Some(rr), yf, in_f, out_f);
                         return Ok(());
                     }
-                    // Multi-warp dp4a decode GEMV (wave32-native GPUs) takes precedence — see
-                    // `mmv_mw_choice`. AMD returns None here and falls to the scalar/old-mmv path.
-                    if let Some(warps) = mmv_mw_choice(
-                        be_.caps(),
-                        &be_.cfg().kernels.vulkan,
-                        be_.tuning(),
-                        dt,
-                        in_f,
-                        out_f,
-                        true,
-                    ) {
+                    if let Some(Q2Warp::Decode(mode)) =
+                        q2_warp_gemv(be_, graph, dt, 1, in_f, out_f, 0)
+                    {
+                        let nblk = in_f / 32;
+                        let qa = pooled(pool, be_, "mmv_qa", in_f)?;
+                        let dact = pooled(pool, be_, "mmv_dact", nblk * 2)?;
+                        let sact = pooled(pool, be_, "mmv_sact", nblk * 2)?;
+                        rec.quant_q8(
+                            xb,
+                            pool[&qa].as_ref(),
+                            pool[&dact].as_ref(),
+                            pool[&sact].as_ref(),
+                            1,
+                            in_f,
+                        );
+                        let arena_addr = w.device_addr().expect(
+                            "resident-BDA weight: linear_mmv_q2_warp_mode_at requires a u64 BDA \
+                             device address",
+                        );
+                        rec.linear_mmv_q2_warp_mode_at(
+                            arena_addr,
+                            0,
+                            pool[&qa].as_ref(),
+                            pool[&dact].as_ref(),
+                            Some(rr),
+                            yf,
+                            in_f,
+                            out_f,
+                            mode,
+                        );
+                        return Ok(());
+                    }
+                    // The int8 decode GEMV takes precedence where `mmv_mw_choice` offers it;
+                    // otherwise the scalar/old-mmv path.
+                    let mw = !moe_decode_float(be_, graph)
+                        && mmv_mw_choice(
+                            be_.caps(),
+                            &be_.cfg().kernels.vulkan,
+                            be_.tuning(),
+                            dt,
+                            in_f,
+                            out_f,
+                            true,
+                        );
+                    if mw {
                         // FUSE_QUANT opt-in: inline activation quantization, skip the
                         // separate quant_q8 dispatch. Only some dtypes have that build.
                         if be_.cfg().kernels.vulkan.mmv_fuse_quant
@@ -1801,39 +2064,23 @@ fn lower_op(
                             1,
                             in_f,
                         );
-                        if unified_mmv_row1(be_.caps()) {
-                            // Decode (m=1) dispatches the SAME kernel/reduction as the m>=3 verify
-                            // tier (`linear_mmv_mrow`, rows=1) — see `unified_mmv_row1`'s doc. This
-                            // is the fix for the mmv_mw/mrow reassociation gap (README footnote 3):
-                            // bit-identical to `mmv_mw_choice`'s m>=3 twin at the same position.
-                            rec.linear_mmv_mrow(
-                                dt,
-                                w,
-                                0,
-                                pool[&qa].as_ref(),
-                                pool[&dact].as_ref(),
-                                pool[&sact].as_ref(),
-                                Some(rr),
-                                yf,
-                                1,
-                                in_f,
-                                out_f,
-                            );
-                        } else {
-                            rec.linear_mmv_mw(
-                                dt,
-                                warps,
-                                w,
-                                0,
-                                pool[&qa].as_ref(),
-                                pool[&dact].as_ref(),
-                                pool[&sact].as_ref(),
-                                Some(rr),
-                                yf,
-                                in_f,
-                                out_f,
-                            );
-                        }
+                        // Decode (m=1) dispatches the SAME kernel/reduction as the m>=3 verify
+                        // tier (`linear_mmv_mrow`, rows=1) — see `mmv_mw_choice`'s doc. This is
+                        // the fix for the mmv_mw/mrow reassociation gap (README footnote 3):
+                        // bit-identical to its m>=3 twin at the same position.
+                        rec.linear_mmv_mrow(
+                            dt,
+                            w,
+                            0,
+                            pool[&qa].as_ref(),
+                            pool[&dact].as_ref(),
+                            pool[&sact].as_ref(),
+                            Some(rr),
+                            yf,
+                            1,
+                            in_f,
+                            out_f,
+                        );
                     } else if mmv_decode_enabled(&be_.cfg().kernels.vulkan)
                         && be_.caps().i8_dot
                         && in_f % 32 == 0
@@ -2401,6 +2648,8 @@ fn lower_op(
                 }),
             };
             let y_addr = y_addr.map(|a| a + k_bias as u64);
+            // The per-pair frequencies, the CPU reference's table (bit-identical angles).
+            let rf = be_.rope_freq_table(*theta, *rope_dim as usize)?;
             match mode {
                 RopeMode::Static(rope_pos) => {
                     let ff = match freq_factors {
@@ -2420,6 +2669,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 rope_pos[&positions.0],
                                 fused.unwrap_or(0),
                                 *eps,
@@ -2435,6 +2685,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 rope_pos[&positions.0],
                                 fused.unwrap_or(0),
                                 *eps,
@@ -2453,6 +2704,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 rope_pos[&positions.0],
                                 fused.unwrap_or(0),
                                 *eps,
@@ -2468,6 +2720,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 rope_pos[&positions.0],
                                 fused.unwrap_or(0),
                                 *eps,
@@ -2511,6 +2764,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 out_base_mul,
                                 *eps,
                                 *x_stride as usize,
@@ -2526,6 +2780,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 out_base_mul,
                                 *eps,
                                 *x_stride as usize,
@@ -2546,6 +2801,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 out_base_mul,
                                 *eps,
                                 kc,
@@ -2562,6 +2818,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 out_base_mul,
                                 *eps,
                                 kc,
@@ -2639,6 +2896,8 @@ fn lower_op(
                 }),
             };
             let y_addr = y_addr.map(|a| a + k_bias as u64);
+            // The per-pair frequencies, the CPU reference's table (bit-identical angles).
+            let rf = be_.rope_freq_table(*theta, *rope_dim as usize)?;
             match mode {
                 RopeMode::Static(rope_pos) => {
                     if f16_out {
@@ -2652,6 +2911,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 rope_pos[&positions.0],
                                 fused.unwrap_or(0),
                                 ff,
@@ -2665,6 +2925,7 @@ fn lower_op(
                                 *head_dim as usize,
                                 *rope_dim as usize,
                                 *theta,
+                                &*rf,
                                 rope_pos[&positions.0],
                                 fused.unwrap_or(0),
                                 ff,
@@ -2679,6 +2940,7 @@ fn lower_op(
                             *head_dim as usize,
                             *rope_dim as usize,
                             *theta,
+                            &*rf,
                             rope_pos[&positions.0],
                             ff,
                             *neox,
@@ -2712,6 +2974,7 @@ fn lower_op(
                             *head_dim as usize,
                             *rope_dim as usize,
                             *theta,
+                            &*rf,
                             usize::from(fused.is_some()),
                             ff,
                             fused_pages,
@@ -2725,6 +2988,7 @@ fn lower_op(
                             *head_dim as usize,
                             *rope_dim as usize,
                             *theta,
+                            &*rf,
                             usize::from(fused.is_some()),
                             ff,
                         ),
@@ -2733,8 +2997,8 @@ fn lower_op(
             }
         }
         // GQA scaled-dot-product attention over the f16 KV cache. Dynamic mode (decode, rows==1,
-        // causal, 1/√hd) uses `attention_kv_dyn` (pos_offset + kv_len from `params`). Static mode
-        // keeps the full lowering: FlashAttention-2 for prefill, `attention_kv` otherwise.
+        // causal, 1/√hd) uses `attn_kv_dyn` (pos_offset + kv_len from `params`). Static mode
+        // keeps the full lowering: FlashAttention-2 for prefill, `attn_kv` otherwise.
         Op::Attention {
             q,
             k_cache,
@@ -2803,11 +3067,11 @@ fn lower_op(
                     ));
                 }
                 // The kernel's per-thread accumulator covers this many output dims, the same
-                // bound every `attention_kv` build has.
+                // bound every `attn_kv` build has.
                 if hd > ATTN_KV_MAX_HD {
                     return Err(be(format!(
                         "vulkan adapter: Op::Attention with comp: head_dim {hd} exceeds the \
-                         attention_kv bound {ATTN_KV_MAX_HD}"
+                         attn_kv bound {ATTN_KV_MAX_HD}"
                     )));
                 }
                 let window = match mask {
@@ -2818,7 +3082,7 @@ fn lower_op(
                 };
                 let sk = sinks.map(r).transpose()?;
                 let cb = c.bias.map(r).transpose()?;
-                rec.attention_kv_comp(
+                rec.attn_kv_comp(
                     r(*q)?,
                     r(*k_cache)?,
                     r(*v_cache)?,
@@ -2842,7 +3106,7 @@ fn lower_op(
             }
             // Per-head attention sinks (deepseek4, `Op::Attention::sinks`) and the CSA top-k score
             // bias (`Op::Attention::key_bias`) live in exactly ONE kernel family —
-            // `attention_kv.comp`'s -DSINKS/-DBIAS builds, combinable (deepseek4 CSA layers carry
+            // `attn_kv.comp`'s -DSINKS/-DBIAS builds, combinable (deepseek4 CSA layers carry
             // both). Nothing else in the tier ladder below (flash, non-FA coopmat, split-K, the
             // Q8/BDA/params twins) knows about either, and a tier that quietly ignored one would
             // produce a correct-looking softmax over the wrong denominator/scores. So either op
@@ -2876,7 +3140,7 @@ fn lower_op(
                     AttnMask::Banded { .. } => unreachable!("sinks/key_bias never takes Banded"),
                 };
                 match (sinks, key_bias) {
-                    (Some(sk), Some(kb)) => rec.attention_kv_sinks_bias(
+                    (Some(sk), Some(kb)) => rec.attn_kv_sinks_bias(
                         r(*q)?,
                         r(*k_cache)?,
                         r(*v_cache)?,
@@ -2893,7 +3157,7 @@ fn lower_op(
                         *scale,
                         cap,
                     ),
-                    (Some(sk), None) => rec.attention_kv_sinks(
+                    (Some(sk), None) => rec.attn_kv_sinks(
                         r(*q)?,
                         r(*k_cache)?,
                         r(*v_cache)?,
@@ -2909,7 +3173,7 @@ fn lower_op(
                         *scale,
                         cap,
                     ),
-                    (None, Some(kb)) => rec.attention_kv_bias(
+                    (None, Some(kb)) => rec.attn_kv_bias(
                         r(*q)?,
                         r(*k_cache)?,
                         r(*v_cache)?,
@@ -2945,7 +3209,7 @@ fn lower_op(
                 };
                 let def_scale = (*scale - 1.0 / (hd as f32).sqrt()).abs() < 1e-6;
                 let pscale = if def_scale { 0.0 } else { *scale };
-                // Flash-decoding split-K: the scalar attention_kv_dyn launches only nh workgroups
+                // Flash-decoding split-K: the scalar attn_kv_dyn launches only nh workgroups
                 // and rescans the whole cache per token — decode slowed ~4x from kv 100→600 on the
                 // seam replay path. `chunk`/`n_chunks` are push constants (dispatch structure), so
                 // bake the WORST CASE from the bound cache's capacity: chunks past the live kv_len
@@ -2974,6 +3238,22 @@ fn lower_op(
                     && chunk <= ATTN_PARTIAL_MAX_CHUNK
                 {
                     // ONE prologue + ONE scratch set per (nh, hd, chunk, n_chunks, window) key:
+                // partial kernel cannot stage; it takes the scalar decode instead.
+                if hd % 4 == 0 && hd <= 512 && n_chunks > 1 && chunk <= ATTN_PARTIAL_MAX_CHUNK {
+                    let kb = r(*k_cache)?;
+                    let vb = r(*v_cache)?;
+                    let kv_addrs = kb.device_addr().zip(vb.device_addr());
+                    let gqa = rec.attn_split_replay_gqa_heads(
+                        live_kv_len,
+                        nh,
+                        nkv,
+                        hd,
+                        chunk,
+                        window,
+                        kv_q8,
+                        kv_addrs.is_some(),
+                    );
+                    // ONE prologue + ONE scratch set per (nh, hd, chunk, n_chunks, window, gqa) key:
                     // the first Dynamic attention op of a shape records/allocates; every later
                     // same-shape layer reuses (kv_len is per-token, and the layers' attention ops
                     // are serialized by dataflow — pm/pl/pacc hazards are ordinary RAW/WAW
@@ -2985,16 +3265,18 @@ fn lower_op(
                             && c.n_chunks == n_chunks
                             && c.hd == hd
                             && c.window == window
+                            && c.gqa == gqa
                     };
                     if !dyn_args.iter().any(key) {
                         let args = be_.alloc_uninit(16, BufferUsage::Activations)?;
-                        rec.attn_live_prologue(*params, args.as_ref(), nh, chunk, window);
+                        rec.attn_live_prologue(*params, args.as_ref(), nh / gqa, chunk, window);
                         dyn_args.push(DynAttnCtx {
                             nh,
                             chunk,
                             n_chunks,
                             hd,
                             window,
+                            gqa,
                             args,
                             pm: be_.alloc_uninit(nh * n_chunks * 4, BufferUsage::Activations)?,
                             pl: be_.alloc_uninit(nh * n_chunks * 4, BufferUsage::Activations)?,
@@ -3016,6 +3298,8 @@ fn lower_op(
                     let page_rows = graph.desc(*k_cache).pages.map_or(0, |p| p.page_rows) as usize;
                     match (kb.device_addr(), vb.device_addr()) {
                         (Some(ka), Some(va)) => rec.attention_kv_split_dynac_at(
+                    match kv_addrs {
+                        Some((ka, va)) => rec.attn_kv_split_dynac_at(
                             r(*q)?,
                             kb,
                             vb,
@@ -3027,6 +3311,7 @@ fn lower_op(
                             ctx.pacc.as_ref(),
                             *params,
                             ctx.args.as_ref(),
+                            live_kv_len,
                             nh,
                             nkv,
                             hd,
@@ -3038,7 +3323,7 @@ fn lower_op(
                             cap,
                             page_rows,
                         ),
-                        _ => rec.attention_kv_split_dynac(
+                        _ => rec.attn_kv_split_dynac(
                             r(*q)?,
                             kb,
                             vb,
@@ -3048,6 +3333,7 @@ fn lower_op(
                             ctx.pacc.as_ref(),
                             *params,
                             ctx.args.as_ref(),
+                            live_kv_len,
                             nh,
                             nkv,
                             hd,
@@ -3066,7 +3352,7 @@ fn lower_op(
                     let kb = r(*k_cache)?;
                     let vb = r(*v_cache)?;
                     match (kb.device_addr(), vb.device_addr()) {
-                        (Some(ka), Some(va)) => rec.attention_kv_dyn_at(
+                        (Some(ka), Some(va)) => rec.attn_kv_dyn_at(
                             r(*q)?,
                             kb,
                             vb,
@@ -3083,7 +3369,7 @@ fn lower_op(
                             kv_q8,
                             cap,
                         ),
-                        _ => rec.attention_kv_dyn(
+                        _ => rec.attn_kv_dyn(
                             r(*q)?,
                             kb,
                             vb,
@@ -3164,22 +3450,45 @@ fn lower_op(
                 // geometry minus the quant-eff check; with the prepass skipped and q8-eff forced off
                 // below, flash_ok reduces to `flash_geom`, so the flash arm is guaranteed taken.
                 // Read ONCE and share: `flash_geom` (below) and `nc_fa_ok` (further down) both floor
-                // on this row count and MUST agree — two reads risked a divergence trap.
+                // on these thresholds and MUST agree — two reads risked a divergence trap.
                 let flash_min_rows: usize = be_.tuning().flash_min_rows;
+                let flash_min_kv_deep: usize = be_.tuning().flash_min_kv_deep;
                 // How far past kv_len each coopmat prefill tier reads K/V: shared by its gate below
                 // and by the dequant scratch sizing, so the two cannot disagree.
                 let flash_read_rows = kv_len.div_ceil(FLASH_KV_TILE) * FLASH_KV_TILE;
                 let nonfa_read_rows = kv_len.div_ceil(NONFA_KV_TILE) * NONFA_KV_TILE;
-                let flash_geom = (rows >= 64 || (rows >= flash_min_rows && kv_len >= 8192))
+                // Plan 27 S5: the GQA fold takes flash-admitted small-m GQA prefills (`rows * nkv
+                // >= attn_flash.min_head_rows`, `rows < 64`, `kv_len >= attn_flash.min_kv_deep`)
+                // and folds the query-head group into the tile's rows, raising the split count up
+                // to 32 to refill the shrunken grid. Shapes below `flash_row_gate` stay on
+                // `attn_partial` (measured faster there on 8B pp2@32k and 30B pp8@16k). Planned
+                // here so `partials` sizes `flash_po`/`pm`/`pl` for the resolved split count
+                // whenever the fold runs.
+                let flash_fold = if be_.cfg().kernels.vulkan.flash_warp {
+                    crate::recorder::flash_fold_plan(
+                        be_.tuning(),
+                        be_.max_shared_memory_bytes(),
+                        be_.caps().compute_units,
+                        rows,
+                        nh,
+                        nkv,
+                        kv_len,
+                    )
+                } else {
+                    None
+                };
+                let flash_row_gate = flash_prefill_covers(rows, nkv, kv_len, be_.tuning());
+                let flash_geom = flash_row_gate
                     && hd == 128
-                    // The flash kernels read K/V in BN=64 column tiles, so the last tile over-reads up
+                    // The flash kernels read K in BN=64 column tiles, so the last tile over-reads up
                     // to kv_len.div_ceil(64)*64 rows (masked in softmax, but a real global read the
-                    // direct coopMatLoad arm can't guard). Require the PADDED read width to fit the
-                    // cache's row capacity — the flash analogue of `cap_short` below (nonfa's 256-row
-                    // guard). Byte-identical to the old `kv_len <= att_cap_rows` whenever att_cap_rows
-                    // is 64-aligned / has >=64 slack (the golden ctx sizes); only a tightly-sized,
-                    // non-64-aligned cache (e.g. MTP whole-prompt verify) reroutes to the safe split-K
-                    // path instead of over-reading past the allocation.
+                    // direct coopMatLoad arm can't guard; V past kv_len is staged as zeros
+                    // instead). Require the PADDED read width to fit the cache's row capacity —
+                    // the flash analogue of `cap_short` below (nonfa's 256-row guard).
+                    // Byte-identical to the old `kv_len <= att_cap_rows` whenever att_cap_rows is
+                    // 64-aligned / has >=64 slack (the golden ctx sizes); only a tightly-sized,
+                    // non-64-aligned cache (e.g. MTP whole-prompt verify) reroutes to the safe
+                    // split-K path instead of over-reading past the allocation.
                     && flash_read_rows <= att_cap_rows
                     && matches!(mask, AttnMask::Causal)
                     && (*scale - 1.0 / (hd as f32).sqrt()).abs() < 1e-6
@@ -3221,14 +3530,14 @@ fn lower_op(
                 // the per-row split kernel well below a full 64-row tile. Measured crossover
                 // (0.6B, 7900 XTX): flash wins from rows>=24 at kv>=8192 (pp24@8k +13%,
                 // pp32@16k +55%) but LOSES to split at kv=4096 up through rows=32 — hence the
-                // two-tier floor. INFR_FLASH_MIN_ROWS overrides the deep-kv tier (A/B); it is read
+                // two-tier floor. `attn_flash.min_rows` sets the deep-kv tier (A/B); it is read
                 // once above (`flash_min_rows`) and shared with `flash_geom`.
                 // attn_flash*/attn_qk*/attn_pv* are ALL coopmat SPIR-V (see the module doc / audit
                 // for this fallback ladder) — `flash_ok`/`nonfa_ok` additionally require
                 // `caps.f16_coopmat` so a device without the feature never gets one
                 // dispatched (RADV silently executes coopmat SPIR-V even with the feature bit
                 // off, so "it ran" isn't proof; other drivers fault). Gated false, both fall
-                // through to `split_ok`/the final `else` — `attention_kv_split`/`attention_kv`,
+                // through to `split_ok`/the final `else` — `attn_kv_split`/`attn_kv`,
                 // already the scalar decode/short-prefill path, dispatch with no coopmat and no
                 // row-count ceiling, so they're a correct (if slower) fallback for ANY `rows`.
                 // Paged cache (`kv.paged`): only the split-K kernels walk the page table, so every
@@ -3255,7 +3564,7 @@ fn lower_op(
                     && be_.cfg().kv.coopmat_bda;
                 // Prefill at hd≠128 (qwen35/gemma hd=256): the non-FA coopmat pipeline
                 // (attn_qk → softmax → attn_pv) is hd-general and ~an order faster than the scalar
-                // attention_kv. Needs 64-row-padded q/dst (Internal buffers are row-padded), so
+                // attn_kv. Needs 64-row-padded q/dst (Internal buffers are row-padded), so
                 // require both to be Internal.
                 // DiffusionGemma canvas denoise (docs/diffusion-gemma.md): bidirectional, fixed
                 // `[lo, kv_len)` reach per row — neither the flash kernel (Causal-only, already
@@ -3287,11 +3596,12 @@ fn lower_op(
                 // Ring cache: only att_cap_rows rows exist — dequant the WHOLE ring (element i →
                 // element i keeps the ring layout, so the f16 scratch is read with the same
                 // row-modulo mapping as the cache itself). Identity on full-context caches.
-                // The coopmat tier picked above reads K/V in whole tiles past kv_len (its gate
-                // bounds that padded read by att_cap_rows), and a non-finite pad row of V turns its
-                // zero softmax weight into a NaN output. So the scratch covers exactly that padded
-                // read, filled from the cache's own rows past kv_len (zero from allocation, or
-                // stale store output). Every other tier reads only up to kv_len.
+                // The coopmat tier picked above reads K in whole tiles past kv_len (its gate bounds
+                // that padded read by att_cap_rows; softmax masks those scores), so the scratch
+                // covers exactly that padded read, filled from the cache's own rows past kv_len
+                // (zero from allocation, or stale store output). Its V reads stop at kv_len (the
+                // flash kernels stage V past it as zeros, attn_pv neither reads nor sums it); the
+                // V scratch is sized the same. Every other tier reads only up to kv_len.
                 let deq_rows = if flash_ok {
                     flash_read_rows
                 } else if nonfa_ok {
@@ -3348,7 +3658,7 @@ fn lower_op(
                 // NON-COOPMAT flash tier (`attn_nc_fa.comp`, the attention companion of the
                 // `nc_mmq`/`nc_fma` GEMM tier): flash/nonfa above are coopmat SPIR-V, so a device
                 // without the feature (Intel Arc/ANV) previously ran ALL prefill attention on the
-                // scalar per-row `attention_kv` (31% of knob pp512 on Qwen3-14B) or, for rows<64 /
+                // scalar per-row `attn_kv` (31% of knob pp512 on Qwen3-14B) or, for rows<64 /
                 // ring-past shapes, the split-K path. This shared-memory fma tile (no subgroup
                 // ops, ≤54 KB shared) takes the flash tier's row floor; unlike flash/nonfa it
                 // handles SWA windows AND ring caches (attn_partial's `cap` row-modulo mapping),
@@ -3362,7 +3672,7 @@ fn lower_op(
                     && !nonfa_ok
                     && paged.is_none()
                     && !be_.caps().f16_coopmat()
-                    && (rows >= 64 || (rows >= flash_min_rows && kv_len >= 8192))
+                    && (rows >= 64 || (rows >= flash_min_rows && kv_len >= flash_min_kv_deep))
                     && canvas_lo.is_none()
                     && banded.is_none()
                     && hd % 4 == 0
@@ -3371,7 +3681,7 @@ fn lower_op(
                     && be_.cfg().kernels.vulkan.nc_fa;
                 // Decode (rows==1) AND small-m suffix prefill (rows 2..63, below the flash/nonfa
                 // floor): flash-decoding split-K — each (row, head)'s KV range splits across ~32
-                // chunks of workgroups instead of the scalar attention_kv's rows*nh (= nh at
+                // chunks of workgroups instead of the scalar attn_kv's rows*nh (= nh at
                 // decode, ~16 workgroups on a 96-CU GPU; the SHORT TURN suffix shape measured
                 // ~2.5ms/layer scalar = 97% of the forward at d4096). attn_partial handles any
                 // hd%4==0 ≤ 512 (hd=128 fast path, general path above), any scale (push constant;
@@ -3402,6 +3712,17 @@ fn lower_op(
                         k_q8_eff || v_q8_eff,
                         mrows_attn,
                     );
+                let batched_attn = batched_attn_ok(
+                    rows,
+                    nkv,
+                    hd,
+                    kv_len,
+                    att_cap_rows,
+                    canvas_lo.is_some(),
+                    k_q8_eff || v_q8_eff,
+                    mrows_attn,
+                    be_.tuning(),
+                );
                 // The batched kernel stages chunk scores in 4KB of LDS → chunk 256; the per-row
                 // grid keeps the adaptive ~32-chunks policy.
                 //
@@ -3410,7 +3731,7 @@ fn lower_op(
                 // DEEP decode contexts (splitting a multi-thousand kv_len across ~32 workgroups
                 // keeps each one short); at canvas's shallow kv_len (prompt + canvas, a few
                 // hundred) it still floors to 64, forcing 5 chunks at kv_len=283 —
-                // `attention_kv_split`'s `pm`/`pl`/`pacc` partials are [rows(=canvas), nh,
+                // `attn_kv_split`'s `pm`/`pl`/`pacc` partials are [rows(=canvas), nh,
                 // n_chunks, hd], so every extra chunk is 256(canvas)×nh more partial-softmax
                 // writes AND combine-side reads, pure overhead vs. a genuine single-pass flash
                 // kernel (which the canvas mask shape can't use — see `canvas_lo` above).
@@ -3463,7 +3784,7 @@ fn lower_op(
                 let span = kv_len - swa_base;
                 // SWA ring layer past its wrap (kv_len outran the ring's rows): the coopmat
                 // prefill tiers were gated off above (no ring row mapping in their tile loads),
-                // so the split-K path must take EVERY row count here — the scalar attention_kv
+                // so the split-K path must take EVERY row count here — the scalar attn_kv
                 // fallback at prefill row counts (1024 rows x deep kv) is a guaranteed TDR.
                 let ring_past = swa_window > 0 && kv_len > att_cap_rows;
                 // Capacity-limited prefill on a FULL-CONTEXT (non-ring) cache: `nonfa_ok` above
@@ -3477,7 +3798,7 @@ fn lower_op(
                 // prime step) is ONE dispatch at rows == kv_len == the whole prompt, so it can park
                 // kv_len within one tile-pad of `max_ctx`'s slack (observed: Qwen3.5-4B-MTP bench at
                 // d>=3584, kv_len=3591 padding to 3840 against a 3637-row cache — device-lost TDR
-                // when this fell through to the scalar `attention_kv` fallback below). Route it to
+                // when this fell through to the scalar `attn_kv` fallback below). Route it to
                 // the split-K path instead: `attn_partial`'s `cap` push constant already carries a
                 // correct (identity, since kv_len < att_cap_rows always holds) row mapping.
                 let cap_short = nonfa_read_rows > att_cap_rows;
@@ -3538,26 +3859,40 @@ fn lower_op(
                     && (rows == 1 || !(k_q8_eff || v_q8_eff));
                 if flash_ok {
                     let mpad = rows.div_ceil(64) * 64;
+                    // Opt-in coopmat-prefill BDA (INFR_KV_COOPMAT_BDA): fork to the `_bda` builds only
+                    // when the flag is set AND both KV buffers carry a device address (KvCache always
+                    // does since #74). kc/vc stay bound (inert) so the store→read hazard edge holds.
+                    let kv_addr = {
+                        let kcb = match &kc_key {
+                            Some(k) => pool[k].as_ref(),
+                            None => r(*k_cache)?,
+                        };
+                        let vcb = match &vc_key {
+                            Some(k) => pool[k].as_ref(),
+                            None => r(*v_cache)?,
+                        };
+                        match (kv_coopmat_bda, kcb.device_addr(), vcb.device_addr()) {
+                            (true, Some(ka), Some(va)) => Some((ka, va)),
+                            _ => None,
+                        }
+                    };
+                    // The fold raises the split count past the unfolded ceiling to refill its
+                    // shrunken grid, so size the scratch from the count it resolved when the fold
+                    // actually runs (the unfolded arm keeps the historic ceiling).
+                    let partials = flash_fold
+                        .filter(|_| {
+                            matches!(flash_stage, crate::recorder::FlashStage::Off)
+                                && kv_addr.is_none()
+                        })
+                        .map_or(
+                            crate::tuning::ATTN_PREFILL_MAX_SPLITS as usize,
+                            |(_, n_splits)| n_splits as usize,
+                        );
                     // Pooled split partials (fully written before the combine reads them) — one
                     // set serves every layer instead of n_layer live copies (~1GB each at 8B p8k).
-                    let po = pooled(
-                        pool,
-                        be_,
-                        "flash_po",
-                        crate::tuning::ATTN_PREFILL_MAX_SPLITS as usize * mpad * nh * hd * 4,
-                    )?;
-                    let pm = pooled(
-                        pool,
-                        be_,
-                        "flash_pm",
-                        crate::tuning::ATTN_PREFILL_MAX_SPLITS as usize * mpad * nh * 4,
-                    )?;
-                    let pl = pooled(
-                        pool,
-                        be_,
-                        "flash_pl",
-                        crate::tuning::ATTN_PREFILL_MAX_SPLITS as usize * mpad * nh * 4,
-                    )?;
+                    let po = pooled(pool, be_, "flash_po", partials * mpad * nh * hd * 4)?;
+                    let pm = pooled(pool, be_, "flash_pm", partials * mpad * nh * 4)?;
+                    let pl = pooled(pool, be_, "flash_pl", partials * mpad * nh * 4)?;
                     let kcb = match &kc_key {
                         Some(k) => pool[k].as_ref(),
                         None => r(*k_cache)?,
@@ -3565,13 +3900,6 @@ fn lower_op(
                     let vcb = match &vc_key {
                         Some(k) => pool[k].as_ref(),
                         None => r(*v_cache)?,
-                    };
-                    // Opt-in coopmat-prefill BDA (INFR_KV_COOPMAT_BDA): fork to the `_bda` builds only
-                    // when the flag is set AND both KV buffers carry a device address (KvCache always
-                    // does since #74). kc/vc stay bound (inert) so the store→read hazard edge holds.
-                    let kv_addr = match (kv_coopmat_bda, kcb.device_addr(), vcb.device_addr()) {
-                        (true, Some(ka), Some(va)) => Some((ka, va)),
-                        _ => None,
                     };
                     rec.attention_prefill_flash(
                         r(*q)?,
@@ -3666,7 +3994,7 @@ fn lower_op(
                     );
                 } else if split_ok {
                     // `canvas_lo` (computed above) rides a SEPARATE param into
-                    // `attention_kv_split` — `window` stays the ordinary causal/SWA value (0 for
+                    // `attn_kv_split` — `window` stays the ordinary causal/SWA value (0 for
                     // Canvas; unused by the shader when `canvas_lo` is set).
                     let window = match mask {
                         AttnMask::Causal => 0,
@@ -3722,7 +4050,7 @@ fn lower_op(
                         }
                     };
                     match (kcb.device_addr(), vcb.device_addr()) {
-                        (Some(ka), Some(va)) => rec.attention_kv_split_at(
+                        (Some(ka), Some(va)) => rec.attn_kv_split_at(
                             r(*q)?,
                             kcb,
                             vcb,
@@ -3750,7 +4078,7 @@ fn lower_op(
                             kv_ml,
                             pages,
                         ),
-                        _ => rec.attention_kv_split(
+                        _ => rec.attn_kv_split(
                             r(*q)?,
                             kcb,
                             vcb,
@@ -3782,7 +4110,7 @@ fn lower_op(
                         AttnMask::Canvas { .. } => {
                             return Err(be(
                                 "vulkan adapter: AttnMask::Canvas requires the split-K attention \
-                                 path (split_ok) — the scalar attention_kv fallback doesn't carry \
+                                 path (split_ok) — the scalar attn_kv fallback doesn't carry \
                                  a bidirectional `lo` override",
                             ));
                         }
@@ -3806,7 +4134,7 @@ fn lower_op(
                     // device address (KvCache always does; the dequant scratch may not). Bit-identical
                     // to the bound dispatch below, which is why this kernel stays dual-arm.
                     match (kcb.device_addr(), vcb.device_addr()) {
-                        (Some(ka), Some(va)) => rec.attention_kv_at(
+                        (Some(ka), Some(va)) => rec.attn_kv_at(
                             r(*q)?,
                             kcb,
                             vcb,
@@ -3825,7 +4153,7 @@ fn lower_op(
                             v_q8_eff,
                             cap,
                         ),
-                        _ => rec.attention_kv(
+                        _ => rec.attn_kv(
                             r(*q)?,
                             kcb,
                             vcb,
@@ -4617,6 +4945,23 @@ fn lower_op(
                 let dda = pooled(pool, be_, "moe_dda", npad * (nff / 32) * 2)?;
                 let dsa = pooled(pool, be_, "moe_dsa", npad * (nff / 32) * 2)?;
                 let ye = pooled(pool, be_, "moe_ye", npad * ne * 4)?;
+                // `quant_q8.experts_hi`: each stage whose GEMMs all have an outlier build quantizes
+                // on it and carries each block's outlier remainder (`vec2`, 8 bytes a block).
+                let hi = be_.tuning().quant_q8_experts_hi;
+                let gu_hi = hi
+                    && crate::recorder::moe_mmq_hi_ok(gdt)
+                    && (*fused_gate_up || crate::recorder::moe_mmq_hi_ok(udt));
+                let down_hi = hi && crate::recorder::moe_mmq_hi_ok(ddt);
+                let qha = if gu_hi {
+                    Some(pooled(pool, be_, "moe_qha", npad * (ne / 32) * 8)?)
+                } else {
+                    None
+                };
+                let dha = if down_hi {
+                    Some(pooled(pool, be_, "moe_dha", npad * (nff / 32) * 8)?)
+                } else {
+                    None
+                };
 
                 // Router logits for all rows (on `router_x`, NOT `x`), then GPU routing.
                 let rdt = graph.desc(*router).dtype;
@@ -4687,12 +5032,14 @@ fn lower_op(
 
                 let (gw, dw) = (r(*gate_exps)?, r(*down_exps)?);
                 // Gather+quant all assignments into the packed layout in one pass.
-                rec.quant_q8_gather(
+                let qh = qha.map(|k| pool[&k].as_ref());
+                rec.quant_q8_gather_with(
                     xb,
                     bucket_rows.as_ref(),
                     pool[&qa].as_ref(),
                     pool[&qda].as_ref(),
                     pool[&qsa].as_ref(),
+                    qh,
                     n_pairs,
                     ne,
                 );
@@ -4705,12 +5052,13 @@ fn lower_op(
                 // below. Mirrored per-role here since gate/up can each independently be any
                 // `MOE_MMQ_DTYPES` member.
                 let gate_needs_sact = infr_core::tensor::moe_mmq_needs_sact(gdt);
-                rec.matmul_mmq_experts(
+                rec.matmul_mmq_experts_with(
                     gdt,
                     "expert_gateup",
                     pool[&qa].as_ref(),
                     pool[&qda].as_ref(),
                     gate_needs_sact.then(|| pool[&qsa].as_ref()),
+                    qh,
                     gw,
                     0,
                     stride,
@@ -4728,12 +5076,13 @@ fn lower_op(
                     // and writes its own buffer — disjoint from the gate GEMM, no barrier needed.
                     let up_needs_sact = infr_core::tensor::moe_mmq_needs_sact(udt);
                     rec.suppress_sync(true);
-                    rec.matmul_mmq_experts(
+                    rec.matmul_mmq_experts_with(
                         udt,
                         "expert_gateup",
                         pool[&qa].as_ref(),
                         pool[&qda].as_ref(),
                         up_needs_sact.then(|| pool[&qsa].as_ref()),
+                        qh,
                         r(*up_exps)?,
                         0,
                         stride,
@@ -4796,11 +5145,13 @@ fn lower_op(
                         }
                     }
                 }
-                rec.quant_q8(
+                let dh = dha.map(|k| pool[&k].as_ref());
+                rec.quant_q8_with(
                     pool[&ae].as_ref(),
                     pool[&dqa].as_ref(),
                     pool[&dda].as_ref(),
                     pool[&dsa].as_ref(),
+                    dh,
                     n_pairs,
                     nff,
                 );
@@ -4809,12 +5160,13 @@ fn lower_op(
                 // self-computes its own min term in-shader (see the gate/up `_needs_sact` comment
                 // above), same as the per-token path's dtype-gated `sact` use.
                 let down_needs_sact = infr_core::tensor::moe_mmq_needs_sact(ddt);
-                rec.matmul_mmq_experts(
+                rec.matmul_mmq_experts_with(
                     ddt,
                     "expert_down",
                     pool[&dqa].as_ref(),
                     pool[&dda].as_ref(),
                     down_needs_sact.then(|| pool[&dsa].as_ref()),
+                    dh,
                     dw,
                     0,
                     down_stride,
@@ -5178,6 +5530,7 @@ fn lower_op(
             };
             let ff = freq_factors.map(r).transpose()?;
             let kbias = key_bias.map(r).transpose()?;
+            let rf = be_.rope_freq_table(*theta, *qk_rope_dim as usize)?;
             rec.mla(
                 r(*q)?,
                 r(*k_cache)?,
@@ -5197,6 +5550,7 @@ fn lower_op(
                 mask_type,
                 window,
                 *theta,
+                &*rf,
                 cache_cap_rows,
                 canvas_lo,
                 ff,
@@ -5454,16 +5808,37 @@ fn hyper_check_hc(hc: u32, what: &str) -> Result<()> {
 
 /// Does `execute` replay `plan`, rather than record it statically each call? The plan's own
 /// eligibility, unless a pager forces the static path (see [`execute`]): a paged MoE model always,
-/// a dense streaming one whose cache cannot hold every block.
+/// a dense streaming one whose cache cannot hold every block — and a promoted-bank recording is
+/// replayed only while the alias map still admits the revision it was made at.
 fn replays(be_: &VulkanBackend, plan: &VkDecodePlan) -> bool {
-    plan.eligible
-        && !be_.moe_paged()
-        && be_
-            .dense_pager()
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_none_or(crate::pager::DensePagerSession::holds_every_block)
+    if !plan.eligible || be_.moe_paged() {
+        return false;
+    }
+    if !be_
+        .dense_pager()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_none_or(crate::pager::DensePagerSession::holds_every_block)
+    {
+        return false;
+    }
+    // A promoted bank (plan 14) moves one layer's weights to a buffer the tape's descriptors were
+    // not recorded from, and the bound handles do not move, so `bindings_unchanged` cannot see it.
+    // Aliases are versioned instead: a recording carries the revision it resolved them at, and an
+    // install bumps the map's revision. Only the current revision replays — a tape from another
+    // one baked a buffer an install has since replaced, so it can never be replayed. Drop it here
+    // so the next execute records at the live revision instead of the plan being stuck on a stale
+    // tape forever. With no recording yet, execute would record one now: replayable.
+    let map = be_.weight_aliases();
+    let mut recorded = plan.replay.lock().unwrap();
+    if recorded
+        .as_ref()
+        .is_some_and(|replay| !map.admits(replay.aliases_rev))
+    {
+        *recorded = None;
+    }
+    true
 }
 
 /// `Backend::decode_replay_ready`: the decision [`execute`] will make for `plan`, read off the
@@ -5475,9 +5850,10 @@ pub(crate) fn decode_replay_ready(be_: &VulkanBackend, plan: &dyn Plan) -> bool 
         .is_some_and(|plan| replays(be_, plan))
 }
 
-/// The error for a plan that will not be replayed but was built to be (`Graph::replay_only`):
-/// recording it statically would decode every token at the position baked into it. `Ok` for
-/// every other graph.
+/// The error for a plan that will not be replayed but was built to be (`Graph::replay_only`). A
+/// static walk decodes such a graph at its live position only where it lowers it in the replay's
+/// mode ([`graph_decode_refusal`] is `None`); this backstop refuses the plan either way, and the
+/// caller builds per-token graphs instead. `Ok` for every other graph.
 fn refuse_replay_only(be_: &VulkanBackend, plan: &VkDecodePlan) -> Result<()> {
     if !plan.graph.replay_only {
         return Ok(());
@@ -5497,8 +5873,8 @@ fn refuse_replay_only(be_: &VulkanBackend, plan: &VkDecodePlan) -> Result<()> {
     };
     Err(be(format!(
         "vulkan adapter: refusing to run a graph built for record-once decode replay \
-         (Graph::replay_only) statically, which would decode every token at its baked position: \
-         this backend will not replay it ({why})"
+         (Graph::replay_only) on a backend that will not replay it ({why}); build per-token \
+         graphs instead"
     )))
 }
 
@@ -5508,6 +5884,9 @@ pub(crate) fn execute(be_: &VulkanBackend, plan: &dyn Plan, bindings: &Bindings)
         .as_any()
         .downcast_ref::<VkDecodePlan>()
         .ok_or_else(|| be("vulkan adapter: plan is not a VkDecodePlan"))?;
+    // Before any recording, and before a replay whose ladder decision may be stale, settle the
+    // cache figure the grouped decode reads (plan 26's quiet point).
+    settle_llc_for_decode(be_, &plan.graph);
     // A paged model forces the static per-execute path regardless of `plan.eligible`: paged
     // execution needs a host readback between a MoE layer's router/top-k and its expert GEMVs
     // (see `execute_static`'s paged branch), which the record-once replay tape — recorded ONCE
@@ -5528,7 +5907,22 @@ pub(crate) fn execute(be_: &VulkanBackend, plan: &dyn Plan, bindings: &Bindings)
     // Record-once replay: build the recording on the first execute (cache miss), then only refresh
     // `params` from `positions[0]` and resubmit. The runner reuses the SAME bound buffers across the
     // whole decode loop, so the recorded descriptor sets stay valid.
+    //
+    // A promoted paged expert bank (plan 14) is resolved through `weight_aliases`, and the
+    // recording bakes the buffers it resolved. The read side is held across the recording AND the
+    // replay submit: an install (which replaces, and drops, the buffers a tape baked) cannot land
+    // in between, the same way `execute_static` holds it for a whole static forward.
+    let alias_guard = be_.weight_aliases();
+    let aliases = (!alias_guard.is_empty()).then_some(&*alias_guard);
     let mut guard = plan.replay.lock().unwrap();
+    // `replays` took and released its own read lock, so an install may have landed since: a
+    // recording from another revision is not replayed. Drop it and record again under this guard.
+    if guard
+        .as_ref()
+        .is_some_and(|replay| !alias_guard.admits(replay.aliases_rev))
+    {
+        *guard = None;
+    }
     // A rebound buffer makes the recording stale: rebuild it, exactly as a first execute would.
     if guard
         .as_ref()
@@ -5536,12 +5930,30 @@ pub(crate) fn execute(be_: &VulkanBackend, plan: &dyn Plan, bindings: &Bindings)
     {
         *guard = None;
     }
+    // A depth that has moved a layer into another ladder band invalidates the tape's group
+    // decision: drop it here, and `current_replay` records it again at this position.
+    let stale_gqa = match guard.as_ref() {
+        Some(replay) if !replay.gqa.is_empty() => {
+            let pos = read_pos0(
+                be_,
+                resolve(&replay.scratch, bindings, None, replay.positions)?,
+            )?;
+            !gqa_current(be_, replay, kv_len_at(pos))
+        }
+        _ => false,
+    };
+    if stale_gqa {
+        *guard = None;
+    }
     // Held until the replay below has completed (see `current_replay`).
-    let _placements = current_replay(be_, &plan.graph, bindings, &mut guard)?;
+    let _placements = current_replay(be_, &plan.graph, bindings, &mut guard, aliases)?;
     let replay = guard.as_ref().unwrap();
     if !replay.self_advancing {
         // Host fallback (INFR_NO_GPU_POS): pos from positions[0] (decode rows=1); kv_len = pos+1.
-        let pos = read_pos0(be_, resolve(&replay.scratch, bindings, replay.positions)?)?;
+        let pos = read_pos0(
+            be_,
+            resolve(&replay.scratch, bindings, None, replay.positions)?,
+        )?;
         let kv_len = pos + 1;
         let mut pbytes = [0u8; 16];
         pbytes[0..4].copy_from_slice(&pos.to_le_bytes());
@@ -5550,6 +5962,7 @@ pub(crate) fn execute(be_: &VulkanBackend, plan: &dyn Plan, bindings: &Bindings)
         be_.upload(replay.params.as_ref(), &pbytes)?;
     }
     replay.recorded.replay()?;
+    infr_core::prof::note_untimed_replay(&be_.cfg().prof, 1);
     Ok(())
 }
 
@@ -5575,10 +5988,25 @@ pub(crate) fn execute_chain(
         refuse_replay_only(be_, plan)?;
         return Ok(None);
     }
+    settle_llc_for_decode(be_, &plan.graph);
     if n == 0 || n > 64 {
         return Ok(None);
     }
+    // Held across the recording and the chain, as in `execute`: an alias install must not land
+    // between a resolve and the submit that baked it (plan 14).
+    let alias_guard = be_.weight_aliases();
+    let aliases = (!alias_guard.is_empty()).then_some(&*alias_guard);
     let mut guard = plan.replay.lock().unwrap();
+    // A recording from another alias revision baked a buffer an install replaced (plan 14, slice
+    // D). Decline (no step runs) and drop it, so the caller's per-token `execute` records again
+    // at the live revision.
+    if guard
+        .as_ref()
+        .is_some_and(|replay| !alias_guard.admits(replay.aliases_rev))
+    {
+        *guard = None;
+        return Ok(None);
+    }
     // A rebound buffer makes the recording stale. Decline (no step runs) and drop it, so the
     // caller's per-token `execute` rebuilds it against the new bindings.
     if guard
@@ -5588,9 +6016,25 @@ pub(crate) fn execute_chain(
         *guard = None;
         return Ok(None);
     }
+    // Another ladder band needs another tape. Decline the chain (nothing has run) and drop the
+    // recording; the caller's per-token `execute` records it again at the new depth.
+    let stale_gqa = match guard.as_ref() {
+        Some(replay) if !replay.gqa.is_empty() => {
+            let pos = read_pos0(
+                be_,
+                resolve(&replay.scratch, bindings, None, replay.positions)?,
+            )?;
+            !gqa_current(be_, replay, kv_len_at(pos))
+        }
+        _ => false,
+    };
+    if stale_gqa {
+        *guard = None;
+        return Ok(None);
+    }
     // Held until the chain below has completed (see `current_replay`). A recording made here reads
     // its first position from the positions buffer, which the caller writes before every chain.
-    let _placements = current_replay(be_, &plan.graph, bindings, &mut guard)?;
+    let _placements = current_replay(be_, &plan.graph, bindings, &mut guard, aliases)?;
     let replay = guard.as_ref().unwrap();
     let (true, Some(ring)) = (replay.self_advancing, replay.ring.as_ref()) else {
         return Ok(None);
@@ -5612,6 +6056,7 @@ pub(crate) fn execute_chain(
     // The chunk decodes positions p0+1 ..= p0+n (params[0] = the last decoded position).
     let p0 = read_pos0(be_, replay.params.as_ref())?;
     replay.recorded.replay_n(n)?;
+    infr_core::prof::note_untimed_replay(&be_.cfg().prof, n as u64);
     let mut rbytes = vec![0u8; 64 * 4];
     be_.download(ring.as_ref(), &mut rbytes)?;
     let ring_u32: &[u32] = bytemuck::cast_slice(&rbytes);
@@ -5661,15 +6106,20 @@ const REPLAY_PREPARE_ATTEMPTS: usize = 4;
 /// A replayed step calls no `stage`, so it moves no recency and counts no hit. Recency decides
 /// nothing while every block has a slot (there is no victim to choose), and the counters say what
 /// they cover (`DensePagerSession::print_stats_if_enabled`).
+///
+/// `aliases` is the resident replacement map the caller holds for the whole recording and replay
+/// (plan 14, slice D): the recording resolves each promoted expert bank through it and carries its
+/// revision, so a recording from another revision is refused by [`replays`] and dropped.
 fn current_replay<'a>(
     be_: &'a VulkanBackend,
     graph: &Graph,
     bindings: &Bindings,
     guard: &mut Option<DecodeReplay>,
+    aliases: Option<&crate::pager::WeightAliases>,
 ) -> Result<Option<PlacementGuard<'a>>> {
     if !be_.dense_paged() {
         if guard.is_none() {
-            *guard = Some(record_decode_replay(be_, graph, bindings, None)?);
+            *guard = Some(record_decode_replay(be_, graph, bindings, None, aliases)?);
         }
         return Ok(None);
     }
@@ -5707,6 +6157,7 @@ fn current_replay<'a>(
                 graph,
                 bindings,
                 Some(StreamedSlots { epoch, addrs }),
+                aliases,
             )?);
         } else {
             stage_for_replay(be_, &missing)?;
@@ -5770,7 +6221,8 @@ fn unfuse_streamed_adds(
     let mut unfuse: Vec<usize> = Vec::new();
     for &idx in plan.linear_add.keys() {
         if let Op::Linear { weight, .. } = &graph.ops[idx] {
-            let w = resolve(scratch, bindings, *weight)?;
+            // No aliases: only a dense block streams, and an alias replaces a MoE expert bank.
+            let w = resolve(scratch, bindings, None, *weight)?;
             if streamed(crate::pager::buffer_identity(w)) {
                 unfuse.push(idx);
             }
@@ -5785,7 +6237,15 @@ fn unfuse_streamed_adds(
 
 /// Build the record-once decode replay: persistent scratch + params SSBO, one recording via the
 /// `_dyn` (params-driven) kernels for the pos-dependent ops. Only called for a [`decode_eligible`]
-/// graph. The returned recording is replayed (not submitted here) — the caller updates `params` and
+/// graph.
+///
+/// `aliases` is the resident replacement map for promoted paged expert banks (plan 14, slice D).
+/// The recording bakes the buffers it resolves, so it takes the map — and stamps its
+/// [`WeightAliases::revision`] into the recording — under the caller's read lock; a later install
+/// moves the revision and [`replays`] refuses the tape. `None` when no alias exists, which is every
+/// run that never promotes a layer.
+///
+/// The returned recording is replayed (not submitted here) — the caller updates `params` and
 /// calls `replay()`.
 ///
 /// `slots` is `Some` exactly when the model streams dense weights: every streamed Linear weight the
@@ -5798,6 +6258,7 @@ fn record_decode_replay(
     graph: &Graph,
     bindings: &Bindings,
     slots: Option<StreamedSlots>,
+    aliases: Option<&crate::pager::WeightAliases>,
 ) -> Result<DecodeReplay> {
     let scratch = alloc_scratch(be_, graph)?;
     // `[pos, kv_len, table_lo, table_hi]` — Staging (host-visible mapped) so per-token `upload` is a
@@ -5813,6 +6274,13 @@ fn record_decode_replay(
             _ => None,
         })
         .ok_or_else(|| be("vulkan adapter: eligible decode has no positions tensor"))?;
+    // The depth the tape is recorded at: every layer's ladder step is chosen from it, and
+    // `execute` records the tape again when the live count reaches another band.
+    let record_kv_len = kv_len_at(read_pos0(
+        be_,
+        resolve(&scratch, bindings, aliases, positions)?,
+    )?);
+    let mut gqa: Vec<crate::gemm::DecodeGqa> = Vec::new();
     let epoch = slots.as_ref().map(|s| s.epoch);
     // Every streamed Linear weight the graph reads, taken under the session's lock once: the walk
     // below checks each Linear against it without locking again.
@@ -5840,7 +6308,7 @@ fn record_decode_replay(
         let (Some(slots), Op::Linear { weight, .. }) = (&slots, op) else {
             return Ok(None);
         };
-        let wid = crate::pager::buffer_identity(resolve(&scratch, bindings, *weight)?);
+        let wid = crate::pager::buffer_identity(resolve(&scratch, bindings, aliases, *weight)?);
         match slots.addrs.get(&wid) {
             Some(&addr) => Ok(Some(addr)),
             None if streamed.contains(&wid) => Err(be(
@@ -5878,6 +6346,8 @@ fn record_decode_replay(
         if self_advancing {
             let pos0 = read_pos0(be_, resolve(&scratch, bindings, positions)?)?;
             let mut pbytes = [0u8; 16];
+            let pos0 = read_pos0(be_, resolve(&scratch, bindings, aliases, positions)?)?;
+            let mut pbytes = [0u8; 8];
             pbytes[0..4].copy_from_slice(&pos0.wrapping_sub(1).to_le_bytes());
             pbytes[4..8].copy_from_slice(&pos0.to_le_bytes());
             write_page_table(&mut pbytes, page_table);
@@ -5894,6 +6364,7 @@ fn record_decode_replay(
             if skip_op.contains(&op_idx) {
                 continue;
             }
+            be_.op_math_begin(graph, op);
             // Split BETWEEN ops, never inside one (a single op can lower to several dispatches sharing
             // transient scratch whose ordering is per-recorder): once the current segment reaches the
             // cap, close it and open a fresh persistent recorder. Its leading `seed_barrier` seeds the
@@ -5903,66 +6374,26 @@ fn record_decode_replay(
             if cap > 0 && rec.dispatches() >= cap {
                 let fresh = be_.recorder_persistent()?;
                 fresh.seed_barrier();
-                segments.push(
-                    std::mem::replace(&mut rec, fresh)
-                        .end_segment()
-                        .map_err(|e| be(e.to_string()))?,
-                );
+                let old = std::mem::replace(&mut rec, fresh);
+                gqa.extend(old.take_gqa_decisions());
+                segments.push(old.end_segment().map_err(|e| be(e.to_string()))?);
             }
             let wsub = streamed_addr(op)?;
-            // Peephole: fuse Op::Linear (f32, m<=4) + Op::GatedAct (Gelu, strided up) into one
-            // e2b_gate dispatch for E2B per-layer inp_gate projections. `e2b_gate` binds a
-            // resident weight, so a streamed one keeps the plain Linear.
-            if let (
-                None,
-                Op::Linear {
-                    x,
-                    weight,
-                    dst,
-                    m,
-                    in_f,
-                    out_f,
-                    ..
-                },
-            ) = (wsub, op)
-            {
-                if graph.desc(*weight).dtype == infr_core::DType::F32
-                    && *m <= 4
-                    && op_idx + 1 < graph.ops.len()
-                {
-                    if let Op::GatedAct {
-                        gate: g_gate,
-                        up: g_up,
-                        dst: g_dst,
-                        act: Activation::Gelu,
-                        up_off: g_off,
-                        up_stride: g_stride,
-                        ..
-                    } = &graph.ops[op_idx + 1]
-                    {
-                        if *g_gate == *dst && *g_dst == *dst && *g_stride > 0 {
-                            let (w_, x_, up_, y_) = (
-                                resolve(&scratch, bindings, *weight)?,
-                                resolve(&scratch, bindings, *x)?,
-                                resolve(&scratch, bindings, *g_up)?,
-                                resolve(&scratch, bindings, *dst)?,
-                            );
-                            rec.e2b_gate(
-                                w_,
-                                x_,
-                                up_,
-                                *g_off as usize,
-                                *g_stride as usize,
-                                y_,
-                                *m as usize,
-                                *in_f as usize,
-                                *out_f as usize,
-                            );
-                            skip_op.insert(op_idx + 1);
-                            continue;
-                        }
-                    }
-                }
+            // A promoted paged expert bank (plan 14, slice D) resolves through `aliases` here
+            // exactly as the static arm does, so a recording made after the pager retires reads
+            // the resident bank rather than the small placeholder.
+            if lower_e2b_gate(
+                graph,
+                op_idx,
+                op,
+                &rec,
+                &scratch,
+                bindings,
+                wsub.is_some(),
+                aliases,
+            )? {
+                skip_op.insert(op_idx + 1);
+                continue;
             }
             lower_op(
                 be_,
@@ -5975,13 +6406,16 @@ fn record_decode_replay(
                 &fused_kv_write,
                 &fused_add,
                 &mode,
+                record_kv_len,
                 &mut transient,
                 &mut dyn_args,
                 &mut pool,
                 &mut mmv_memo,
                 wsub,
+                aliases,
             )?;
         }
+        be_.op_math_end();
         for c in dyn_args.drain(..) {
             transient.extend([c.args, c.pm, c.pl, c.pacc]);
         }
@@ -6000,7 +6434,7 @@ fn record_decode_replay(
                     let rb = be_.alloc(64 * 4, BufferUsage::Readback)?;
                     rec.id_log(
                         params.as_ref(),
-                        resolve(&scratch, bindings, dst)?,
+                        resolve(&scratch, bindings, aliases, dst)?,
                         rb.as_ref(),
                     );
                     Ok(rb)
@@ -6020,6 +6454,7 @@ fn record_decode_replay(
     // Close the final segment (holds the trailing `id_log`) and assemble the recording. A discrete
     // GPU (cap == 0) never split, so `segments` is exactly this one — a single-segment `RecordedCmd`
     // that replays in one submit, unchanged.
+    gqa.extend(rec.take_gqa_decisions());
     match rec.end_segment() {
         Ok(seg) => segments.push(seg),
         Err(e) => {
@@ -6029,6 +6464,9 @@ fn record_decode_replay(
     }
     let recorded = crate::recorder::RecordedCmd::from_segments(be_, segments);
     let bound = recorded_bindings(&scratch, bindings);
+    // The alias revision this tape resolved its expert banks at (0 when none exist): `replays`
+    // refuses it once an install moves the map past it.
+    let aliases_rev = aliases.map_or(0, crate::pager::WeightAliases::revision);
     be_.shared
         .decode_recordings
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6042,6 +6480,8 @@ fn record_decode_replay(
         page_table,
         recorded,
         epoch,
+        aliases_rev,
+        gqa,
         _transient: transient,
     })
 }
@@ -6112,13 +6552,91 @@ fn submit_nowait(
     })
 }
 
-/// Per-execute static recording: allocate `Internal` scratch fresh, record every op via `lower_op`
-/// (Static mode — pos as a push constant read from `positions[0]`), submit + wait. Used for prefill
-/// batches and every ineligible decode (gemma/E2B/MoE/qwen35).
+/// The decode replay's one fusion beyond `plan_fusions`: an f32 `Op::Linear` of at most four rows
+/// whose output the next op gates (`Op::GatedAct`, Gelu, strided up: E2B's per-layer inp_gate
+/// projection) records as one `e2b_gate` dispatch. Returns whether it fused, in which case the
+/// caller skips that next op. The replay recording and [`execute_static`]'s replay-mode walk both
+/// call it, so a decode lowers this pair alike whichever of them runs it. `e2b_gate` binds a
+/// resident weight, so a `streamed` one keeps the plain Linear.
+#[allow(clippy::too_many_arguments)]
+fn lower_e2b_gate(
+    graph: &Graph,
+    op_idx: usize,
+    op: &Op,
+    rec: &Recorder<'_>,
+    scratch: &[Option<Box<dyn Buffer>>],
+    bindings: &Bindings,
+    streamed: bool,
+    aliases: Option<&crate::pager::WeightAliases>,
+) -> Result<bool> {
+    let Op::Linear {
+        x,
+        weight,
+        dst,
+        m,
+        in_f,
+        out_f,
+        ..
+    } = op
+    else {
+        return Ok(false);
+    };
+    if streamed
+        || graph.desc(*weight).dtype != infr_core::DType::F32
+        || *m > 4
+        || op_idx + 1 >= graph.ops.len()
+    {
+        return Ok(false);
+    }
+    let Op::GatedAct {
+        gate: g_gate,
+        up: g_up,
+        dst: g_dst,
+        act: Activation::Gelu,
+        up_off: g_off,
+        up_stride: g_stride,
+        ..
+    } = &graph.ops[op_idx + 1]
+    else {
+        return Ok(false);
+    };
+    if *g_gate != *dst || *g_dst != *dst || *g_stride == 0 {
+        return Ok(false);
+    }
+    rec.e2b_gate(
+        resolve(scratch, bindings, aliases, *weight)?,
+        resolve(scratch, bindings, aliases, *x)?,
+        resolve(scratch, bindings, aliases, *g_up)?,
+        *g_off as usize,
+        *g_stride as usize,
+        resolve(scratch, bindings, aliases, *dst)?,
+        *m as usize,
+        *in_f as usize,
+        *out_f as usize,
+    );
+    Ok(true)
+}
+
+/// Per-execute static recording: allocate `Internal` scratch fresh, record every op via `lower_op`,
+/// submit + wait. Used for prefill batches, every decode the replay cannot serve, and a decode it
+/// could serve but is kept off (the `no_replay` knob, a paged MoE model). The first two lower in
+/// Static mode (pos as a push constant read from `positions[0]`); the last in the replay's own
+/// Dynamic mode, its `params` written from that position.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Result<()> {
     be_.note_static_execute();
     let scratch = alloc_scratch(be_, graph)?;
+
+    // Resident replacements for promoted paged expert banks (plan 14). The read lock is taken for
+    // this whole forward, which is what keeps a promotion from landing between this snapshot and
+    // the paged-or-resident decision below; with no aliases — every run that never promotes — the
+    // map is empty, `None` goes down, and each resolved tensor costs one branch and nothing else.
+    let aliases = be_.weight_aliases();
+    let aliases = if aliases.is_empty() {
+        None
+    } else {
+        Some(&*aliases)
+    };
 
     // RoPE position: the static `qk_norm_rope`/`rope` kernels take a scalar `rope_pos`, but the IR
     // carries a `positions` i32 tensor. Read `positions[0]` (decode rows=1, or the start of a
@@ -6133,7 +6651,7 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
         };
         if let Some(pid) = pid {
             if let std::collections::hash_map::Entry::Vacant(e) = rope_pos.entry(pid.0) {
-                e.insert(read_pos0(be_, resolve(&scratch, bindings, pid)?)? as usize);
+                e.insert(read_pos0(be_, resolve(&scratch, bindings, None, pid)?)? as usize);
             }
         }
     }
@@ -6160,7 +6678,41 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
     // `PagedStream`'s doc. Every non-paged graph (the overwhelming common case) never touches any
     // of this and records exactly like before — one recorder, one submit.
     let mut rec = Some(be_.recorder()?);
-    let mode = RopeMode::Static(&rope_pos);
+    // A decode the replay could serve, run here because the `no_replay` knob is set or a pager
+    // forbids replay, takes the replay's own lowering, executed once with `params` set from the
+    // host as the replay's host fallback sets them. The static `rope`/`store`/`attention` builds
+    // are only reassociation-equivalent to the `_dyn` ones, so without this the decode's bits
+    // would depend on which path ran it (a paged MoE model's on its VRAM headroom).
+    let mut live_pos = None;
+    let live_params = match graph_decode_refusal(graph) {
+        None => {
+            // The first positions tensor in graph order, as the replay takes it.
+            let pos = graph
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::QkNormRope { positions, .. } | Op::Rope { positions, .. } => {
+                        rope_pos.get(&positions.0).copied()
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| be("vulkan adapter: a replayable decode has no positions tensor"))?
+                as u32;
+            live_pos = Some(pos);
+            let params = be_.alloc(8, BufferUsage::Staging)?;
+            let mut pbytes = [0u8; 8];
+            pbytes[0..4].copy_from_slice(&pos.to_le_bytes());
+            pbytes[4..8].copy_from_slice(&(pos + 1).to_le_bytes());
+            be_.upload(params.as_ref(), &pbytes)?;
+            Some(params)
+        }
+        Some(_) => None,
+    };
+    let live_kv_len = live_pos.map_or(0, kv_len_at);
+    let mode = match &live_params {
+        Some(params) => RopeMode::Dynamic(params.as_ref()),
+        None => RopeMode::Static(&rope_pos),
+    };
     let mut dyn_args: Vec<DynAttnCtx> = Vec::new();
     let mut pool: ScratchPool = HashMap::new();
     let mut mmv_memo: Option<(TensorId, usize, usize, &'static str)> = None;
@@ -6214,9 +6766,16 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
     // (`infr_core::exec::live_ops`). Only the WALK is shared: everything between ops below (the
     // submit splitter, the shutdown poll, the paged-MoE hand-off, the dense-streaming stage) is
     // device-specific and stays here, so this path keeps its own loop body rather than an
-    // `OpDispatch`. `record_decode_replay` can't even use this much — its skip set is MUTATED
-    // mid-walk by the E2B `Linear`+`GatedAct` peephole.
+    // `OpDispatch`.
+    //
+    // The op `lower_e2b_gate` folded into the one before it, in a replay-mode walk: `live_ops`
+    // borrows the skip set for the whole walk, so the fold is held here rather than added to it.
+    let mut fused_away: Option<usize> = None;
     for (op_idx, op) in infr_core::exec::live_ops(&graph.ops, &skip_op) {
+        if fused_away == Some(op_idx) {
+            continue;
+        }
+        be_.op_math_begin(graph, op);
         // ── shutdown (SIGINT/SIGTERM) ─────────────────────────────────────────────────────────
         // Polled HERE — at the op/submit boundary INSIDE the forward — and not merely between
         // tokens, because on the devices that split (§ the splitter above) a single forward is
@@ -6281,17 +6840,53 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
         }
         // Every error exit below goes through `abort_segment`: the segment being recorded has no
         // `Drop`, so a bare `?` here would leak its descriptor pools.
+        if live_params.is_some() {
+            let streamed = match op {
+                Op::Linear { weight, .. } => match resolve(&scratch, bindings, aliases, *weight) {
+                    Ok(w) => {
+                        let wid = crate::pager::buffer_identity(w);
+                        be_.dense_pager()
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|s| s.is_streamed(wid))
+                    }
+                    Err(e) => return Err(abort_segment(be_, rec.take(), e)),
+                },
+                _ => false,
+            };
+            let segment = rec.as_ref().expect("segment always Some between ops");
+            match lower_e2b_gate(
+                graph, op_idx, op, segment, &scratch, bindings, streamed, aliases,
+            ) {
+                Ok(true) => {
+                    fused_away = Some(op_idx + 1);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => return Err(abort_segment(be_, rec.take(), e)),
+            }
+        }
         if let Op::MoeFfn { gate_exps, .. } = op {
-            let gbuf = match resolve(&scratch, bindings, *gate_exps) {
+            // Resolved WITHOUT the aliases: both checks below name the buffer the model BOUND
+            // (the placeholder), which is what the pager registers and what the alias map is
+            // keyed by. The resident arm resolves it again, through the aliases, when it lowers.
+            let gbuf = match resolve(&scratch, bindings, None, *gate_exps) {
                 Ok(b) => b,
                 Err(e) => return Err(abort_segment(be_, rec.take(), e)),
             };
-            let paged = be_.moe_pager().lock().unwrap().as_ref().is_some_and(|s| {
-                s.is_paged(
-                    crate::pager::Role::Gate,
-                    crate::pager::buffer_identity(gbuf),
-                )
-            });
+            let gate_id = crate::pager::buffer_identity(gbuf);
+            // An alias is checked FIRST: a promoted layer's bytes are in the resident buffer, so
+            // the paged arm must never run for it — even in the window between the alias going in
+            // and the layer being unregistered (see `promote_moe_layer`).
+            let aliased = aliases.is_some_and(|a| a.get(gate_id).is_some());
+            let paged = !aliased
+                && be_
+                    .moe_pager()
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| s.is_paged(crate::pager::Role::Gate, gate_id));
             if paged {
                 if let Err(e) = execute_paged_moe(
                     be_,
@@ -6317,7 +6912,7 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
         // so every miss is known the moment the op is reached.
         if be_.dense_paged() {
             if let Op::Linear { weight, .. } = op {
-                let wid = match resolve(&scratch, bindings, *weight) {
+                let wid = match resolve(&scratch, bindings, aliases, *weight) {
                     Ok(w) => crate::pager::buffer_identity(w),
                     Err(e) => return Err(abort_segment(be_, rec.take(), e)),
                 };
@@ -6343,11 +6938,13 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
                         &fused_kv_write,
                         &fused_add,
                         &mode,
+                        live_kv_len,
                         &mut transient,
                         &mut dyn_args,
                         &mut pool,
                         &mut mmv_memo,
                         Some(arena_addr),
+                        aliases,
                     ) {
                         return Err(abort_segment(be_, rec.take(), e));
                     }
@@ -6366,15 +6963,18 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
             &fused_kv_write,
             &fused_add,
             &mode,
+            live_kv_len,
             &mut transient,
             &mut dyn_args,
             &mut pool,
             &mut mmv_memo,
             None,
+            aliases,
         ) {
             return Err(abort_segment(be_, rec.take(), e));
         }
     }
+    be_.op_math_end();
     for c in dyn_args.drain(..) {
         transient.extend([c.args, c.pm, c.pl, c.pacc]);
     }
@@ -6560,8 +7160,9 @@ fn sync_stream<'a>(
     Ok(())
 }
 
-/// The two arms of the non-coopmat tiled prefill GEMM tier (see the NON-COOPMAT doc in
-/// `lower_op`'s `Op::Linear` arm): dp4a mmq for integer-coded weights, the fma warptile for float.
+/// The arms of the non-coopmat tiled prefill GEMM tier (see the NON-COOPMAT doc in `lower_op`'s
+/// `Op::Linear` arm): dp4a mmq for integer-coded weights, the fma warptile for float, and the fp32
+/// K-quant tile for the K-quants on a device whose int8 dot is emulated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NcGemm {
     Mmq,
@@ -6598,6 +7199,279 @@ fn nc_gemm_choice(
     if kq_fma {
         Some(NcGemm::KqFma)
     } else if be_.caps().i8_dot && infr_core::tensor::moe_mmq_ok(dt) {
+    /// in-shader, for parts without fast int8 dot (GCN) where the dp4a mmq emulation is slow. It
+    /// carries the plan [`kq_fma_plan`] checked against the device: tile width and k slices.
+    KqFma {
+        bn: usize,
+        splits: usize,
+    },
+}
+
+/// The device facts a non-coopmat prefill choice reads: the capability bits, the kernel switches,
+/// the resolved tuning, and the widest grid a dispatch may name. Borrowed from a backend in
+/// production, and built from plain values in tests so the choice runs without a device.
+#[derive(Clone, Copy)]
+struct NcTier<'a> {
+    caps: &'a infr_core::backend::Capabilities,
+    vk: &'a infr_core::config::VulkanCfg,
+    tuning: &'a crate::tuning::Tuning,
+    /// `maxComputeWorkGroupCount[0]`, the fp32 K-quant tile's grid cap.
+    max_x: u32,
+}
+
+impl<'a> NcTier<'a> {
+    fn of(be_: &'a VulkanBackend) -> Self {
+        Self {
+            caps: be_.caps(),
+            vk: &be_.cfg().kernels.vulkan,
+            tuning: be_.tuning(),
+            max_x: be_.kernel_limits().workgroup_count_x,
+        }
+    }
+}
+
+/// Whether the fp32 K-quant prefill tile can serve a `Linear` of `dt` at
+/// `[m, in_f] x [out_f, in_f]ᵀ` on `t`'s device: a dtype it dequantizes, whole 256-element k blocks
+/// from an aligned weight base, a weight the tiled kernels can address, and a plan whose tile and
+/// grid the device can build and dispatch.
+fn kq_fma_covers(
+    t: NcTier<'_>,
+    dt: infr_core::DType,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    w_off: usize,
+) -> bool {
+    crate::gemm::native_gemm_kq_fma_supported(dt)
+        && in_f.is_multiple_of(256)
+        && w_off.is_multiple_of(256)
+        && !crate::recorder::bda_weight_breaches(dt, in_f, out_f, t.vk)
+        && kq_fma_plan_for(t, m, in_f, out_f).is_some()
+}
+
+/// [`kq_fma_plan`] against `t`'s device.
+fn kq_fma_plan_for(t: NcTier<'_>, m: usize, in_f: usize, out_f: usize) -> Option<(usize, usize)> {
+    kq_fma_plan(
+        m,
+        in_f,
+        out_f,
+        t.caps.compute_units.max(1) as usize,
+        t.caps.max_shared_memory_bytes,
+        t.max_x,
+    )
+}
+
+/// Whether a routed-expert FFN of `rows` rows can run its expert GEMMs on int8 activations: past
+/// the small-batch threshold (`moe.small_m`), on a device with the packed int8 dot, the resident
+/// and paged batched arms dot int8-quantized activations against the raw weight blocks. At or below
+/// the threshold the small-batch path runs the dequantising f32 GEMVs. Conservative: the batched
+/// arms' own shape and activation gates only narrow where this says yes, so a graph they would
+/// decline keeps the fp32 tile off too — the safe side.
+fn moe_prefill_runs_int8(t: NcTier<'_>, rows: usize) -> bool {
+    rows > t.tuning.moe_small_m && t.caps.i8_dot
+}
+
+/// The multi-row GEMV arm a `Linear` takes, or `None` when the tiled GEMMs take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MrowArm {
+    /// `linear_mmv_mrow_at`: activations quantized to int8, the dp4a dot over the raw weight blocks.
+    Int8,
+    /// `linear_native_mrow_at`: the f32 dequantising GEMV.
+    F32,
+}
+
+/// [`MrowArm`] for a `Linear` on `t`'s device at `[m, in_f] x [out_f, in_f]ᵀ` with a `dt` weight:
+/// the row bands ([`mrow_bands`], governed by `mmv_mrow.narrow_max_m`, `mmv_mrow.max_m`,
+/// `mmv_mrow.wide_out_f_max`, and `mmv_mrow.m16_wide_out_f_max`) and the int8 kernel's own gates —
+/// the packed int8 dot, `mmv_mrow.min_m`, `mmv_mrow.min_elems`, `mmv_mrow.max_out_f`, the builds
+/// and switches, and which dtype set `Graph::mtp_verify` picks. `None` takes the tiled tier.
+fn mrow_arm(
+    t: NcTier<'_>,
+    graph: &Graph,
+    dt: infr_core::DType,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+) -> Option<MrowArm> {
+    let mmv_gate = t.caps.i8_dot
+        && m >= t.tuning.mmv_mrow_min_m
+        && in_f * out_f >= t.tuning.mmv_mrow_min_elems
+        && out_f < t.tuning.mmv_mrow_max_out_f
+        && crate::gemm::native_mmv_mrow_kernel_name(dt).is_some()
+        && mrow_int8_dtype_ok(t.tuning, dt, graph.mtp_verify)
+        && !(graph.mtp_verify && t.tuning.mmv_mw_moe_float && graph.has_routed_experts())
+        && t.vk.mmv;
+    let mrow_tier = infr_core::tier::linear_tier(
+        m,
+        out_f,
+        &mrow_bands(
+            t.tuning.mmv_mrow_wide_out_f_max,
+            t.tuning.mmv_mrow_m16_wide_out_f_max,
+            t.tuning.mmv_mrow_narrow_max_m,
+            t.tuning.mmv_mrow_max_m,
+        ),
+    );
+    let in_band = |b: usize| mrow_tier == infr_core::tier::LinearTier::MultiRow { band: b };
+    let mrow16 = in_band(MROW16_BAND)
+        && mmv_gate
+        && crate::gemm::native_mmv_mrow_m16_kernel_name(dt).is_some()
+        && t.vk.mrow16;
+    if (in_band(MROW_BAND) || mrow16)
+        && in_f.is_multiple_of(32)
+        && crate::gemm::native_mrow_kernel_name(dt).is_some()
+        && t.vk.mrow
+        && !crate::recorder::bda_weight_breaches(dt, in_f, out_f, t.vk)
+    {
+        if mmv_gate {
+            Some(MrowArm::Int8)
+        } else {
+            Some(MrowArm::F32)
+        }
+    } else {
+        None
+    }
+}
+
+/// Whether every prefill computation in `graph` runs on a float arm with the fp32 K-quant tile
+/// available: no `Linear` of more than one row takes an int8-activation kernel ([`MrowArm::Int8`],
+/// or the dp4a `mmq` tile for a weight [`kq_fma_covers`] cannot serve), and no routed-expert FFN of
+/// more than one row runs its batched int8 expert GEMMs ([`moe_prefill_runs_int8`]).
+///
+/// The fp32 K-quant tile is chosen only there. Mixing f32 prefill Linears with int8-activation ones
+/// in one phase measured further from the CPU reference than all-int8 (gemma-3-1b: prefill KL
+/// 0.7447 against the Int8 row's 0.52 bound — `docs/gpu-tolerance.md`, "Mixing f32 and int8 prefill
+/// Linears", which says the cause is not established beyond that model); plan 23 calls such a
+/// phase a defect, never a looser class. Decode rows (`m == 1`) are not part of the phase and do
+/// not count.
+///
+/// A PART of a routed forward (a multi-GPU segment, a layer span) can hold the Linears and not the
+/// `MoeFfn`; it is judged by [`Graph::has_routed_experts`] and its own token rows, so the model's
+/// int8 experts still refuse the tile there.
+fn prefill_is_f32_only(t: NcTier<'_>, graph: &Graph) -> bool {
+    let flat = graph.ops.iter().all(|op| match op {
+        Op::Linear {
+            weight,
+            m,
+            in_f,
+            out_f,
+            w_off,
+            ..
+        } => {
+            let (m, in_f, out_f, w_off) = (
+                *m as usize,
+                *in_f as usize,
+                *out_f as usize,
+                *w_off as usize,
+            );
+            if m <= 1 {
+                return true;
+            }
+            let dt = graph.desc(*weight).dtype;
+            // `quant_linear` dispatches the int8 `native_mmv_q2_warp_mrow` verify twin ahead of
+            // `mrow_arm`, including shapes where `mrow_arm` returns `F32` (e.g. `m = 2 < min_m`) or
+            // `None` (e.g. `m = 9..=16` past `m16_wide_out_f_max`).
+            if q2_warp_choice(
+                t.caps,
+                t.vk,
+                t.tuning,
+                dt,
+                m,
+                in_f,
+                out_f,
+                w_off,
+                graph.mtp_verify,
+                t.tuning.mmv_mw_moe_float && graph.has_routed_experts(),
+                crate::recorder::bda_weight_breaches(dt, in_f, out_f, t.vk),
+            )
+            .is_some()
+            {
+                return false;
+            }
+            match mrow_arm(t, graph, dt, m, in_f, out_f) {
+                // The routing sends this row to the int8 multi-row GEMV: the phase is not f32.
+                Some(MrowArm::Int8) => return false,
+                // …and to the f32 dequant multi-row GEMV when it goes the other way, which the
+                // mmq test below would otherwise re-judge (a weight the tile cannot cover, or one
+                // under the int8 floor, is f32 here and must not refuse the tile).
+                Some(MrowArm::F32) => return true,
+                None => {}
+            }
+            let gemm_ok = out_f.is_multiple_of(64) && in_f.is_multiple_of(32);
+            !(gemm_ok
+                && t.vk.mmq_fallback
+                && !t.caps.f16_coopmat()
+                && t.caps.i8_dot
+                && infr_core::tensor::moe_mmq_ok(dt)
+                && !kq_fma_covers(t, dt, m, in_f, out_f, w_off))
+        }
+        // `x` is a flat `[batch * ne]` activation (the seam's `hn`), so the token rows are its
+        // numel over `ne` — the same division the lowering makes below. `shape.first()` would read
+        // `batch * ne` and call every real routed prefill an int8 one.
+        Op::MoeFfn { x, ne, .. } => {
+            let rows = graph.desc(*x).numel() / (*ne as usize).max(1);
+            !moe_prefill_runs_int8(t, rows)
+        }
+        _ => true,
+    });
+    if !flat {
+        return false;
+    }
+    // A PART of a routed forward can hold the Linears and not the `MoeFfn` (a multi-GPU segment, a
+    // layer span), yet the model's experts still run the batched int8 GEMM beside it. Such a graph
+    // carries `part_of_routed`, so judge it by its own token rows — every op of a part shares the
+    // batch — and refuse the tile there too.
+    if graph.has_routed_experts() && !graph.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. })) {
+        let rows = graph.ops.iter().find_map(|op| match op {
+            Op::Linear { m, .. } if *m > 1 => Some(*m as usize),
+            _ => None,
+        });
+        if rows.is_some_and(|rows| moe_prefill_runs_int8(t, rows)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Which non-coopmat tiled GEMM serves a `dt` Linear of `m` rows whose shape passed `gemm_ok`, or
+/// `None` when the device has f16 coopmat (the coopmat tier owns it), `INFR_NO_MMQ_FALLBACK`
+/// disabled the tier, or no build covers `dt`. Shared by `quant_linear` and `float_linear`.
+#[allow(clippy::too_many_arguments)]
+fn nc_gemm_choice(
+    t: NcTier<'_>,
+    graph: &Graph,
+    dt: infr_core::DType,
+    gemm_ok: bool,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    w_off: usize,
+) -> Option<NcGemm> {
+    if !gemm_ok || t.caps.f16_coopmat() || !t.vk.mmq_fallback {
+        return None;
+    }
+    // A K-quant tile needs whole superblocks along k and an aligned weight base, and a plan this
+    // device can build and dispatch; anything else falls through to the arms below. A weight past
+    // the BDA addressing cap is declined too: the tiled GEMMs cannot read it, and the caller's
+    // kernel choice for it must be the one it makes with the parameter off. The whole prefill must
+    // be f32 first: an int8-activation Linear beside an f32 one is a mixed phase, and the tile is
+    // not chosen into one (see `prefill_is_f32_only`).
+    let kq_fma = if t.tuning.gemm_kq_fma
+        && kq_fma_covers(t, dt, m, in_f, out_f, w_off)
+        && prefill_is_f32_only(t, graph)
+    {
+        kq_fma_plan_for(t, m, in_f, out_f)
+    } else {
+        None
+    };
+    if let Some((bn, splits)) = kq_fma {
+        // One slice always fits where the plan's did: the grid only narrows.
+        let splits = if t.tuning.gemm_kq_fma_split_k {
+            splits
+        } else {
+            1
+        };
+        Some(NcGemm::KqFma { bn, splits })
+    } else if t.caps.i8_dot && infr_core::tensor::moe_mmq_ok(dt) {
         Some(NcGemm::Mmq)
     } else if crate::gemm::native_gemm_fma_kernel_name(dt).is_some() {
         Some(NcGemm::Fma)
@@ -6694,34 +7568,12 @@ fn quant_linear(
     // re-streams the weight per row. 7900 XTX, 8B Q4_K shapes: m=2 is 5.6-8.3x the GEMM
     // route, m=4 1.4-4.1x, m=8 1.7-2.6x — EXCEPT very wide n at m>=5 (gate+up n=24576:
     // 384 tiles fill the GPU and the mrow's per-thread m*32-FMA inner loop turns
-    // ALU-bound), so m=5..8 gates on out_f <= 8192 (<=128 tiles = the GEMM-underfill
-    // regime). Writes exactly m rows (no padded-dst dance). Formats without an mrow
+    // ALU-bound on some shapes), so m=5..8 gates on `out_f <= mmv_mrow.wide_out_f_max`
+    // (default 65536). Writes exactly m rows (no padded-dst dance). Formats without an mrow
     // build fall through to the GEMM; INFR_NO_MROW forces the old route (A/B).
-    // The int8 dp4a mrow's own gates (see the block comment below) — hoisted so the
-    // 9..=16 tier can require them UP FRONT: unlike m<=8 there is no dequant-mrow
-    // fallback above 8 rows, so entering the tier is only legal when the int8 kernel is
-    // actually dispatchable.
-    let mmv_gate = be_.caps().i8_dot
-        && in_f * out_f >= 8 << 20
-        && out_f < 65536
-        && crate::gemm::native_mmv_mrow_kernel_name(dt).is_some()
-        && mrow_int8_dtype_ok(be_.caps(), &be_.cfg().kernels.vulkan, dt, graph.mtp_verify)
-        && be_.cfg().kernels.vulkan.mmv;
-    // rows 9..=16 int8 mrow tier (INFR_NO_MROW16 A/B escape): the MTP spec-verify batch
-    // once its rollback window carries a few committed rows on top of the n_max drafts.
-    // These shapes previously fell through to the split-K coopmat tile, which streams the
-    // same weight at 2-4x the per-row cost at this m (9B mtp128 measured: q4k down-proj
-    // m=11 sk_ag 148us vs mmvr m=7 67.5us; q6k 194us). Same out_f <= 8192 wide-n cutoff
-    // as m=5..8 (the GEMM tiles win on gate_up-wide shapes), same formats as the m<=8
-    // int8 tier (others keep the GEMM route — no dequant mrow above 8 rows).
-    // The two bands' SHAPE arithmetic lives in `MROW_BANDS` (shared policy); the
-    // capability half — kernel builds, dtype sets, caps, env hatches — stays here.
-    let mrow_tier = infr_core::tier::linear_tier(m, out_f, &MROW_BANDS);
-    let in_band = |b: usize| mrow_tier == infr_core::tier::LinearTier::MultiRow { band: b };
-    let mrow16 = in_band(MROW16_BAND)
-        && mmv_gate
-        && crate::gemm::native_mmv_mrow_m16_kernel_name(dt).is_some()
-        && be_.cfg().kernels.vulkan.mrow16;
+    // The multi-row GEMV tier's decision (the row bands, and the int8 kernel's own gates — see
+    // `mrow_arm`) is shared with `prefill_is_f32_only`, so the f32-only prefill gate reads the
+    // same bands this routing takes.
     // The fp32 K-quant GEMVs (`gemv.kq_fma`): the decode row and the MTP verify batch are
     // dispatched HERE, from one predicate and ahead of every int8 route, so the two cannot land
     // on different numerics. The verify twin is bit-identical to the decode kernel row for row;
@@ -6730,6 +7582,17 @@ fn quant_linear(
     // decode int8-quantized. The int8 bands' own gates (an accelerated dot, a weight size
     // floor, an output width cutoff) likewise say nothing about what decode took.
     if let Some(wb) = w.buffer {
+        match kq_warp_gemv(be_, graph, dt, m, in_f, out_f, w_off) {
+            Some(KqFma::Decode) => {
+                rec.linear_kq_warp(dt, wb, w_off, xb, None, y, in_f, out_f);
+                return Ok(());
+            }
+            Some(KqFma::Verify) => {
+                rec.linear_kq_warp_mrow(dt, wb, w_off, xb, y, m, in_f, out_f);
+                return Ok(());
+            }
+            None => {}
+        }
         match kq_fma_gemv(be_, graph, dt, m, in_f, out_f, w_off) {
             Some(KqFma::Decode) => {
                 rec.linear_kq_fma(dt, wb, w_off, xb, None, y, in_f, out_f);
@@ -6765,31 +7628,94 @@ fn quant_linear(
             rec.linear_kq_fma_mrow(dt, wb, w_off, xb, y, m, in_f, out_f);
             return Ok(());
         }
+    match q2_warp_gemv(be_, graph, dt, m, in_f, out_f, w_off) {
+        Some(Q2Warp::Decode(mode)) => {
+            let nblk = in_f / 32;
+            let qa = pooled(pool, be_, "mmv_qa", in_f)?;
+            let dact = pooled(pool, be_, "mmv_dact", nblk * 2)?;
+            let sact = pooled(pool, be_, "mmv_sact", nblk * 2)?;
+            if memo_prev != Some((*x, 1, in_f, "mmv")) {
+                rec.quant_q8(
+                    xb,
+                    pool[&qa].as_ref(),
+                    pool[&dact].as_ref(),
+                    pool[&sact].as_ref(),
+                    1,
+                    in_f,
+                );
+            }
+            *mmv_memo = Some((*x, 1, in_f, "mmv"));
+            rec.linear_mmv_q2_warp_mode_at(
+                w.addr,
+                w_off,
+                pool[&qa].as_ref(),
+                pool[&dact].as_ref(),
+                None,
+                y,
+                in_f,
+                out_f,
+                mode,
+            );
+            return Ok(());
+        }
+        Some(Q2Warp::Verify(mode)) => {
+            let nblk = in_f / 32;
+            let qa = pooled(pool, be_, "mmvr_qa", m * in_f)?;
+            let dact = pooled(pool, be_, "mmvr_dact", m * nblk * 2)?;
+            let sact = pooled(pool, be_, "mmvr_sact", m * nblk * 2)?;
+            if memo_prev != Some((*x, m, in_f, "mmvr")) {
+                rec.quant_q8(
+                    xb,
+                    pool[&qa].as_ref(),
+                    pool[&dact].as_ref(),
+                    pool[&sact].as_ref(),
+                    m,
+                    in_f,
+                );
+            }
+            *mmv_memo = Some((*x, m, in_f, "mmvr"));
+            rec.linear_mmv_q2_warp_mrow_mode_at(
+                w.addr,
+                w_off,
+                pool[&qa].as_ref(),
+                pool[&dact].as_ref(),
+                y,
+                m,
+                in_f,
+                out_f,
+                mode,
+            );
+            return Ok(());
+        }
+        None => {}
+    }
+    // The multi-row GEMVs index the weight in u32 and are not chunked, so a weight past the
+    // addressing cap leaves this tier for the chunked per-row GEMV (`mrow_arm` declines it).
+    if let Some(arm) = mrow_arm(NcTier::of(be_), graph, dt, m, in_f, out_f) {
         // Int8 dp4a multi-row GEMV: quantize the m activation rows once (`quant_q8`), then
         // integer-dot the raw weight blocks against ALL rows — the dequant mrow's
         // per-sub-block scalar byte-extract dequant is the m-batch GEMV cost on ALU-bound
         // shapes (E2B pp4@d4096: GEMV class 21.0 → 17.0us/op, pp4 366 → 383 t/s). Dtype
-        // eligibility is `mrow_int8_dtype_ok(caps, dt, graph.mtp_verify)`: an MTP-verify
+        // eligibility is `mrow_int8_dtype_ok(tuning, dt, graph.mtp_verify)`: an MTP-verify
         // batch (`Graph::mtp_verify`) is gated to the SAME dtype set as the m=1 decode
-        // tier (`mmv_int8_decode_dtypes`) — int8 in both streams or in neither, never
+        // tier (`mmv_mw.decode_int8`) — int8 in both streams or in neither, never
         // split (that split IS the Q5_K token-divergence bug; `mmv_mrow_symmetric_q2k_q3k`
         // proves the two kernels agree once both are on). Ordinary prefill instead reads
         // `mrow_int8_prefill_dtypes` — every measured win, independent of the decode set.
-        // Gates:
-        //  • m >= 3: m=2 is the single-head MTP spec-verify shape, whose accept loop
-        //    holds a hard output-identical-to-target-greedy bar (`mtp_spec_matches_
-        //    target_only_greedy`) — int8-quantized activations perturb the verify logits
-        //    enough to risk argmax flips vs the m=1 decode GEMV, so that shape keeps the
-        //    f32-dequant mrow.
-        //  • weight >= 8M elements: below that the kernel is dispatch-latency-floor
-        //    bound (the int8 math saves nothing) and the extra quant_q8 bubble is a pure
-        //    loss — qwen3-0.6b (all projections < 8M) measured pp4@d4096 934 → 854 t/s
-        //    ungated, and E2B's own win came from its gu/down (9.4-18.9M elems).
-        //  • out_f < 65536: the vocab-sized lm_head GEMV is pure weight-bandwidth (the
-        //    dequant ALU hides fully behind the stream) — the int8 form measured a hair
-        //    SLOWER there (qwen3-0.6b pp4@d4096 931 vs 916 with lm_head included).
+        // Gates (tunable via `mmv_mrow.min_m`, `mmv_mrow.min_elems`, `mmv_mrow.max_out_f`,
+        // `mmv_mrow.wide_out_f_max`, `mmv_mrow.m16_wide_out_f_max`):
+        //  • m >= mmv_mrow.min_m (default 3): m=2 is the single-head MTP spec-verify shape,
+        //    which keeps the f32-dequant mrow by default.
+        //  • weight >= mmv_mrow.min_elems (default 8M): below that the kernel is
+        //    dispatch-latency-floor bound on fast discrete GPUs and the extra quant_q8 bubble
+        //    costs more than the int8 dot saves.
+        //  • out_f < mmv_mrow.max_out_f (default 65536): keeps vocab-sized lm_head projections
+        //    off the int8 multi-row GEMV by default.
+        //  • out_f <= mmv_mrow.wide_out_f_max (default 65536) for m = 5..=8, and
+        //    out_f <= mmv_mrow.m16_wide_out_f_max (default 65536) for m = 9..=16: controls whether
+        //    wide projections (such as fused gate+up) stay on multi-row GEMV or move to tiled GEMM.
         // Same INFR_NO_MMV escape as the m=1 mmv (A/B).
-        if m >= 3 && mmv_gate {
+        if arm == MrowArm::Int8 {
             let nblk = in_f / 32;
             let qa = pooled(pool, be_, "mmvr_qa", m * in_f)?;
             let dact = pooled(pool, be_, "mmvr_dact", m * nblk * 2)?;
@@ -6860,7 +7786,12 @@ fn quant_linear(
     // scalar GEMVs (the field-measured 10-30x prefill gap; decode was already at parity).
     // This tier remains the Arc DEFAULT; the opt-in `cm8_ok` XMX tier above takes only
     // the Linears it covers, and only under INFR_CM_8X8=1.
-    // Two arms (`nc_gemm_choice`), same padded-dst convention as `is_gemm`:
+    // Three arms (`nc_gemm_choice`), same padded-dst convention as `is_gemm`:
+    //  • `NcGemm::KqFma`: the tuning parameter `gemm.kq_fma` (off unless set; see its rule)
+    //    and a Q4_0/Q4_K/Q6_K weight whose plan fits the device (`kq_fma_plan`) → the fp32
+    //    K-quant tile (`matmul_kq_fma_at`, native_gemm_kq_fma.comp — f32 activations, no int8
+    //    prepass).
+    //    A shape it declines takes the arms below.
     //  • `NcGemm::Mmq` (`nc_mmq`): weight dtype in `infr_core::tensor::MOE_MMQ_DTYPES` +
     //    `caps.i8_dot` → the DENSE dp4a mmq GEMM family (`matmul_mmq_at` — the same shader
     //    code the batched MoE expert path already gates on `i8_dot` alone, base-grid
@@ -6869,11 +7800,13 @@ fn quant_linear(
     //  • `NcGemm::Fma` (`nc_fma`): f16/bf16/f32 weights (no integer codes to dp4a) → the
     //    shared-memory fma warptile (`matmul_fma_at`, native_gemm_fma.comp — no subgroup
     //    ops, no f16 exts; bf16 reads stay native, no f32 upconvert).
-    // Both read the weight by 64-bit address, so a streamed weight takes the same tier.
+    // All read the weight by 64-bit address, so a streamed weight takes the same tier.
     // Exercisable on coopmat hardware via INFR_NO_COOPMAT=1 (lib.rs's force-disable test
     // knob — drops the device feature itself, a faithful simulation). INFR_NO_MMQ_FALLBACK=1
     // disables the WHOLE tier (both arms) for A/B against the scalar floor.
     let nc = nc_gemm_choice(be_, dt, gemm_ok, in_f, w_off);
+    // disables the WHOLE tier (every arm) for A/B against the scalar floor.
+    let nc = nc_gemm_choice(NcTier::of(be_), graph, dt, gemm_ok, m, in_f, out_f, w_off);
     // A `>= 2^32`-element weight (a big-vocab lm_head/embed) can only take the CHUNKED GEMV
     // (decode m=1, or the per-input-row GEMV) — the tiled coopmat/nc GEMMs below decode a
     // 64-row weight tile that can't be split into single input rows, so a breach on this
@@ -6927,7 +7860,7 @@ fn quant_linear(
             // fp8 (E4M3) cooperative-matrix (WMMA) prefill GEMM — Q8_0 only
             // (crates/infr-vulkan/shaders/native_gemm_f8cm_q8_0.comp). `caps.f8_coopmat` is
             // hardware enumeration only (RDNA4/Navi44 confirmed, see lib.rs `has_f8_coopmat`);
-            // this dispatch ALSO requires `INFR_F8_COOPMAT=1` (default off) because — unlike
+            // this dispatch ALSO requires `gemm_f8cm.enabled = true` (default off) because — unlike
             // `i8cm_ok` below — this kernel hasn't been run/measured on real fp8-coopmat
             // hardware at all yet (this dev box has none), so the opt-in stays until an RDNA4
             // pass validates correctness. Checked AHEAD of `i8cm_ok`: both are Q8_0-only
@@ -6946,24 +7879,25 @@ fn quant_linear(
             let f8cm_ok = matches!(dt, infr_core::DType::Q8_0)
                 && be_.caps().f8_coopmat()
                 && (f8_wide || f8_narrow)
-                && be_.cfg().kernels.vulkan.f8_coopmat;
+                && be_.tuning().gemm_f8cm_enabled;
             // `i8_coopmat_ready` is `caps.i8_coopmat()` AND the `INFR_I8_COOPMAT=1` opt-in
-            // AND this driver having PASSED the accumulator-layout known-answer probe at
-            // init (see `VulkanBackend::verify_i8_coopmat_layout`): the kernel's
+            // AND the accumulator-layout known-answer probe at init having recognised this
+            // driver's layout (see `VulkanBackend::verify_i8_coopmat_layout`): the kernel's
             // in-fragment descale reads accumulator elements at a mapping that is fixed per
-            // implementation, so enumeration alone does not make it safe to dispatch.
+            // implementation, so enumeration alone does not make it safe to dispatch, and the
+            // recognised layout picks the build the recorder dispatches.
             let i8cm_ok = matches!(dt, infr_core::DType::Q8_0) && be_.i8_coopmat_ready();
             // NATIVE bf16 cooperative-matrix (WMMA) prefill GEMM — the `-DBF16CM` build of the
             // SAME production kernel (crates/infr-vulkan/shaders/native_gemm_warp.comp) that
-            // `native_gemm_warp_bf16` (the f16-clamped path below) already uses; only the
+            // `native_gemm_warp_bf16` (the f16-operand path below) already uses; only the
             // coopmat A/B operand type differs, so it should match that kernel's speed while
             // keeping bf16's full exponent range. `caps.bf16_coopmat` is hardware enumeration
             // only (RDNA4/Navi44 confirmed, see lib.rs `has_bf16_coopmat`); this dispatch ALSO
-            // requires `INFR_BF16_COOPMAT=1` (default off) because this variant hasn't been
+            // requires `gemm_bf16cm.enabled = true` (default off) because this variant hasn't been
             // run/measured on real bf16-coopmat hardware at all yet (this dev box has none), so
             // the opt-in stays until an RDNA4 pass validates correctness. Default behavior
             // (unset) is completely unaffected: Bf16 keeps routing through the existing
-            // `native_dense_supported` arm below (`native_gemm_warp_bf16`, the f16-clamped
+            // `native_dense_supported` arm below (`native_gemm_warp_bf16`, the f16-operand
             // path), byte-identical to before this branch existed. Shape gate mirrors
             // `f8_wide`/`f8_narrow`: WIDE (BN=256, BK=32) needs out_f%256==0 && in_f%32==0;
             // NARROW_N (BN=128, BK=64) needs out_f%128==0 && in_f%64==0.
@@ -6973,7 +7907,7 @@ fn quant_linear(
             let bf16cm_ok = matches!(dt, infr_core::DType::Bf16)
                 && be_.caps().bf16_coopmat()
                 && (bf16cm_wide || bf16cm_narrow)
-                && be_.cfg().kernels.vulkan.bf16_coopmat;
+                && be_.tuning().gemm_bf16cm_enabled;
             let i8cm_kq_tile = if be_.i8cm_kq_ready() {
                 i8cm_kq_choice(
                     dt,
@@ -7006,7 +7940,7 @@ fn quant_linear(
                 let qa = pooled(pool, be_, "f8cm_qa", m * in_f)?;
                 let srow = pooled(pool, be_, "f8cm_srow", m * 4)?;
                 rec.quant_f8_row(xb, pool[&qa].as_ref(), pool[&srow].as_ref(), m, in_f);
-                // INFR_F8_PREPACK=1 (requires INFR_F8_COOPMAT=1 too, since it only takes
+                // INFR_F8_PREPACK=1 (requires gemm_f8cm.enabled=true too, since it only takes
                 // effect inside this arm): bakes the Q8_0 block scale into an E4M3 weight
                 // buffer ONCE via `repack_q8_to_f8`, then the GEMM's Bs staging reads that
                 // buffer DIRECTLY — no in-shader dqblk. Isolates whether removing the
@@ -7030,6 +7964,7 @@ fn quant_linear(
                         out_f,
                     );
                 } else {
+                    let use_cm2 = crate::gemm::f8cm_coopmat2_ok(be_.caps(), be_.tuning());
                     rec.matmul_f8cm_q8_0(
                         pool[&qa].as_ref(),
                         pool[&srow].as_ref(),
@@ -7039,6 +7974,7 @@ fn quant_linear(
                         m,
                         in_f,
                         out_f,
+                        use_cm2,
                     );
                 }
             } else if let Some(wb) = bound(i8cm_ok) {
@@ -7188,17 +8124,17 @@ fn quant_linear(
         )?;
     } else if native_dense_supported(dt) {
         // Decode (m=1) on int-dot-capable K-quants → mmv (see the fused-add branch above).
-        // Wave32-native GPUs take the multi-warp dp4a route first (`mmv_mw_choice`); AMD
-        // falls through to the scalar GEMV (default) or the old mmv (INFR_MMV_DECODE=1).
+        // The int8 decode GEMV goes first where `mmv_mw_choice` offers it; otherwise the
+        // scalar GEMV (default) or the old mmv (INFR_MMV_DECODE=1).
         // A `>= 2^32`-element lm_head is chunk-covered on the native dequant GEMV
         // (`linear_native`, the `else` below) but NOT on this multi-warp int8 dp4a mmv
         // route — route a breaching weight to the chunked path rather than wrap its u32
         // index (issue #77). Only lm_head/embed can breach; the tier skipped here matters
         // only for a 256k-vocab model's single vocab GEMV.
-        let mw = if m == 1
+        let mw = m == 1
             && !crate::recorder::bda_weight_breaches(dt, in_f, out_f, &be_.cfg().kernels.vulkan)
-        {
-            mmv_mw_choice(
+            && !moe_decode_float(be_, graph)
+            && mmv_mw_choice(
                 be_.caps(),
                 &be_.cfg().kernels.vulkan,
                 be_.tuning(),
@@ -7206,11 +8142,8 @@ fn quant_linear(
                 in_f,
                 out_f,
                 false,
-            )
-        } else {
-            None
-        };
-        if let Some(warps) = mw {
+            );
+        if mw {
             // FUSE_QUANT opt-in: inline activation quantization, skip the
             // separate quant_q8 dispatch. Only some dtypes have that build.
             if be_.cfg().kernels.vulkan.mmv_fuse_quant
@@ -7277,6 +8210,21 @@ fn quant_linear(
                 unreachable!("kq_fma_gemv_ok implies a resident weight buffer")
             };
             rec.linear_kq_fma(dt, wb, w_off, xb, None, y, in_f, out_f);
+            // Same kernel/reduction as the m>=3 verify tier, dispatched at rows=1 — see the
+            // fused-add branch above and `mmv_mw_choice`'s doc.
+            rec.linear_mmv_mrow_at(
+                dt,
+                w.addr,
+                w_off,
+                pool[&qa].as_ref(),
+                pool[&dact].as_ref(),
+                pool[&sact].as_ref(),
+                None,
+                y,
+                1,
+                in_f,
+                out_f,
+            );
         } else if m == 1
             && mmv_decode_enabled(&be_.cfg().kernels.vulkan)
             && be_.caps().i8_dot
@@ -7325,7 +8273,8 @@ fn quant_linear(
     Ok(())
 }
 
-/// Record one tiled dp4a-mmq or fma-warptile prefill GEMM reading the weight at the 64-bit address
+/// Record one tiled non-coopmat prefill GEMM (`kind`: dp4a mmq, fma warptile or fp32 K-quant
+/// tile) reading the weight at the 64-bit address
 /// `w_addr` (a resident weight's BDA, or a streamed slot's arena base) plus element offset `w_off`.
 /// Same padded-dst dance as every tiled tier (`with_padded_dst`): the GEMM writes ceil(m/64)*64
 /// rows. The caller has already checked the grid and `bda_weight_breaches` (refusing the op on the
@@ -7363,45 +8312,182 @@ fn nc_prefill_gemm(
                 let qa = pooled(pool, be_, "mmq_qa", mpad * in_f)?;
                 let dact = pooled(pool, be_, "mmq_dact", mpad * nblk * 2)?;
                 let sact = pooled(pool, be_, "mmq_sact", mpad * nblk * 2)?;
+                // Two-code activations (tuning parameter `gemm.mmq_lo`, quant_q8.comp's `-DLO`):
+                // the second code and its sum in scratch of their own. A dtype with a `-DACT_LO`
+                // build that fits this device reads both codes in one dispatch; the others run
+                // their plain GEMM once per code, the second pass on the first code's scale, and
+                // add its output scaled down to the second code's step.
+                // A format whose GEMM reads the block sum needs a fused build (the plain GEMM
+                // cannot take the second code's sum on its scale): every such format has one.
+                let kq = dp4a_kq_ok(be_.tuning(), dt, m, in_f, out_f, w_off);
+                let kq_lo = kq
+                    && crate::gemm::native_gemm_dp4a_kq_lo_spv(dt).is_some()
+                    && crate::gemm::dp4a_kq_lo_shared_bytes(dt)
+                        <= be_.caps().max_shared_memory_bytes as usize;
+                let mmq_lo = crate::gemm::native_gemm_mmq_lo_spv(dt).is_some();
+                let lo = be_.tuning().gemm_mmq_lo
+                    && (kq_lo || mmq_lo || !infr_core::tensor::moe_mmq_needs_sact(dt));
+                // The dp4a GEMM's two-code build where it fits, else the wide or 64x64 mmq tile.
+                let kq = if lo && !kq_lo && mmq_lo { false } else { kq };
+                let wide = !kq
+                    && mmq_wide_ok(
+                        be_.tuning(),
+                        be_.caps().max_shared_memory_bytes as usize,
+                        dt,
+                        lo,
+                        m,
+                        in_f,
+                        out_f,
+                        w_off,
+                    );
+                let fused = lo
+                    && if kq {
+                        kq_lo
+                    } else if wide {
+                        true
+                    } else {
+                        mmq_lo
+                    };
+                let lo_bufs = if lo {
+                    Some((
+                        pooled(pool, be_, "mmq_qlo", mpad * in_f)?,
+                        pooled(pool, be_, "mmq_slo", mpad * nblk * 4)?,
+                    ))
+                } else {
+                    None
+                };
+                // Only the two-pass arm needs a second output, so only it pools one.
+                let lo_out = if lo && !fused {
+                    Some(pooled(pool, be_, "mmq_lo_out", mpad * out_f * 4)?)
+                } else {
+                    None
+                };
                 // Its own memo tag: these buffers are sized to whole 64-row tiles, so they are
                 // the int8 coopmat arm's (`"mmq"`) only when m happens to be a multiple of 64.
-                if memo_prev != Some((*x, m, in_f, "mmq_nc")) {
-                    rec.quant_q8(
-                        xb,
-                        pool[&qa].as_ref(),
-                        pool[&dact].as_ref(),
-                        pool[&sact].as_ref(),
-                        m,
-                        in_f,
+                // The two-code quantizer rounds its first code differently, so it has a tag too.
+                let tag = if lo { "mmq_nc_lo" } else { "mmq_nc" };
+                if memo_prev != Some((*x, m, in_f, tag)) {
+                    match &lo_bufs {
+                        Some((qlo, slo)) => rec.quant_q8_lo(
+                            xb,
+                            pool[&qa].as_ref(),
+                            pool[&dact].as_ref(),
+                            pool[&sact].as_ref(),
+                            pool[qlo].as_ref(),
+                            pool[slo].as_ref(),
+                            m,
+                            in_f,
+                        ),
+                        None => rec.quant_q8(
+                            xb,
+                            pool[&qa].as_ref(),
+                            pool[&dact].as_ref(),
+                            pool[&sact].as_ref(),
+                            m,
+                            in_f,
+                        ),
+                    }
+                }
+                *mmv_memo = Some((*x, m, in_f, tag));
+                let (q, d, s) = (
+                    pool[&qa].as_ref(),
+                    pool[&dact].as_ref(),
+                    pool[&sact].as_ref(),
+                );
+                if let (true, Some((qlo, slo))) = (fused, &lo_bufs) {
+                    let (ql, sl) = (pool[qlo].as_ref(), pool[slo].as_ref());
+                    if kq {
+                        rec.matmul_dp4a_kq_lo(
+                            dt,
+                            [q, d, s],
+                            [ql, sl],
+                            w_addr,
+                            w_off,
+                            out,
+                            m,
+                            in_f,
+                            out_f,
+                        );
+                    } else if wide {
+                        rec.matmul_mmq_wide_lo_at(
+                            dt,
+                            be_.tuning().gemm_mmq_wide,
+                            [q, d, s, ql, sl],
+                            w_addr,
+                            w_off,
+                            out,
+                            m,
+                            in_f,
+                            out_f,
+                        );
+                    } else {
+                        rec.matmul_mmq_lo_at(
+                            dt,
+                            [q, d, s, ql, sl],
+                            w_addr,
+                            w_off,
+                            out,
+                            m,
+                            in_f,
+                            out_f,
+                        );
+                    }
+                    return Ok(());
+                }
+                let gemm = |q: &dyn Buffer, d: &dyn Buffer, s: &dyn Buffer, o: &dyn Buffer| {
+                    if kq {
+                        rec.matmul_dp4a_kq(dt, q, d, s, w_addr, w_off, o, m, in_f, out_f);
+                    } else if wide {
+                        rec.matmul_mmq_wide_at(
+                            dt,
+                            be_.tuning().gemm_mmq_wide,
+                            q,
+                            d,
+                            s,
+                            w_addr,
+                            w_off,
+                            o,
+                            m,
+                            in_f,
+                            out_f,
+                        );
+                    } else {
+                        rec.matmul_mmq_at(dt, q, d, s, w_addr, w_off, o, m, in_f, out_f);
+                    }
+                };
+                gemm(q, d, s, out);
+                if let (Some((qlo, slo)), Some(lo_out)) = (&lo_bufs, &lo_out) {
+                    let lo_out = pool[lo_out].as_ref();
+                    gemm(pool[qlo].as_ref(), d, pool[slo].as_ref(), lo_out);
+                    // The tiled GEMMs write whole 64-row tiles; only the m real rows are added.
+                    rec.add_scaled(
+                        lo_out,
+                        out,
+                        1.0 / crate::recorder::QUANT_Q8_LO_DIV,
+                        m * out_f,
                     );
                 }
-                *mmv_memo = Some((*x, m, in_f, "mmq_nc"));
-                if dp4a_kq_ok(&be_.cfg().kernels.vulkan, dt, m, in_f, out_f, w_off) {
-                    rec.matmul_dp4a_kq(
+            }
+            NcGemm::Fma => rec.matmul_fma_at(dt, xb, w_addr, w_off, out, m, in_f, out_f),
+            NcGemm::KqFma { bn, splits } => {
+                if splits > 1 {
+                    let mpad = m.div_ceil(64) * 64;
+                    let pk = pooled(pool, be_, "kq_splitk_part", splits * mpad * out_f * 4)?;
+                    rec.matmul_kq_fma_splitk_at(
                         dt,
-                        pool[&qa].as_ref(),
-                        pool[&dact].as_ref(),
-                        pool[&sact].as_ref(),
+                        bn,
+                        xb,
                         w_addr,
                         w_off,
+                        pool[&pk].as_ref(),
                         out,
                         m,
                         in_f,
                         out_f,
+                        splits,
                     );
                 } else {
-                    rec.matmul_mmq_at(
-                        dt,
-                        pool[&qa].as_ref(),
-                        pool[&dact].as_ref(),
-                        pool[&sact].as_ref(),
-                        w_addr,
-                        w_off,
-                        out,
-                        m,
-                        in_f,
-                        out_f,
-                    );
+                    rec.matmul_kq_fma_at(dt, bn, xb, w_addr, w_off, out, m, in_f, out_f);
                 }
             }
             NcGemm::Fma => rec.matmul_fma_at(dt, xb, w_addr, w_off, out, m, in_f, out_f),
@@ -7455,6 +8541,49 @@ fn kq_fma_split_plan(
         Some(n) => n.clamp(1, 8),
         None => (cu * 8).div_ceil(grid).next_power_of_two().clamp(1, 8),
     };
+/// Tile width and k-slice count of the fp32 K-quant prefill GEMM (`native_gemm_kq_fma.comp`) for
+/// an `[m, in_f] x [out_f, in_f]ᵀ` product on a device with `cu` compute units, `shared` bytes of
+/// `maxComputeSharedMemorySize` and `max_x` of `maxComputeWorkGroupCount[0]`, or `None` when no
+/// build fits that device: no tile's shared memory fits, or the grid is wider than `max_x` even at
+/// one k slice (the kernel recovers its tile from `gl_WorkGroupID.x` alone, so its grid cannot be
+/// split; k slices past the limit are dropped first). The wide
+/// tile is taken only when its shared memory fits and it still gives every compute unit a
+/// workgroup.
+fn kq_fma_plan(
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    cu: usize,
+    shared: u32,
+    max_x: u32,
+) -> Option<(usize, usize)> {
+    use crate::gemm::{native_gemm_kq_fma_shared_bytes as shared_bytes, KQ_FMA_BM, KQ_FMA_BN};
+    let [narrow, wide] = KQ_FMA_BN;
+    let bn = if shared_bytes(wide) <= shared
+        && out_f.is_multiple_of(wide)
+        && m.div_ceil(KQ_FMA_BM) * (out_f / wide) >= cu
+    {
+        wide
+    } else if shared_bytes(narrow) <= shared {
+        narrow
+    } else {
+        return None;
+    };
+    // Fewer k slices before none: halving keeps every slice K-block aligned.
+    let mut splits = kq_fma_split_plan(m, in_f, out_f, bn, cu);
+    while splits > 1 && crate::recorder::kq_fma_grid_x(m, out_f, bn, splits, max_x).is_err() {
+        splits /= 2;
+    }
+    crate::recorder::kq_fma_grid_x(m, out_f, bn, splits, max_x).ok()?;
+    Some((bn, splits))
+}
+
+/// Split-K count for the fp32 K-quant prefill GEMM (`native_gemm_kq_fma.comp`): enough k slices to
+/// fill the device's compute units at the chosen tile, subject to `in_f % (256 * splits) == 0` so
+/// every slice stays K-block aligned.
+fn kq_fma_split_plan(m: usize, in_f: usize, out_f: usize, bn: usize, cu: usize) -> usize {
+    let grid = (m.div_ceil(crate::gemm::KQ_FMA_BM) * (out_f / bn).max(1)).max(1);
+    let mut splits = (cu * 8).div_ceil(grid).next_power_of_two().clamp(1, 8);
     while splits > 1 && !in_f.is_multiple_of(256 * splits) {
         splits /= 2;
     }
@@ -7463,11 +8592,12 @@ fn kq_fma_split_plan(
 
 /// Does the non-coopmat tier's dp4a GEMM for `(dt, m, in_f, out_f, w_off)` take the K-quant
 /// register-blocked kernel (`native_gemm_dp4a_kq.comp`) rather than the per-dtype
-/// `native_gemm_mmq_*` tile? Its shape contract is whole superblocks along k, whole tiles along
-/// n, and a 1-D grid inside the guaranteed `maxComputeWorkGroupCount[0]`; at or below
-/// [`DP4A_KQ_MIN_ROWS`] the smaller mmq tile wastes less.
+/// `native_gemm_mmq_*` tile? Only where the tuning parameter `gemm.dp4a_kq` is on. Its shape
+/// contract is whole superblocks along k, whole tiles along n, and a 1-D grid inside the
+/// guaranteed `maxComputeWorkGroupCount[0]`; at or below `gemm.dp4a_kq_min_rows` (default 64)
+/// the smaller mmq tile wastes less.
 fn dp4a_kq_ok(
-    vk: &infr_core::config::VulkanCfg,
+    t: &crate::tuning::Tuning,
     dt: infr_core::DType,
     m: usize,
     in_f: usize,
@@ -7475,8 +8605,8 @@ fn dp4a_kq_ok(
     w_off: usize,
 ) -> bool {
     let tile = crate::gemm::DP4A_KQ_TILE;
-    vk.dp4a_kq
-        && m > DP4A_KQ_MIN_ROWS
+    t.gemm_dp4a_kq
+        && m > t.gemm_dp4a_kq_min_rows
         && crate::gemm::native_gemm_dp4a_kq_spv(dt).is_some()
         && in_f.is_multiple_of(256)
         && w_off.is_multiple_of(256)
@@ -7485,10 +8615,38 @@ fn dp4a_kq_ok(
         && m.div_ceil(tile.tokens) * (out_f / tile.rows) <= Recorder::MAX_GROUP_COUNT_X as usize
 }
 
-/// Rows at or below which [`dp4a_kq_ok`] keeps the `native_gemm_mmq_*` tile: one half-empty
-/// dp4a token tile costs more than the mmq tile that fits the rows. Measured on the integrated
-/// RDNA2 GPU (Qwen3-1.7B Q4_K_M, dp4a on / off): pp64 139.3 / 145.3 t/s, pp80 162.6 / 93.8.
-const DP4A_KQ_MIN_ROWS: usize = 64;
+/// Does the non-coopmat tier's dp4a GEMM take the wide, low-register `native_gemm_mmq_wide` tile
+/// (`gemm.mmq_wide`)? Requires `gemm.mmq_wide != off`, `m >= gemm.mmq_wide_min_m`, `in_f % 64 == 0`,
+/// `out_f % bn == 0`, `w_off` aligned to 256 (Q4_K/Q6_K), 64 (Q2_0), or 32 (Q5_0/Q8_0), a compiled
+/// build for `(dt, tile, lo)`, and shared memory within the device's `max_shared_bytes`.
+#[allow(clippy::too_many_arguments)]
+fn mmq_wide_ok(
+    t: &crate::tuning::Tuning,
+    max_shared_bytes: usize,
+    dt: infr_core::DType,
+    lo: bool,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    w_off: usize,
+) -> bool {
+    let Some(bn) = t.gemm_mmq_wide.bn() else {
+        return false;
+    };
+    let w_align = match dt {
+        infr_core::DType::Q4K | infr_core::DType::Q6K => 256,
+        infr_core::DType::Q2_0 => 64,
+        _ => 32,
+    };
+    m >= t.gemm_mmq_wide_min_m
+        && in_f != 0
+        && out_f != 0
+        && in_f.is_multiple_of(64)
+        && out_f.is_multiple_of(bn)
+        && w_off.is_multiple_of(w_align)
+        && crate::gemm::native_gemm_mmq_wide_spv(dt, t.gemm_mmq_wide, lo).is_some()
+        && crate::gemm::mmq_wide_shared_bytes(dt, t.gemm_mmq_wide, lo) <= max_shared_bytes
+}
 
 /// `Op::Linear` on an F16 or F32 weight whose bytes start at `w_addr`: a resident weight's own
 /// BDA address, or the arena slot a dense-streaming pool staged it into. Both callers go through
@@ -7557,6 +8715,7 @@ fn float_linear(
     if nc.is_some() {
         check_nc_gemm_grid(dt, m, out_f)?;
     }
+    let nc = nc_gemm_choice(NcTier::of(be_), graph, dt, gemm_ok, m, in_f, out_f, w_off);
     // The tiled GEMMs decode a 64-row weight tile that cannot be split into single input rows, so a
     // `>= 2^32`-element weight fails loudly there rather than wrap (issue #77).
     if (is_gemm || nc.is_some())
@@ -7572,7 +8731,7 @@ fn float_linear(
     if is_gemm {
         // Same padded-dst dance as every other tiled GEMM (`with_padded_dst`).
         with_padded_dst(be_, graph, rec, dst, y, m, out_f, transient, |out| {
-            let splits = split_k_plan(m, in_f, out_f, split_k_device_window(be_));
+            let splits = be_.split_k_splits(m, in_f, out_f);
             if splits > 1
                 && in_f.is_multiple_of(64)
                 && crate::gemm::native_gemm_warp_sk_kernel_name(dt).is_some()
@@ -7830,7 +8989,9 @@ fn execute_paged_moe<'a>(
     );
     let rows = graph.desc(*x).numel() / ne;
     let n_slots = rows * n_used;
-    let r = |id: TensorId| resolve(scratch, bindings, id);
+    // Never an alias: `execute_static` takes this path only for a `MoeFfn` whose gate bank is
+    // still registered, and a promoted layer is unregistered after its aliases go in.
+    let r = |id: TensorId| resolve(scratch, bindings, None, id);
 
     // Placeholder bias binding when exp_probs_b is absent (the shader ignores it when has_bias==0).
     let bias_buf: &dyn Buffer = if let Some(epb) = exp_probs_b {
@@ -7857,9 +9018,10 @@ fn execute_paged_moe<'a>(
     }
 
     // ── Router GEMV + top-k, recorded into the AMBIENT segment (no dedicated submit). `ids` is
-    // `Staging` (ReBAR device-local host-visible): the ONE remaining readback — the small-m
-    // split path below — is then a mapped memcpy after `sync_stream`, no one-shot copy submit
-    // and no fresh readback allocation per layer.
+    // `Staging` (ReBAR device-local host-visible): the layer's bucket and expert-GEMV kernels
+    // read it on the GPU, and the ONE remaining host readback — the small-m split path below —
+    // is then a mapped memcpy after `sync_stream`, no one-shot copy submit and no fresh readback
+    // allocation per layer.
     let logits = pooled(pool, be_, "moe_paged_logits", rows * n_expert * 4)?;
     let ids_key = pooled_usage(
         pool,
@@ -8406,6 +9568,51 @@ mod tests {
     use infr_core::tensor::TensorDesc;
     use infr_core::DType;
 
+    /// The measured flash-prefill boundary at a 32k depth (`attn_flash.min_head_rows` = 64,
+    /// `attn_flash.min_kv_deep` = 8192): 8 query rows of an 8-KV-head model take the flash tier
+    /// and win 8-10% on it, the same rows of a 4-KV-head one (32 tiles) stay on the split-K
+    /// partial because flash loses 11% there, and 16 rows of that model take it and win 12%. A
+    /// 24-row floor (`attn_flash.min_rows`' old default) would refuse all four of the first three
+    /// cases, which is what the depth sweep found. Overriding `attn_flash.min_head_rows` and
+    /// `attn_flash.min_kv_deep` shifts the respective thresholds.
+    #[test]
+    fn the_flash_prefill_tier_turns_over_with_kv_head_parallelism() {
+        let mut t = crate::tuning::tests::fixture_tuning("unknown");
+        // Dense: 8 KV heads.
+        assert!(flash_prefill_covers(8, 8, 32_008, &t));
+        assert!(flash_prefill_covers(16, 8, 32_000, &t));
+        // Few KV heads: 8 rows are 32 tiles, short of the floor; 16 rows are 64.
+        assert!(!flash_prefill_covers(8, 4, 32_000, &t));
+        assert!(flash_prefill_covers(16, 4, 32_000, &t));
+        // The shallow cache keeps the split-K partial whatever the row count.
+        assert!(!flash_prefill_covers(16, 8, 8_191, &t));
+        assert!(flash_prefill_covers(16, 8, 8_192, &t));
+        // 64+ rows always take flash (the historical rule), and the row floor still applies.
+        assert!(flash_prefill_covers(64, 4, 1_024, &t));
+        assert!(!flash_prefill_covers(7, 32, 32_000, &t));
+        // A tuning file that raises the row floor (integrated RADV is held at 24) overrides it.
+        t.flash_min_rows = 24;
+        assert!(!flash_prefill_covers(16, 8, 32_000, &t));
+        assert!(flash_prefill_covers(24, 8, 32_000, &t));
+        // Tuning `attn_flash.min_head_rows` shifts the `rows * nkv` tile floor.
+        t.flash_min_rows = 8;
+        t.flash_min_head_rows = 32;
+        assert!(flash_prefill_covers(8, 4, 32_000, &t));
+        assert!(!flash_prefill_covers(8, 2, 32_000, &t));
+        t.flash_min_head_rows = 128;
+        assert!(!flash_prefill_covers(8, 8, 32_000, &t));
+        assert!(flash_prefill_covers(16, 8, 32_000, &t));
+        // Tuning `attn_flash.min_kv_deep` shifts the deep-kv floor (64+ rows remain unaffected).
+        t.flash_min_head_rows = 64;
+        t.flash_min_kv_deep = 4_096;
+        assert!(!flash_prefill_covers(16, 8, 4_095, &t));
+        assert!(flash_prefill_covers(16, 8, 4_096, &t));
+        t.flash_min_kv_deep = 16_384;
+        assert!(!flash_prefill_covers(16, 8, 8_192, &t));
+        assert!(flash_prefill_covers(16, 8, 16_384, &t));
+        assert!(flash_prefill_covers(64, 4, 1_024, &t));
+    }
+
     /// The paged early-submit cadence starts at the configured count, doubles at every cut it
     /// opened the next recorder for, starts over when the paging paths opened the recorder (a
     /// paged MoE drain or a ring rotation), and never cuts when configured off.
@@ -8721,6 +9928,151 @@ mod tests {
         );
     }
 
+    /// S2's grouped decode tape keeps one group decision per grouped attention op, and a live
+    /// depth that crosses a band of `attn_split.decode_gqa_heads`'s ladder drops the tape and
+    /// records it again at the new depth — the decision follows the live count, not the figure it
+    /// was recorded at.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn a_grouped_decode_tape_records_one_decision_per_op_and_re_records_across_a_band() {
+        let mut cfg = crate::test_config();
+        // A ladder over a pinned figure: the depth alone picks the band, and no sweep can run.
+        cfg.kernels.vulkan.tune.pin("device.llc_bytes", "1048576");
+        cfg.kernels
+            .vulkan
+            .tune
+            .pin("attn_split.decode_gqa_heads", "1@0;2@1;4@4");
+        // A fixed chunk floor too, so every device bakes the same chunk plan.
+        cfg.kernels
+            .vulkan
+            .tune
+            .pin("attn_split.decode_min_chunk", "512");
+        let Some(be_) =
+            infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+        else {
+            return; // no GPU — self-skip
+        };
+        let (nh, nkv, hd) = (4usize, 1usize, 128usize);
+        // A cache deeper than both depths below, so one baked chunk plan serves them.
+        const ROWS: usize = 16384;
+        let f32d = |n: usize| TensorDesc::new(vec![n], DType::F32);
+        let mut g = Graph::new();
+        let x = g.input(f32d(nh * hd));
+        let qw = g.weight(f32d(hd));
+        let pos = g.input(TensorDesc::new(vec![1], DType::I32));
+        let kc = g.input(TensorDesc::new(vec![ROWS * nkv * hd], DType::F16));
+        let vc = g.input(TensorDesc::new(vec![ROWS * nkv * hd], DType::F16));
+        let qa = g.internal(f32d(nh * hd));
+        let (d1, d2) = (g.output(f32d(nh * hd)), g.output(f32d(nh * hd)));
+        g.push(Op::QkNormRope {
+            x,
+            weight: qw,
+            positions: pos,
+            dst: qa,
+            rows: 1,
+            n_head: nh as u32,
+            head_dim: hd as u32,
+            rope_dim: hd as u32,
+            theta: 1e6,
+            eps: 1e-6,
+            freq_factors: None,
+            x_stride: 0,
+        });
+        // Two layers of one shape: same prologue and scratch, still one decision each.
+        for dst in [d1, d2] {
+            g.push(Op::Attention {
+                q: qa,
+                k_cache: kc,
+                v_cache: vc,
+                dst,
+                rows: 1,
+                kv_len: 1,
+                n_head: nh as u32,
+                n_kv: nkv as u32,
+                head_dim: hd as u32,
+                scale: 1.0 / (hd as f32).sqrt(),
+                mask: AttnMask::Causal,
+                pos: 0,
+                sinks: None,
+                key_bias: None,
+                comp: None,
+            });
+        }
+        let plan = be_.compile(&g).unwrap();
+        let vk_plan = plan.as_any().downcast_ref::<VkDecodePlan>().unwrap();
+        assert!(
+            vk_plan.eligible,
+            "the graph must take the record-once replay path"
+        );
+        let buf = |bytes: usize, usage| be_.alloc(bytes, usage).unwrap();
+        let up = |b: &dyn Buffer, bytes: &[u8]| be_.upload(b, bytes).unwrap();
+        let data = |n: usize, salt: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * 7 + salt) % 13) as f32 * 0.1 - 0.6)
+                .collect()
+        };
+        let f16s = |v: Vec<f32>| -> Vec<u8> {
+            v.iter()
+                .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                .collect()
+        };
+        let xb = buf(nh * hd * 4, BufferUsage::Activations);
+        up(xb.as_ref(), bytemuck::cast_slice(&data(nh * hd, 1)));
+        let wb = buf(hd * 4, BufferUsage::Weights);
+        up(wb.as_ref(), bytemuck::cast_slice(&data(hd, 2)));
+        let pb = buf(4, BufferUsage::Staging);
+        let kb = buf(ROWS * nkv * hd * 2, BufferUsage::KvCache);
+        up(kb.as_ref(), &f16s(data(ROWS * nkv * hd, 3)));
+        let vb = buf(ROWS * nkv * hd * 2, BufferUsage::KvCache);
+        up(vb.as_ref(), &f16s(data(ROWS * nkv * hd, 4)));
+        let (ob1, ob2) = (
+            buf(nh * hd * 4, BufferUsage::Activations),
+            buf(nh * hd * 4, BufferUsage::Activations),
+        );
+        let mut b = Bindings::new();
+        b.bind(x, xb.as_ref())
+            .bind(qw, wb.as_ref())
+            .bind(pos, pb.as_ref())
+            .bind(kc, kb.as_ref())
+            .bind(vc, vb.as_ref())
+            .bind(d1, ob1.as_ref())
+            .bind(d2, ob2.as_ref());
+        let at = |p: i32| up(pb.as_ref(), bytemuck::cast_slice(&[p]));
+        // The heads each grouped op's decision chose, in tape order.
+        let heads = || -> Vec<usize> {
+            let guard = vk_plan.replay.lock().unwrap();
+            guard
+                .as_ref()
+                .expect("a recorded decode tape")
+                .gqa
+                .iter()
+                .map(|d| d.heads)
+                .collect()
+        };
+        // 4096 rows: two caches' worth of K/V a layer, the ladder's 2-head band.
+        at(4095);
+        be_.execute(plan.as_ref(), &b).unwrap();
+        assert_eq!(
+            heads(),
+            [2, 2],
+            "one decision per grouped attention op, in the 2-head band"
+        );
+        assert_eq!(be_.decode_recordings(), 1);
+        // 16384 rows: eight caches' worth, past the 4-cache G=4 step.
+        at(16383);
+        be_.execute(plan.as_ref(), &b).unwrap();
+        assert_eq!(
+            heads(),
+            [4, 4],
+            "the crossing depth must record the tape again in the 4-head band"
+        );
+        assert_eq!(
+            be_.decode_recordings(),
+            2,
+            "the band crossing must drop the tape and record it again"
+        );
+    }
+
     /// B45 guard: `mla.comp` keeps its whole working state in FIXED-size shared arrays, so an
     /// `Op::Mla` whose latent does not fit must be refused BEFORE dispatch — a shared-memory
     /// overrun has no diagnostic (corrupted neighbours or a lost device, not a fault). Both halves
@@ -8817,11 +10169,13 @@ mod tests {
     /// 256). attn_combine.comp indexes `shared float wexp[1024]` by chunk, so >1024 is an OOB write.
     #[test]
     fn split_k_chunk_count_cap_is_identity_for_realistic_spans() {
-        // Identity up to and including 512*1024 (the exact boundary where the else formula's
-        // chunk=512 gives n_chunks=1024). Step keeps the test fast while sweeping every regime
-        // (the clamp floors at 64, the /32 ramp, the 512 ceiling), plus every exact boundary.
-        let boundary = 512 * 1024;
-        let mut spans: Vec<usize> = (1..=boundary).step_by(97).collect();
+        // The chunk follows span/32 from the 64 floor up to the kernel's stage bound (1024), so a
+        // 32k span takes 1000-key chunks instead of saturating at 512 and doubling the partial
+        // count (B-SHORT-TURN-DEPTH). The count cap stays identity for every realistic span — it
+        // may only kick in past `ATTN_PARTIAL_MAX_CHUNK * 1024` keys — and `n_chunks` must never
+        // exceed the 1024 `wexp[]` attn_combine indexes.
+        let boundary = ATTN_PARTIAL_MAX_CHUNK * 1024;
+        let mut spans: Vec<usize> = (1..=boundary).step_by(997).collect();
         spans.extend([
             1,
             2,
@@ -8831,22 +10185,34 @@ mod tests {
             2048,
             16383,
             16384,
+            // The old 512 ceiling's boundary: above this the chunk used to saturate.
+            512 * 32 + 1,
+            32000,
+            32768,
             boundary - 1,
             boundary,
         ]);
         for span in spans {
-            let old = old_static_chunk(span);
-            // Structural: the shared policy configured with `ATTN_SPLIT` must reproduce the old
-            // inline formula exactly, at every span.
-            assert_eq!(
-                infr_core::tier::adaptive_chunk(span, &ATTN_SPLIT),
-                old,
-                "ATTN_SPLIT drifted from the inline formula at span {span}"
+            let chunk = infr_core::tier::adaptive_chunk(span, &ATTN_SPLIT);
+            assert!(
+                chunk <= ATTN_PARTIAL_MAX_CHUNK,
+                "chunk {chunk} past the kernel's stage bound at span {span}"
             );
-            let capped = split_k_chunk_count_cap(span, old);
+            // Below the cap the policy is the historical formula; at and above it the chunk keeps
+            // growing instead of saturating at 512.
+            let want = (span / 32).clamp(64, ATTN_PARTIAL_MAX_CHUNK);
+            assert_eq!(chunk, want, "chunk policy drifted at span {span}");
+            if span <= 512 * 32 {
+                assert_eq!(
+                    chunk,
+                    (span / 32).clamp(64, 512),
+                    "span {span} moved below the old ceiling"
+                );
+            }
+            let capped = split_k_chunk_count_cap(span, chunk);
             assert_eq!(
-                old, capped,
-                "cap changed chunk for realistic span {span}: {old} -> {capped}"
+                chunk, capped,
+                "cap changed chunk for realistic span {span}: {chunk} -> {capped}"
             );
             assert!(
                 span.div_ceil(capped) <= 1024,
@@ -8928,25 +10294,455 @@ mod tests {
         }
     }
 
+    /// `gemv.kq_warp` / `gemv.kq_warp_rows` keeps the same decode+MTP-verify symmetry contract as
+    /// `kq_fma_choice`: decode and verify agree on every `(dt, nr, in_f, w_off, breaches)` tuple,
+    /// invalid `nr` values decline both, and turning the flag off declines both.
+    #[test]
+    fn kq_warp_decode_and_verify_share_one_choice() {
+        use infr_core::DType::{Q4K, Q5K, Q6K, Q8_0};
+        let max_verify = MROW_BANDS[MROW16_BAND].max_m;
+        for nr in [1usize, 2, 3, 4, 8] {
+            for dt in [Q4K, Q6K, Q5K, Q8_0] {
+                for in_f in [256usize, 768, 2560, 100, 288] {
+                    for w_off in [0usize, 256, 96] {
+                        for breaches in [false, true] {
+                            let decode =
+                                kq_warp_choice(true, nr, dt, 1, in_f, w_off, false, breaches);
+                            let takes = matches!(nr, 2 | 4)
+                                && matches!(dt, Q4K | Q6K)
+                                && in_f.is_multiple_of(256)
+                                && w_off.is_multiple_of(256)
+                                && !breaches;
+                            let what = format!(
+                                "{dt:?} nr {nr} in_f {in_f} w_off {w_off} breach {breaches}"
+                            );
+                            assert_eq!(decode, takes.then_some(KqFma::Decode), "{what}");
+                            assert_eq!(
+                                kq_warp_choice(true, nr, dt, 1, in_f, w_off, true, breaches),
+                                decode,
+                                "{what}"
+                            );
+                            for m in 2..=max_verify + 2 {
+                                let verify =
+                                    kq_warp_choice(true, nr, dt, m, in_f, w_off, true, breaches);
+                                let want = (takes && m <= max_verify).then_some(KqFma::Verify);
+                                assert_eq!(verify, want, "{what} m {m}");
+                                assert_eq!(
+                                    kq_warp_choice(true, nr, dt, m, in_f, w_off, false, breaches),
+                                    None,
+                                    "{what} m {m}: an ordinary batch took the verify kernel"
+                                );
+                            }
+                            for m in 1..=max_verify {
+                                for verify in [false, true] {
+                                    assert_eq!(
+                                        kq_warp_choice(
+                                            false, nr, dt, m, in_f, w_off, verify, breaches
+                                        ),
+                                        None,
+                                        "{what} m {m}: taken with the parameter off"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `mmv_mw.q2_warp` shares one decode+MTP-verify predicate (`q2_warp_choice`) across every
+    /// mode (`off`/`nr2`/`k16_nr1`/`k16_nr2`), dtype, `decode_int8`, `moe_float`, `min_elems`,
+    /// 64-element `in_f`/`w_off` alignment, and `breaches` combination.
+    #[test]
+    fn q2_warp_decode_and_verify_share_one_choice() {
+        use crate::gemm::Q2WarpMode;
+        use infr_core::DType::{Q2_0, Q4K, Q6K, Q8_0};
+        let dot = infr_core::backend::Capabilities {
+            i8_dot: true,
+            ..Default::default()
+        };
+        let no_dot = infr_core::backend::Capabilities::default();
+        let vk = infr_core::config::VulkanCfg::default();
+        let mut vk_no_mmv = vk.clone();
+        vk_no_mmv.mmv = false;
+        let max_verify = MROW_BANDS[MROW16_BAND].max_m;
+
+        for (mode_str, want_mode) in [
+            ("off", Q2WarpMode::Off),
+            ("nr2", Q2WarpMode::Nr2),
+            ("k16_nr1", Q2WarpMode::K16Nr1),
+            ("k16_nr2", Q2WarpMode::K16Nr2),
+        ] {
+            let t = crate::tuning::tests::fixture_tuning_env(
+                "unknown",
+                &[(
+                    "INFR_TUNE",
+                    &format!("mmv_mw.q2_warp={mode_str},mmv_mw.min_elems=4096"),
+                )],
+            );
+            assert_eq!(t.mmv_q2_warp, want_mode);
+
+            for dt in [Q2_0, Q4K, Q6K, Q8_0] {
+                for (in_f, out_f) in [(64usize, 64usize), (64, 32), (96, 64), (192, 65)] {
+                    for w_off in [0usize, 64, 32] {
+                        for moe_float in [false, true] {
+                            for breaches in [false, true] {
+                                let takes = want_mode != Q2WarpMode::Off
+                                    && dt == Q2_0
+                                    && in_f.is_multiple_of(64)
+                                    && w_off.is_multiple_of(64)
+                                    && in_f * out_f >= 4096
+                                    && !moe_float
+                                    && !breaches;
+                                let what = format!(
+                                    "mode={mode_str} {dt:?} {in_f}x{out_f} w_off={w_off} \
+                                     moe_float={moe_float} breaches={breaches}"
+                                );
+                                let decode = q2_warp_choice(
+                                    &dot, &vk, &t, dt, 1, in_f, out_f, w_off, false, moe_float,
+                                    breaches,
+                                );
+                                assert_eq!(
+                                    decode,
+                                    takes.then_some(Q2Warp::Decode(want_mode)),
+                                    "{what}"
+                                );
+                                assert_eq!(
+                                    q2_warp_choice(
+                                        &dot, &vk, &t, dt, 1, in_f, out_f, w_off, true, moe_float,
+                                        breaches,
+                                    ),
+                                    decode,
+                                    "{what}"
+                                );
+                                for m in 2..=max_verify + 2 {
+                                    let verify = q2_warp_choice(
+                                        &dot, &vk, &t, dt, m, in_f, out_f, w_off, true, moe_float,
+                                        breaches,
+                                    );
+                                    let want = (takes && m <= max_verify)
+                                        .then_some(Q2Warp::Verify(want_mode));
+                                    assert_eq!(verify, want, "{what} m={m}");
+                                    assert_eq!(
+                                        q2_warp_choice(
+                                            &dot, &vk, &t, dt, m, in_f, out_f, w_off, false,
+                                            moe_float, breaches,
+                                        ),
+                                        None,
+                                        "{what} m={m}: ordinary prefill took q2_warp verify"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // `decode_int8@q2_0=false`, `!caps.i8_dot`, and `!vk.mmv` decline both decode and verify.
+        let t_nr2 = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mw.q2_warp=nr2,mmv_mw.min_elems=0")],
+        );
+        let t_q2_off = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mw.q2_warp=nr2,mmv_mw.min_elems=0,mmv_mw.decode_int8@q2_0=false",
+            )],
+        );
+        assert_eq!(t_nr2.mmv_q2_warp, Q2WarpMode::Nr2);
+        for (m, mtp) in [(1usize, false), (4, true)] {
+            assert!(
+                q2_warp_choice(&dot, &vk, &t_nr2, Q2_0, m, 256, 64, 0, mtp, false, false).is_some()
+            );
+            assert_eq!(
+                q2_warp_choice(&dot, &vk, &t_q2_off, Q2_0, m, 256, 64, 0, mtp, false, false),
+                None,
+                "m={m}: decode_int8@q2_0=false must decline q2_warp"
+            );
+            assert_eq!(
+                q2_warp_choice(&no_dot, &vk, &t_nr2, Q2_0, m, 256, 64, 0, mtp, false, false),
+                None,
+                "m={m}: !caps.i8_dot must decline q2_warp"
+            );
+            assert_eq!(
+                q2_warp_choice(&dot, &vk_no_mmv, &t_nr2, Q2_0, m, 256, 64, 0, mtp, false, false),
+                None,
+                "m={m}: !vk.mmv must decline q2_warp"
+            );
+        }
+    }
+
     /// The rows-batched tier covers at most `ATTN_MROWS_CHUNK * ATTN_MAX_CHUNKS` keys; one key
     /// more leaves it (to per-row split-K), with or without the opt-in, while every other
     /// condition is held where it admits the tier.
     #[test]
     fn batched_attn_stops_at_its_chunk_count_bound() {
+        let t = crate::tuning::tests::fixture_tuning("unknown");
         let bound = ATTN_MROWS_CHUNK * ATTN_MAX_CHUNKS;
         for opt_in in [None, Some(true)] {
-            let ok = |kv_len| batched_attn_ok(16, 128, kv_len, usize::MAX, false, false, opt_in);
+            let ok =
+                |kv_len| batched_attn_ok(16, 8, 128, kv_len, usize::MAX, false, false, opt_in, &t);
             assert!(ok(bound), "{opt_in:?}: at the bound");
             assert!(!ok(bound + 1), "{opt_in:?}: past the bound");
         }
         assert!(!batched_attn_ok(
             16,
+            8,
             128,
             8192,
             usize::MAX,
             false,
             false,
-            Some(false)
+            Some(false),
+            &t,
+        ));
+    }
+
+    /// The rows-batched tier's floor widens to 8 rows exactly where the flash prefill refuses for
+    /// want of row-head tiles (`rows * nkv < attn_flash.min_head_rows`) and the head size is its
+    /// own: measured on Qwen3-30B-A3B (4 KV heads) at d=32000, 8 rows run 113.8 t/s on the per-row
+    /// split-K grid and 139.5 on this tier. Everything else keeps the `attn_mrows.min_rows`
+    /// (default 12) floor, so a model whose flash refusal has another cause (another head size, a
+    /// shallow cache) is untouched. Tuning `attn_mrows.{enabled,min_rows,min_kv}` and
+    /// `attn_flash.min_head_rows` shifts those gates while `mrows_attn = Some(false)/Some(true)`
+    /// remain the explicit off/on escapes.
+    #[test]
+    fn batched_attn_admits_eight_rows_below_the_flash_head_floor() {
+        let mut t = crate::tuning::tests::fixture_tuning("unknown");
+        let opt_in = None;
+        // The measured shape: 4 KV heads, hd 128, deep.
+        assert!(batched_attn_ok(
+            8,
+            4,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            opt_in,
+            &t,
+        ));
+        // 8 KV heads at 8 rows reach the flash floor (64 tiles): that tier takes them, so this one
+        // keeps its 12-row floor and does not take a shape flash already won.
+        assert!(!batched_attn_ok(
+            8,
+            8,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            opt_in,
+            &t,
+        ));
+        assert!(batched_attn_ok(
+            12,
+            8,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            opt_in,
+            &t,
+        ));
+        // Below 8 rows, at a shallow cache, or at another head size: unchanged.
+        assert!(!batched_attn_ok(
+            4,
+            4,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            opt_in,
+            &t,
+        ));
+        assert!(!batched_attn_ok(
+            8,
+            4,
+            128,
+            8_191,
+            usize::MAX,
+            false,
+            false,
+            opt_in,
+            &t,
+        ));
+        assert!(!batched_attn_ok(
+            8,
+            4,
+            64,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            opt_in,
+            &t,
+        ));
+        // 16 rows and 2 KV heads is 32 tiles too, and its row count already clears the old floor.
+        assert!(batched_attn_ok(
+            16,
+            2,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            opt_in,
+            &t,
+        ));
+
+        // `attn_mrows.enabled = false` turns off the heuristic; `mrows_attn = Some(true)` still
+        // forces it on and `Some(false)` still forces it off.
+        t.attn_mrows_enabled = false;
+        assert!(!batched_attn_ok(
+            16,
+            8,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        assert!(!batched_attn_ok(
+            8,
+            4,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        assert!(batched_attn_ok(
+            4,
+            8,
+            128,
+            1_024,
+            usize::MAX,
+            false,
+            false,
+            Some(true),
+            &t,
+        ));
+        assert!(!batched_attn_ok(
+            16,
+            8,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            Some(false),
+            &t,
+        ));
+        t.attn_mrows_enabled = true;
+
+        // `attn_mrows.min_rows` shifts the general row floor.
+        t.attn_mrows_min_rows = 4;
+        assert!(batched_attn_ok(
+            4,
+            8,
+            64,
+            8_192,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        assert!(!batched_attn_ok(
+            3,
+            8,
+            64,
+            8_192,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        t.attn_mrows_min_rows = 12;
+
+        // `attn_mrows.min_kv` gates both the `rows >= min_rows` arm and the 8-row `hd == 128` arm.
+        t.attn_mrows_min_kv = 4_096;
+        assert!(batched_attn_ok(
+            12,
+            8,
+            64,
+            4_096,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        assert!(!batched_attn_ok(
+            12,
+            8,
+            64,
+            4_095,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        assert!(batched_attn_ok(
+            8,
+            4,
+            128,
+            4_096,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        assert!(!batched_attn_ok(
+            8,
+            4,
+            128,
+            4_095,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        t.attn_mrows_min_kv = 8_192;
+
+        // Lowering `attn_flash.min_head_rows` to 32 lets flash cover 8 rows x 4 KV heads, so
+        // `batched_attn_ok`'s 8-row window closes there.
+        t.flash_min_head_rows = 32;
+        assert!(!batched_attn_ok(
+            8,
+            4,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
+        ));
+        assert!(batched_attn_ok(
+            8,
+            2,
+            128,
+            32_000,
+            usize::MAX,
+            false,
+            false,
+            None,
+            &t,
         ));
     }
 
@@ -9027,7 +10823,9 @@ mod tests {
     #[test]
     fn i8cm_kq_choice_picks_by_fill_and_shape() {
         use crate::gemm::I8cmTile::{L, M};
-        use infr_core::DType::{Q4K, Q5K, Q6K, Q8_0};
+        use infr_core::DType::{
+            Iq4Nl, Iq4Xs, Q2K, Q2_0, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0, Q6K, Q8_0,
+        };
         const CU: u32 = 96;
         // The large tile's fill per CU, as the 7900 XTX resolves it.
         let l = crate::tuning::tests::fixture_tuning("rx7900xtx-amdwin").i8cm_kq_l_fill_per_cu;
@@ -9037,11 +10835,35 @@ mod tests {
         assert_eq!(i8cm_kq_choice(Q4K, 512, 2048, 2048, 0, CU, l), Some(M));
         assert_eq!(i8cm_kq_choice(Q6K, 512, 6144, 2048, 0, CU, l), Some(M));
         assert_eq!(i8cm_kq_choice(Q5K, 512, 2048, 1024, 0, CU, l), Some(M));
+        for dt in [Q3K, Q2K, Iq4Xs] {
+            assert_eq!(i8cm_kq_choice(dt, 512, 2048, 12288, 0, CU, l), Some(L));
+            assert_eq!(i8cm_kq_choice(dt, 512, 2048, 2048, 0, CU, l), Some(M));
+            assert_eq!(i8cm_kq_choice(dt, 512, 2048, 2048, 128, CU, l), None);
+        }
+        assert_eq!(i8cm_kq_choice(Q2_0, 512, 2048, 12288, 0, CU, l), Some(L));
+        assert_eq!(i8cm_kq_choice(Q2_0, 512, 2048, 2048, 0, CU, l), Some(M));
+        // Q2_0 block alignment is 64: an odd 64-multiple of k (192) is off M's BK_STEP=4 (128),
+        // so it falls back to L when out_f % 128 == 0 and returns None otherwise; w_off % 64 == 0
+        // is accepted while 32 is rejected.
+        assert_eq!(i8cm_kq_choice(Q2_0, 128, 192, 128, 64, CU, l), Some(L));
+        assert_eq!(i8cm_kq_choice(Q2_0, 128, 192, 64, 0, CU, l), None);
+        assert_eq!(i8cm_kq_choice(Q2_0, 128, 256, 128, 32, CU, l), None);
+        // 32-element formats (Q8_0, Q4_0, Q4_1, IQ4_NL): 32-element block alignment accepts odd
+        // 32-multiple w_off (32); odd 64-multiple k (192) falls back to L (BK_STEP=2); odd
+        // 32-multiple k (96) is off both tiles and returns None.
+        for dt in [Q8_0, Q4_0, Q4_1, Iq4Nl] {
+            assert_eq!(i8cm_kq_choice(dt, 512, 2048, 12288, 0, CU, l), Some(L));
+            assert_eq!(i8cm_kq_choice(dt, 512, 2048, 2048, 0, CU, l), Some(M));
+            assert_eq!(i8cm_kq_choice(dt, 128, 256, 64, 32, CU, l), Some(M));
+            assert_eq!(i8cm_kq_choice(dt, 128, 192, 128, 32, CU, l), Some(L));
+            assert_eq!(i8cm_kq_choice(dt, 128, 192, 64, 0, CU, l), None);
+            assert_eq!(i8cm_kq_choice(dt, 128, 96, 128, 0, CU, l), None);
+        }
         // The threshold scales with the device.
         assert_eq!(i8cm_kq_choice(Q4K, 512, 2048, 2048, 0, 32, l), Some(L));
         // A width the large tile cannot cover takes the medium one even when it would fill.
         assert_eq!(i8cm_kq_choice(Q4K, 4096, 2048, 64 * 401, 0, CU, l), Some(M));
-        assert_eq!(i8cm_kq_choice(Q8_0, 512, 2048, 2048, 0, CU, l), None);
+        assert_eq!(i8cm_kq_choice(Q5_0, 512, 2048, 2048, 0, CU, l), None);
         assert_eq!(i8cm_kq_choice(Q4K, 512, 2080, 2048, 0, CU, l), None);
         assert_eq!(i8cm_kq_choice(Q4K, 512, 2048, 2048, 128, CU, l), None);
         assert_eq!(i8cm_kq_choice(Q4K, 512, 2048, 2016, 0, CU, l), None);
@@ -9050,26 +10872,77 @@ mod tests {
 
     /// The dp4a K-quant GEMM takes a K-quant Linear past one half token tile whose k, weight
     /// offset and width fit its tile and whose grid a 1-D workgroup id reaches; everything else
-    /// keeps the per-dtype mmq tile, as does every shape with the switch off.
+    /// keeps the per-dtype mmq tile, as does every shape with `gemm.dp4a_kq` off.
     #[test]
     fn dp4a_kq_ok_gates_dtype_shape_and_rows() {
+        use crate::tuning::tests::{fixture_tuning, fixture_tuning_env};
         use infr_core::DType::{Q4K, Q5K, Q6K, Q8_0};
-        let vk = infr_core::config::VulkanCfg::default();
-        assert!(dp4a_kq_ok(&vk, Q4K, 128, 2048, 12288, 0));
-        assert!(dp4a_kq_ok(&vk, Q5K, 512, 2048, 1024, 0));
-        assert!(dp4a_kq_ok(&vk, Q6K, 128, 6144, 2048, 0));
-        assert!(dp4a_kq_ok(&vk, Q4K, DP4A_KQ_MIN_ROWS + 1, 2048, 2048, 0));
-        assert!(!dp4a_kq_ok(&vk, Q4K, DP4A_KQ_MIN_ROWS, 2048, 2048, 0));
-        assert!(!dp4a_kq_ok(&vk, Q8_0, 128, 2048, 2048, 0));
-        assert!(!dp4a_kq_ok(&vk, Q4K, 128, 2080, 2048, 0));
-        assert!(!dp4a_kq_ok(&vk, Q4K, 128, 2048, 2048, 128));
-        assert!(!dp4a_kq_ok(&vk, Q4K, 128, 2048, 2016, 0));
-        assert!(!dp4a_kq_ok(&vk, Q4K, 128 * 1024, 2048, 151_936, 0));
-        let off = infr_core::config::VulkanCfg {
-            dp4a_kq: false,
-            ..vk
-        };
+        let on = fixture_tuning("unknown");
+        assert!(dp4a_kq_ok(&on, Q4K, 128, 2048, 12288, 0));
+        assert!(dp4a_kq_ok(&on, Q5K, 512, 2048, 1024, 0));
+        assert!(dp4a_kq_ok(&on, Q6K, 128, 6144, 2048, 0));
+        assert!(dp4a_kq_ok(&on, Q4K, 65, 2048, 2048, 0));
+        assert!(!dp4a_kq_ok(&on, Q4K, 64, 2048, 2048, 0));
+        let low = fixture_tuning_env("unknown", &[("INFR_TUNE", "gemm.dp4a_kq_min_rows=32")]);
+        assert!(dp4a_kq_ok(&low, Q4K, 33, 2048, 2048, 0));
+        assert!(!dp4a_kq_ok(&low, Q4K, 32, 2048, 2048, 0));
+        let high = fixture_tuning_env("unknown", &[("INFR_TUNE", "gemm.dp4a_kq_min_rows=128")]);
+        assert!(!dp4a_kq_ok(&high, Q4K, 128, 2048, 2048, 0));
+        assert!(dp4a_kq_ok(&high, Q4K, 129, 2048, 2048, 0));
+        assert!(!dp4a_kq_ok(&on, Q8_0, 128, 2048, 2048, 0));
+        assert!(!dp4a_kq_ok(&on, Q4K, 128, 2080, 2048, 0));
+        assert!(!dp4a_kq_ok(&on, Q4K, 128, 2048, 2048, 128));
+        assert!(!dp4a_kq_ok(&on, Q4K, 128, 2048, 2016, 0));
+        assert!(!dp4a_kq_ok(&on, Q4K, 128 * 1024, 2048, 151_936, 0));
+        let off = fixture_tuning_env("unknown", &[("INFR_TUNE", "gemm.dp4a_kq=false")]);
         assert!(!dp4a_kq_ok(&off, Q4K, 128, 2048, 12288, 0));
+    }
+
+    /// `mmq_wide_ok` gates on `gemm.mmq_wide` (`off` / `128x64` / `128x128`), `gemm.mmq_wide_min_m`,
+    /// supported dtypes, `in_f % 64`, `out_f % bn`, format-specific `w_off` alignment, and the
+    /// device's shared-memory budget (both plain and `lo`).
+    #[test]
+    fn mmq_wide_ok_gates_tile_min_m_dtype_shape_and_shared() {
+        use crate::tuning::tests::{fixture_tuning, fixture_tuning_env};
+        use infr_core::DType::{Q2_0, Q4K, Q5K, Q5_0, Q6K, Q8_0};
+        const SH32K: usize = 32 * 1024;
+
+        let off = fixture_tuning("unknown");
+        assert!(!mmq_wide_ok(&off, SH32K, Q4K, false, 128, 2048, 2048, 0));
+
+        let t64 = fixture_tuning_env("unknown", &[("INFR_TUNE", "gemm.mmq_wide=128x64")]);
+        for dt in [Q4K, Q6K, Q5_0, Q8_0, Q2_0] {
+            for lo in [false, true] {
+                assert!(mmq_wide_ok(&t64, SH32K, dt, lo, 65, 256, 64, 0));
+                assert!(!mmq_wide_ok(&t64, SH32K, dt, lo, 64, 256, 64, 0));
+            }
+        }
+        // Unsupported dtype, zero or unaligned k/n/w_off, and insufficient shared memory.
+        assert!(!mmq_wide_ok(&t64, SH32K, Q5K, false, 128, 256, 128, 0));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q4K, false, 128, 0, 128, 0));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q4K, false, 128, 256, 0, 0));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q8_0, false, 128, 96, 128, 0));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q4K, false, 128, 256, 96, 0));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q4K, false, 128, 256, 128, 32));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q6K, false, 128, 256, 128, 128));
+        assert!(mmq_wide_ok(&t64, SH32K, Q5_0, false, 128, 1152, 64, 32));
+        assert!(mmq_wide_ok(&t64, SH32K, Q8_0, true, 128, 1152, 64, 32));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q5_0, false, 128, 1152, 64, 16));
+        assert!(mmq_wide_ok(&t64, SH32K, Q2_0, false, 128, 1152, 64, 64));
+        assert!(mmq_wide_ok(&t64, SH32K, Q2_0, true, 128, 1152, 64, 128));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q2_0, false, 128, 1152, 64, 32));
+        assert!(!mmq_wide_ok(&t64, SH32K, Q2_0, true, 128, 96, 64, 0));
+
+        let t128 = fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "gemm.mmq_wide=128x128,gemm.mmq_wide_min_m=128")],
+        );
+        assert!(mmq_wide_ok(&t128, SH32K, Q4K, true, 128, 256, 128, 256));
+        assert!(!mmq_wide_ok(&t128, SH32K, Q4K, true, 127, 256, 128, 256));
+        assert!(!mmq_wide_ok(&t128, SH32K, Q4K, false, 128, 256, 64, 0));
+        // Tight shared-memory cap allows plain 128x128 (20,480 B) but rejects lo (29,696 B).
+        assert!(mmq_wide_ok(&t128, 24 * 1024, Q4K, false, 128, 256, 128, 0));
+        assert!(!mmq_wide_ok(&t128, 24 * 1024, Q4K, true, 128, 256, 128, 0));
     }
 
     /// [`split_k_window`] for `cu` compute units at the defaults, with the CU scaling on (`true`,
@@ -9087,12 +10960,24 @@ mod tests {
     fn split_k_plan_scales_with_compute_units() {
         // (m, in_f, out_f) → splits on 96 CUs: Qwen3-30B-A3B attn_output, SmolLM3 ffn_down,
         // ERNIE-4.5 shared-expert up (192 wgs), and a filled 384-wg grid.
-        assert_eq!(split_k_plan(512, 4096, 2048, window(96, true)), 8);
-        assert_eq!(split_k_plan(512, 11008, 2048, window(96, true)), 8);
-        assert_eq!(split_k_plan(512, 2560, 3072, window(96, true)), 4);
-        assert_eq!(split_k_plan(512, 2048, 6144, window(96, true)), 1);
+        assert_eq!(split_k_plan(512, 4096, 2048, window(96, true), 1024, 8), 8);
+        assert_eq!(split_k_plan(512, 11008, 2048, window(96, true), 1024, 8), 8);
+        assert_eq!(split_k_plan(512, 2560, 3072, window(96, true), 1024, 8), 4);
+        assert_eq!(split_k_plan(512, 2048, 6144, window(96, true), 1024, 8), 1);
         // The fixed window leaves the 128-wg shape whole.
-        assert_eq!(split_k_plan(512, 4096, 2048, window(0, true)), 1);
+        assert_eq!(split_k_plan(512, 4096, 2048, window(0, true), 1024, 8), 1);
+        // `split_k.min_k` and `split_k.max_splits` overrides change the floor and cap cleanly.
+        let tuned_min_k = crate::tuning::tests::fixture_tuning_env(
+            "rx7900xtx-amdwin",
+            &[("INFR_TUNE", "split_k.min_k=4096,split_k.max_splits=16")],
+        );
+        assert_eq!(split_k_plan_for(&tuned_min_k, 96, 512, 2560, 2048), 1);
+        assert_eq!(split_k_plan_for(&tuned_min_k, 96, 64, 4096, 1024), 16);
+        let disabled = crate::tuning::tests::fixture_tuning_env(
+            "rx7900xtx-amdwin",
+            &[("INFR_TUNE", "split_k.max_splits=1")],
+        );
+        assert_eq!(split_k_plan_for(&disabled, 96, 512, 4096, 2048), 1);
     }
 
     /// A small or unknown CU count never narrows the window below the fixed one: every shape
@@ -9104,8 +10989,8 @@ mod tests {
             for &m in &[1usize, 16, 64, 256, 512, 1024] {
                 for &(in_f, out_f) in &[(4096usize, 2048usize), (2048, 512), (262144, 2816)] {
                     assert_eq!(
-                        split_k_plan(m, in_f, out_f, window(cu, true)),
-                        split_k_plan(m, in_f, out_f, window(0, true)),
+                        split_k_plan(m, in_f, out_f, window(cu, true), 1024, 8),
+                        split_k_plan(m, in_f, out_f, window(0, true), 1024, 8),
                         "cu={cu} m={m} in_f={in_f} out_f={out_f}"
                     );
                 }
@@ -9113,7 +10998,7 @@ mod tests {
         }
         // The DiffusionGemma soft-embedding shape (m=256, k=262144, n=2816 → 88 wgs) keeps its
         // split on 2 CUs — a narrower window would drop it to the slow `matmul_proj` tile.
-        assert_eq!(split_k_plan(256, 262144, 2816, window(2, true)), 2);
+        assert_eq!(split_k_plan(256, 262144, 2816, window(2, true), 1024, 8), 2);
     }
 
     /// Only the measured driver gets the scaled window: with `split_k.scale_by_cu` off (every
@@ -9124,7 +11009,7 @@ mod tests {
         assert_eq!(window(96, true), 384);
         assert_eq!(window(96, false), 128);
         assert_eq!(
-            split_k_plan(512, 4096, 2048, window(96, false)),
+            split_k_plan(512, 4096, 2048, window(96, false), 1024, 8),
             1,
             "an unmeasured driver must keep the fixed window"
         );
@@ -9158,13 +11043,1087 @@ mod tests {
             for &in_f in &[256usize, 512, 1024, 2048, 4096, 6144, 262144] {
                 for &out_f in &[128usize, 256, 512, 1024, 1152, 2048, 2816, 4096, 6144, 8192] {
                     assert_eq!(
-                        split_k_plan(m, in_f, out_f, window(0, true)),
+                        split_k_plan(m, in_f, out_f, window(0, true), 1024, 8),
                         inline(m, in_f, out_f),
                         "split_k_plan mismatch at m={m} in_f={in_f} out_f={out_f}"
                     );
                 }
             }
         }
+    }
+
+    /// The fp32 K-quant tile's split-K plan fills the device at a small grid, and backs off to a
+    /// smaller slice count rather than cut k off a 256-element block boundary.
+    #[test]
+    fn kq_fma_split_plan_fills_the_grid_and_keeps_k_block_aligned() {
+        // A grid that already fills the device takes no slices; a tiny one takes the maximum.
+        assert_eq!(kq_fma_split_plan(4096, 4096, 8192, 64, 36), 1);
+        assert_eq!(kq_fma_split_plan(2, 4096, 256, 64, 36), 8);
+        // k must stay a whole number of 256-element blocks per slice: 768 is three blocks, which
+        // cannot halve, so the plan backs all the way off to the direct tile.
+        assert_eq!(kq_fma_split_plan(2, 768, 256, 64, 36), 1);
+        assert_eq!(kq_fma_split_plan(2, 1024, 256, 64, 36), 4);
+        // Below one full slice there is nothing to split.
+        assert_eq!(kq_fma_split_plan(2, 256, 256, 64, 36), 1);
+        // The wide tile halves the grid, so it needs more slices to fill the same device.
+        assert_eq!(kq_fma_split_plan(2, 4096, 512, 64, 1), 1);
+        assert_eq!(kq_fma_split_plan(2, 4096, 512, 128, 1), 2);
+    }
+
+    /// The fp32 K-quant tile is planned against the device, so the tier never picks a build it
+    /// cannot create or a grid it cannot dispatch: the wide tile needs its own shared memory, the
+    /// narrow one its smaller budget, and a grid past `maxComputeWorkGroupCount[0]` declines the
+    /// kernel (the caller then takes the arms it had before), where recording it would fail.
+    #[test]
+    fn kq_fma_plan_fits_the_device() {
+        use crate::gemm::native_gemm_kq_fma_shared_bytes as need;
+        let spec_min = Recorder::MAX_GROUP_COUNT_X;
+        let big = 64 * 1024;
+        // A tall prefill of a wide output: the wide tile fills the device at one slice
+        // (4 row tiles x 32 column tiles, 8 groups per compute unit).
+        assert_eq!(
+            kq_fma_plan(512, 4096, 4096, 16, big, spec_min),
+            Some((128, 1))
+        );
+        // Shared memory for the narrow tile only: the narrow one, still filling the device.
+        assert_eq!(
+            kq_fma_plan(512, 4096, 4096, 16, need(128) - 1, spec_min),
+            Some((64, 1))
+        );
+        assert_eq!(
+            kq_fma_plan(512, 4096, 4096, 16, need(64), spec_min),
+            Some((64, 1))
+        );
+        // Below the narrow tile's budget no build can be created.
+        assert_eq!(
+            kq_fma_plan(512, 4096, 4096, 16, need(64) - 1, spec_min),
+            None
+        );
+        // A 262k-vocab head at a 4096-row chunk: 32 row tiles x 2048 column tiles is past the
+        // guaranteed minimum, and fits a device that reports a wider limit.
+        assert_eq!(kq_fma_plan(4096, 4096, 262_144, 16, big, spec_min), None);
+        assert_eq!(
+            kq_fma_plan(4096, 4096, 262_144, 16, big, 65_536),
+            Some((128, 1))
+        );
+        // Without the wide tile's memory the same head needs twice the groups.
+        assert_eq!(kq_fma_plan(4096, 4096, 262_144, 16, need(64), 65_536), None);
+        // The k slices count against the limit too, and are halved before the kernel is declined.
+        // (One row tile x four column tiles x eight slices.)
+        assert_eq!(kq_fma_plan(2, 4096, 256, 16, big, 32), Some((64, 8)));
+        assert_eq!(kq_fma_plan(2, 4096, 256, 16, big, 31), Some((64, 4)));
+        assert_eq!(kq_fma_plan(2, 4096, 256, 16, big, 4), Some((64, 1)));
+        assert_eq!(kq_fma_plan(2, 4096, 256, 16, big, 3), None);
+    }
+
+    /// The non-coopmat prefill tier's choice over plain device facts, so a test needs no Vulkan
+    /// device: capability bits, kernel switches and tuning are values, not a backend.
+    fn nc_tier<'a>(
+        caps: &'a infr_core::backend::Capabilities,
+        vk: &'a infr_core::config::VulkanCfg,
+        tuning: &'a crate::tuning::Tuning,
+    ) -> NcTier<'a> {
+        NcTier {
+            caps,
+            vk,
+            tuning,
+            max_x: Recorder::MAX_GROUP_COUNT_X,
+        }
+    }
+
+    /// A device without cooperative matrices (the only kind that takes the non-coopmat tier), with
+    /// the packed int8 dot on or off.
+    fn nc_caps(i8_dot: bool) -> infr_core::backend::Capabilities {
+        infr_core::backend::Capabilities {
+            i8_dot,
+            compute_units: 16,
+            max_shared_memory_bytes: 64 * 1024,
+            ..Default::default()
+        }
+    }
+
+    /// The tuning profile with `gemm.kq_fma` on and the host dispatch thresholds at their shipped
+    /// defaults (`Tuning::default()` leaves every field zeroed).
+    fn kq_tuning() -> crate::tuning::Tuning {
+        crate::tuning::Tuning {
+            gemm_kq_fma: true,
+            moe_small_m: 8,
+            mmv_mw_min_elems: 2 << 20,
+            mmv_mrow_min_elems: 8 << 20,
+            mmv_mrow_min_m: 3,
+            mmv_mrow_narrow_max_m: 4,
+            mmv_mrow_max_m: 16,
+            mmv_mrow_max_out_f: 65536,
+            mmv_mrow_wide_out_f_max: 65536,
+            mmv_mrow_m16_wide_out_f_max: 65536,
+            ..Default::default()
+        }
+    }
+
+    /// A graph holding one `Op::Linear` per `(dtype, m, in_f, out_f)`, in order.
+    fn prefill_graph(linears: &[(DType, usize, usize, usize)]) -> Graph {
+        let mut g = Graph::new();
+        for &(dt, m, in_f, out_f) in linears {
+            let x = g.input(TensorDesc::new(vec![m, in_f], DType::F32));
+            let w = g.weight(TensorDesc::new(vec![out_f, in_f], dt));
+            let y = g.output(TensorDesc::new(vec![m, out_f], DType::F32));
+            g.push(Op::Linear {
+                x,
+                weight: w,
+                dst: y,
+                m: m as u32,
+                in_f: in_f as u32,
+                out_f: out_f as u32,
+                w_off: 0,
+            });
+        }
+        g
+    }
+
+    /// `gemm.kq_fma` may be chosen only when the whole prefill is f32: a graph of Q4_K Linears the
+    /// fp32 tile covers takes the tile; the same graph with one Q5_0 Linear the tile cannot cover
+    /// (it falls to the int8 `mmq` tile) takes the int8 `mmq` for every Linear instead, the Q4_K
+    /// ones included. On a device without the packed int8 dot that Q5_0 Linear has no int8 arm, so
+    /// the phase stays f32 and the Q4_K Linears keep the tile.
+    #[test]
+    fn the_fp32_kq_tile_is_chosen_only_into_an_f32_prefill() {
+        let (caps, vk, tuning) = (
+            nc_caps(true),
+            infr_core::config::VulkanCfg::default(),
+            kq_tuning(),
+        );
+        let t = nc_tier(&caps, &vk, &tuning);
+        // Q4_K with in_f a multiple of 256: covered, so nothing here runs int8.
+        let covered = prefill_graph(&[(DType::Q4K, 32, 1024, 1024)]);
+        assert!(prefill_is_f32_only(t, &covered));
+        assert!(matches!(
+            nc_gemm_choice(t, &covered, DType::Q4K, true, 32, 1024, 1024, 0),
+            Some(NcGemm::KqFma { .. })
+        ));
+        // gemma-3-1b's mixture: Q5_0 with in_f = 1152 has no fp32 tile (in_f % 256 != 0), so it
+        // takes the int8 `mmq` tile. The Q4_K Linear beside it must not take the fp32 tile into
+        // the same phase.
+        let mixed = prefill_graph(&[(DType::Q4K, 32, 1024, 1024), (DType::Q5_0, 32, 1152, 1152)]);
+        assert!(!prefill_is_f32_only(t, &mixed));
+        assert_eq!(
+            nc_gemm_choice(t, &mixed, DType::Q4K, true, 32, 1024, 1024, 0),
+            Some(NcGemm::Mmq)
+        );
+        assert_eq!(
+            nc_gemm_choice(t, &mixed, DType::Q5_0, true, 32, 1152, 1152, 0),
+            Some(NcGemm::Mmq)
+        );
+        // Without the packed int8 dot Q5_0 has no int8 arm: the phase is f32 and the tile stays.
+        let no_dot = nc_caps(false);
+        let t = nc_tier(&no_dot, &vk, &tuning);
+        assert!(prefill_is_f32_only(t, &mixed));
+        assert!(matches!(
+            nc_gemm_choice(t, &mixed, DType::Q4K, true, 32, 1024, 1024, 0),
+            Some(NcGemm::KqFma { .. })
+        ));
+    }
+
+    /// An int8-activation multi-row GEMV in the graph keeps the fp32 tile out of the prefill, even
+    /// though the tile covers the weight: Q4_K at 4 rows, 4096x4096 (16.7M elements — past the int8
+    /// kernel's 8M floor) takes `native_mmv_mrow` on int8 activations, so every Linear in that
+    /// prefill runs int8. At 2 rows the int8 gate does not apply (`m >= 3` and the output-identical
+    /// verify rule), the f32 dequant mrow runs, and the phase stays f32.
+    #[test]
+    fn an_int8_multi_row_gemv_keeps_the_fp32_tile_out_of_the_prefill() {
+        let (caps, vk, tuning) = (
+            nc_caps(true),
+            infr_core::config::VulkanCfg::default(),
+            kq_tuning(),
+        );
+        let t = nc_tier(&caps, &vk, &tuning);
+        let int8 = prefill_graph(&[(DType::Q4K, 4, 4096, 4096)]);
+        assert_eq!(
+            mrow_arm(t, &int8, DType::Q4K, 4, 4096, 4096),
+            Some(MrowArm::Int8)
+        );
+        assert!(!prefill_is_f32_only(t, &int8));
+        assert_eq!(
+            nc_gemm_choice(t, &int8, DType::Q4K, true, 4, 4096, 4096, 0),
+            Some(NcGemm::Mmq)
+        );
+        let f32_row = prefill_graph(&[(DType::Q4K, 2, 4096, 4096)]);
+        assert_eq!(
+            mrow_arm(t, &f32_row, DType::Q4K, 2, 4096, 4096),
+            Some(MrowArm::F32)
+        );
+        assert!(prefill_is_f32_only(t, &f32_row));
+        assert!(matches!(
+            nc_gemm_choice(t, &f32_row, DType::Q4K, true, 2, 4096, 4096, 0),
+            Some(NcGemm::KqFma { .. })
+        ));
+    }
+
+    /// A routed-expert prefill past `moe.small_m` can run its batched expert GEMMs on int8
+    /// activations, so it is not an f32-only prefill; at or below the threshold the small-batch
+    /// path's dequantising GEMVs are f32, and on a device without the packed int8 dot no expert
+    /// arm is int8. Decode rows (`rows == 1`) are not a prefill phase.
+    #[test]
+    fn a_routed_expert_prefill_past_the_small_batch_threshold_is_not_f32_only() {
+        let (caps, vk, tuning) = (
+            nc_caps(true),
+            infr_core::config::VulkanCfg::default(),
+            kq_tuning(),
+        );
+        let t = nc_tier(&caps, &vk, &tuning);
+        // The threshold itself and every row down to decode's one is the small-m path.
+        assert!(!moe_prefill_runs_int8(t, 8));
+        assert!(!moe_prefill_runs_int8(t, 1));
+        assert!(moe_prefill_runs_int8(t, 9));
+        assert!(moe_prefill_runs_int8(t, 512));
+        let no_dot = nc_caps(false);
+        let t = nc_tier(&no_dot, &vk, &tuning);
+        assert!(!moe_prefill_runs_int8(t, 512));
+    }
+
+    /// A prefill graph holding one `Op::MoeFfn` over `rows` tokens of width `ne`, with `x` the
+    /// seam's FLAT `[rows * ne]` activation (the shape production builds — a 2-D `[rows, ne]`
+    /// would make `shape.first()` look like the row count and hide the bug this guards).
+    fn routed_prefill_graph(rows: usize, ne: usize) -> Graph {
+        let mut g = Graph::new();
+        let x = g.input(TensorDesc::new(vec![rows * ne], DType::F32));
+        let y = g.output(TensorDesc::new(vec![rows * ne], DType::F32));
+        g.push(Op::MoeFfn {
+            x,
+            router_x: x,
+            router: x,
+            gate_exps: x,
+            up_exps: x,
+            down_exps: x,
+            down_scale: None,
+            fused_gate_up: false,
+            dst: y,
+            ne: ne as u32,
+            n_expert: 128,
+            n_used: 8,
+            n_ff_exp: 256,
+            scale: 1.0,
+            act: Activation::Silu,
+            gating: infr_core::graph::MoeGating::Softmax,
+            norm_w: true,
+            weight_before: false,
+            ep_band: None,
+            exp_probs_b: None,
+            n_expert_groups: 0,
+            n_expert_groups_used: 0,
+            swiglu_clamp: None,
+            expert_ids: None,
+        });
+        g
+    }
+
+    /// The routed prefill's row count is its token count, not its flat activation width: four
+    /// tokens over 128 experts is the small-batch (f32) path even though the flat width is 512,
+    /// and 512 tokens is not. Reading `shape.first()` would call every real routed prefill int8.
+    #[test]
+    fn a_routed_prefill_is_judged_by_its_token_rows_not_its_flat_width() {
+        let (caps, vk, tuning) = (
+            nc_caps(true),
+            infr_core::config::VulkanCfg::default(),
+            kq_tuning(),
+        );
+        let t = nc_tier(&caps, &vk, &tuning);
+        assert!(prefill_is_f32_only(t, &routed_prefill_graph(4, 128)));
+        assert!(!prefill_is_f32_only(t, &routed_prefill_graph(512, 128)));
+    }
+
+    /// A graph PART of a routed forward can hold the Linears and not the `MoeFfn` (a multi-GPU
+    /// segment, a layer span), while the model's experts still run the batched int8 GEMM beside
+    /// it: past `moe.small_m` such a part is not an f32-only prefill either.
+    #[test]
+    fn a_linear_part_of_a_routed_forward_is_judged_by_its_own_rows() {
+        let (caps, vk, tuning) = (
+            nc_caps(true),
+            infr_core::config::VulkanCfg::default(),
+            kq_tuning(),
+        );
+        let t = nc_tier(&caps, &vk, &tuning);
+        // A Q4_K `[1000, 1152]` at 512 rows is f32 by itself: its weight is under the int8
+        // multi-row floor and `out_f` is not a 64-multiple, so neither the mrow int8 arm nor the
+        // mmq tile takes it. Only the routed-forward rule can refuse it here.
+        let plain = prefill_graph(&[(DType::Q4K, 512, 1152, 1000)]);
+        assert!(prefill_is_f32_only(t, &plain));
+        let mut part = prefill_graph(&[(DType::Q4K, 512, 1152, 1000)]);
+        part.part_of_routed = true;
+        assert!(!prefill_is_f32_only(t, &part));
+        // At or below `moe.small_m` the same part is the small-batch (f32) path.
+        let mut small = prefill_graph(&[(DType::Q4K, 4, 1152, 1000)]);
+        small.part_of_routed = true;
+        assert!(prefill_is_f32_only(t, &small));
+    }
+
+    /// A multi-row `Linear` the routing sends to the f32 dequant GEMV (a weight under the int8
+    /// floor, or one the K-quant tile cannot cover) does not refuse the tile: the phase is f32.
+    #[test]
+    fn an_f32_multi_row_gemv_does_not_refuse_the_tile() {
+        let (caps, vk, tuning) = (
+            nc_caps(true),
+            infr_core::config::VulkanCfg::default(),
+            kq_tuning(),
+        );
+        let t = nc_tier(&caps, &vk, &tuning);
+        // gemma-3's shape: a Q5_0 `[1152, 1152]` at m = 4 — under the int8 floor and not a
+        // 256-multiple, so both the mrow arm and the mmq tile decline it.
+        let g = prefill_graph(&[(DType::Q5_0, 4, 1152, 1152)]);
+        assert_eq!(
+            mrow_arm(t, &g, DType::Q5_0, 4, 1152, 1152),
+            Some(MrowArm::F32)
+        );
+        assert!(prefill_is_f32_only(t, &g));
+    }
+
+    /// `prefill_is_f32_only` must return `false` whenever `q2_warp_choice` routes a `Q2_0`
+    /// `mtp_verify` Linear to int8 `native_mmv_q2_warp_mrow`, even when `mrow_arm` returns `F32`
+    /// (`m = 2 < mmv_mrow.min_m`) or `None` (`m = 9..=16` past `m16_wide_out_f_max`), and return
+    /// `true` on the same graphs when `mmv_mw.q2_warp = off`.
+    #[test]
+    fn q2_warp_verify_refuses_f32_only_prefill() {
+        let caps = nc_caps(true);
+        let vk = infr_core::config::VulkanCfg::default();
+        let off = crate::tuning::tests::fixture_tuning("unknown");
+        let nr2 = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mw.q2_warp=nr2")],
+        );
+
+        // Case 1: `mrow_arm` returns `Some(MrowArm::F32)` (`m = 2 < min_m = 3`), while
+        // `q2_warp_choice` fires on `mtp_verify = true` (`4M >= mmv_mw.min_elems = 2M`).
+        let mut g_m2 = prefill_graph(&[(DType::Q2_0, 2, 2048, 2048)]);
+        g_m2.mtp_verify = true;
+        let t_off = nc_tier(&caps, &vk, &off);
+        let t_nr2 = nc_tier(&caps, &vk, &nr2);
+        assert_eq!(
+            mrow_arm(t_off, &g_m2, DType::Q2_0, 2, 2048, 2048),
+            Some(MrowArm::F32)
+        );
+        assert!(prefill_is_f32_only(t_off, &g_m2));
+        assert_eq!(
+            mrow_arm(t_nr2, &g_m2, DType::Q2_0, 2, 2048, 2048),
+            Some(MrowArm::F32)
+        );
+        assert!(!prefill_is_f32_only(t_nr2, &g_m2));
+        // Ordinary prefill (`mtp_verify = false`) never takes `q2_warp`.
+        g_m2.mtp_verify = false;
+        assert!(prefill_is_f32_only(t_nr2, &g_m2));
+
+        // Case 2: `mrow_arm` returns `None` (`m = 12`, `out_f = 12288 > m16_wide_out_f_max = 8192`),
+        // with `mmq_fallback = false` so only `q2_warp_choice` distinguishes int8 vs f32.
+        let off_cap = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.m16_wide_out_f_max=8192")],
+        );
+        let k16_cap = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mw.q2_warp=k16_nr1,mmv_mrow.m16_wide_out_f_max=8192",
+            )],
+        );
+        let mut vk_no_mmq = vk.clone();
+        vk_no_mmq.mmq_fallback = false;
+        let mut g_m12 = prefill_graph(&[(DType::Q2_0, 12, 2048, 12288)]);
+        g_m12.mtp_verify = true;
+        let t_off_nommq = nc_tier(&caps, &vk_no_mmq, &off_cap);
+        let t_k16_nommq = nc_tier(&caps, &vk_no_mmq, &k16_cap);
+        assert_eq!(
+            mrow_arm(t_off_nommq, &g_m12, DType::Q2_0, 12, 2048, 12288),
+            None
+        );
+        assert!(prefill_is_f32_only(t_off_nommq, &g_m12));
+        assert_eq!(
+            mrow_arm(t_k16_nommq, &g_m12, DType::Q2_0, 12, 2048, 12288),
+            None
+        );
+        assert!(!prefill_is_f32_only(t_k16_nommq, &g_m12));
+    }
+
+    /// `mrow_arm` honors `mmv_mrow.min_elems`, `mmv_mrow.min_m`, `mmv_mrow.max_out_f`,
+    /// `mmv_mrow.wide_out_f_max`, and `mmv_mrow.m16_wide_out_f_max`: shipped defaults are
+    /// `8 << 20`, `3`, `65536`, `65536`, `65536`; overrides admit or narrow `m = 2`, small
+    /// weights, wide outputs, and 5..=8 / 9..=16 wide projections independently to
+    /// `MrowArm::Int8` only when `caps.i8_dot` is true, `MROW16_BAND` falls through to `None` when
+    /// `m < mmv_mrow.min_m` or `out_f >= max_out_f`, and `Graph::mtp_verify` keeps its
+    /// decode-dtype and MoE-float symmetry invariants.
+    #[test]
+    fn mrow_arm_follows_mmv_mrow_threshold_tuning_params() {
+        let vk = infr_core::config::VulkanCfg::default();
+        let dot = nc_caps(true);
+        let no_dot = nc_caps(false);
+        let g = Graph::new();
+
+        // Shipped defaults.
+        let def = crate::tuning::tests::fixture_tuning("unknown");
+        assert_eq!(
+            (
+                def.mmv_mrow_min_elems,
+                def.mmv_mrow_min_m,
+                def.mmv_mrow_max_out_f,
+                def.mmv_mrow_wide_out_f_max,
+                def.mmv_mrow_m16_wide_out_f_max,
+            ),
+            (8 << 20, 3, 65536, 65536, 65536)
+        );
+        let t_def = nc_tier(&dot, &vk, &def);
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 2, 4096, 4096),
+            Some(MrowArm::F32)
+        );
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 3, 4096, 4096),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 4, 1024, 1024),
+            Some(MrowArm::F32)
+        );
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 4, 2048, 4096),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 4, 2048, 65536),
+            Some(MrowArm::F32)
+        );
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 4, 2048, 65504),
+            Some(MrowArm::Int8)
+        );
+        // At defaults (`65536`, `65536`), m = 8 and m = 16 at out_f = 12288 take `MrowArm::Int8`,
+        // while out_f = 65536 still obeys `mmv_mrow.max_out_f` (strict `< 65536`: `F32` at m = 8,
+        // `None` at m = 16), and out_f = 65568 falls through to tiled GEMM (`None`) while m = 4
+        // ignores the wide ceiling (`narrow_max_m = 4`) and falls back to `F32`.
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 8, 2048, 12288),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 16, 2048, 12288),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 8, 2048, 65536),
+            Some(MrowArm::F32)
+        );
+        assert_eq!(mrow_arm(t_def, &g, DType::Q4K, 16, 2048, 65536), None);
+        assert_eq!(mrow_arm(t_def, &g, DType::Q4K, 8, 2048, 65568), None);
+        assert_eq!(mrow_arm(t_def, &g, DType::Q4K, 16, 2048, 65568), None);
+        assert_eq!(
+            mrow_arm(t_def, &g, DType::Q4K, 4, 2048, 65568),
+            Some(MrowArm::F32)
+        );
+
+        // Narrowing ONLY `mmv_mrow.m16_wide_out_f_max` (MX550 opt-out) keeps m = 5..=8 at
+        // `wide_out_f_max = 65536` (`Int8` at 12288) while sending m = 9..=16 at out_f = 12288
+        // to tiled GEMM (`None`), with out_f = 8192 still included (`<=`).
+        let narrow_m16 = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.m16_wide_out_f_max=8192")],
+        );
+        let t_narrow_m16 = nc_tier(&dot, &vk, &narrow_m16);
+        assert_eq!(
+            mrow_arm(t_narrow_m16, &g, DType::Q4K, 8, 2048, 12288),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_narrow_m16, &g, DType::Q4K, 16, 2048, 12288),
+            None
+        );
+        assert_eq!(
+            mrow_arm(t_narrow_m16, &g, DType::Q4K, 16, 2048, 8192),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_narrow_m16, &g, DType::Q4K, 8, 2048, 65536),
+            Some(MrowArm::F32)
+        );
+
+        // Narrowing ONLY `mmv_mrow.wide_out_f_max` sends m = 5..=8 at out_f = 12288 to tiled GEMM
+        // (`None`) while keeping m = 9..=16 at `m16_wide_out_f_max = 65536` (`Int8` at 12288),
+        // with out_f = 8192 still included (`<=`).
+        let narrow_m8 = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.wide_out_f_max=8192")],
+        );
+        let t_narrow_m8 = nc_tier(&dot, &vk, &narrow_m8);
+        assert_eq!(mrow_arm(t_narrow_m8, &g, DType::Q4K, 8, 2048, 12288), None);
+        assert_eq!(
+            mrow_arm(t_narrow_m8, &g, DType::Q4K, 8, 2048, 8192),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_narrow_m8, &g, DType::Q4K, 16, 2048, 12288),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(mrow_arm(t_narrow_m8, &g, DType::Q4K, 16, 2048, 65536), None);
+
+        // Narrowing both to `8192` sends both m = 8 and m = 16 at out_f = 12288 to tiled GEMM
+        // (`None`) while keeping m = 4 (`narrow_max_m = 4`) and out_f = 8192 (`<=`) on Int8.
+        let narrow_both = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mrow.wide_out_f_max=8192,mmv_mrow.m16_wide_out_f_max=8192",
+            )],
+        );
+        let t_narrow_both = nc_tier(&dot, &vk, &narrow_both);
+        assert_eq!(
+            mrow_arm(t_narrow_both, &g, DType::Q4K, 8, 2048, 12288),
+            None
+        );
+        assert_eq!(
+            mrow_arm(t_narrow_both, &g, DType::Q4K, 16, 2048, 12288),
+            None
+        );
+        assert_eq!(
+            mrow_arm(t_narrow_both, &g, DType::Q4K, 4, 2048, 12288),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_narrow_both, &g, DType::Q4K, 8, 2048, 8192),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(
+            mrow_arm(t_narrow_both, &g, DType::Q4K, 16, 2048, 8192),
+            Some(MrowArm::Int8)
+        );
+
+        // Zeroing each band ceiling independently: `wide_out_f_max = 0` sends m = 5..=8 to tiled
+        // GEMM while keeping m = 2..=4 (`narrow_max_m = 4`) and m = 9..=16; `m16_wide_out_f_max =
+        // 0` sends m = 9..=16 to tiled GEMM while keeping m = 5..=8.
+        let wide_zero = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.wide_out_f_max=0")],
+        );
+        let t_wide_zero = nc_tier(&dot, &vk, &wide_zero);
+        assert_eq!(
+            mrow_arm(t_wide_zero, &g, DType::Q4K, 4, 4096, 4096),
+            Some(MrowArm::Int8)
+        );
+
+        // `mmv_mrow.max_m` caps the admitted mrows (setting 8 disables the 9..=16 band cleanly).
+        let cap8 = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.max_m=8")],
+        );
+        let t_cap8 = nc_tier(&dot, &vk, &cap8);
+        assert_eq!(
+            mrow_arm(t_cap8, &g, DType::Q4K, 8, 4096, 4096),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(mrow_arm(t_cap8, &g, DType::Q4K, 9, 4096, 4096), None);
+        let cap4 = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.max_m=4")],
+        );
+        let t_cap4 = nc_tier(&dot, &vk, &cap4);
+        assert_eq!(
+            mrow_arm(t_cap4, &g, DType::Q4K, 4, 4096, 4096),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(mrow_arm(t_cap4, &g, DType::Q4K, 5, 4096, 4096), None);
+
+        // `mmv_mrow.narrow_max_m` shifts where `wide_out_f_max` takes effect.
+        let narrow2 = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mrow.narrow_max_m=2,mmv_mrow.wide_out_f_max=8192",
+            )],
+        );
+        let t_narrow2 = nc_tier(&dot, &vk, &narrow2);
+        assert_eq!(
+            mrow_arm(t_narrow2, &g, DType::Q4K, 2, 2048, 12288),
+            Some(MrowArm::F32)
+        );
+        assert_eq!(mrow_arm(t_narrow2, &g, DType::Q4K, 3, 2048, 12288), None);
+        let narrow6 = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mrow.narrow_max_m=6,mmv_mrow.wide_out_f_max=8192",
+            )],
+        );
+        let t_narrow6 = nc_tier(&dot, &vk, &narrow6);
+        assert_eq!(
+            mrow_arm(t_narrow6, &g, DType::Q4K, 6, 2048, 12288),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(mrow_arm(t_narrow6, &g, DType::Q4K, 7, 2048, 12288), None);
+        assert_eq!(mrow_arm(t_wide_zero, &g, DType::Q4K, 5, 4096, 4096), None);
+        assert_eq!(
+            mrow_arm(t_wide_zero, &g, DType::Q4K, 12, 4096, 4096),
+            Some(MrowArm::Int8)
+        );
+        let m16_zero = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.m16_wide_out_f_max=0")],
+        );
+        let t_m16_zero = nc_tier(&dot, &vk, &m16_zero);
+        assert_eq!(
+            mrow_arm(t_m16_zero, &g, DType::Q4K, 8, 4096, 4096),
+            Some(MrowArm::Int8)
+        );
+        assert_eq!(mrow_arm(t_m16_zero, &g, DType::Q4K, 12, 4096, 4096), None);
+
+        // Overriding all three routes m = 2, 1024x1024, and out_f = 151936 to Int8 when
+        // `caps.i8_dot` is true, and keeps F32 when `caps.i8_dot` is false.
+        let open = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mrow.min_elems=0,mmv_mrow.min_m=2,mmv_mrow.max_out_f=max",
+            )],
+        );
+        let t_open = nc_tier(&dot, &vk, &open);
+        let t_open_nodot = nc_tier(&no_dot, &vk, &open);
+        for (m, in_f, out_f) in [(2, 4096, 4096), (4, 1024, 1024), (4, 1024, 151936)] {
+            assert_eq!(
+                mrow_arm(t_open, &g, DType::Q4K, m, in_f, out_f),
+                Some(MrowArm::Int8),
+                "i8_dot=true shape=({m},{in_f},{out_f})"
+            );
+            assert_eq!(
+                mrow_arm(t_open_nodot, &g, DType::Q4K, m, in_f, out_f),
+                Some(MrowArm::F32),
+                "i8_dot=false shape=({m},{in_f},{out_f})"
+            );
+        }
+        // `prefill_is_f32_only` shares `mrow_arm`, so lowering `min_m` to 2 flips m=2 prefill too.
+        let m2_graph = prefill_graph(&[(DType::Q4K, 2, 4096, 4096)]);
+        assert!(prefill_is_f32_only(t_def, &m2_graph));
+        assert!(!prefill_is_f32_only(t_open, &m2_graph));
+
+        // Explicit numeric `max_out_f` enforces strict `<`.
+        let cap_exact = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mrow.min_elems=0,mmv_mrow.max_out_f=151936",
+            )],
+        );
+        let cap_above = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mrow.min_elems=0,mmv_mrow.max_out_f=151937",
+            )],
+        );
+        assert_eq!(
+            mrow_arm(
+                nc_tier(&dot, &vk, &cap_exact),
+                &g,
+                DType::Q4K,
+                4,
+                1024,
+                151936
+            ),
+            Some(MrowArm::F32)
+        );
+        assert_eq!(
+            mrow_arm(
+                nc_tier(&dot, &vk, &cap_above),
+                &g,
+                DType::Q4K,
+                4,
+                1024,
+                151936
+            ),
+            Some(MrowArm::Int8)
+        );
+
+        // `max_out_f = 0` disables `MrowArm::Int8`: `MROW_BAND` keeps `MrowArm::F32` and
+        // `MROW16_BAND` falls through to `None` (tiled GEMM).
+        let cap_zero = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.min_elems=0,mmv_mrow.max_out_f=0")],
+        );
+        let t_zero = nc_tier(&dot, &vk, &cap_zero);
+        assert_eq!(
+            mrow_arm(t_zero, &g, DType::Q4K, 4, 4096, 4096),
+            Some(MrowArm::F32)
+        );
+        assert_eq!(mrow_arm(t_zero, &g, DType::Q4K, 12, 4096, 4096), None);
+
+        // `MROW16_BAND` (m = 9..=16) has no f32 fallback: raising `min_m` past `m` must fall
+        // through to `None` (tiled GEMM), never `Some(MrowArm::F32)`.
+        let high_min_m = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mrow.min_m=12")],
+        );
+        let t_high = nc_tier(&dot, &vk, &high_min_m);
+        assert_eq!(mrow_arm(t_high, &g, DType::Q4K, 10, 4096, 4096), None);
+        assert_eq!(
+            mrow_arm(t_high, &g, DType::Q4K, 12, 4096, 4096),
+            Some(MrowArm::Int8)
+        );
+
+        // `Graph::mtp_verify` still obeys `mmv_mw.decode_int8` and `mmv_mw.moe_float` at m = 2.
+        let mut verify = Graph::new();
+        verify.mtp_verify = true;
+        assert_eq!(
+            mrow_arm(t_open, &verify, DType::Q4K, 2, 1024, 1024),
+            Some(MrowArm::Int8)
+        );
+        let open_q5k_off = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mrow.min_elems=0,mmv_mrow.min_m=2,mmv_mw.decode_int8@q5_k=false",
+            )],
+        );
+        let t_open_q5k_off = nc_tier(&dot, &vk, &open_q5k_off);
+        assert_eq!(
+            mrow_arm(t_open_q5k_off, &verify, DType::Q5K, 2, 1024, 1024),
+            Some(MrowArm::F32)
+        );
+        verify.part_of_routed = true;
+        assert_eq!(
+            mrow_arm(t_open, &verify, DType::Q4K, 2, 1024, 1024),
+            Some(MrowArm::F32)
+        );
+    }
+
+    /// A backend on the `INFR_DEV` device without its coopmat tier and with the tuning parameter
+    /// `gemm.kq_fma` on, after `f` edits the rest of its Vulkan config; `None` without a GPU.
+    fn kq_fma_backend(f: impl FnOnce(&mut infr_core::config::VulkanCfg)) -> Option<VulkanBackend> {
+        let mut cfg = crate::test_config();
+        cfg.kernels.vulkan.coopmat = false;
+        cfg.kernels
+            .vulkan
+            .tune
+            .entries
+            .push(infr_core::config::TuneEntry {
+                key: "gemm.kq_fma".into(),
+                value: "true".into(),
+                level: infr_core::config::TuneLevel::Cli,
+            });
+        f(&mut cfg.kernels.vulkan);
+        infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+    }
+
+    /// One `[m, in_f] x [out_f, in_f]ᵀ` Q4_K `Op::Linear` graph: its input, weight and output ids.
+    fn q4k_linear_graph(
+        m: usize,
+        in_f: usize,
+        out_f: usize,
+    ) -> (Graph, TensorId, TensorId, TensorId) {
+        let mut g = Graph::new();
+        let xi = g.input(TensorDesc::new(vec![m, in_f], DType::F32));
+        let wi = g.weight(TensorDesc::new(vec![out_f, in_f], DType::Q4K));
+        let yi = g.output(TensorDesc::new(vec![m, out_f], DType::F32));
+        g.push(Op::Linear {
+            x: xi,
+            weight: wi,
+            dst: yi,
+            m: m as u32,
+            in_f: in_f as u32,
+            out_f: out_f as u32,
+            w_off: 0,
+        });
+        (g, xi, wi, yi)
+    }
+
+    /// The input, the Q4_K weight bytes and the host reference of a `q4k_linear_graph` shape.
+    fn q4k_linear_case(m: usize, in_f: usize, out_f: usize) -> (Vec<f32>, Vec<u8>, Vec<f32>) {
+        let x: Vec<f32> = (0..m * in_f)
+            .map(|i| ((i % 89) as f32 - 44.0) * 0.013)
+            .collect();
+        let w: Vec<f32> = (0..out_f * in_f)
+            .map(|i| (i as f32 * 0.031).sin() * 0.4)
+            .collect();
+        let wq = q4k(&w);
+        let want = infr_testkit::ref_linear(&x, &deq_q4k(&wq), m, in_f, out_f);
+        (x, wq, want)
+    }
+
+    /// The largest absolute difference of `got` from `want`, as a fraction of `want`'s RMS.
+    fn worst_of_rms(got: &[f32], want: &[f32]) -> f64 {
+        assert_eq!(got.len(), want.len());
+        let rms =
+            (want.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / want.len() as f64).sqrt();
+        let worst = got.iter().zip(want).fold(0f64, |a, (g, w)| {
+            infr_testkit::nan_max64(a, (*g as f64 - *w as f64).abs())
+        });
+        worst / rms
+    }
+
+    /// End to end on a device without coopmat, with `gemm.kq_fma` on: a prefill `Linear` whose
+    /// fp32 K-quant grid is wider than the device's `maxComputeWorkGroupCount[0]` (played smaller
+    /// through `TEST_KERNEL_LIMITS`) still runs and matches the host, on the kernels the tier
+    /// chose before that GEMM existed; at the grid's own width it takes the fp32 K-quant GEMM.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn kq_fma_grid_past_the_limit_takes_the_other_arms() {
+        let (m, in_f, out_f) = (130usize, 256usize, 512usize);
+        let backend = || kq_fma_backend(|_| {});
+        let Some(probe) = backend() else {
+            return; // no GPU — self-skip
+        };
+        let cu = probe.caps().compute_units.max(1) as usize;
+        let shared = probe.caps().max_shared_memory_bytes;
+        let real_x = probe.kernel_limits().workgroup_count_x;
+        drop(probe);
+        let Some((bn, splits)) = kq_fma_plan(m, in_f, out_f, cu, shared, real_x) else {
+            eprintln!("skip: this device cannot take the fp32 K-quant GEMM at all");
+            return;
+        };
+        let gx = crate::recorder::kq_fma_grid_x(m, out_f, bn, splits, u32::MAX).unwrap();
+        let (x, wq, want) = q4k_linear_case(m, in_f, out_f);
+        for (limit, kq) in [(gx, true), (gx - 1, false)] {
+            let Some(be_) = backend() else { return };
+            crate::TEST_KERNEL_LIMITS.with(|l| {
+                l.set(Some(crate::caps::KernelLimits {
+                    workgroup_count_x: limit,
+                    ..be_.shared.kernel_limits
+                }))
+            });
+            let (g, xi, wi, yi) = q4k_linear_graph(m, in_f, out_f);
+            let got = infr_testkit::run_graph(
+                &be_,
+                &g,
+                &[(xi, infr_testkit::f32_bytes(&x)), (wi, wq.clone())],
+                yi,
+                m * out_f,
+            );
+            crate::TEST_KERNEL_LIMITS.with(|l| l.set(None));
+            let built = be_.built_kernel_names();
+            assert_eq!(
+                built.iter().any(|k| k.starts_with("native_gemm_kq_fma")),
+                kq,
+                "limit {limit} against a grid of {gx}: built {built:?}"
+            );
+            // The f32 tile is held tighter than the int8 arm it replaces.
+            let bound = if kq { KQ_FMA_BOUND } else { 2e-2 };
+            let off = worst_of_rms(&got, &want);
+            assert!(
+                off < bound,
+                "limit {limit}: {off:.2e} of the output RMS off the host"
+            );
+        }
+    }
+
+    /// The fp32 K-quant tile's bound against the host, as a fraction of the output RMS.
+    const KQ_FMA_BOUND: f64 = 1e-4;
+
+    /// The adapter's split-K route for the fp32 K-quant GEMM: `in_f` deep enough and the grid small
+    /// enough that `kq_fma_plan` takes k slices, so the Linear builds the GEMM and its
+    /// `splitk_reduce_kahan` pass, sums through the pooled partials buffer, and writes its `m` rows
+    /// (not a multiple of 64) through the padded destination. It must match the host at the f32
+    /// tile's bound.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn kq_fma_split_k_linear_matches_host() {
+        let (m, in_f, out_f) = (130usize, 1024usize, 256usize);
+        let Some(be_) = kq_fma_backend(|_| {}) else {
+            return; // no GPU — self-skip
+        };
+        let plan = kq_fma_plan(
+            m,
+            in_f,
+            out_f,
+            be_.caps().compute_units.max(1) as usize,
+            be_.caps().max_shared_memory_bytes,
+            be_.kernel_limits().workgroup_count_x,
+        );
+        let Some((_, splits)) = plan else {
+            eprintln!("skip: this device cannot take the fp32 K-quant GEMM at all");
+            return;
+        };
+        if splits == 1 {
+            eprintln!("skip: this device fills at one k slice, so the split-K route is not taken");
+            return;
+        }
+        let (x, wq, want) = q4k_linear_case(m, in_f, out_f);
+        let (g, xi, wi, yi) = q4k_linear_graph(m, in_f, out_f);
+        let got = infr_testkit::run_graph(
+            &be_,
+            &g,
+            &[(xi, infr_testkit::f32_bytes(&x)), (wi, wq)],
+            yi,
+            m * out_f,
+        );
+        let built = be_.built_kernel_names();
+        assert!(
+            built.iter().any(|k| k.starts_with("native_gemm_kq_fma"))
+                && built.contains(&"splitk_reduce_kahan"),
+            "{splits} k slices planned, built {built:?}"
+        );
+        let off = worst_of_rms(&got, &want);
+        assert!(
+            off < KQ_FMA_BOUND,
+            "{off:.2e} of the output RMS off the host"
+        );
+    }
+
+    /// `gemm.kq_fma_split_k = false` reaches the Linear's kernel choice: on the shape of
+    /// [`kq_fma_split_k_linear_matches_host`], which this device splits, the Linear builds the
+    /// fp32 K-quant GEMM and no `splitk_reduce_kahan` pass, and still matches the host at the
+    /// tile's bound.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn kq_fma_split_k_off_runs_one_slice() {
+        let (m, in_f, out_f) = (130usize, 1024usize, 256usize);
+        let Some(be_) = kq_fma_backend(|v| {
+            v.tune.entries.push(infr_core::config::TuneEntry {
+                key: "gemm.kq_fma_split_k".into(),
+                value: "false".into(),
+                level: infr_core::config::TuneLevel::Cli,
+            });
+        }) else {
+            return; // no GPU — self-skip
+        };
+        let plan = kq_fma_plan(
+            m,
+            in_f,
+            out_f,
+            be_.caps().compute_units.max(1) as usize,
+            be_.caps().max_shared_memory_bytes,
+            be_.kernel_limits().workgroup_count_x,
+        );
+        let Some((_, splits)) = plan else {
+            eprintln!("skip: this device cannot take the fp32 K-quant GEMM at all");
+            return;
+        };
+        if splits == 1 {
+            eprintln!("skip: this device fills at one k slice, so there is no split to turn off");
+            return;
+        }
+        let (x, wq, want) = q4k_linear_case(m, in_f, out_f);
+        let (g, xi, wi, yi) = q4k_linear_graph(m, in_f, out_f);
+        let got = infr_testkit::run_graph(
+            &be_,
+            &g,
+            &[(xi, infr_testkit::f32_bytes(&x)), (wi, wq)],
+            yi,
+            m * out_f,
+        );
+        let built = be_.built_kernel_names();
+        assert!(
+            built.iter().any(|k| k.starts_with("native_gemm_kq_fma"))
+                && !built.contains(&"splitk_reduce_kahan"),
+            "split-K off, yet {splits} k slices were planned and built {built:?}"
+        );
+        let off = worst_of_rms(&got, &want);
+        assert!(
+            off < KQ_FMA_BOUND,
+            "{off:.2e} of the output RMS off the host"
+        );
+    }
+
+    /// `matmul_kq_fma_splitk_at`'s sum pass is one thread per output element, so a short chunk of
+    /// a wide output passes the guaranteed `maxComputeWorkGroupCount[0]` where the GEMM's own tile
+    /// grid stays far inside it (here 2050 tiles against a 65,600-workgroup sum). It must record
+    /// through `dispatch_wide`'s 2-D split, which this checks by the grid it recorded, and still
+    /// match the host. The recording devices here report a far larger x limit, so the unsplit grid
+    /// would run here too; the grid is what shows the split.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn kq_fma_split_k_sum_past_the_limit_splits() {
+        let (m, k, n, bn, splits) = (2usize, 512usize, 65_600usize, 64usize, 2usize);
+        let max_x = Recorder::MAX_GROUP_COUNT_X;
+        let Some(be_) = kq_fma_backend(|_| {}) else {
+            return; // no GPU — self-skip
+        };
+        if crate::gemm::native_gemm_kq_fma_shared_bytes(bn) > be_.caps().max_shared_memory_bytes {
+            eprintln!("skip: this device's shared memory cannot hold the t{bn} fp32 K-quant tile");
+            return;
+        }
+        let mpad = m.div_ceil(64) * 64;
+        let groups = (mpad * n).div_ceil(crate::recorder::SPLITK_REDUCE_WG) as u32;
+        assert!(groups > max_x);
+        let (x, wq, want) = q4k_linear_case(m, k, n);
+        let w = be_.alloc(wq.len(), BufferUsage::Weights).unwrap();
+        be_.upload(w.as_ref(), &wq).unwrap();
+        let xb = be_.alloc(m * k * 4, BufferUsage::Activations).unwrap();
+        be_.upload(xb.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+        let parts = be_
+            .alloc(splits * mpad * n * 4, BufferUsage::Activations)
+            .unwrap();
+        let c = be_.alloc(mpad * n * 4, BufferUsage::Activations).unwrap();
+        let ((), grids) = crate::recorder::capture_test_grids(|| {
+            let rec = be_.recorder().unwrap();
+            rec.matmul_kq_fma_splitk(
+                DType::Q4K,
+                bn,
+                xb.as_ref(),
+                w.as_ref(),
+                0,
+                parts.as_ref(),
+                c.as_ref(),
+                m,
+                k,
+                n,
+                splits,
+            );
+            rec.finish().unwrap();
+        });
+        let mut got = vec![0u8; m * n * 4];
+        be_.download(c.as_ref(), &mut got).unwrap();
+        let got: Vec<f32> = got
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_ne_bytes(*b))
+            .collect();
+        let off = worst_of_rms(&got, &want);
+        assert!(
+            off < KQ_FMA_BOUND,
+            "{off:.2e} of the output RMS off the host"
+        );
+        let reduce: Vec<_> = grids
+            .iter()
+            .filter(|(k, _)| *k == "splitk_reduce_kahan")
+            .collect();
+        assert_eq!(
+            reduce,
+            [&("splitk_reduce_kahan", [max_x, groups.div_ceil(max_x), 1])]
+        );
+    }
+
+    /// With `gemm.kq_fma` on, a weight past the BDA addressing cap (lowered here to this weight's
+    /// size) keeps the kernels it gets with the parameter off: on a device with neither coopmat
+    /// nor int8 dot that is the GEMV, which chunks the weight. A row count past the multi-row
+    /// band keeps the Linear off the band's own fallback, so a tiled-GEMM choice is refused.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn kq_fma_declines_a_breaching_weight() {
+        let (m, in_f, out_f) = (130usize, 512usize, 256usize);
+        let Some(be_) = kq_fma_backend(|vk| {
+            vk.i8_dot = false;
+            vk.bda_chunk_elems = Some((in_f * out_f) as u64);
+        }) else {
+            return; // no GPU — self-skip
+        };
+        assert!(crate::recorder::bda_weight_breaches(
+            DType::Q4K,
+            in_f,
+            out_f,
+            &be_.cfg().kernels.vulkan
+        ));
+        assert!(!be_.caps().i8_dot && !be_.caps().f16_coopmat());
+        let (x, wq, want) = q4k_linear_case(m, in_f, out_f);
+        let (g, xi, wi, yi) = q4k_linear_graph(m, in_f, out_f);
+        let got = infr_testkit::run_graph(
+            &be_,
+            &g,
+            &[(xi, infr_testkit::f32_bytes(&x)), (wi, wq)],
+            yi,
+            m * out_f,
+        );
+        let built = be_.built_kernel_names();
+        assert!(
+            !built.iter().any(|k| k.starts_with("native_gemm_kq_fma")),
+            "built {built:?}"
+        );
+        let off = worst_of_rms(&got, &want);
+        assert!(
+            off < KQ_FMA_BOUND,
+            "{off:.2e} of the output RMS off the host"
+        );
     }
 
     /// The mrow m-ladder moved to the shared `infr_core::tier` policy (candidate F): the two
@@ -9175,9 +12134,9 @@ mod tests {
         use infr_core::tier::{linear_tier, LinearTier};
         // The pre-extraction expressions, verbatim.
         let old_mrow = |m: usize, out_f: usize| {
-            (2..=4).contains(&m) || ((5..=8).contains(&m) && out_f <= 8192)
+            (2..=4).contains(&m) || ((5..=8).contains(&m) && out_f <= 65536)
         };
-        let old_mrow16 = |m: usize, out_f: usize| (9..=16).contains(&m) && out_f <= 8192;
+        let old_mrow16 = |m: usize, out_f: usize| (9..=16).contains(&m) && out_f <= 65536;
         for m in 0usize..=24 {
             for &out_f in &[
                 1usize, 64, 4096, 8191, 8192, 8193, 9216, 24576, 65536, 151_936,
@@ -9205,13 +12164,12 @@ mod tests {
     #[test]
     fn tier_knob_defaults_and_clamps() {
         let d = infr_core::config::Config::default();
-        // `moe.small_m` (alias `INFR_MOE_SMALL_M`): measured crossover 8, hard ceiling 64 (past
-        // it a prefill chunk becomes one multi-second dispatch and trips the amdgpu watchdog).
-        // `attn_canvas.chunks` (alias `INFR_CANVAS_CHUNK_N`): a divisor, so it floors at 1. The
-        // aliases' clamps are `tuning::tests::every_alias_writes_the_old_value`'s.
+        // `moe.small_m`: measured crossover 8, hard ceiling 64 (past it a prefill chunk becomes
+        // one multi-second dispatch and trips the amdgpu watchdog). `attn_canvas.chunks`: a
+        // divisor, so it floors at 1.
         let t = crate::tuning::tests::fixture_tuning("unknown");
-        assert_eq!((t.moe_small_m, d.kernels.vulkan.moe_small_m), (8, 8));
-        assert_eq!((t.canvas_chunks, d.kernels.vulkan.canvas_chunk_n), (3, 3));
+        assert_eq!(t.moe_small_m, 8);
+        assert_eq!(t.canvas_chunks, 3);
         let range = |key: &str| {
             crate::tuning::families::find(key)
                 .expect("a parameter")
@@ -9224,7 +12182,13 @@ mod tests {
         assert!(d.kernels.vulkan.fuse_add);
         // The split-K policy the attention lowering is configured with.
         assert_eq!(ATTN_SPLIT.target_chunks, 32);
-        assert_eq!((ATTN_SPLIT.min_chunk, ATTN_SPLIT.max_chunk), (64, 512));
+        // The chunk ceiling is the partial kernel's stage bound, not a smaller policy cap: past a
+        // 16k span a 512 ceiling saturated and doubled the partial count
+        // (B-SHORT-TURN-DEPTH).
+        assert_eq!(
+            (ATTN_SPLIT.min_chunk, ATTN_SPLIT.max_chunk),
+            (64, ATTN_PARTIAL_MAX_CHUNK)
+        );
         assert_eq!(ATTN_SPLIT.rounding, infr_core::tier::ChunkRounding::Down);
         assert_eq!(ATTN_MAX_CHUNKS, 1024); // attn_combine.comp's shared wexp[1024]
     }
@@ -9306,8 +12270,8 @@ mod tests {
     }
 
     /// THE symmetry invariant (the Q5_K token-divergence bug class, guarded at the policy level):
-    /// for EVERY dtype, the m=1 DECODE tier (`mmv_int8_decode_dtypes`) and the m>=3 MTP-VERIFY
-    /// tier (`mrow_int8_dtype_ok(.., verify: true)`) must agree on EVERY (vendor × env)
+    /// for EVERY dtype, the m=1 DECODE tier (`mmv_mw.decode_int8`) and the m>=3 MTP-VERIFY
+    /// tier (`mrow_int8_dtype_ok(.., verify: true)`) must agree on EVERY (vendor × setting)
     /// combination — int8 in both streams or in neither. A dtype that is int8 in one stream and
     /// f32-exact in the other flips the occasional greedy argmax between the spec and non-spec
     /// streams (this is precisely how the Q5_K attempt broke `mtp_spec_matches_target_only_greedy`,
@@ -9321,7 +12285,7 @@ mod tests {
     ///
     /// EVERY dtype with an int8 mrow build must be listed in `POLICY_DTYPES` — the k-quants, IQ4_XS,
     /// and the legacy 32-block family.
-    const POLICY_DTYPES: [DType; 12] = [
+    const POLICY_DTYPES: [DType; 13] = [
         DType::Q2K,
         DType::Q3K,
         DType::Q4K,
@@ -9334,28 +12298,8 @@ mod tests {
         DType::Q4_1,
         DType::Q5_1,
         DType::Iq4Nl,
+        DType::Q2_0,
     ];
-
-    /// `mmv_mw_choice` reads WARPS with `?`: a format in the int8 decode set without a
-    /// `mmv_mw.warps` qualifier would silently drop off the tier. Every format any setting of the
-    /// tri-state can put on the decode set must have one.
-    #[test]
-    fn mmv_mw_dtypes_have_a_warps_qualifier() {
-        let caps = infr_core::backend::Capabilities::default();
-        let t = crate::tuning::tests::fixture_tuning("unknown");
-        for mmv_mw in [None, Some(true), Some(false)] {
-            let vk = infr_core::config::VulkanCfg {
-                mmv_mw,
-                ..Default::default()
-            };
-            for &dt in mmv_int8_decode_dtypes(&caps, &vk) {
-                assert!(
-                    t.mmv_mw_warps(dt).is_some(),
-                    "{dt:?} is on the int8 decode set but has no `mmv_mw.warps` qualifier"
-                );
-            }
-        }
-    }
 
     #[test]
     fn int8_decode_and_mrow_tiers_agree_on_policy_dtypes() {
@@ -9383,131 +12327,202 @@ mod tests {
             i8_dot: false,
             ..intel.clone()
         };
-        // `kernels.vulkan.mmv_mw`, the tri-state: `None` = unset (the shipping default),
-        // `Some(true)` = `INFR_MMV_MW=1` (any non-"0" value), `Some(false)` = `INFR_MMV_MW=0`.
-        // A VALUE per sweep step — no process env, no guard, no serialization needed.
-        let vkcfg = |mmv_mw: Option<bool>| infr_core::config::VulkanCfg {
-            mmv_mw,
-            ..Default::default()
+        // `mmv_mw.decode_int8` at its defaults, every format on, and every format off. A VALUE per
+        // sweep step — no process env, no guard, no serialization needed. The decode set reads
+        // no capability, so one device's tuning serves both vendors.
+        let set = |v: &str| {
+            let tune = format!("mmv_mw.decode_int8={v}");
+            crate::tuning::tests::fixture_tuning_env("unknown", &[("INFR_TUNE", &tune)])
         };
-        for mmv_mw in [None, Some(true), Some(false)] {
-            let vk = vkcfg(mmv_mw);
-            for (caps, vendor) in [(&amd, "amd"), (&intel, "intel")] {
-                for dt in POLICY_DTYPES {
-                    let decode_int8 = mmv_int8_decode_dtypes(caps, &vk).contains(&dt);
-                    let verify_int8 = mrow_int8_dtype_ok(caps, &vk, dt, true);
-                    assert_eq!(
-                        decode_int8, verify_int8,
-                        "{vendor} mmv_mw={mmv_mw:?} {dt:?}: decode int8={decode_int8} but \
-                         MTP-verify int8={verify_int8} — ASYMMETRIC (the Q5_K bug class)"
-                    );
-                    // Ordinary prefill is NEVER more conservative than MTP-verify (the decode set
-                    // is always a subset of the prefill set) — prefill has no partner to protect,
-                    // so it can only be equal or more permissive.
-                    let prefill_int8 = mrow_int8_dtype_ok(caps, &vk, dt, false);
-                    assert!(
-                        prefill_int8 || !verify_int8,
-                        "{vendor} mmv_mw={mmv_mw:?} {dt:?}: verify int8={verify_int8} but \
-                         prefill int8={prefill_int8} — prefill is stricter than verify, backwards"
-                    );
-                }
+        let settings = [
+            ("default", crate::tuning::tests::fixture_tuning("unknown")),
+            ("true", set("true")),
+            ("false", set("false")),
+        ];
+        for (setting, t) in &settings {
+            for dt in POLICY_DTYPES {
+                let decode_int8 = t.mmv_decode_int8(dt);
+                let verify_int8 = mrow_int8_dtype_ok(t, dt, true);
+                assert_eq!(
+                    decode_int8, verify_int8,
+                    "decode_int8={setting} {dt:?}: decode int8={decode_int8} but MTP-verify \
+                     int8={verify_int8} — ASYMMETRIC (the Q5_K bug class)"
+                );
+                // Ordinary prefill is NEVER more conservative than MTP-verify (the decode set is
+                // always a subset of the prefill set) — prefill has no partner to protect, so it
+                // can only be equal or more permissive.
+                let prefill_int8 = mrow_int8_dtype_ok(t, dt, false);
+                assert!(
+                    prefill_int8 || !verify_int8,
+                    "decode_int8={setting} {dt:?}: verify int8={verify_int8} but prefill \
+                     int8={prefill_int8} — prefill is stricter than verify, backwards"
+                );
             }
         }
-        // The rest of the assertions are on the SHIPPING default (`mmv_mw: None`).
-        let vk = vkcfg(None);
-        // The shipping AMD default, spelled out so a policy edit has to face it: Q2_K int8 in BOTH
-        // decode and verify (the measured +20% win), Q3_K f32-exact in both. Q3_K's DECODE stays
-        // off despite the accuracy isolation (see `mrow_int8_prefill_dtypes`'s doc) finding the
-        // cliff was decode-side, not prefill-side — decode was never proven safe, just not (yet)
-        // re-attempted, so it stays conservatively off pending its own measurement.
-        // Q3_K: OFF on every vendor — coherence cliff on mixed GGUFs (see
-        // mmv_int8_decode_dtypes). Intel previously had it default-on; the unified set
-        // drops it for safety. INFR_MMV_MW=1 still enables it for A/B.
-        assert!(!mmv_int8_decode_dtypes(&amd, &vk).contains(&DType::Q3K));
-        assert!(!mrow_int8_dtype_ok(&amd, &vk, DType::Q3K, true));
-        assert!(!mmv_int8_decode_dtypes(&intel, &vk).contains(&DType::Q3K));
-        // Q4_K is ON in the unified decode default: the throughput win (README footnote 3) is real.
-        assert!(mmv_int8_decode_dtypes(&amd, &vk).contains(&DType::Q4K));
-        assert!(mrow_int8_dtype_ok(&amd, &vk, DType::Q4K, true));
-        assert!(mmv_int8_decode_dtypes(&intel, &vk).contains(&DType::Q4K));
-        assert!(unified_mmv_row1(&amd), "rows=1 unified path must be on");
-        // Q2_K is ON in the unified decode default (+20.4% measured win on AMD).
-        assert!(mmv_int8_decode_dtypes(&amd, &vk).contains(&DType::Q2K));
-        assert!(mrow_int8_dtype_ok(&amd, &vk, DType::Q2K, true));
-        assert!(mmv_int8_decode_dtypes(&intel, &vk).contains(&DType::Q2K));
-        // Q5_K: decode measured a small LOSS on AMD (66.8 int8 vs 67.8 f32, -1.4%; see
-        // mmv_int8_decode_dtypes's doc) — OFF the decode/verify default on every vendor.
-        // Its ordinary-prefill win (+45%) IS banked below regardless.
-        assert!(!mmv_int8_decode_dtypes(&amd, &vk).contains(&DType::Q5K));
-        assert!(!mrow_int8_dtype_ok(&amd, &vk, DType::Q5K, true));
-        // Q6_K: decode-ON since the word-parallel `wdec` rewrite (see `mmv_int8_decode_dtypes`).
-        // Unified across all vendors.
-        assert!(mmv_int8_decode_dtypes(&amd, &vk).contains(&DType::Q6K));
-        assert!(mmv_int8_decode_dtypes(&intel, &vk).contains(&DType::Q6K));
-        assert!(!mrow_int8_dtype_ok(&amd, &vk, DType::Iq4Xs, true));
-        // The legacy 32-block set's decode default is a MEASURED split (see
-        // `mmv_int8_decode_dtypes`): Q4_0/Q5_0/Q5_1/IQ4_NL win at m=1 and are ON; Q8_0 LOSES
-        // (−4.2%) and Q4_1 washes, so both are decode-OFF and prefill-ONLY. Unified across all
-        // vendors — spelled out so a "finish the set" edit has to face the numbers.
-        for caps in [&amd, &intel] {
-            for dt in [DType::Q4_0, DType::Q5_0, DType::Q5_1, DType::Iq4Nl] {
-                assert!(
-                    mmv_int8_decode_dtypes(caps, &vk).contains(&dt),
-                    "{dt:?} decode"
-                );
-            }
-            for dt in [DType::Q8_0, DType::Q4_1] {
-                assert!(
-                    !mmv_int8_decode_dtypes(caps, &vk).contains(&dt),
-                    "{dt:?}: decode measured a loss/wash — prefill-only, do not flip without a number"
-                );
-                assert!(mrow_int8_prefill_dtypes(dt), "{dt:?} prefill win must stay");
-            }
+        // The rest of the assertions are on the SHIPPING default.
+        let vk = infr_core::config::VulkanCfg::default();
+        let t = &settings[0].1;
+        // The shipping generic default: all 13 `MMV_MW_DTYPES` (including IQ4_XS) are ON in both
+        // decode and verify.
+        for dt in POLICY_DTYPES {
+            assert!(t.mmv_decode_int8(dt), "{dt:?} decode");
+            assert!(mrow_int8_dtype_ok(t, dt, true), "{dt:?} verify");
         }
         // Every dtype's ORDINARY PREFILL is unconditionally on regardless of the decode/verify
         // policy above — this is the actual point of the split: prefill has no partner to protect.
-        // Unified across all vendors.
-        for caps in [&amd, &intel] {
+        for (setting, t) in &settings {
             for dt in POLICY_DTYPES {
                 assert!(
-                    mrow_int8_dtype_ok(caps, &vk, dt, false),
-                    "{dt:?} ordinary-prefill mrow must stay on"
+                    mrow_int8_dtype_ok(t, dt, false),
+                    "decode_int8={setting} {dt:?} ordinary-prefill mrow must stay on"
                 );
             }
         }
-        // Intel now takes the same unified rows=1 path (unconditional, part of the
-        // capability-first architecture).
-        assert!(unified_mmv_row1(&intel));
-        // The int8 mmv_mw tier itself, at a projection-sized GEMV: both vendors are offered the
-        // same build for every decode dtype, and the device without dp4a is offered none — the
-        // f32 path — even though the dtype is on the decode list.
+        // The int8 decode tier itself, at a projection-sized GEMV: both vendors are offered it for
+        // the same formats, and the device without dp4a is offered none — the f32 path — even
+        // though the dtype is on the decode list.
         let (in_f, out_f) = (4096, 4096);
-        // The per-dtype WARPS default is the same tuning parameter on every vendor.
-        let tuned = crate::tuning::tests::fixture_tuning("unknown");
         let mut offered = 0;
         for dt in POLICY_DTYPES {
-            let pick = mmv_mw_choice(&amd, &vk, &tuned, dt, in_f, out_f, false);
+            let pick = mmv_mw_choice(&amd, &vk, t, dt, in_f, out_f, false);
             assert_eq!(
                 pick,
-                mmv_mw_choice(&intel, &vk, &tuned, dt, in_f, out_f, false),
-                "{dt:?}: the mmv_mw tier differs by vendor"
+                mmv_mw_choice(&intel, &vk, t, dt, in_f, out_f, false),
+                "{dt:?}: the int8 decode tier differs by vendor"
             );
-            assert_eq!(
-                mmv_mw_choice(&no_dp4a, &vk, &tuned, dt, in_f, out_f, false),
-                None,
+            assert!(
+                !mmv_mw_choice(&no_dp4a, &vk, t, dt, in_f, out_f, false),
                 "{dt:?}: an int8 GEMV offered to a device without packed int8 dot"
             );
-            offered += usize::from(pick.is_some());
+            offered += usize::from(pick);
         }
         assert!(
             offered > 0,
             "no dtype reached the int8 tier — the comparison above proved nothing"
         );
-        // Q4_K takes its single-subgroup shape on both vendors.
-        assert_eq!(
-            mmv_mw_choice(&intel, &vk, &tuned, DType::Q4K, in_f, out_f, false),
-            Some(1)
+        // Every format off: no format reaches the tier, on either vendor.
+        for dt in POLICY_DTYPES {
+            for caps in [&amd, &intel] {
+                assert!(!mmv_mw_choice(
+                    caps,
+                    &vk,
+                    &settings[2].1,
+                    dt,
+                    in_f,
+                    out_f,
+                    false
+                ));
+            }
+        }
+    }
+
+    /// `mmv_mw_choice` honors `mmv_mw.min_elems`: the shipped `2 << 20` default declines smaller
+    /// projections (e.g. `1024x1024` / `1152x1152`) and admits `>= 2 << 20` (`2048x1024`), an
+    /// override to `0` admits small shapes (while still enforcing `caps.i8_dot`, dtype policy, and
+    /// `in_f % 32 == 0`), and `max` declines even large projections.
+    #[test]
+    fn mmv_mw_choice_follows_min_elems() {
+        let vk = infr_core::config::VulkanCfg::default();
+        let dot = nc_caps(true);
+        let no_dot = nc_caps(false);
+
+        let def = crate::tuning::tests::fixture_tuning("unknown");
+        assert_eq!(def.mmv_mw_min_elems, 2 << 20);
+        assert!(!mmv_mw_choice(
+            &dot,
+            &vk,
+            &def,
+            DType::Q4K,
+            1024,
+            1024,
+            false
+        ));
+        assert!(!mmv_mw_choice(
+            &dot,
+            &vk,
+            &def,
+            DType::Q4K,
+            1152,
+            1152,
+            false
+        ));
+        assert!(mmv_mw_choice(
+            &dot,
+            &vk,
+            &def,
+            DType::Q4K,
+            2048,
+            1024,
+            false
+        ));
+        assert!(mmv_mw_choice(
+            &dot,
+            &vk,
+            &def,
+            DType::Q4K,
+            1024,
+            2048,
+            false
+        ));
+
+        let zero = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mw.min_elems=0")],
         );
+        assert_eq!(zero.mmv_mw_min_elems, 0);
+        assert!(mmv_mw_choice(
+            &dot,
+            &vk,
+            &zero,
+            DType::Q4K,
+            1024,
+            1024,
+            false
+        ));
+        assert!(mmv_mw_choice(
+            &dot,
+            &vk,
+            &zero,
+            DType::Q4K,
+            1152,
+            1152,
+            false
+        ));
+        assert!(mmv_mw_choice(&dot, &vk, &zero, DType::Q4K, 256, 256, false));
+        assert!(
+            !mmv_mw_choice(&dot, &vk, &zero, DType::Q4K, 1000, 1024, false),
+            "in_f % 32 != 0 must stay off even at min_elems=0"
+        );
+        assert!(
+            !mmv_mw_choice(&no_dot, &vk, &zero, DType::Q4K, 1024, 1024, false),
+            "no i8_dot must stay off even at min_elems=0"
+        );
+        let zero_q8_off = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[(
+                "INFR_TUNE",
+                "mmv_mw.min_elems=0,mmv_mw.decode_int8@q8_0=false",
+            )],
+        );
+        assert!(
+            !mmv_mw_choice(&dot, &vk, &zero_q8_off, DType::Q8_0, 1024, 1024, false),
+            "disabled decode dtype must stay off even at min_elems=0"
+        );
+
+        let cap_max = crate::tuning::tests::fixture_tuning_env(
+            "unknown",
+            &[("INFR_TUNE", "mmv_mw.min_elems=max")],
+        );
+        assert_eq!(cap_max.mmv_mw_min_elems, usize::MAX);
+        assert!(!mmv_mw_choice(
+            &dot,
+            &vk,
+            &cap_max,
+            DType::Q4K,
+            4096,
+            4096,
+            false
+        ));
     }
 
     /// The drift guard the SSOT lists promise (`infr_core::tensor::MOE_MMQ_DTYPES`'s doc): every
@@ -11276,6 +14291,407 @@ mod tests {
         }
     }
 
+    /// Plan 14, slice D: once EVERY paged expert layer has been promoted the pager session has
+    /// nothing left to serve, so it drops itself and the record-once decode replay returns — the
+    /// promoted banks resolve through the alias map, which stays. The graph is a replay-eligible
+    /// single-token decode (`QkNormRope` + `Attention`) over two paged `MoeFfn` layers on the
+    /// synthetic harness the A/P promotion test used, run three ways on one device: over resident
+    /// weights (the reference), over the paged layers' placeholders, and again over the SAME
+    /// placeholder bindings after both promotions.
+    ///
+    /// The observables, precisely:
+    /// - the session survives the first promotion and is gone after the last: `moe_paged()` is
+    ///   true then false, `moe_pager_totals()` `Some` then `None`;
+    /// - `decode_replay_ready` is false while any layer is paged, and true only after the last
+    ///   promotion — which is the whole point: the replay path comes back;
+    /// - `decode_replay_ready` drops the recording the resident leg left behind (stamped with the
+    ///   pre-promotion alias revision), and the first promoted execute records a tape stamped
+    ///   with the live revision, which the second execute replays;
+    /// - both promoted layers' outputs equal the all-resident run bit for bit — the alias resolves
+    ///   the resident bank, so anything else is the promoted bytes not being read;
+    /// - a further promotion (a stray safe-point call) is a no-op, not an error.
+    ///
+    /// The paged leg itself is held to the resident reference within the op test's tolerance
+    /// (3e-3), which is what says the two legs compute the same layers.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn promoting_every_paged_layer_drops_the_pager_and_restores_decode_replay() {
+        use crate::pager::{
+            buffer_identity, ExpertBytes, ExpertSource, MoePagerLayout, MoePoolSpec, Role,
+        };
+        use std::sync::Arc;
+
+        let Some(be_) = infr_testkit::gpu_or_skip_noted(VulkanBackend::new()) else {
+            return; // no GPU — self-skip
+        };
+        let (ne, n_expert, n_used, nff) = (32usize, 4usize, 2usize, 32usize);
+        let scale = 1.3f32;
+        let f = |i: usize, s: f32| (i as f32 * s).sin() * 0.5;
+        // Distinct per-expert router rows, so the top-k selection is unambiguous.
+        let router: Vec<f32> = (0..n_expert * ne)
+            .map(|i| f(i, 0.037) + (i / ne) as f32 * 0.15)
+            .collect();
+        // Two layers, each with its own gate/up/down bank.
+        let layer_banks = |seed: f32| {
+            (
+                (0..n_expert * nff * ne)
+                    .map(|i| f(i, seed))
+                    .collect::<Vec<_>>(),
+                (0..n_expert * nff * ne)
+                    .map(|i| f(i, seed + 0.006))
+                    .collect::<Vec<_>>(),
+                (0..n_expert * ne * nff)
+                    .map(|i| f(i, seed + 0.012))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (g0, u0, d0) = layer_banks(0.017);
+        let (g1, u1, d1) = layer_banks(0.021);
+        let (rq, gq0, uq0, dq0) = (q8_0(&router), q8_0(&g0), q8_0(&u0), q8_0(&d0));
+        let (gq1, uq1, dq1) = (q8_0(&g1), q8_0(&u1), q8_0(&d1));
+        let x: Vec<f32> = (0..ne).map(|i| f(i, 0.11) + 0.05).collect();
+
+        // One graph, built once: only the buffers bound to its weights change between the runs.
+        // The rope + attention pair makes it a replay-eligible decode; the two MoeFfn layers are
+        // the paged expert banks under test.
+        let (rows, nh, nkv, hd) = (1usize, 2usize, 1usize, 128usize);
+        const KVROWS: usize = 4;
+        let f32d = |n: usize| TensorDesc::new(vec![n], DType::F32);
+        let mut g = Graph::new();
+        let xi = g.input(TensorDesc::new(vec![rows, ne], DType::F32));
+        let qx = g.input(f32d(nh * hd));
+        let qw = g.weight(f32d(hd));
+        let pos = g.input(TensorDesc::new(vec![1], DType::I32));
+        let kc = g.input(TensorDesc::new(vec![KVROWS * nkv * hd], DType::F16));
+        let vc = g.input(TensorDesc::new(vec![KVROWS * nkv * hd], DType::F16));
+        let qa = g.internal(f32d(nh * hd));
+        let ao = g.output(f32d(nh * hd));
+        let ri = g.weight(TensorDesc::new(vec![n_expert, ne], DType::Q8_0));
+        let (g0i, u0i, d0i) = (
+            g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q8_0)),
+            g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q8_0)),
+            g.weight(TensorDesc::new(vec![n_expert, ne, nff], DType::Q8_0)),
+        );
+        let (g1i, u1i, d1i) = (
+            g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q8_0)),
+            g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q8_0)),
+            g.weight(TensorDesc::new(vec![n_expert, ne, nff], DType::Q8_0)),
+        );
+        let (y0i, y1i) = (
+            g.output(TensorDesc::new(vec![rows, ne], DType::F32)),
+            g.output(TensorDesc::new(vec![rows, ne], DType::F32)),
+        );
+        g.push(Op::QkNormRope {
+            x: qx,
+            weight: qw,
+            positions: pos,
+            dst: qa,
+            rows: 1,
+            n_head: nh as u32,
+            head_dim: hd as u32,
+            rope_dim: hd as u32,
+            theta: 1e6,
+            eps: 1e-6,
+            freq_factors: None,
+            x_stride: 0,
+        });
+        for (dst, (gate_exps, up_exps, down_exps)) in
+            [(y0i, (g0i, u0i, d0i)), (y1i, (g1i, u1i, d1i))]
+        {
+            g.push(Op::MoeFfn {
+                x: xi,
+                router_x: xi,
+                router: ri,
+                gate_exps,
+                up_exps,
+                down_exps,
+                down_scale: None,
+                fused_gate_up: false,
+                dst,
+                ne: ne as u32,
+                n_expert: n_expert as u32,
+                n_used: n_used as u32,
+                n_ff_exp: nff as u32,
+                scale,
+                act: Activation::Silu,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                swiglu_clamp: None,
+                expert_ids: None,
+            });
+        }
+        g.push(Op::Attention {
+            q: qa,
+            k_cache: kc,
+            v_cache: vc,
+            dst: ao,
+            rows: 1,
+            kv_len: 1,
+            n_head: nh as u32,
+            n_kv: nkv as u32,
+            head_dim: hd as u32,
+            scale: 1.0 / (hd as f32).sqrt(),
+            mask: AttnMask::Causal,
+            pos: 0,
+            sinks: None,
+            key_bias: None,
+            comp: None,
+        });
+        let plan = be_.compile(&g).unwrap();
+        let vk_plan = plan.as_any().downcast_ref::<VkDecodePlan>().unwrap();
+        assert!(
+            vk_plan.eligible,
+            "the graph must take the record-once replay path"
+        );
+
+        // ── The buffers every leg binds ────────────────────────────────────────────────────────
+        let mk = |bytes: &[u8]| {
+            let b = be_.alloc(bytes.len(), BufferUsage::Weights).unwrap();
+            be_.upload(b.as_ref(), bytes).unwrap();
+            b
+        };
+        let (rb, g0b, u0b, d0b) = (mk(&rq), mk(&gq0), mk(&uq0), mk(&dq0));
+        let (g1b, u1b, d1b) = (mk(&gq1), mk(&uq1), mk(&dq1));
+        let xb = be_.alloc(rows * ne * 4, BufferUsage::Activations).unwrap();
+        be_.upload(xb.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+        let qx_data: Vec<f32> = (0..nh * hd).map(|i| f(i, 0.13) - 0.2).collect();
+        let qxb = be_.alloc(nh * hd * 4, BufferUsage::Activations).unwrap();
+        be_.upload(qxb.as_ref(), bytemuck::cast_slice(&qx_data))
+            .unwrap();
+        let qwb = mk(bytemuck::cast_slice(&qx_data[..hd]));
+        let pb = be_.alloc(4, BufferUsage::Staging).unwrap();
+        be_.upload(pb.as_ref(), bytemuck::cast_slice(&[0i32]))
+            .unwrap();
+        let f16s = |v: &[f32]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                .collect()
+        };
+        let kv_data: Vec<f32> = (0..KVROWS * nkv * hd).map(|i| f(i, 0.19)).collect();
+        let vv_data: Vec<f32> = (0..KVROWS * nkv * hd).map(|i| f(i, 0.23)).collect();
+        let kb = be_.alloc(kv_data.len() * 2, BufferUsage::KvCache).unwrap();
+        be_.upload(kb.as_ref(), &f16s(&kv_data)).unwrap();
+        let vb = be_.alloc(vv_data.len() * 2, BufferUsage::KvCache).unwrap();
+        be_.upload(vb.as_ref(), &f16s(&vv_data)).unwrap();
+        let aob = be_.alloc(nh * hd * 4, BufferUsage::Activations).unwrap();
+        let y0b = be_.alloc(rows * ne * 4, BufferUsage::Readback).unwrap();
+        let y1b = be_.alloc(rows * ne * 4, BufferUsage::Readback).unwrap();
+
+        // A stable set of buffers everything binds: the promoted leg's two executes bind the SAME
+        // ones, so the second execute replays the first's recording (a recording freezes buffer
+        // identities, not the `Bindings` object).
+        let read = |b: &dyn Buffer| {
+            let mut y = vec![0f32; rows * ne];
+            be_.download(b, bytemuck::cast_slice_mut(&mut y)).unwrap();
+            y
+        };
+        let run = |w: [&dyn Buffer; 6]| -> (Vec<f32>, Vec<f32>) {
+            let mut b = Bindings::new();
+            b.bind(xi, xb.as_ref())
+                .bind(qx, qxb.as_ref())
+                .bind(qw, qwb.as_ref())
+                .bind(pos, pb.as_ref())
+                .bind(kc, kb.as_ref())
+                .bind(vc, vb.as_ref())
+                .bind(ri, rb.as_ref())
+                .bind(g0i, w[0])
+                .bind(u0i, w[1])
+                .bind(d0i, w[2])
+                .bind(g1i, w[3])
+                .bind(u1i, w[4])
+                .bind(d1i, w[5])
+                .bind(y0i, y0b.as_ref())
+                .bind(y1i, y1b.as_ref())
+                .bind(ao, aob.as_ref());
+            be_.execute(plan.as_ref(), &b).unwrap();
+            (read(y0b.as_ref()), read(y1b.as_ref()))
+        };
+        let max_err = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max)
+        };
+        let first_diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .position(|(a, b)| a.to_bits() != b.to_bits())
+        };
+
+        // ── The reference: the same layers over resident weights ──────────────────────────────
+        let (want0, want1) = run([
+            g0b.as_ref(),
+            u0b.as_ref(),
+            d0b.as_ref(),
+            g1b.as_ref(),
+            u1b.as_ref(),
+            d1b.as_ref(),
+        ]);
+        assert!(want0.iter().chain(&want1).all(|v| v.is_finite()));
+
+        // ── Paged: two layers of three roles, two slots per pool so a token's misses evict ────
+        let spec = |role, bytes: usize| MoePoolSpec {
+            role,
+            slot_bytes: bytes / n_expert,
+            n_slots: 2,
+            host: None,
+        };
+        be_.init_moe_pager(MoePagerLayout {
+            n_blocks: 2 * n_expert,
+            pools: vec![
+                spec(Role::Gate, gq0.len()),
+                spec(Role::Up, uq0.len()),
+                spec(Role::Down, dq0.len()),
+            ],
+            ring_bytes: 0,
+        })
+        .unwrap();
+        let mut placeholders: Vec<Box<dyn Buffer>> = Vec::with_capacity(6);
+        let mut ids: Vec<usize> = Vec::with_capacity(6);
+        let banks: [(&[u8], Role, u32); 6] = [
+            (gq0.as_slice(), Role::Gate, 0),
+            (uq0.as_slice(), Role::Up, 0),
+            (dq0.as_slice(), Role::Down, 0),
+            (gq1.as_slice(), Role::Gate, 1),
+            (uq1.as_slice(), Role::Up, 1),
+            (dq1.as_slice(), Role::Down, 1),
+        ];
+        for (bank, role, layer) in banks {
+            let placeholder = be_.alloc_uninit(4, BufferUsage::Weights).unwrap();
+            let id = buffer_identity(placeholder.as_ref());
+            be_.register_paged_expert(
+                role,
+                id,
+                ExpertSource {
+                    bytes: ExpertBytes::Mmap(Arc::new(bank.to_vec())),
+                    stride_bytes: bank.len() / n_expert,
+                    layer_base: layer * n_expert as u32,
+                },
+                n_expert,
+            )
+            .unwrap();
+            ids.push(id);
+            placeholders.push(placeholder);
+        }
+        let pw: [&dyn Buffer; 6] = [
+            placeholders[0].as_ref(),
+            placeholders[1].as_ref(),
+            placeholders[2].as_ref(),
+            placeholders[3].as_ref(),
+            placeholders[4].as_ref(),
+            placeholders[5].as_ref(),
+        ];
+
+        let (paged0, paged1) = run(pw);
+        let e0 = max_err(&paged0, &want0);
+        let e1 = max_err(&paged1, &want1);
+        assert!(
+            e0 < 3e-3 && e1 < 3e-3,
+            "the paged leg does not compute the resident layers: max |diff| = {e0} / {e1}"
+        );
+        assert!(
+            be_.moe_pager_totals().is_some_and(|(s, _)| s.misses > 0),
+            "the paged run never missed — it did not page"
+        );
+        {
+            let guard = be_.moe_pager().lock().unwrap();
+            let sess = guard.as_ref().expect("a paged model");
+            assert_eq!(sess.layer_sources(&ids[..3]).len(), 3);
+            assert_eq!(sess.layer_sources(&ids[3..]).len(), 3);
+        }
+        assert!(be_.moe_paged());
+        assert!(
+            !decode_replay_ready(&be_, plan.as_ref()),
+            "a still-paged model reported decode replay ready"
+        );
+
+        // ── Promote the first layer: the session must survive while a layer is still paged ────
+        be_.promote_moe_layer(&ids[..3]).unwrap();
+        assert!(
+            be_.moe_paged(),
+            "the pager session went away with a layer still paged"
+        );
+        assert!(
+            be_.moe_pager_totals().is_some(),
+            "the pager session survived but stopped reporting"
+        );
+        assert!(
+            !decode_replay_ready(&be_, plan.as_ref()),
+            "a partly promoted model reported decode replay ready"
+        );
+        {
+            let guard = be_.moe_pager().lock().unwrap();
+            let sess = guard.as_ref().expect("a paged model");
+            assert!(
+                sess.layer_sources(&ids[..3]).is_empty(),
+                "the promoted layer is still registered with the pager"
+            );
+            assert_eq!(
+                sess.layer_sources(&ids[3..]).len(),
+                3,
+                "the second layer left the pager before its promotion"
+            );
+        }
+
+        // ── Promote the last layer: the session has nothing left to serve and drops ───────────
+        be_.promote_moe_layer(&ids[3..]).unwrap();
+        assert!(
+            !be_.moe_paged(),
+            "the pager session was not dropped after the last paged layer"
+        );
+        assert!(
+            be_.moe_pager_totals().is_none(),
+            "the dropped session still reports counters"
+        );
+        assert!(
+            be_.paged_moe_layers().is_empty(),
+            "a layer still reports as paged after the session dropped"
+        );
+        // The resident leg's recording was stamped with the pre-promotion revision, so the
+        // readiness check drops it and answers "the next execute will record": replay is back.
+        assert!(
+            decode_replay_ready(&be_, plan.as_ref()),
+            "decode replay did not return after every layer was promoted"
+        );
+        assert!(
+            vk_plan.replay.lock().unwrap().is_none(),
+            "the pre-promotion recording survived the revision check"
+        );
+
+        // ── The promoted run: recorded once at the live revision, then replayed ──────────────
+        let _ = run(pw);
+        {
+            let recorded = vk_plan.replay.lock().unwrap();
+            let replay = recorded
+                .as_ref()
+                .expect("the promoted execute did not record a decode replay");
+            assert_eq!(
+                replay.aliases_rev,
+                be_.weight_aliases().revision(),
+                "the recording is not stamped with the live alias revision"
+            );
+        }
+        // The same buffers bound again: `bindings_unchanged` holds, so this is the replay.
+        let (got0, got1) = run(pw);
+        let (d0, d1) = (first_diff(&got0, &want0), first_diff(&got1, &want1));
+        assert_eq!(
+            (d0, d1),
+            (None, None),
+            "the replayed promoted layers do not reproduce the resident run bit for bit"
+        );
+
+        // A promotion after the drop is a no-op, not an error: a stray safe-point call must not
+        // resurrect the pager or disturb the replay.
+        be_.promote_moe_layer(&ids).unwrap();
+        assert!(!be_.moe_paged(), "a stray promotion re-installed the pager");
+        let _ = run(pw);
+    }
+
     /// A staged expert miss records its ring→arena copy into the ambient segment. When a later
     /// failure discards that segment, the copy never runs, so the expert must be a miss again on
     /// the next staging — a hit would serve the slot's previous contents as its weights. Ring
@@ -11350,10 +14766,7 @@ mod tests {
     #[test]
     #[ignore = "requires TWO Vulkan GPUs: run with --include-ignored on a multi-GPU box"]
     fn ep_matches_single_device_synthetic() {
-        let Some(devs) = infr_testkit::gpu_devices_or_skip_noted(
-            VulkanBackend::enumerate_devices_from_env(),
-            |d| d.is_default_pick,
-        ) else {
+        let Some(devs) = crate::test_gpus() else {
             return; // no Vulkan — self-skip
         };
         // A software rasterizer (llvmpipe) enumerates as a device but cannot be pinned at this
@@ -12993,6 +16406,449 @@ mod tests {
         }
     }
 
+    /// The tuning parameter `quant_q8.experts_hi` through the batched MoE lowering, Q4_K experts,
+    /// four token rows carrying a massive activation. On (the default, and set on explicitly) both
+    /// stages' quantizers and GEMMs take their outlier builds and the output has the same bits
+    /// either way; off, no outlier build is made, and the rows with a massive activation land at
+    /// least four times further from the f64 reference of the float experts (dequantized weights,
+    /// unquantized activations) than the default does.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn moe_ffn_batched_experts_hi_switch() {
+        let backend = |hi: Option<bool>| {
+            let mut cfg = crate::test_config();
+            if let Some(on) = hi {
+                cfg.kernels
+                    .vulkan
+                    .tune
+                    .entries
+                    .push(infr_core::config::TuneEntry {
+                        key: "quant_q8.experts_hi".into(),
+                        value: on.to_string(),
+                        level: infr_core::config::TuneLevel::Cli,
+                    });
+            }
+            infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+        };
+        let Some(be_default) = backend(None) else {
+            return; // no GPU — self-skip
+        };
+        if !be_default.caps().i8_dot {
+            // The batched expert GEMMs, plain and outlier builds alike, need an int8 dot.
+            eprintln!("moe_ffn_batched_experts_hi_switch: no int8 dot here — skipped");
+            return;
+        }
+        let (ne, n_expert, n_used, nff, rows) = (256usize, 4usize, 2usize, 256usize, 16usize);
+        let f = |i: usize, s: f32| (i as f32 * s).sin() * 0.5;
+        let router: Vec<f32> = (0..n_expert * ne)
+            .map(|i| f(i, 0.037) + (i / ne) as f32 * 0.15)
+            .collect();
+        let bank = |s: f32, n: usize| (0..n).map(|i| f(i, s) * 0.3).collect::<Vec<f32>>();
+        let rq = q8_0(&router);
+        let (gq, uq, dq) = (
+            q4k(&bank(0.017, n_expert * nff * ne)),
+            q4k(&bank(0.023, n_expert * nff * ne)),
+            q4k(&bank(0.029, n_expert * ne * nff)),
+        );
+        let (rd, gd, ud, dd) = (deq_q8(&rq), deq_q4k(&gq), deq_q4k(&uq), deq_q4k(&dq));
+        let mut x: Vec<f32> = (0..rows * ne).map(|i| f(i, 0.11) * 0.2 + 0.01).collect();
+        // One massive activation at each byte position of a packed word (lane % 4: 3, 0, 1, 2).
+        x[7] = 60.0;
+        x[3 * ne + 100] = -40.0;
+        x[5 * ne + 33] = 50.0;
+        x[9 * ne + 66] = -45.0;
+        let massive = [0usize, 3, 5, 9];
+
+        // The f64 reference: the router's own selection, float experts, no activation rounding.
+        let dot = |w: &[f32], v: &[f64]| w.iter().zip(v).map(|(&a, &b)| a as f64 * b).sum::<f64>();
+        let mut want = vec![0f64; rows * ne];
+        for t in 0..rows {
+            let xr: Vec<f64> = x[t * ne..(t + 1) * ne].iter().map(|&v| v as f64).collect();
+            let logits: Vec<f64> = (0..n_expert)
+                .map(|e| dot(&rd[e * ne..(e + 1) * ne], &xr))
+                .collect();
+            let maxl = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let probs: Vec<f64> = logits.iter().map(|&v| (v - maxl).exp()).collect();
+            let mut idx: Vec<usize> = (0..n_expert).collect();
+            idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+            idx.truncate(n_used);
+            let wsum: f64 = idx.iter().map(|&e| probs[e]).sum();
+            for &e in &idx {
+                let (gs, ds) = (e * nff * ne, e * ne * nff);
+                let act: Vec<f64> = (0..nff)
+                    .map(|j| {
+                        let g = dot(&gd[gs + j * ne..gs + (j + 1) * ne], &xr);
+                        let u = dot(&ud[gs + j * ne..gs + (j + 1) * ne], &xr);
+                        g / (1.0 + (-g).exp()) * u
+                    })
+                    .collect();
+                for i in 0..ne {
+                    want[t * ne + i] +=
+                        probs[e] / wsum * dot(&dd[ds + i * nff..ds + (i + 1) * nff], &act);
+                }
+            }
+        }
+
+        let run = |be_: &VulkanBackend| -> (Vec<f32>, Vec<&'static str>) {
+            let mut g = Graph::new();
+            let xi = g.input(TensorDesc::new(vec![rows, ne], DType::F32));
+            let ri = g.weight(TensorDesc::new(vec![n_expert, ne], DType::Q8_0));
+            let gi = g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q4K));
+            let ui = g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q4K));
+            let di = g.weight(TensorDesc::new(vec![n_expert, ne, nff], DType::Q4K));
+            let yi = g.output(TensorDesc::new(vec![rows, ne], DType::F32));
+            g.push(Op::MoeFfn {
+                x: xi,
+                router_x: xi,
+                router: ri,
+                gate_exps: gi,
+                up_exps: ui,
+                down_exps: di,
+                down_scale: None,
+                fused_gate_up: false,
+                dst: yi,
+                ne: ne as u32,
+                n_expert: n_expert as u32,
+                n_used: n_used as u32,
+                n_ff_exp: nff as u32,
+                scale: 1.0,
+                act: Activation::Silu,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                swiglu_clamp: None,
+                expert_ids: None,
+            });
+            let mk = |bytes: &[u8], usage| {
+                let b = be_.alloc(bytes.len(), usage).unwrap();
+                be_.upload(b.as_ref(), bytes).unwrap();
+                b
+            };
+            let xb = mk(bytemuck::cast_slice(&x), BufferUsage::Activations);
+            let (rb, gb) = (mk(&rq, BufferUsage::Weights), mk(&gq, BufferUsage::Weights));
+            let (ub, db) = (mk(&uq, BufferUsage::Weights), mk(&dq, BufferUsage::Weights));
+            let yb = be_.alloc(rows * ne * 4, BufferUsage::Activations).unwrap();
+            let plan = be_.compile(&g).unwrap();
+            let mut bind = Bindings::new();
+            for (t, b) in [
+                (xi, &xb),
+                (ri, &rb),
+                (gi, &gb),
+                (ui, &ub),
+                (di, &db),
+                (yi, &yb),
+            ] {
+                bind.bind(t, b.as_ref());
+            }
+            be_.execute(plan.as_ref(), &bind).unwrap();
+            let mut got = vec![0f32; rows * ne];
+            be_.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
+                .unwrap();
+            (got, be_.built_kernel_names())
+        };
+        let (y_default, k_default) = run(&be_default);
+        drop(be_default);
+        let (y_off, k_off) = run(&backend(Some(false)).expect("the GPU found above"));
+        let (y_on, k_on) = run(&backend(Some(true)).expect("the GPU found above"));
+
+        assert!(
+            k_off.iter().all(|k| !k.ends_with("_hi")),
+            "switch off: built an outlier kernel: {k_off:?}"
+        );
+        assert_eq!(
+            k_on, k_default,
+            "switch on: other kernels than the default's"
+        );
+        let ndiff = y_on
+            .iter()
+            .zip(&y_default)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            ndiff, 0,
+            "switch on: {ndiff} outputs differ from the default's"
+        );
+        for k in ["quant_q8_gather_hi", "quant_q8_hi"] {
+            assert!(
+                k_default.contains(&k),
+                "the default: {k} not built: {k_default:?}"
+            );
+        }
+        assert!(
+            k_default
+                .iter()
+                .any(|k| k.starts_with("native_gemm_mmq_q4k_") && k.ends_with("_hi")),
+            "the default: no outlier expert GEMM built: {k_default:?}"
+        );
+        let err = |y: &[f32], t: usize| {
+            (0..ne)
+                .map(|i| (y[t * ne + i] as f64 - want[t * ne + i]).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        for t in 0..rows {
+            let (def, off) = (err(&y_default, t), err(&y_off, t));
+            eprintln!(
+                "row {t}: error against the float reference {def:.3e} default, {off:.3e} off \
+                 (off / default {:.1})",
+                off / def
+            );
+            if massive.contains(&t) {
+                assert!(
+                    def * 4.0 < off,
+                    "row {t} carries a massive activation: {def:.3e} default, {off:.3e} off"
+                );
+            }
+        }
+    }
+
+    /// Whether a kernel-cache name carries `seg` as one of its `_`-separated parts. A variant
+    /// suffix can follow the one a test looks for (`native_mmv_mrow_q4k_o4_m4_res_packed_meta` is
+    /// the fused residual GEMV), so a suffix match misses it.
+    fn has_name_segment(name: &str, seg: &str) -> bool {
+        name.split('_').any(|s| s == seg)
+    }
+
+    /// [`has_name_segment`] against Q4_K int8 decode GEMV names from their selectors, with and
+    /// without the fused residual: the four-outputs rows<=4 multi-row build, its packed-metadata
+    /// twin, its fused-quant twin, and the four-warp multi-warp build's `-DSG=16` twin. All but the
+    /// first carry a variant suffix after `_res`.
+    #[test]
+    fn name_segment_finds_res_before_a_variant_suffix() {
+        let names = |res: bool| {
+            [
+                crate::gemm::native_mmv_mrow_variant_spv(DType::Q4K, true, true, res),
+                crate::gemm::native_mmv_mrow_q4k_meta_spv(true, res),
+                crate::gemm::native_mmv_mrow_variant_fuseq_spv(DType::Q4K, true, true, res),
+                crate::gemm::native_mmv_mw_spv(DType::Q4K, res, 4, true),
+            ]
+            .map(|v| v.expect("a Q4_K build").0)
+        };
+        for n in names(true) {
+            assert!(has_name_segment(n, "res"), "{n}");
+        }
+        for n in names(false) {
+            assert!(!has_name_segment(n, "res"), "{n}");
+        }
+    }
+
+    /// The tuning parameter `mmv_mw.moe_float` on two decode graphs (one row, two Q4_K `Linear`s
+    /// at int8-GEMV size, one with its residual `Add` fused in): one also running a routed-expert
+    /// `MoeFfn`, one without, and the MoE graph cut as the multi-GPU wrappers cut it
+    /// (`crate::multi::segment`) to a segment holding the `Linear`s and not the `MoeFfn`. On (the
+    /// default, and set on explicitly), the MoE graph and its segment build exactly the kernels of
+    /// `mmv_mw.decode_int8 = false` (no int8 GEMV) and get its output bits; the dense graph
+    /// builds the kernels of the switch set off and gets its bits. Set off, every graph takes the
+    /// int8 GEMV at both decode sites.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn moe_decode_float_switch() {
+        // `None`: the default configuration; `Some(on)`: the parameter set; `mmv_mw.decode_int8`
+        // pinned off for every format when `off_everywhere`.
+        let backend = |moe_float: Option<bool>, off_everywhere: bool| {
+            let mut cfg = crate::test_config();
+            if let Some(on) = moe_float {
+                cfg.kernels
+                    .vulkan
+                    .tune
+                    .entries
+                    .push(infr_core::config::TuneEntry {
+                        key: "mmv_mw.moe_float".into(),
+                        value: on.to_string(),
+                        level: infr_core::config::TuneLevel::Cli,
+                    });
+            }
+            if off_everywhere {
+                cfg.kernels.vulkan.tune.pin("mmv_mw.decode_int8", "false");
+            }
+            infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+        };
+        let Some(probe) = backend(None, false) else {
+            return; // no GPU — self-skip
+        };
+        if !probe.caps().i8_dot {
+            eprintln!("moe_decode_float_switch: no int8 dot here — skipped");
+            return;
+        }
+        drop(probe);
+        let (ne, out2, n_expert, n_used, nff) = (2048usize, 1024usize, 4usize, 2usize, 256usize);
+        let f = |i: usize, s: f32| (i as f32 * s).sin() * 0.5;
+        let x: Vec<f32> = (0..ne).map(|i| f(i, 0.11) * 0.2 + 0.01).collect();
+        let w1 = q4k(&(0..ne * ne).map(|i| f(i, 0.013) * 0.3).collect::<Vec<_>>());
+        let w2 = q4k(&(0..out2 * ne)
+            .map(|i| f(i, 0.019) * 0.3)
+            .collect::<Vec<_>>());
+        let router = q8_0(
+            &(0..n_expert * ne)
+                .map(|i| f(i, 0.037) + (i / ne) as f32 * 0.15)
+                .collect::<Vec<_>>(),
+        );
+        let bank = |s: f32| {
+            q4k(&(0..n_expert * nff * ne)
+                .map(|i| f(i, s) * 0.3)
+                .collect::<Vec<_>>())
+        };
+        let (gq, uq, dq) = (bank(0.017), bank(0.023), bank(0.029));
+        // The dense int8 decode GEMVs; `native_mmv_id_*` is the id-indexed expert GEMV, which no
+        // `Linear` site takes.
+        let int8_gemv = |k: &str| k.starts_with("native_mmv_") && !k.starts_with("native_mmv_id_");
+
+        // `cut`: run only the segment of the first three ops (the `Linear`s and the `Add`).
+        let run = |be_: &VulkanBackend, moe: bool, cut: bool| -> (Vec<u32>, Vec<&'static str>) {
+            let mut g = Graph::new();
+            let xi = g.input(TensorDesc::new(vec![1, ne], DType::F32));
+            let w1i = g.weight(TensorDesc::new(vec![ne, ne], DType::Q4K));
+            let w2i = g.weight(TensorDesc::new(vec![out2, ne], DType::Q4K));
+            let hi = g.internal(TensorDesc::new(vec![1, ne], DType::F32));
+            let ri = g.output(TensorDesc::new(vec![1, ne], DType::F32));
+            let y2i = g.output(TensorDesc::new(vec![1, out2], DType::F32));
+            g.push(Op::Linear {
+                x: xi,
+                weight: w1i,
+                dst: hi,
+                m: 1,
+                in_f: ne as u32,
+                out_f: ne as u32,
+                w_off: 0,
+            });
+            g.push(Op::Add {
+                a: hi,
+                b: xi,
+                dst: ri,
+                n: ne as u32,
+            });
+            g.push(Op::Linear {
+                x: xi,
+                weight: w2i,
+                dst: y2i,
+                m: 1,
+                in_f: ne as u32,
+                out_f: out2 as u32,
+                w_off: 0,
+            });
+            let mut outs = vec![(ri, ne), (y2i, out2)];
+            let mut weights = vec![(w1i, &w1), (w2i, &w2)];
+            if moe {
+                let rti = g.weight(TensorDesc::new(vec![n_expert, ne], DType::Q8_0));
+                let gi = g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q4K));
+                let ui = g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q4K));
+                let di = g.weight(TensorDesc::new(vec![n_expert, ne, nff], DType::Q4K));
+                let y3i = g.output(TensorDesc::new(vec![1, ne], DType::F32));
+                g.push(Op::MoeFfn {
+                    x: xi,
+                    router_x: xi,
+                    router: rti,
+                    gate_exps: gi,
+                    up_exps: ui,
+                    down_exps: di,
+                    down_scale: None,
+                    fused_gate_up: false,
+                    dst: y3i,
+                    ne: ne as u32,
+                    n_expert: n_expert as u32,
+                    n_used: n_used as u32,
+                    n_ff_exp: nff as u32,
+                    scale: 1.0,
+                    act: Activation::Silu,
+                    gating: infr_core::graph::MoeGating::Softmax,
+                    norm_w: true,
+                    weight_before: false,
+                    ep_band: None,
+                    exp_probs_b: None,
+                    n_expert_groups: 0,
+                    n_expert_groups_used: 0,
+                    swiglu_clamp: None,
+                    expert_ids: None,
+                });
+                outs.push((y3i, ne));
+                weights.extend([(rti, &router), (gi, &gq), (ui, &uq), (di, &dq)]);
+            }
+            let mk = |bytes: &[u8], usage| {
+                let b = be_.alloc(bytes.len(), usage).unwrap();
+                be_.upload(b.as_ref(), bytes).unwrap();
+                b
+            };
+            let xb = mk(bytemuck::cast_slice(&x), BufferUsage::Activations);
+            let wbufs: Vec<_> = weights
+                .iter()
+                .map(|&(t, w)| (t, mk(w, BufferUsage::Weights)))
+                .collect();
+            let obufs: Vec<_> = outs
+                .iter()
+                .map(|&(t, n)| (t, be_.alloc(n * 4, BufferUsage::Activations).unwrap(), n))
+                .collect();
+            if cut {
+                g = crate::multi::segment(&g, 0..3);
+                assert!(!g.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. })));
+            }
+            let plan = be_.compile(&g).unwrap();
+            let mut bind = Bindings::new();
+            bind.bind(xi, xb.as_ref());
+            for (t, b) in wbufs.iter().filter(|(t, _)| g.touched().contains(t)) {
+                bind.bind(*t, b.as_ref());
+            }
+            let obufs: Vec<_> = obufs
+                .into_iter()
+                .filter(|(t, _, _)| g.outputs.contains(t))
+                .collect();
+            for (t, b, _) in &obufs {
+                bind.bind(*t, b.as_ref());
+            }
+            be_.execute(plan.as_ref(), &bind).unwrap();
+            let mut bits = Vec::new();
+            for (_, b, n) in &obufs {
+                let mut got = vec![0f32; *n];
+                be_.download(b.as_ref(), bytemuck::cast_slice_mut(&mut got))
+                    .unwrap();
+                bits.extend(got.iter().map(|v| v.to_bits()));
+            }
+            (bits, be_.built_kernel_names())
+        };
+        let gpu = |moe_float, off_everywhere| backend(moe_float, off_everywhere).expect("the GPU");
+        for (moe, cut) in [(true, false), (true, true), (false, false)] {
+            let what = match (moe, cut) {
+                (true, false) => "MoE graph",
+                (true, true) => "MoE graph's segment without the MoeFfn",
+                _ => "dense graph",
+            };
+            let (y_def, k_def) = run(&gpu(None, false), moe, cut);
+            let (y_off, k_off) = run(&gpu(Some(false), false), moe, cut);
+            let (y_on, k_on) = run(&gpu(Some(true), false), moe, cut);
+            let (y_f32, k_f32) = run(&gpu(None, true), moe, cut);
+            // Both lowering sites ran on the int8 GEMV with the switch off: the plain and the
+            // fused one.
+            assert!(
+                k_off
+                    .iter()
+                    .any(|k| int8_gemv(k) && has_name_segment(k, "res"))
+                    && k_off
+                        .iter()
+                        .any(|k| int8_gemv(k) && !has_name_segment(k, "res")),
+                "{what}: switch off took no int8 GEMV at one of the decode sites: {k_off:?}"
+            );
+            assert!(
+                !k_f32.iter().any(|k| int8_gemv(k)),
+                "{what}: mmv_mw.decode_int8 = false built an int8 GEMV: {k_f32:?}"
+            );
+            assert_eq!(k_on, k_def, "{what}: switch on built other kernels");
+            assert!(y_on == y_def, "{what}: switch on changed the output bits");
+            let (want_y, want_k) = if moe {
+                (&y_f32, &k_f32)
+            } else {
+                (&y_off, &k_off)
+            };
+            assert_eq!(&k_def, want_k, "{what}: the default built other kernels");
+            assert!(
+                &y_def == want_y,
+                "{what}: the default changed the output bits"
+            );
+        }
+    }
+
     /// Batched split-gate MoeFfn with NON-Q4_K gate/up — the shape this test targets is exactly
     /// what the batched path rejected before the `matmul_mmq_experts` dtype widening (adapter.rs
     /// `mmq_ok`): gate=Q5_K (min-carrying → binds `sact`, same kernel family as Q4_K),
@@ -13586,15 +17442,15 @@ mod tests {
         }
     }
 
-    /// `attention_kv.comp` stages the query and owns its output dims through `ATTN_KV_MAX_HD`,
+    /// `attn_kv.comp` stages the query and owns its output dims through `ATTN_KV_MAX_HD`,
     /// which the host bound of the same name must match.
     #[test]
-    fn attention_kv_bound_matches_host() {
-        let src = include_str!("../shaders/attention_kv.comp");
+    fn attn_kv_bound_matches_host() {
+        let src = include_str!("../shaders/attn_kv.comp");
         assert_eq!(
             glsl_define_u32(src, "ATTN_KV_MAX_HD") as usize,
             ATTN_KV_MAX_HD,
-            "attention_kv.comp's head bound drifted from the host guard"
+            "attn_kv.comp's head bound drifted from the host guard"
         );
         for sized in [
             "shared float q_sh[ATTN_KV_MAX_HD];",
@@ -13604,7 +17460,7 @@ mod tests {
         ] {
             assert!(
                 src.contains(sized),
-                "attention_kv.comp no longer has `{sized}`, which the bound relies on"
+                "attn_kv.comp no longer has `{sized}`, which the bound relies on"
             );
         }
     }
@@ -13721,7 +17577,7 @@ mod tests {
 
     /// The decode tier offers the int8 mrow kernel only when the EXACT build the recorder will
     /// request exists: for every int8 decode dtype, layout knob and residual flag, on a discrete
-    /// and an integrated device, a `Some` from `mmv_mw_choice` must name a variant
+    /// and an integrated device, a `true` from `mmv_mw_choice` must name a variant
     /// `mmv_mrow_variant` can load. The residual builds exist only at `mmv_m4`, so with that knob
     /// off a fused decode must be declined, not offered.
     #[test]
@@ -13741,11 +17597,17 @@ mod tests {
                                 let vk = infr_core::config::VulkanCfg {
                                     mmv_m4: m4,
                                     mmv_o4: o4,
-                                    mmv_mw: Some(true),
                                     ..Default::default()
                                 };
                                 let out_f = 4096;
-                                let t = tuned_for(integrated);
+                                let t = crate::tuning::tests::fixture_tuning_env(
+                                    if integrated {
+                                        "raphael-igpu-amdwin"
+                                    } else {
+                                        "rx7900xtx-amdwin"
+                                    },
+                                    &[("INFR_TUNE", "mmv_mw.decode_int8=true")],
+                                );
                                 let offered = mmv_mw_choice(&caps, &vk, &t, dt, in_f, out_f, res);
                                 let built = crate::recorder::mmv_mrow_variant(
                                     &vk,
@@ -13756,7 +17618,7 @@ mod tests {
                                     crate::recorder::MmvO4::of(&t),
                                 )
                                 .is_some();
-                                if offered.is_some() {
+                                if offered {
                                     assert!(
                                         built,
                                         "{dt:?} integrated={integrated} m4={m4} o4={o4} \
@@ -13847,6 +17709,191 @@ mod tests {
         assert!(
             fuseq > 0,
             "no dtype has a FUSE_QUANT build — that check never ran"
+        );
+    }
+
+    /// `mmv_mrow.q4k_packed_meta` swaps in the packed-metadata twin exactly where one is built: a
+    /// Q4_K four-output build without the fused residual at the plain row cap, or at `m4` with or
+    /// without it. Everywhere else — the parameter off, another dtype, the two-output layout, rows
+    /// past 8, an OUTS4 residual without `m4` — the selection is the one the parameter-off lookup
+    /// makes.
+    #[test]
+    fn mmv_q4k_meta_selects_the_packed_twin() {
+        use crate::recorder::{mmv_mrow_variant, MmvO4};
+        let mut packed = std::collections::BTreeSet::new();
+        let mut fell_back = 0;
+        for integrated in [false, true] {
+            for &dt in &POLICY_DTYPES {
+                for m4 in [false, true] {
+                    for res in [false, true] {
+                        for in_f in [1024usize, 4096] {
+                            for rows in 1..=16 {
+                                let vk = infr_core::config::VulkanCfg {
+                                    mmv_m4: m4,
+                                    ..Default::default()
+                                };
+                                let pick = |meta| {
+                                    let o4 = MmvO4 {
+                                        q4k_packed_meta: meta,
+                                        ..o4_of(integrated)
+                                    };
+                                    mmv_mrow_variant(&vk, dt, rows, in_f, res, o4)
+                                        .map(|(n, _, outs)| (n, outs))
+                                };
+                                let (scalar, on) = (pick(false), pick(true));
+                                let row_m4 = m4 && rows <= 4;
+                                let has_twin = dt == DType::Q4K
+                                    && rows <= 8
+                                    && matches!(scalar, Some((_, 4)))
+                                    && (row_m4 || !res);
+                                let at = format!(
+                                    "{dt:?} integrated={integrated} m4={m4} res={res} \
+                                     in_f={in_f} rows={rows}"
+                                );
+                                if has_twin {
+                                    let (s, _) = scalar.unwrap();
+                                    let want = format!("{s}_packed_meta");
+                                    assert_eq!(
+                                        on.map(|(n, outs)| (n.to_string(), outs)),
+                                        Some((want, 4)),
+                                        "{at}: the parameter did not select the packed twin"
+                                    );
+                                    packed.insert((row_m4, res));
+                                } else {
+                                    assert_eq!(
+                                        on, scalar,
+                                        "{at}: the parameter changed a build with no twin"
+                                    );
+                                    if dt == DType::Q4K {
+                                        fell_back += 1;
+                                    }
+                                }
+                                if let Some((n, _)) = scalar {
+                                    assert!(
+                                        !n.ends_with("_packed_meta"),
+                                        "{at}: the parameter off selected {n}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            packed.into_iter().collect::<Vec<_>>(),
+            [(false, false), (true, false), (true, true)],
+            "the packed twin was not selected for every (m4, res) build it has"
+        );
+        assert!(fell_back > 0, "no Q4_K lookup without a twin was checked");
+    }
+
+    /// Who gets the packed-metadata build: on by default across every device class (even with
+    /// `INFR_TUNE_NO_ROWS`), and toggled either way round when `mmv_mrow.q4k_packed_meta` is set.
+    #[test]
+    fn mmv_q4k_packed_meta_default_and_overrides() {
+        use crate::tuning::tests::fixture_tuning_env;
+        const IGPU: &str = "raphael-igpu-amdwin";
+        const DGPU: &str = "rx7900xtx-amdwin";
+        const INTEL_IGPU: &str = "intel-rplu-igpu-anv";
+        const MX550: &str = "mx550-nvidia";
+        // A Q4_K decode GEMV that takes the four-output build on both device classes.
+        let name = |t: &crate::tuning::Tuning| {
+            let vk = infr_core::config::VulkanCfg::default();
+            crate::recorder::mmv_mrow_variant(
+                &vk,
+                DType::Q4K,
+                1,
+                1024,
+                false,
+                crate::recorder::MmvO4::of(t),
+            )
+            .map(|(n, _, _)| n)
+        };
+        // (fixture, environment layer, the parameter it should resolve to)
+        type Case = (&'static str, &'static [(&'static str, &'static str)], bool);
+        let cases: [Case; 7] = [
+            (IGPU, &[], true),
+            (DGPU, &[], true),
+            (INTEL_IGPU, &[], true),
+            (MX550, &[], true),
+            (IGPU, &[("INFR_TUNE_NO_ROWS", "1")], true),
+            (
+                IGPU,
+                &[("INFR_TUNE", "mmv_mrow.q4k_packed_meta=false")],
+                false,
+            ),
+            (
+                DGPU,
+                &[("INFR_TUNE", "mmv_mrow.q4k_packed_meta=true")],
+                true,
+            ),
+        ];
+        for (id, env, want) in cases {
+            let t = fixture_tuning_env(id, env);
+            assert_eq!(
+                t.mmv_q4k_packed_meta, want,
+                "{id} {env:?}: resolved parameter"
+            );
+            let want_name = if want {
+                "native_mmv_mrow_q4k_o4_m4_packed_meta"
+            } else {
+                "native_mmv_mrow_q4k_o4_m4"
+            };
+            assert_eq!(name(&t), Some(want_name), "{id} {env:?}: selected build");
+        }
+    }
+
+    /// `attn_nc_fa.pv_unroll8` is on by default on every fixture device, so the non-coopmat flash
+    /// prefill takes its P·V-unrolled-by-8 build at every head-dim ceiling; set off, it takes the
+    /// `_pvfull` twin of the same ceiling, with the same row tile; set on, the default again.
+    #[test]
+    fn attn_nc_fa_pv_unroll8_default_and_overrides() {
+        use crate::tuning::tests::{fixture_tuning_env, fixtures};
+        const OFF: &[(&str, &str)] = &[("INFR_TUNE", "attn_nc_fa.pv_unroll8=false")];
+        const ON: &[(&str, &str)] = &[("INFR_TUNE", "attn_nc_fa.pv_unroll8=true")];
+        // (head dim, the build it takes with the parameter on)
+        let heads = [
+            (64, "attn_nc_fa_hd128"),
+            (128, "attn_nc_fa_hd128"),
+            (192, "attn_nc_fa_hd256"),
+            (256, "attn_nc_fa_hd256"),
+            (512, "attn_nc_fa_hd512"),
+        ];
+        let devices = fixtures();
+        assert!(!devices.is_empty(), "no fixture device was checked");
+        for (id, _) in &devices {
+            for (env, want) in [(&[][..], true), (OFF, false), (ON, true)] {
+                let t = fixture_tuning_env(id, env);
+                assert_eq!(
+                    t.attn_nc_fa_pv_unroll8, want,
+                    "{id} {env:?}: resolved parameter"
+                );
+                for (hd, unroll8) in heads {
+                    let pick =
+                        |on| crate::gemm::attn_nc_fa_spv(hd, on, 1).map(|(n, _, bm)| (n, bm));
+                    let (name, bm) = pick(t.attn_nc_fa_pv_unroll8).expect("hd <= 512 has a build");
+                    let want_name = if want {
+                        unroll8.to_string()
+                    } else {
+                        format!("{unroll8}_pvfull")
+                    };
+                    assert_eq!(name, want_name, "{id} {env:?} hd={hd}: selected build");
+                    assert_eq!(
+                        Some(bm),
+                        pick(true).map(|(_, bm)| bm),
+                        "{id} {env:?} hd={hd}: the twin changed the row tile"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            crate::gemm::attn_nc_fa_spv(513, true, 1).map(|(n, _, _)| n),
+            None
+        );
+        assert_eq!(
+            crate::gemm::attn_nc_fa_spv(513, false, 1).map(|(n, _, _)| n),
+            None
         );
     }
 

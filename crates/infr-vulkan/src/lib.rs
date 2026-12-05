@@ -1,6 +1,6 @@
 //! Vulkan backend (`ash` + SPIR-V). The MVP `Backend` impl.
 //!
-//! Reference: `~/Projects/llama.cpp/ggml/src/ggml-vulkan/` and its `vulkan-shaders/*.comp`
+//! Reference: `ref/llama.cpp/ggml/src/ggml-vulkan/` and its `vulkan-shaders/*.comp`
 //! (reuse the tuned quant matmul / dequant / attention shaders). Enable device features
 //! `VK_KHR_cooperative_matrix`, `shaderFloat16`, `VK_KHR_16bit_storage`,
 //! `VK_KHR_shader_subgroup_extended_types`. See docs/plan.md.
@@ -15,12 +15,16 @@ mod caps;
 pub mod ep;
 mod exl3;
 mod gemm;
+#[cfg(test)]
+mod gemv_variant_tests;
 mod gpu_wait;
 #[cfg(test)]
 mod kq_gemm_tests;
 pub mod linear;
+mod llc;
 mod matmul;
 mod multi;
+mod op_math;
 mod ops;
 pub mod p2p;
 pub mod paged;
@@ -34,11 +38,15 @@ pub mod tp;
 pub mod tp_allreduce;
 pub mod tp_sem;
 pub mod tuning;
+#[cfg(test)]
+mod uma_probe;
 mod vkext;
 mod work;
 
 pub use ep::{EpBuffer, ExpertParallelBackend};
+pub use gemm::Q2WarpMode;
 pub use gpu_wait::DEFAULT_GPU_WAIT_TIMEOUT_MS;
+pub use llc::LlcFigure;
 pub use p2p::{P2pExport, P2pHandleType};
 pub use pipeline::{PipelineBackend, PipelineBuffer};
 pub use recorder::{FlashStage, RecordedCmd, Recorder};
@@ -47,13 +55,28 @@ pub use tp_allreduce::{AllReduce, AllReduceMode};
 pub use tp_sem::{TpExportSemaphore, TpImportSemaphore};
 
 /// Shared-memory bytes consumed per query row of a flash-attention prefill tile
-/// (`Ss` + `Ps` + `Os` + softmax state, at `BN=64` / `HD=128`). The tile height is chosen so
-/// `rows * FLASH_SHARED_PER_ROW <= maxComputeSharedMemorySize`; `use_flash` needs the smallest
-/// tile (`BM=32`) to fit. Keep in sync with `attn_flash{,_warp,_partial}.comp`.
-pub const FLASH_SHARED_PER_ROW: u32 = 908;
-/// Same, for the register-O flash tile (`sfsh` + `Psh` + `pvsh` + state); smallest tile is `BR=64`.
+/// (`Ss` + `Ps` + `Os` + softmax state + the masked V tiles, at `BN=64` / `HD=128`) of the default
+/// builds: the most of `attn_flash` and `attn_flash_partial` (940) and `attn_flash_warp` (972).
+/// The opt-in `-DSTAGE` builds hold 908 per row plus a 4096-byte slab instead, 1036 per row at
+/// `BM=32` (33152 B), which this does not cover. The tile height is chosen so
+/// `rows * FLASH_SHARED_PER_ROW <= maxComputeSharedMemorySize`, else the smallest tile
+/// (`BM=32`) is taken; nothing checks that one fits (docs/backlog.md B-FLASH-STAGE-32K). Keep in
+/// sync with `attn_flash{,_warp,_partial}.comp`.
+pub const FLASH_SHARED_PER_ROW: u32 = 972;
+/// Shared-memory bytes consumed per query row of the `attn_flash_own` prefill tile: `Ss`, `Ps`,
+/// the per-subgroup rescale scratch, softmax state and the masked V tiles, at `BN=64` /
+/// `HD=128`. 588, down from [`FLASH_SHARED_PER_ROW`] because the loop-carried O accumulators
+/// need no `Os` slab. Keep in sync with `attn_flash_own.comp`.
+pub const FLASH_OWN_SHARED_PER_ROW: u32 = 588;
+/// Shared-memory bytes per query row of the GQA-folded `attn_flash_own` tile: identical to
+/// [`FLASH_OWN_SHARED_PER_ROW`] (588) because the fold stages Q through `Ps` in `BN`-column
+/// passes before the KV loop instead of keeping a dedicated `Qs` slab.
+/// Keep in sync with `attn_flash_own.comp`.
+pub const FLASH_OWN_FOLD_SHARED_PER_ROW: u32 = FLASH_OWN_SHARED_PER_ROW;
+/// Same, for the register-O flash tile (`sfsh` + `Psh` + `pvsh` + state + the masked V tiles);
+/// smallest tile is `BR=64`.
 /// Keep in sync with `attn_flash_reg.comp`.
-pub const FLASH_REG_SHARED_PER_ROW: u32 = 460;
+pub const FLASH_REG_SHARED_PER_ROW: u32 = 492;
 
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -70,7 +93,7 @@ use gpu_allocator::MemoryLocation;
 
 use infr_core::{
     backend::{Bindings, Buffer, BufferUsage, Capabilities, KvAllocCost, Plan},
-    budget::{spill_report_line, KvClaim, KvMemory, SpillNouns, SpillTally},
+    budget::{spill_report_line, SpillNouns, SpillTally},
     config::Config,
     error::Result,
     graph::Graph,
@@ -82,19 +105,20 @@ use infr_core::{
 /// Terse local shorthand for the shared [`infr_core::error::backend`] constructor.
 use infr_core::error::backend as be;
 
-/// Resolve an `INFR_DEV` value to a Vulkan physical-device index (`None` = "use the discrete
+/// Parse an `INFR_DEV` value into the Vulkan device index it asks for (`None` = "use the discrete
 /// default"). `INFR_DEV` is the SINGLE device-selection env, sharing the CLI's `--dev` grammar, so
 /// it can hold a non-Vulkan spec:
 ///   * `None` / empty / whitespace → `None` (discrete default),
 ///   * `metal` / `cpu` (case-insensitive) → `None` — TOLERATED, not an error: a process only
 ///     reaches the Vulkan constructor when it actually built a Vulkan backend (e.g. a non-macOS
 ///     build), so a leftover non-Vulkan spec must not hard-fail device selection,
-///   * anything else is treated as a Vulkan index (`VulkanN`, `vulkanN`, or a bare `N`): parsed,
-///     and range-checked against `device_names.len()`. An unparseable or out-of-range value is a
-///     HARD ERROR — silently running on a different GPU than asked produces plausible-but-wrong
-///     numbers, so a typo must fail loudly. `device_names` (`"Vulkan0=<name>"`, …) feeds the
-///     "no such device" message.
-fn resolve_infr_dev_index(spec: Option<&str>, device_names: &[String]) -> Result<Option<usize>> {
+///   * anything else is treated as a Vulkan index (`VulkanN`, `vulkanN`, or a bare `N`). An
+///     unparseable value is a HARD ERROR — silently running on a different GPU than asked produces
+///     plausible-but-wrong numbers, so a typo must fail loudly.
+///
+/// The range check is [`resolve_snapshot_index`]'s, against the snapshot the request resolves
+/// through.
+fn resolve_infr_dev_index(spec: Option<&str>) -> Result<Option<usize>> {
     // Which specs name a Vulkan device at all is `vulkan_dev_spec`'s to say, shared with the
     // test kit's skip policy.
     let (Some(spec), Some(s)) = (spec, infr_core::config::vulkan_dev_spec(spec)) else {
@@ -107,14 +131,213 @@ fn resolve_infr_dev_index(spec: Option<&str>, device_names: &[String]) -> Result
             "INFR_DEV/--dev: expected `VulkanN` (e.g. Vulkan0, Vulkan1), got `{spec}`"
         ))
     })?;
-    if idx >= device_names.len() {
-        return Err(be(format!(
-            "INFR_DEV/--dev `{spec}`: no such Vulkan device (this system has {}: {})",
-            device_names.len(),
-            device_names.join(", ")
-        )));
-    }
     Ok(Some(idx))
+}
+
+/// What the selection rules know about one enumerated physical device.
+#[derive(Debug, Clone, PartialEq)]
+struct DeviceId {
+    kind: vk::PhysicalDeviceType,
+    uuid: Option<[u8; vk::UUID_SIZE]>,
+    name: String,
+}
+
+/// The process's one Vulkan loader and `VkInstance`, which every backend and every
+/// [`VulkanBackend::enumerate_devices`] use: a backend creates and destroys only its own
+/// `VkDevice`. Drivers do not survive unbounded instance lifetimes in one process (NVIDIA's stops
+/// listing its GPU after a fixed number of them), and creating one is slow, so the process creates
+/// one and never destroys it.
+///
+/// **Lifetime.** Created by the first [`shared_vk`] that succeeds and never destroyed: it is leaked
+/// at exit, where the OS reclaims it with the process, as for any process-lifetime singleton. A
+/// count of users that destroys it at zero would not do, since tests build backends one after
+/// another and every return to zero would cost an instance lifetime. Because it outlives
+/// everything, no `VkDevice` (or any object made from one) can outlive it, whatever order
+/// backends drop in, and a backend that leaks its device after a GPU hang leaks nothing more.
+/// `tests::the_shared_instance_is_never_destroyed` scans the crate's `src/` for a second creation
+/// or any destruction of it, or of an instance-level child object; being a text scan, it cannot
+/// see a call built by a macro or made outside `src/` (`tests/`, `examples/` and `benches/` are
+/// not scanned, and the examples create instances of their own, in their own processes).
+///
+/// **Instance-level choices** are fixed here, once: Vulkan 1.3, the `infr` app info, no instance
+/// extensions and no layers, as every backend asked for; a device listing, which used to send no
+/// application or engine name, now sends this one too. Nothing in [`Config`] reaches instance
+/// creation, so no backend can ask for a different instance. What the loader reads from the
+/// environment at creation (`VK_LOADER_LAYERS_ENABLE`, `VK_INSTANCE_LAYERS`, `VK_DRIVER_FILES`
+/// and the like) is read at the first creation only: a process that changes them later runs on
+/// the instance they described then.
+///
+/// **Threads.** `ash::Entry` and `ash::Instance` are `Send + Sync` (function tables, a reference
+/// to the loaded library, and the dispatchable handle ash declares both). Vulkan requires external
+/// synchronisation of the instance handle only for `vkDestroyInstance`, which is never called; the
+/// other instance-level calls used on it (among others `vkEnumeratePhysicalDevices`,
+/// `vkEnumerateDeviceExtensionProperties`, the `vkGetPhysicalDevice*` queries,
+/// `vkGetInstanceProcAddr` and `vkCreateDevice`) need none, so sharing it takes no lock. The
+/// instance has no debug messenger or surface, whose destruction would need one.
+struct SharedVk {
+    entry: ash::Entry,
+    instance: ash::Instance,
+}
+
+/// The process's [`SharedVk`], created on first use. A failure (no loader, no driver) is not kept:
+/// the next call tries again, which costs no instance lifetime since none was created.
+fn shared_vk() -> Result<&'static SharedVk> {
+    static SHARED: OnceLock<SharedVk> = OnceLock::new();
+    static CREATING: Mutex<()> = Mutex::new(());
+    init_once(&SHARED, &CREATING, create_shared_vk)
+}
+
+/// The value in `cell`, `create`d when there is none yet, at most once per success however many
+/// threads ask at once: `creating` serialises the creators, and a creator that finds the cell
+/// filled after taking it returns that value. An `Err` leaves the cell empty.
+fn init_once<'a, T>(
+    cell: &'a OnceLock<T>,
+    creating: &Mutex<()>,
+    create: impl FnOnce() -> Result<T>,
+) -> Result<&'a T> {
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    // A creator that panicked left nothing in the cell, so the lock guards nothing broken.
+    let _guard = creating
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    let v = create()?;
+    Ok(cell.get_or_init(|| v))
+}
+
+/// Load the Vulkan loader and create the shared instance (see [`SharedVk`] for what it is created
+/// with). The error texts are the ones the bench harness recognises as "no Vulkan here".
+fn create_shared_vk() -> Result<SharedVk> {
+    let entry = unsafe { ash::Entry::load() }.map_err(|e| be(format!("ash::Entry::load: {e}")))?;
+    let app_info = vk::ApplicationInfo::default()
+        .application_name(c"infr")
+        .application_version(vk::make_api_version(0, 0, 1, 0))
+        .engine_name(c"infr-vulkan")
+        .engine_version(vk::make_api_version(0, 0, 1, 0))
+        .api_version(vk::API_VERSION_1_3);
+    let instance = unsafe {
+        entry.create_instance(
+            &vk::InstanceCreateInfo::default().application_info(&app_info),
+            None,
+        )
+    }
+    .map_err(|e| be(format!("create_instance: {e}")))?;
+    Ok(SharedVk { entry, instance })
+}
+
+/// The `VulkanN` list as this process first saw it: the device behind each index for the rest of
+/// the process. An index is only a position in the loader's answer at that moment, and that answer
+/// can change mid-process when a driver stops listing its GPU, after which every index past it
+/// would name the next device in line. Resolving every index through this one list keeps
+/// `Vulkan0` and `Vulkan1` two devices for the whole run, or makes the gone one an error.
+fn device_snapshot_cell() -> &'static OnceLock<Vec<DeviceId>> {
+    static SNAPSHOT: OnceLock<Vec<DeviceId>> = OnceLock::new();
+    &SNAPSHOT
+}
+
+/// The snapshot in `cell`, taking `ids` as it when there is none yet. An empty listing is not
+/// taken, so a process that looked before its GPU was there is not left without one.
+fn device_snapshot<'a>(cell: &'a OnceLock<Vec<DeviceId>>, ids: &[DeviceId]) -> &'a [DeviceId] {
+    match cell.get() {
+        Some(snap) => snap,
+        None if ids.is_empty() => &[],
+        // Two first selections racing both land here; `get_or_init` keeps one list for both.
+        None => cell.get_or_init(|| ids.to_vec()),
+    }
+}
+
+/// `VulkanN` resolved through the snapshot `snap` to a position in today's listing `ids`. Pure, so
+/// the rule is testable without a GPU.
+///
+/// Outside the snapshot: no such device. A snapshot device with a UUID: that UUID wherever it now
+/// sits, or an error when it is gone, never the device that took its position. A device without a
+/// UUID cannot be found by identity, so it keeps its position, and only while that position still
+/// holds a device without a UUID of the same class and name; anything else there is an error, so
+/// it cannot alias a device another index names. `what` names the request in the errors.
+fn resolve_snapshot_index(
+    idx: usize,
+    snap: &[DeviceId],
+    ids: &[DeviceId],
+    what: &str,
+) -> Result<usize> {
+    let listing = |list: &[DeviceId]| {
+        let names: Vec<String> = list
+            .iter()
+            .enumerate()
+            .map(|(i, d)| format!("Vulkan{i}={}", d.name))
+            .collect();
+        format!("{}: {}", list.len(), names.join(", "))
+    };
+    let Some(dev) = snap.get(idx) else {
+        return Err(be(format!(
+            "{what}: no such Vulkan device (this process's device list has {})",
+            listing(snap)
+        )));
+    };
+    let found = match dev.uuid {
+        Some(uuid) => ids.iter().position(|d| d.uuid == Some(uuid)),
+        None => ids
+            .get(idx)
+            .filter(|d| d.uuid.is_none() && d.kind == dev.kind && d.name == dev.name)
+            .map(|_| idx),
+    };
+    found.ok_or_else(|| {
+        let id = match dev.uuid {
+            Some(uuid) => {
+                let hex: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+                format!("UUID {hex}")
+            }
+            None => format!("no UUID, position {idx}"),
+        };
+        be(format!(
+            "{what}: the selected Vulkan device {} ({id}) is no longer enumerated (this system \
+             now has {}); refusing to bind another device in its place",
+            dev.name,
+            listing(ids)
+        ))
+    })
+}
+
+/// The request `req` (`Some(N)` = `VulkanN`, `None` = the discrete default) resolved through the
+/// snapshot: `(N, position in ids)`. The default is the snapshot's first discrete GPU, else its
+/// first device, so it too stays on the device it named first.
+fn resolve_device(
+    req: Option<usize>,
+    snap: &[DeviceId],
+    ids: &[DeviceId],
+    what: &str,
+) -> Result<(usize, usize)> {
+    // No snapshot means no GPU was ever listed (one is never taken empty), whatever was asked for.
+    // The bench harness skips on exactly this message. With a snapshot, an empty listing is a GPU
+    // that went away, and resolves below to the error that names it.
+    if snap.is_empty() {
+        return Err(be("no Vulkan physical devices"));
+    }
+    let idx = match req {
+        Some(idx) => idx,
+        None => snap
+            .iter()
+            .position(|d| d.kind == vk::PhysicalDeviceType::DISCRETE_GPU)
+            .unwrap_or(0),
+    };
+    Ok((idx, resolve_snapshot_index(idx, snap, ids, what)?))
+}
+
+/// Every snapshot index still present in `ids`, as `(N, position in ids)`, in index order: what a
+/// listing reports once a snapshot exists. A device that has dropped out is left out and its index
+/// stays taken, so the indices shown are the ones `--dev` and `new_on` bind.
+fn snapshot_positions(snap: &[DeviceId], ids: &[DeviceId]) -> Vec<(usize, usize)> {
+    (0..snap.len())
+        .filter_map(|i| {
+            resolve_snapshot_index(i, snap, ids, "")
+                .ok()
+                .map(|pos| (i, pos))
+        })
+        .collect()
 }
 
 /// Downcast `&dyn Buffer` → `&VkBuffer`, CHECKED.
@@ -416,13 +639,37 @@ fn vram_cap(limit: Option<SizeSpec>, total: u64) -> Option<u64> {
     (cap < total).then_some(cap)
 }
 
+/// Per-heap budget ceilings applied by [`vram_info`], set once when the backend is built.
+#[derive(Clone, Debug)]
+enum BudgetCeiling {
+    /// Mesa ANV on unified memory ([`probe_budget_ceiling`]): the driver's reported budget grows
+    /// with unwritten allocations, so the ceiling is applied BEFORE [`VramInfo::capped`] so
+    /// `used = total - available` reflects this process's real usage.
+    AnvTracked(Vec<u64>),
+    /// Windows WDDM discrete GPU ([`wddm_discrete_budget_ceiling`]): the driver's `heapUsage` is
+    /// honest, while `heapBudget` starts near 97% of physical VRAM when idle and dynamically
+    /// contracts to ~85% under heavy allocation. [`VramInfo::capped`] runs on the raw driver
+    /// reading (so a small `vram_limit` does not mistake the 15% WDDM headroom for already-used
+    /// VRAM), and `available` is then clamped to the 85% physical ceiling.
+    WddmPhysical(Vec<u64>),
+}
+
+impl BudgetCeiling {
+    fn ceilings(&self) -> &[u64] {
+        match self {
+            Self::AnvTracked(v) | Self::WddmPhysical(v) => v,
+        }
+    }
+}
+
 struct VulkanShared {
     // NOTE: field declaration order matters for drop.
     // Rust drops struct fields in *declaration order*.  We keep `pool`
     // in a `ManuallyDrop` so we can drop it explicitly before calling
     // `destroy_device` in the `Drop` impl.
-    _entry: ash::Entry,
-    instance: ash::Instance,
+    /// The process's shared instance ([`SharedVk`]), which outlives every backend: `Drop` destroys
+    /// only the device.
+    instance: &'static ash::Instance,
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
@@ -440,6 +687,15 @@ struct VulkanShared {
     caps: Capabilities,
     /// VK_EXT_memory_budget enabled → `vram()` can report live free bytes (else total only).
     has_mem_budget: bool,
+    /// The per-heap ceilings every budget reading is held at ([`heap_free`]), set when the backend
+    /// is built ([`probe_budget_ceiling`] or [`wddm_discrete_budget_ceiling`]): `None` where the
+    /// driver's free figure drops reliably with this process's allocations, which is the reading
+    /// used as it is; else each heap's capped budget. Covers Mesa ANV on a unified-memory iGPU
+    /// (whose budget grows with unwritten allocations until pages are touched) and Windows WDDM
+    /// discrete cards (whose `heapBudget` starts near 97% of physical VRAM when idle and
+    /// dynamically contracts to ~85% under heavy allocation). Unset during construction, where the
+    /// readings are used as they are.
+    budget_ceiling: OnceLock<Option<BudgetCeiling>>,
     /// `kernels.vulkan.vram_limit`, copied off the backend's `Config` at construction: the cap
     /// [`vram_info`] puts on every snapshot (see [`VramInfo::capped`]).
     vram_limit: Option<SizeSpec>,
@@ -481,18 +737,15 @@ struct VulkanShared {
     /// forced onto it by `kernels.vulkan.force_wave64`. Every pipeline pins subgroup 64 and sets
     /// `shaders/wave64.glsl`'s `W64`, which gives the wave32 kernels 32-lane virtual subgroups.
     wave64: bool,
-    /// `VK_SUBGROUP_FEATURE_SHUFFLE_BIT` in compute: the `_sg64` nc_fa softmax uses
-    /// `subgroupShuffle` to keep the base build's sum order, so a wave64 device without shuffle
-    /// keeps the base build there.
-    subgroup_shuffle: bool,
     /// No matrix units and no fast int8 dot: seeds the submit splitter even on a discrete GPU.
     slow_device: bool,
     /// Set once the int8 coopmat accumulator-layout known-answer probe has run on this device:
-    /// `true` = this driver lays the fragment out the way `native_gemm_i8cm_q8_0.comp` reads it.
-    /// UNSET when the probe was never run, which is every default run — the tier it guards is
-    /// opt-in (`INFR_I8_COOPMAT=1`), so the probe's init cost is only paid by a caller asking for
-    /// it. Read through [`VulkanBackend::i8_coopmat_ready`], where unset means "not usable".
-    i8cm_layout_ok: OnceLock<bool>,
+    /// `Some(layout)` = this driver lays the fragment out in a layout an int8 coopmat GEMM build
+    /// reads, `None` = the probe refused. UNSET when the probe was never run, which is every run
+    /// that could not dispatch an int8 coopmat GEMM, so the probe's init cost is only paid by a
+    /// run that could use one. Read through [`VulkanBackend::i8cm_layout`], where unset means "not
+    /// usable".
+    i8cm_layout: OnceLock<Option<crate::caps::I8cmLayout>>,
     /// `VK_KHR_push_descriptor` loader, when the device supports it — every dispatch's
     /// descriptor binding then records via `cmd_push_descriptor_set` (recorder.rs
     /// `bind_descriptors`) instead of a pooled `alloc_set` + `update_descriptor_sets` +
@@ -507,6 +760,14 @@ struct VulkanShared {
     /// True when this device enabled `VK_EXT_external_memory_dma_buf`, so the P2P export/import may
     /// use the dma-buf handle type (the cross-GPU-portable one on Linux) in addition to opaque-fd.
     has_dma_buf: bool,
+    /// True when this device enabled `VK_EXT_external_memory_host`, which only a test build asks
+    /// for (the host-pointer import `uma_probe.rs` measures).
+    #[cfg(test)]
+    external_memory_host: bool,
+    /// The device's `VkPhysicalDeviceDriverProperties::driverID`, `None` when the device does not
+    /// report one. A P2P import is refused unless both devices report the same driver
+    /// (`p2p::import_same_driver`).
+    driver_id: Option<vk::DriverId>,
     /// `VK_KHR_external_semaphore_fd` loader — exports/imports a semaphore fd so a tensor-parallel
     /// all-reduce can order a peer's read after this device's GPU-side signal with no host round-trip
     /// (`AllReduceMode::P2pSemaphore`). `None` = the all-reduce uses the host fence (`queue_wait_idle`)
@@ -549,6 +810,9 @@ struct VulkanShared {
     /// Record-once decode recordings made since this backend was built
     /// ([`VulkanBackend::decode_recordings`]).
     decode_recordings: AtomicU64,
+    /// What each dispatch computed in, once a caller asks for it
+    /// ([`VulkanBackend::record_op_math`]).
+    op_math: op_math::OpMathLog,
     /// Countdown to a forced dense placement-epoch move
     /// ([`VulkanBackend::force_dense_epoch_move_after`]); `0` = none pending.
     dense_epoch_move_in: AtomicU64,
@@ -617,6 +881,13 @@ struct VulkanShared {
     tuning: tuning::Tuning,
     /// Where each of [`Self::tuning`]'s values came from, for `infr tune show`.
     tuning_report: tuning::TuningReport,
+    /// The directory the last-level cache figure is kept in (`crate::llc`): the infr cache
+    /// directory, `None` when `kernels.vulkan.pipeline_cache_disk` is off or there is none.
+    llc_store: Option<std::path::PathBuf>,
+    /// `device.llc_bytes` as settled on first read ([`VulkanBackend::llc`]): a setting or row, a
+    /// kept measurement, or a sweep run then. Unset until something reads it, so an open costs
+    /// nothing for a figure no decision reads yet.
+    llc: OnceLock<llc::LlcFigure>,
     /// UNIFIED-MEMORY parts only (`None` on every discrete GPU): the host-visible memory type on
     /// the non-device-local heap that `GpuOnly` allocations SPILL into once the device-local heap
     /// is full. See [`probe_uma_overflow_type`] for why counting that heap in the budget is not
@@ -624,15 +895,15 @@ struct VulkanShared {
     uma_overflow_type: Option<u32>,
     /// The host-visible memory type on a NON-device-local heap, probed on EVERY device (unlike
     /// `uma_overflow_type`, which is UMA-only). On a discrete card this heap is system RAM across
-    /// PCIe. `None` if the device exposes no such type. Used ONLY by a `host` `[[kv.window]]`
-    /// to place the KV cache in system RAM (read by attention over PCIe
+    /// PCIe. `None` if the device exposes no such type. Used ONLY by the opt-in
+    /// `INFR_KV_OVERFLOW` path to place the KV cache in system RAM (read by attention over PCIe
     /// via its device address — the KV read seam is 100% `bufferDeviceAddress`, so the bytes may
     /// live off-device with no shader change). See [`Self::alloc_kv_host`].
     host_overflow_type: Option<u32>,
-    /// VRAM-first KV placement tally (`[[kv.window]]`): how many `BufferUsage::KvCache` buffers
-    /// landed in device-local VRAM vs spilled to system RAM, and their byte totals. Purely for the
-    /// one-shot placement banner (`kv_overflow_report`) so the user sees the resident/spilled
-    /// split; the actual budgeting is `device_used` alone. All 0 when no window is declared. The
+    /// VRAM-first KV-overflow placement tally (`INFR_KV_OVERFLOW`): how many `BufferUsage::KvCache`
+    /// buffers landed in device-local VRAM vs spilled to system RAM, and their byte totals. Purely
+    /// for the one-shot placement banner (`kv_overflow_report`) so the user sees the resident/spilled
+    /// split; the actual budgeting is `device_used` alone. All 0 when the flag is off. The
     /// bookkeeping (and the cumulative-cap gate) is the shared [`SpillTally`].
     kv_spill: SpillTally,
     /// The device memory `INFR_KV_OVERFLOW`'s VRAM-first placement leaves free below the guard's
@@ -681,6 +952,44 @@ impl VulkanShared {
             }
         }
         // `ring.bufs` drop here → the staging slots are freed.
+    }
+
+    /// Wait for every staging-ring copy still in flight, keeping the ring for the rest of the load.
+    /// Every recorder calls this before it records ([`recorder::Recorder`]'s constructor), so no
+    /// compute recorded inside a weight-load scope can be submitted while a copy into a weight it
+    /// may read is outstanding: each copy's trailing barrier orders it before later work on the
+    /// queue, and this wait makes it complete, not just queued ahead, before the recording starts.
+    /// A lock and a check when no load is running.
+    fn settle_staging_ring(&self) -> Result<()> {
+        let mut guard = self.staging_ring.lock().unwrap();
+        let Some(ring) = guard.as_mut() else {
+            return Ok(());
+        };
+        let pending: Vec<vk::Fence> = (0..RING_SLOTS)
+            .filter(|&i| ring.busy[i])
+            .map(|i| ring.fences[i])
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.wait_fences(&pending, &|| {
+            format!(
+                "{} weight-upload staging copies before a recording",
+                pending.len()
+            )
+        })?;
+        ring.busy.fill(false);
+        Ok(())
+    }
+
+    /// Whether a staging-ring copy is still unwaited ([`Self::settle_staging_ring`]).
+    #[cfg(test)]
+    fn staging_ring_busy(&self) -> bool {
+        self.staging_ring
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| r.busy.iter().any(|&b| b))
     }
 }
 
@@ -751,8 +1060,9 @@ impl Drop for VulkanShared {
             self.device.destroy_command_pool(pool, None);
             // Drop the allocator *before* destroying the device.
             ManuallyDrop::drop(&mut self.pool);
+            // The device is the last object this backend owns. The instance is the process's
+            // (`SharedVk`) and stays: it is never destroyed, so it outlives this device.
             self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
         }
     }
 }
@@ -811,26 +1121,6 @@ enum Backing {
     External { memory: vk::DeviceMemory },
 }
 
-/// The memory a KV buffer allocated through `make_buf_ex` actually landed in: a unified-memory
-/// part may answer a device request from its host-visible overflow heap.
-fn kv_memory(backing: &Backing) -> KvMemory {
-    match backing {
-        Backing::Vram { spilled: true, .. } => KvMemory::Host,
-        _ => KvMemory::Device,
-    }
-}
-
-/// Hand `claim` to `buf`, which releases it on drop, and count the placement.
-fn keep_kv(mut buf: VkBuffer, claim: KvClaim<'_>) -> VkBuffer {
-    let (memory, bytes) = claim.keep();
-    match memory {
-        KvMemory::Device => buf.shared.kv_spill.record_vram(bytes),
-        KvMemory::Host => buf.shared.kv_spill.record_host(bytes),
-    }
-    buf.kv_live = Some((memory, bytes));
-    buf
-}
-
 struct VkBuffer {
     shared: Arc<VulkanShared>,
     buffer: vk::Buffer,
@@ -861,9 +1151,6 @@ struct VkBuffer {
     /// staging, readback), which the activation high-water mark deliberately does not count.
     /// Set by `make_alloc`, released by this buffer's `Drop`.
     act_bytes: u64,
-    /// This buffer's claim on a KV tier's live occupancy ([`SpillTally::claim`]), set when a KV
-    /// placement plan allocated it and released by this buffer's `Drop`.
-    kv_live: Option<(KvMemory, u64)>,
 }
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -872,9 +1159,16 @@ impl VkBuffer {
     /// AND [`Backing::Vram`] weights (device-local VRAM the host can write through, via ReBAR).
     /// `None` for plain device-local or arena buffers, which are filled via a staging copy.
     /// Every "can I just memcpy into this?" decision (`upload`, `fill_buf`) keys off this.
+    ///
+    /// gpu-allocator maps every host-visible block, including a device-local one a `GpuOnly`
+    /// buffer lands in; a mapping on a type [`host_mappable`] rejects is not handed out, so such a
+    /// buffer takes the staging path. The other backings are refused at allocation on such a type.
     fn mapped_ptr(&self) -> Option<*mut u8> {
         match &self.backing {
-            Backing::Pooled(a) => a.mapped_ptr().map(|p| p.as_ptr() as *mut u8),
+            Backing::Pooled(a) => a
+                .mapped_ptr()
+                .filter(|_| host_mappable(a.memory_properties()))
+                .map(|p| p.as_ptr() as *mut u8),
             Backing::Vram { ptr, .. } => Some(*ptr),
             // Defensive, not currently reachable: `bda_weight_alloc`'s blocks are plain `GpuOnly`
             // dedicated allocations (never host-mapped), so `buf.mapped_ptr()` is `None` today. If a
@@ -905,10 +1199,6 @@ impl Drop for VkBuffer {
         // than free it under the GPU (see `gpu_wait`).
         if self.shared.poisoned() {
             return;
-        }
-        // Only a buffer that really frees its memory returns its tier bytes.
-        if let Some((memory, bytes)) = self.kv_live {
-            self.shared.kv_spill.release(memory, bytes);
         }
         unsafe {
             match &mut self.backing {
@@ -1014,6 +1304,60 @@ const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
 /// waste much on the tail.
 const ARENA_OVERFLOW_BLOCK: u64 = 64 * 1024 * 1024;
 
+/// Whether the host may read and write memory of a type with `flags` through a persistent mapping.
+/// Nothing in this backend calls `vkFlushMappedMemoryRanges` or `vkInvalidateMappedMemoryRanges`,
+/// so the type must be host-coherent as well as host-visible. Every mapped access
+/// ([`VkBuffer::mapped_ptr`] and its callers) relies on this: a host-accessed allocation on any
+/// other type is refused ([`check_host_mappable`]), and a device-local one is filled and read
+/// through a staging copy instead of its mapping.
+fn host_mappable(flags: vk::MemoryPropertyFlags) -> bool {
+    flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+}
+
+/// Refuse a host-accessed allocation in memory with `flags` that [`host_mappable`] rejects.
+/// `what` names the allocation and, where it is known, its memory type.
+fn check_host_mappable(what: &str, flags: vk::MemoryPropertyFlags) -> Result<()> {
+    if host_mappable(flags) {
+        return Ok(());
+    }
+    Err(be(format!(
+        "{what}: memory with flags {flags:?} is not host-visible and host-coherent, and this \
+         backend reads and writes its mappings without flushing or invalidating them"
+    )))
+}
+
+/// End `cmd` with a dependency that makes every compute-shader and transfer write submitted
+/// before it available to the host. The Vulkan specification requires one (destination stage
+/// `HOST`, access `HOST_READ`) before the host reads memory the device wrote, even once the fence
+/// has signalled; the AMD drivers measured here have not needed it. Every command buffer whose
+/// writes the host reads ends through here: a `one_shot`, and every recorder segment. A barrier's
+/// first scope is everything earlier in submission order on the queue, so a host read after the
+/// wait for such a buffer covers the work queued before it too. The raw ends left are where the
+/// host reads nothing back: the staging ring's host-to-device copies, the tensor-parallel peer
+/// copies (`tp_sem.rs`), and [`Recorder::discard`](recorder::Recorder::discard), whose buffer is
+/// never submitted.
+///
+/// # Safety
+///
+/// `cmd` must be in the recording state, from a pool of `device`'s queue family.
+unsafe fn end_for_host(device: &ash::Device, cmd: vk::CommandBuffer) -> ash::prelude::VkResult<()> {
+    let mb = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::HOST_READ);
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[mb],
+            &[],
+            &[],
+        );
+        device.end_command_buffer(cmd)
+    }
+}
+
 /// The UMA OVERFLOW memory type: a host-visible type on a NON-device-local heap. `None` on a
 /// discrete GPU (never probed) and on any UMA part that doesn't expose one.
 ///
@@ -1029,17 +1373,19 @@ const ARENA_OVERFLOW_BLOCK: u64 = 64 * 1024 * 1024;
 /// device-local heap's 21.47 GiB and the guard sits there reporting 10.70 GiB "available" (which
 /// is precisely heap 0's size — capacity nothing could reach) while the submit fails.
 ///
-/// So the overflow must be PLACED, not just counted. On an APU heap 0 is the same DDR at the same
-/// bandwidth as the synthetic device-local heap — the weights are read out of GTT either way
-/// (`mem_info_gtt_used` accounts for them on both paths) — so spilling there costs no bandwidth.
+/// So the overflow must be PLACED, not just counted. On an APU heap 0 is the same DDR as the
+/// synthetic device-local heap — the weights are read out of GTT either way (`mem_info_gtt_used`
+/// accounts for them on both paths, under RADV) — so the spill moves no bytes out of DDR. That is
+/// placement evidence, not a read-bandwidth measurement: under the AMD Windows driver the
+/// host-visible types read at a fraction of the device-local one, so a spilled weight decodes
+/// slower there (`docs/perf/vulkan-uma-memory.md`); RADV's read bandwidth per heap is not measured.
 /// It is only on a DISCRETE card that the non-device-local heap means "across PCIe", which is why
 /// this is probed for UMA parts alone.
 fn probe_uma_overflow_type(mp: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
-    let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     (0..mp.memory_type_count).find(|&i| {
         let t = mp.memory_types[i as usize];
         let heap = mp.memory_heaps[t.heap_index as usize];
-        t.property_flags.contains(want)
+        host_mappable(t.property_flags)
             && !t
                 .property_flags
                 .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
@@ -1047,34 +1393,20 @@ fn probe_uma_overflow_type(mp: &vk::PhysicalDeviceMemoryProperties) -> Option<u3
     })
 }
 
-/// Opt-in (a sized `vram` window or a `host` window in `[[kv.window]]`): place the KV cache
-/// VRAM-FIRST, spilling to system RAM only what does not fit. Each
-/// per-layer/per-side KV buffer is tried in device-local VRAM (budget-guarded); once the VRAM
-/// budget is reached, that buffer — and, since the budget only shrinks as later buffers land, every
-/// subsequent one — is placed in host RAM and read by attention over PCIe via its device address
-/// (the KV read seam is 100% `bufferDeviceAddress`, so off-device bytes need no shader change). So a
-/// context whose KV overflows VRAM by a modest amount keeps most layers resident and pays PCIe only
-/// on the spilled tail; a context that overflows entirely spills entirely (slice-1 whole-host as the
-/// limiting case). No window (or an unsized `vram` one alone) is today's VRAM-only behavior,
-/// unchanged. See [`VulkanBackend::alloc_kv_host`], [`VulkanBackend::vram_budget_fits`], and the
-/// ctx-clamp ladder.
+/// Opt-in: place the KV cache VRAM-FIRST, spilling to system RAM only what does not fit. Each
+/// per-layer/per-side KV buffer is tried in device-local VRAM; one that would leave less than the
+/// session's spill reserve free ([`kv_stays_in_vram`]) is placed in host RAM instead and read by
+/// attention over PCIe via its device address (the KV read seam is 100% `bufferDeviceAddress`, so
+/// off-device bytes need no shader change). So a context whose KV overflows VRAM by a modest amount
+/// keeps most layers resident and pays PCIe only on the spilled tail; a context that overflows
+/// entirely spills entirely (slice-1 whole-host as the limiting case). `INFR_KV_OVERFLOW=1` (config
+/// `kv.overflow`). Default OFF (empty or `0` = off) = today's VRAM-only behavior, unchanged. See
+/// [`VulkanBackend::alloc_kv_host`], [`kv_vram_bytes`], and the ctx-clamp ladder's spill rung.
 ///
-/// Read off the backend's `Config`, not the process environment. A malformed window list is an
-/// error, so a backend built from one fails its first KV allocation instead of silently keeping
-/// the cache in VRAM; the banner readers treat it as no plan.
-///
-/// `WindowPlan::device_cap` caps the LIVE KV bytes placed device-local before the rest goes to
-/// host (the `vram` window's `size`); unset = spill only when VRAM is genuinely full, `0` = a
-/// host-first window. `host_cap` is the `host` window's `size`, and `None` means there is no host
-/// window to spill into. It gates KV placement alone, never the real VRAM guard.
-fn kv_spill_plan(cfg: &infr_core::config::Config) -> Result<Option<infr_core::config::WindowPlan>> {
-    cfg.kv
-        .layout()
-        .map(|layout| {
-            Some(layout.placement())
-                .filter(|plan| *plan != infr_core::config::WindowPlan::default())
-        })
-        .map_err(|e| be(format!("kv window: {e}")))
+/// Read off the backend's `Config`, not the process environment; `budget::flag_from`'s grammar
+/// (empty and `"0"` are OFF, unlike every `is_ok()` knob) is preserved by the config layer.
+fn kv_overflow_enabled(cfg: &infr_core::config::Config) -> bool {
+    cfg.kv.overflow
 }
 
 /// Whether `INFR_KV_OVERFLOW` can spill on a device: the flag is on, the device is not
@@ -1100,12 +1432,75 @@ pub fn kv_spill_armed(overflow: bool, unified_memory: bool, live_budget: bool) -
 /// bytes are ordinary host-visible memory (not page-locked) and attention reaches them
 /// by DEVICE ADDRESS, which is the fact that makes off-device KV work at all here.
 const KV_SPILL: SpillNouns<'static> = SpillNouns {
-    env: "kv.window",
+    env: "INFR_KV_OVERFLOW",
     noun: "KV buffers",
     resident_note: "no PCIe KV reads.",
     spill_note: "SYSTEM RAM — attention reads those K/V over PCIe by device address (PCIe-bound \
                  on the spilled layers). Spilled KV bytes are exempt from the VRAM budget guard.",
 };
+
+/// Diagnostic cap (in MiB) on CUMULATIVE KV bytes the VRAM-first spill will place in device-local
+/// VRAM before spilling the rest to host: `INFR_KV_OVERFLOW_VRAM_MB`. Unset ⇒ no cap (spill only
+/// when VRAM is genuinely full). `0` ⇒ nothing resident (whole-host, the slice-1 case). Its ONLY
+/// purpose is to make the partial-spill mix and the whole-host case reproducible on models that
+/// would otherwise fit entirely — for tests and apples-to-apples benchmarking. Gates KV placement
+/// alone, never the real VRAM guard. Ignored when `INFR_KV_OVERFLOW` is off.
+///
+/// Carried on the `Config` in MiB (`kv.overflow_vram_mb`); the byte conversion is this accessor's.
+///
+/// KEEP (reviewed 2026-08-01; that report was folded into docs/backlog.md and deleted, so the
+/// reasoning lives here rather than behind a citation). One read site, and a YAGNI sweep flagged it
+/// as measurement scaffolding. It stays for the same reason as `debug.poison_uninit`: it costs
+/// nothing when unset, and it is what makes a partial-spill placement reproducible on hardware
+/// where the model would otherwise fit — i.e. what lets a placement bug be re-created on a machine
+/// that is not the one that hit it. The feature it serves is opt-in either way.
+pub fn kv_overflow_vram_cap(cfg: &infr_core::config::Config) -> Option<u64> {
+    infr_core::budget::mib_bytes(cfg.kv.overflow_vram_mb)
+}
+
+/// `INFR_KV_OVERFLOW`'s placement rule for one KV buffer of `bytes`: it goes to device memory when
+/// the diagnostic cap ([`kv_overflow_vram_cap`]) admits it beside the KV bytes `placed` there
+/// already ([`SpillTally::admits`]), and, with `used` of the guard's `budget` taken, the
+/// `committed` bytes it takes there (`Backend::kv_alloc_cost`) still leave `reserve` free; to
+/// system RAM otherwise. The allocation decides each buffer with it against the live budget and
+/// this backend's tally; [`kv_vram_bytes`] applies it to a whole cache before anything is
+/// allocated.
+pub fn kv_stays_in_vram(
+    used: u64,
+    budget: u64,
+    reserve: u64,
+    committed: u64,
+    placed: &SpillTally,
+    cap: Option<u64>,
+    bytes: u64,
+) -> bool {
+    placed.admits(cap, bytes) && pool::fits_budget(used, committed.saturating_add(reserve), budget)
+}
+
+/// The device-memory bytes, as committed, of a KV cache whose buffers ask for `bytes` and commit
+/// `committed` each (`(bytes, committed)`, in the order they are allocated) that
+/// `INFR_KV_OVERFLOW`'s placement keeps in device memory when `room` is free before the first,
+/// `reserve` must stay free and `cap` bounds the KV bytes it places there
+/// ([`kv_stays_in_vram`], buffer by buffer: one that does not fit goes to system RAM, and a
+/// smaller one after it can still fit). The rest of the cache is what spills. The cap is counted
+/// from this cache's first buffer, where the allocation counts it over the backend's life: a cache
+/// allocated after another on the same backend has less of it left.
+pub fn kv_vram_bytes(
+    buffers: impl IntoIterator<Item = (u64, u64)>,
+    room: u64,
+    reserve: u64,
+    cap: Option<u64>,
+) -> u64 {
+    let placed = SpillTally::default();
+    buffers.into_iter().fold(0, |used, (bytes, c)| {
+        if kv_stays_in_vram(used, room, reserve, c, &placed, cap, bytes) {
+            placed.record_vram(bytes);
+            used + c
+        } else {
+            used
+        }
+    })
+}
 
 /// Headroom the VRAM budget reserves below the true heap size, shared by the hard guard
 /// ([`VulkanBackend::check_vram_budget`]) and the VRAM-first KV spill's placement
@@ -1120,28 +1515,55 @@ const GUARD_HEADROOM: u64 = 256 * 1024 * 1024;
 /// dedicated whatever their size (see `make_alloc`).
 const DEDICATED_MIN: u64 = 32 * 1024 * 1024;
 
-/// The size from which a KV buffer is in the large class of [`KvAllocCost`]: 2 MiB, the large
-/// page GPU MMUs map big allocations with. The probes measure each class separately
+/// One of the two sizes [`kv_alloc_cost_from`] can split [`KvAllocCost`]'s classes at: 2 MiB,
+/// the large page GPU MMUs map big allocations with. The probes measure each class separately
 /// ([`KV_COST_PROBES`]), so a driver that maps large allocations with large pages does not have
 /// that step charged to every small buffer.
 const KV_LARGE_FROM: u64 = 2 * 1024 * 1024;
 
-/// The probe whose size is an exact multiple of every page up to its own size, so what it commits
-/// past its size is a cost per allocation rather than rounding ([`kv_alloc_cost_from`]).
+/// A probe size that is an exact multiple of every page up to its own size, so what a driver
+/// commits past it is a cost per allocation, or a page coarser than it.
 const KV_PROBE_EXACT: u64 = 64 * 1024;
 
-/// The dedicated allocations [`probe_kv_alloc_cost`] measures, chosen so each size class has a
-/// one-word buffer past a page boundary and the small class an exact page multiple: a word (the
-/// placeholder's size), [`KV_PROBE_EXACT`] and a word past it, and a word past [`KV_LARGE_FROM`].
+/// A probe size a word past half of [`KV_PROBE_EXACT`]: a driver commits less than
+/// [`KV_PROBE_EXACT`] for it only with a page of a quarter of that or less, past whose multiple it
+/// then sits a word, so the step its class must take covers that page; [`kv_alloc_cost_from`] can
+/// split the classes just past it.
+const KV_PROBE_MID: u64 = KV_PROBE_EXACT / 2 + 4;
+
+/// The dedicated allocations [`probe_kv_alloc_cost`] measures: a word (the placeholder's size),
+/// [`KV_PROBE_MID`], [`KV_PROBE_EXACT`] and a word past it, and a word past [`KV_LARGE_FROM`].
 /// Kept small on purpose: on a unified-memory device the pages a probe frees stay counted as in
 /// use by the live budget for a while, so every probed byte is room the context fit does not see
 /// (a probe a word past `DEDICATED_MIN` cost about 80 MiB of reported room on the integrated GPU
 /// here). A driver that rounds only allocations larger than the largest probe further is not
 /// seen; sizes between probes are priced by the step their class measured.
-const KV_COST_PROBES: [u64; 4] = [4, KV_PROBE_EXACT, KV_PROBE_EXACT + 4, KV_LARGE_FROM + 4];
+const KV_COST_PROBES: [u64; 5] = [
+    4,
+    KV_PROBE_MID,
+    KV_PROBE_EXACT,
+    KV_PROBE_EXACT + 4,
+    KV_LARGE_FROM + 4,
+];
 
-/// Allocations [`dedicated_commit`] makes per probe size; odd, so the median is one of them.
+/// Allocations [`dedicated_commit`] measures per attempt at a probe size.
 const KV_COST_PROBE_ROUNDS: usize = 3;
+
+/// How far one attempt's rounds may disagree and still count as one figure
+/// ([`dedicated_commit`]): one [`KV_PROBE_EXACT`]. The driver commits the same for each round of
+/// one size, so rounds that differ saw something else land in the usage between their readings;
+/// when any of them was not, the attempt's figure is off by no more than this.
+const KV_COST_PROBE_SPREAD: u64 = KV_PROBE_EXACT;
+
+/// Attempts [`dedicated_commit`] makes before it calls a probe size unmeasured.
+const KV_COST_PROBE_ATTEMPTS: usize = 3;
+
+/// The most one probe allocation may add to the usage past its own size and still be taken as
+/// what the driver commits for it ([`dedicated_commit`]): far past any per-allocation cost or
+/// memory a driver sets up for a heap. A round past it saw something other than the probe's
+/// allocation in the process-wide usage, and every round of an attempt can see the same, so
+/// agreement alone does not rule it out.
+const KV_COST_PROBE_MAX_OVER: u64 = 64 << 20;
 
 /// The small-class step [`kv_alloc_cost_from`] assumes where it measured none (no
 /// `VK_EXT_memory_budget`, a heap usage that does not move, or probes the device refused):
@@ -1160,24 +1582,235 @@ fn process_heap_usage(s: &VulkanShared) -> Option<u64> {
     if !s.has_mem_budget {
         return None;
     }
+    Some(heap_reading(s).iter().map(|&(_, usage)| usage).sum())
+}
+
+/// Each allocation [`probe_budget_ceiling`] makes: far above what the desktop moves the free figure
+/// by between two readings taken back to back, and small enough to fit any device the backend
+/// would run on.
+const BUDGET_PROBE_BYTES: u64 = 64 << 20;
+
+/// The drop in the free figure one probe allocation must show for the reading to count as
+/// following this process's allocations: half the allocation, so a driver that rounds or
+/// reports the allocation a little short still counts, while one whose free figure does not move
+/// (Mesa ANV) is far below it.
+const BUDGET_PROBE_THRESHOLD: u64 = BUDGET_PROBE_BYTES / 2;
+
+/// The free figure below which a probe round cannot tell the two kinds of driver apart: the free
+/// figure stops at zero on each heap, so with less free than the allocation plus
+/// [`BUDGET_PROBE_THRESHOLD`] an honest driver could show a drop under the threshold.
+const BUDGET_PROBE_MIN_FREE: u64 = BUDGET_PROBE_BYTES + BUDGET_PROBE_THRESHOLD;
+
+/// Allocations [`probe_budget_ceiling`] makes; odd, so the median is one of them.
+const BUDGET_PROBE_ROUNDS: usize = 3;
+
+/// The device's memory properties and, from the same query, one `VK_EXT_memory_budget` reading:
+/// `(heapBudget, heapUsage)` for each heap, in heap order. The reading is empty on a device
+/// without the extension (`has_mem_budget`).
+fn memory_reading(s: &VulkanShared) -> (vk::PhysicalDeviceMemoryProperties, Vec<(u64, u64)>) {
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    let mut props2 = vk::PhysicalDeviceMemoryProperties2::default();
+    if s.has_mem_budget {
+        props2 = props2.push_next(&mut budget);
+    }
     unsafe {
         s.instance
             .get_physical_device_memory_properties2(s.physical_device, &mut props2)
     };
-    let heaps = props2.memory_properties.memory_heap_count as usize;
-    Some(budget.heap_usage[..heaps].iter().sum())
+    let mp = props2.memory_properties;
+    let reading = if s.has_mem_budget {
+        let heaps = mp.memory_heap_count as usize;
+        budget.heap_budget[..heaps]
+            .iter()
+            .copied()
+            .zip(budget.heap_usage[..heaps].iter().copied())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (mp, reading)
+}
+
+/// [`memory_reading`]'s budget reading alone.
+fn heap_reading(s: &VulkanShared) -> Vec<(u64, u64)> {
+    memory_reading(s).1
+}
+
+/// Heap `i`'s ceiling ([`VulkanShared::budget_ceiling`]), if this device has one.
+fn heap_ceiling(s: &VulkanShared, i: usize) -> Option<u64> {
+    s.budget_ceiling.get()?.as_ref()?.ceilings().get(i).copied()
+}
+
+/// The free bytes one heap's budget reading leaves: `budget` less `usage`, with the budget held at
+/// or below `ceiling` (see [`VulkanShared::budget_ceiling`]) and the result at or below the heap's
+/// `size`. The budget is a ceiling on what the process may hold, not free bytes; the clamp to the
+/// heap size keeps a driver that reports usage past the heap (RADV on an APU, once something has
+/// oversubscribed the synthetic split) from handing back a bogus figure.
+fn heap_free(budget: u64, usage: u64, size: u64, ceiling: Option<u64>) -> u64 {
+    budget
+        .min(ceiling.unwrap_or(u64::MAX))
+        .saturating_sub(usage)
+        .min(size)
+}
+
+/// The per-heap ceilings to hold the budget readings at, or `None` when the driver's free figure
+/// already drops by what this process allocates. `read` takes a budget reading
+/// ([`heap_reading`]); `allocate` takes [`BUDGET_PROBE_BYTES`] of device memory without writing
+/// it, in a memory type of heap `heap`, or `None` when the device refuses, and `free` returns it.
+///
+/// Each of [`BUDGET_PROBE_ROUNDS`] rounds reads heap `heap`'s free figure (budget less usage)
+/// before and after one allocation. Only that heap is measured: the allocation can only move its
+/// figure, and free memory on another heap (a discrete card's host heap) says nothing about
+/// whether this one has room for the probe to show a drop. Where the median drop is at least
+/// [`BUDGET_PROBE_THRESHOLD`], the reading counts this process's allocations, so it is used as it
+/// is. Where it is not (Mesa ANV on a unified-memory iGPU, whose budget grows with the usage until
+/// the pages are written), the budgets read after the probes are the ceilings: the free figure is
+/// then the budget at open less what the process holds now, which drops with every allocation
+/// from the moment it is made, and the live budget still lowers it when it falls below that.
+///
+/// Where the probe cannot tell, the reading is used as it is (`None`): when the allocation is
+/// refused (ANV does not back unwritten pages, so a refusal points at an honest driver on a full
+/// device), when the probe heap's free figure before a round is below [`BUDGET_PROBE_MIN_FREE`]
+/// (on ANV that is under about 107 MiB of host memory available, and the backend then keeps the
+/// unheld reading for its life), and when the reading has no heap `heap`.
+fn budget_ceiling<H>(
+    heap: usize,
+    read: impl Fn() -> Vec<(u64, u64)>,
+    allocate: impl Fn() -> Option<H>,
+    free: impl Fn(H),
+) -> Option<Vec<u64>> {
+    let free_bytes = |r: Vec<(u64, u64)>| {
+        r.get(heap)
+            .map(|&(budget, usage)| budget.saturating_sub(usage))
+    };
+    let mut drops = Vec::with_capacity(BUDGET_PROBE_ROUNDS);
+    for _ in 0..BUDGET_PROBE_ROUNDS {
+        let before = free_bytes(read())?;
+        if before < BUDGET_PROBE_MIN_FREE {
+            return None;
+        }
+        let held = allocate()?;
+        let after = free_bytes(read()).unwrap_or(before);
+        free(held);
+        drops.push(before.saturating_sub(after));
+    }
+    drops.sort_unstable();
+    if drops[BUDGET_PROBE_ROUNDS / 2] >= BUDGET_PROBE_THRESHOLD {
+        return None;
+    }
+    Some(read().into_iter().map(|(budget, _)| budget).collect())
+}
+
+/// Whether [`probe_budget_ceiling`] runs on a device: only on Mesa ANV with unified memory, the
+/// one driver whose free figure is known not to drop with an allocation. Elsewhere the probe could
+/// only confirm the reading is honest, and its allocations are not free of effect on every driver
+/// (B-WIN-IGPU-NAN-BUDGET).
+fn budget_probe_applies(probe: &crate::caps::DeviceProbe, unified_memory: bool) -> bool {
+    unified_memory
+        && probe.driver_id_reported
+        && probe.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA
+}
+
+/// [`budget_ceiling`] for this device, probed with unwritten allocations in the first
+/// device-local memory type and measured on that type's heap. `None` without
+/// `VK_EXT_memory_budget`, where the guard counts this backend's own allocations instead
+/// (`device_used`), and on a device with no device-local type. Run once, when the backend is
+/// built; a ceiling it sets is logged at debug level.
+fn probe_budget_ceiling(s: &VulkanShared) -> Option<Vec<u64>> {
+    if !s.has_mem_budget {
+        return None;
+    }
+    let mp = unsafe {
+        s.instance
+            .get_physical_device_memory_properties(s.physical_device)
+    };
+    let ty = (0..mp.memory_type_count).find(|&i| {
+        mp.memory_types[i as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    })?;
+    let heap = mp.memory_types[ty as usize].heap_index as usize;
+    let allocate = || {
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(BUDGET_PROBE_BYTES)
+            .memory_type_index(ty);
+        unsafe { s.device.allocate_memory(&info, None) }.ok()
+    };
+    let free = |memory| unsafe { s.device.free_memory(memory, None) };
+    let ceiling = budget_ceiling(heap, || heap_reading(s), allocate, free);
+    tracing::debug!(
+        ?ceiling,
+        "memory budget ceiling (set where the free figure does not drop with an allocation)"
+    );
+    ceiling
+}
+
+/// Share of each device-local heap's size (`17 / 20` = 85%) held as [`VulkanShared::budget_ceiling`]
+/// on Windows WDDM discrete GPUs: WDDM's `VK_EXT_memory_budget` `heapBudget` starts near 97% of
+/// physical VRAM when idle and dynamically contracts to ~85% once a process allocates heavily, so
+/// capping the pre-load budget there keeps placement, pager sizing, and the post-load re-clamp
+/// aligned without affecting Linux/macOS or unified-memory devices.
+const WDDM_DISCRETE_BUDGET_NUM: u64 = 17;
+const WDDM_DISCRETE_BUDGET_DEN: u64 = 20;
+
+/// Per-heap ceilings for a Windows WDDM discrete GPU: each device-local heap is capped at
+/// `size * WDDM_DISCRETE_BUDGET_NUM / WDDM_DISCRETE_BUDGET_DEN` (85%), and non-device-local
+/// (host) heaps are left uncapped at `u64::MAX`.
+fn wddm_discrete_heap_ceilings(heaps: &[(u64, bool)]) -> Vec<u64> {
+    heaps
+        .iter()
+        .map(|&(size, device_local)| {
+            if device_local {
+                ((size as u128 * WDDM_DISCRETE_BUDGET_NUM as u128)
+                    / WDDM_DISCRETE_BUDGET_DEN as u128) as u64
+            } else {
+                u64::MAX
+            }
+        })
+        .collect()
+}
+
+/// [`wddm_discrete_heap_ceilings`] for this device's Vulkan memory heaps. `None` without
+/// `VK_EXT_memory_budget`, where the guard counts this backend's own allocations instead.
+fn wddm_discrete_budget_ceiling(s: &VulkanShared) -> Option<Vec<u64>> {
+    if !s.has_mem_budget {
+        return None;
+    }
+    let mp = unsafe {
+        s.instance
+            .get_physical_device_memory_properties(s.physical_device)
+    };
+    let heaps: Vec<(u64, bool)> = (0..mp.memory_heap_count as usize)
+        .map(|i| {
+            let h = mp.memory_heaps[i];
+            (h.size, h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        })
+        .collect();
+    let ceiling = wddm_discrete_heap_ceilings(&heaps);
+    tracing::debug!(
+        ?ceiling,
+        "memory budget ceiling (Windows WDDM discrete 85% device-local heap cap)"
+    );
+    Some(ceiling)
 }
 
 /// What the driver commits for a dedicated allocation of `buffer`'s memory requirements `req`,
-/// measured as the process heap usage it adds: the median of [`KV_COST_PROBE_ROUNDS`] allocations
-/// made one after the other, each freed before the next, so neither memory the driver sets up on
-/// its first allocation nor another thread allocating or freeing meanwhile (the usage is the whole
-/// process's) decides it alone. Made in the first device-local type the buffer accepts, the one
-/// gpu-allocator picks for `MemoryLocation::GpuOnly`, with the flags a KV buffer's memory carries.
-/// `None` without a heap usage to read, when the usage does not move, or when the device refuses
-/// the allocation.
+/// measured as the process heap usage it adds, made in the first device-local type the buffer
+/// accepts (the one gpu-allocator picks for `MemoryLocation::GpuOnly`) with the flags a KV
+/// buffer's memory carries.
+///
+/// Measured beside a warm-up allocation of the same size and type, held for the whole
+/// measurement: a driver can set memory up for the first allocation a heap holds and release it
+/// with the last, and a KV buffer is never a heap's only allocation, since the weights and
+/// activations are there first, so priced on such a reading every buffer of a cache would carry
+/// that memory. Each attempt makes [`KV_COST_PROBE_ROUNDS`] allocations one after the other, each
+/// freed before the next; an attempt counts only when its rounds agree within
+/// [`KV_COST_PROBE_SPREAD`], and then gives the largest, since the usage is the whole process's
+/// and a free landing between two readings lowers a round as an allocation raises one, and a
+/// price below the commitment lets the guard admit what the device then refuses. After
+/// [`KV_COST_PROBE_ATTEMPTS`] attempts that disagree or saw a round past
+/// [`KV_COST_PROBE_MAX_OVER`], or without a heap usage to read, when the usage does not move, or
+/// when the device refuses the allocations: `None`.
 fn dedicated_commit(
     s: &VulkanShared,
     buffer: vk::Buffer,
@@ -1193,24 +1826,44 @@ fn dedicated_commit(
                 .property_flags
                 .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
     })?;
-    let mut added = Vec::with_capacity(KV_COST_PROBE_ROUNDS);
-    for _ in 0..KV_COST_PROBE_ROUNDS {
+    let allocate = |dedicated_to: Option<vk::Buffer>| {
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-        let info = vk::MemoryAllocateInfo::default()
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default();
+        let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(ty)
-            .push_next(&mut flags)
-            .push_next(&mut dedicated);
-        let before = process_heap_usage(s)?;
-        let memory = unsafe { s.device.allocate_memory(&info, None) }.ok()?;
-        let after = process_heap_usage(s);
-        unsafe { s.device.free_memory(memory, None) };
-        added.push(after?.saturating_sub(before));
-    }
-    added.sort_unstable();
-    Some(added[KV_COST_PROBE_ROUNDS / 2]).filter(|&c| c > 0)
+            .push_next(&mut flags);
+        if let Some(b) = dedicated_to {
+            dedicated = dedicated.buffer(b);
+            info = info.push_next(&mut dedicated);
+        }
+        unsafe { s.device.allocate_memory(&info, None) }.ok()
+    };
+    let warm = allocate(None)?;
+    let measured = (0..KV_COST_PROBE_ATTEMPTS).find_map(|_| {
+        let mut added = Vec::with_capacity(KV_COST_PROBE_ROUNDS);
+        for _ in 0..KV_COST_PROBE_ROUNDS {
+            let before = process_heap_usage(s)?;
+            let memory = allocate(Some(buffer))?;
+            let after = process_heap_usage(s);
+            unsafe { s.device.free_memory(memory, None) };
+            added.push(after?.saturating_sub(before));
+        }
+        probe_attempt_commit(&added, req.size)
+    });
+    unsafe { s.device.free_memory(warm, None) };
+    measured.filter(|&c| c > 0)
+}
+
+/// What one attempt of [`dedicated_commit`] at an allocation of `size` bytes, whose rounds added
+/// `rounds` to the usage, says the driver commits: the largest round, when every round lies within
+/// [`KV_COST_PROBE_MAX_OVER`] past `size` and they agree within [`KV_COST_PROBE_SPREAD`];
+/// otherwise `None`, for the next attempt.
+fn probe_attempt_commit(rounds: &[u64], size: u64) -> Option<u64> {
+    let (lo, hi) = (*rounds.iter().min()?, *rounds.iter().max()?);
+    (hi <= size.saturating_add(KV_COST_PROBE_MAX_OVER) && hi - lo <= KV_COST_PROBE_SPREAD)
+        .then_some(hi)
 }
 
 /// The smallest power of two, at least `floor`, that rounds `size` up to at least `committed`
@@ -1233,48 +1886,75 @@ struct KvProbe {
     committed: Option<u64>,
 }
 
-/// The [`KvAllocCost`] the probes support. The per-allocation overhead is what the exact-multiple
-/// probe ([`KV_PROBE_EXACT`]) committed past its size (0 if it was not measured). Each class's
-/// step is the smallest power of two, at least the class's memory-requirements alignment, that
-/// prices every measured probe of the class, overhead added, at no less than it committed; a class
-/// with no measured probe takes its unmeasured guess. Returns whether anything was measured.
+/// The [`KvAllocCost`] the probes support. Returns whether anything was measured.
+///
+/// The per-allocation overhead is the least any measured probe committed past its size: a cost
+/// every allocation pays is never more than that, and a driver's rounding only adds to it, so the
+/// figure can over-state the cost by a probe's rounding but never under-state it. 0 where nothing
+/// was measured.
+///
+/// The classes split just past [`KV_PROBE_MID`] or at [`KV_LARGE_FROM`], whichever prices the
+/// measured probes lower in all (a tie keeps [`KV_LARGE_FROM`]): a driver whose pages grow
+/// between [`KV_PROBE_MID`] and [`KV_PROBE_EXACT`] would otherwise have the coarser page charged
+/// to every small buffer. The finer split is a candidate only where [`KV_PROBE_MID`] was
+/// measured and committed less than [`KV_PROBE_EXACT`]: then, as the largest probe of its small
+/// class, it sets a step that covers the page at its size, and so every smaller size's, and every
+/// size past it takes the large class's step, which over-prices a size between the two probes
+/// rather than under-pricing it. Both rest on a driver's pages being powers of two that do not
+/// shrink as the size grows. Each class's step is the smallest power of two, at least the class's
+/// memory-requirements alignment, that prices every measured probe of the class, overhead added,
+/// at no less than it committed; a class with no measured probe takes its unmeasured guess.
 fn kv_alloc_cost_from(probes: &[KvProbe]) -> (KvAllocCost, bool) {
-    let overhead = probes
-        .iter()
-        .find(|p| p.size == KV_PROBE_EXACT)
-        .and_then(|p| p.committed)
-        .map_or(0, |c| c.saturating_sub(KV_PROBE_EXACT));
-    let step = |large: bool, unmeasured: u64| {
-        let class = || {
-            probes
-                .iter()
-                .filter(move |p| (p.size >= KV_LARGE_FROM) == large)
+    let measured = || probes.iter().filter_map(|p| Some((p.size, p.committed?)));
+    let overhead = measured()
+        .map(|(size, c)| c.saturating_sub(size))
+        .min()
+        .unwrap_or(0);
+    let cost_at = |large_from: u64| {
+        let step = |large: bool, unmeasured: u64| {
+            let class = || {
+                probes
+                    .iter()
+                    .filter(move |p| (p.size >= large_from) == large)
+            };
+            let floor = class()
+                .map(|p| p.alignment)
+                .fold(fill_span(1), u64::max)
+                .next_power_of_two();
+            let covering = class()
+                .filter_map(|p| {
+                    let c = p.committed?;
+                    Some(rounding_that_covers(
+                        p.size,
+                        floor,
+                        c.saturating_sub(overhead),
+                    ))
+                })
+                .max();
+            (
+                covering.unwrap_or(unmeasured).max(floor),
+                covering.is_some(),
+            )
         };
-        let floor = class()
-            .map(|p| p.alignment)
-            .fold(fill_span(1), u64::max)
-            .next_power_of_two();
-        let measured = class()
-            .filter_map(|p| {
-                let c = p.committed?;
-                Some(rounding_that_covers(
-                    p.size,
-                    floor,
-                    c.saturating_sub(overhead),
-                ))
-            })
-            .max();
+        let (small, small_measured) = step(false, KV_SMALL_STEP_UNMEASURED);
+        let (large, large_measured) = step(true, KV_LARGE_STEP_UNMEASURED);
         (
-            measured.unwrap_or(unmeasured).max(floor),
-            measured.is_some(),
+            KvAllocCost::new(small, large, large_from, overhead),
+            small_measured || large_measured,
         )
     };
-    let (small, small_measured) = step(false, KV_SMALL_STEP_UNMEASURED);
-    let (large, large_measured) = step(true, KV_LARGE_STEP_UNMEASURED);
-    (
-        KvAllocCost::new(small, large, KV_LARGE_FROM, overhead),
-        small_measured || large_measured,
-    )
+    let priced =
+        |cost: &KvAllocCost| -> u64 { measured().map(|(size, _)| cost.committed(size)).sum() };
+    let default = cost_at(KV_LARGE_FROM);
+    if !measured().any(|(size, c)| size == KV_PROBE_MID && c < KV_PROBE_EXACT) {
+        return default;
+    }
+    let finer = cost_at(KV_PROBE_MID + 1);
+    if priced(&finer.0) < priced(&default.0) {
+        finer
+    } else {
+        default
+    }
 }
 
 /// [`Backend::kv_alloc_cost`] for this device, measured off dedicated allocations of
@@ -1284,7 +1964,7 @@ fn kv_alloc_cost_from(probes: &[KvProbe]) -> (KvAllocCost, bool) {
 /// is built and before anything reads its memory budget: on a unified-memory device the probes'
 /// freed pages lower the live budget for a while, and a probe run between two budget reads of one
 /// sizing decision (as running it on first use did) moved a run on the integrated GPU from an
-/// f16 to a q8_0 cache at the same limit. About 0.1 ms there. Logged at debug level.
+/// f16 to a q8_0 cache at the same limit. Logged at debug level.
 fn probe_kv_alloc_cost(s: &VulkanShared) -> (KvAllocCost, bool) {
     let probes: Vec<KvProbe> = KV_COST_PROBES
         .iter()
@@ -1351,26 +2031,15 @@ pub const VRAM_GUARD_MIN_ALLOC: u64 = 1 << 20;
 /// minus this process's tracked device-local bytes (`device_used`; UMA-spilled bytes never touch
 /// `device_used`, so they are correctly excluded).
 fn device_local_room(s: &VulkanShared) -> u64 {
-    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    let mut props2 = vk::PhysicalDeviceMemoryProperties2::default();
-    if s.has_mem_budget {
-        props2 = props2.push_next(&mut budget);
-    }
-    unsafe {
-        s.instance
-            .get_physical_device_memory_properties2(s.physical_device, &mut props2)
-    };
-    let mp = props2.memory_properties;
+    let (mp, reading) = memory_reading(s);
     let (mut size, mut avail) = (0u64, 0u64);
-    for i in 0..mp.memory_heap_count as usize {
-        if mp.memory_heaps[i]
-            .flags
-            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
-        {
-            size += mp.memory_heaps[i].size;
-            avail += budget.heap_budget[i]
-                .saturating_sub(budget.heap_usage[i])
-                .min(mp.memory_heaps[i].size);
+    let heaps = &mp.memory_heaps[..mp.memory_heap_count as usize];
+    for (i, heap) in heaps.iter().enumerate() {
+        if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            size += heap.size;
+            if let Some(&(budget, usage)) = reading.get(i) {
+                avail += heap_free(budget, usage, heap.size, heap_ceiling(s, i));
+            }
         }
     }
     if s.has_mem_budget {
@@ -1449,6 +2118,21 @@ fn distinct_devices(uuids: &[Option<[u8; vk::UUID_SIZE]>]) -> Vec<usize> {
         .collect()
 }
 
+/// The indices of a raw enumeration that make up the `VulkanN` list: every GPU once
+/// ([`distinct_devices`]), in enumeration order, without the CPU devices (llvmpipe, lavapipe).
+/// The backend refuses those anyway, and listing them gave a CPU rasterizer an index that a
+/// vanished GPU's request could fall onto. llama.cpp leaves them out too.
+fn listed_devices(raw: &[DeviceId]) -> Vec<usize> {
+    let gpus: Vec<usize> = (0..raw.len())
+        .filter(|&i| raw[i].kind != vk::PhysicalDeviceType::CPU)
+        .collect();
+    let uuids: Vec<_> = gpus.iter().map(|&i| raw[i].uuid).collect();
+    distinct_devices(&uuids)
+        .into_iter()
+        .map(|k| gpus[k])
+        .collect()
+}
+
 /// A physical device as seen by [`VulkanBackend::enumerate_devices`]. `index` is the `VulkanN` /
 /// `INFR_DEV` / [`VulkanBackend::new_on`] handle. The `external_memory*` flags report whether the
 /// device could, in principle, participate in a host-less GPU↔GPU transfer (dma-buf / fd import) —
@@ -1471,6 +2155,9 @@ pub struct DeviceInfo {
     pub external_memory: bool,
     pub external_memory_fd: bool,
     pub external_memory_dma_buf: bool,
+    /// `device.llc_bytes` as far as a listing can tell without opening the device: a setting, a
+    /// table row or a kept measurement, else not measured yet ([`LlcFigure`]).
+    pub llc: LlcFigure,
 }
 
 /// Copy `src` into a persistently-mapped destination, in PARALLEL for large buffers.
@@ -1538,20 +2225,12 @@ const RING_SLOT_BYTES: usize = 32 * 1024 * 1024;
 /// widest today is a 16-byte vec4 load) with headroom to spare for future wider kernels.
 const BDA_WEIGHT_ALIGN: u64 = 256;
 
-/// Arena block size for batching small resident weights.
+/// Minimum size for a resident-BDA arena block (see [`VulkanBackend::bda_weight_alloc`]). Blocks
+/// are opened ON DEMAND — one per call that outgrows the current block's remainder — so without a
+/// floor a run of small tensors would each pay for a separate dedicated `vkAllocateMemory`. Reuses
+/// [`ARENA_OVERFLOW_BLOCK`]'s size: the same "big enough to amortize, small enough not to waste"
+/// reasoning applies unchanged.
 const BDA_BLOCK_MIN: u64 = ARENA_OVERFLOW_BLOCK;
-
-fn bda_weight_block_size(want: u64, max_alloc: u64) -> u64 {
-    let size = if want >= BDA_BLOCK_MIN / 2 {
-        want
-    } else {
-        BDA_BLOCK_MIN
-    };
-    size.min(max_alloc)
-}
-
-#[cfg(test)]
-mod bda_weight_plan_tests;
 
 /// Upper bound on ONE resident-BDA addressing unit's byte size (see [`BdaWeightArena`]'s addressing
 /// invariant). The 64-bit promotion protects the arena/expert BASE, but a tensor's (or a per-expert
@@ -1633,6 +2312,10 @@ struct BdaWeightArena {
 
 // ── VulkanBackend ─────────────────────────────────────────────────────────────
 
+/// RoPE frequency tables on the device, keyed by `(theta.to_bits(), rope_dim)`, the only inputs a
+/// table depends on (a per-pair divisor is applied per angle, not baked in).
+type RopeFreqTables = HashMap<(u32, usize), Arc<dyn Buffer>>;
+
 /// Vulkan device + allocator + pipeline cache.
 pub struct VulkanBackend {
     // NOTE: `moe_pager` is declared before `shared` so the session's buffers are freed first on
@@ -1668,8 +2351,28 @@ pub struct VulkanBackend {
     /// whole device for a paged-MoE session before `moe_pager` was moved off it — see
     /// `backend_drop_frees_device_after_moe_pager`.
     bda_weight_arena: Mutex<Option<BdaWeightArena>>,
+    /// Resident replacements for paged MoE expert banks (plan 14, slices A/P): a paged
+    /// placeholder's identity -> the owned `Weights` buffer that now holds its layer's bytes (see
+    /// `pager::WeightAliases` and [`Self::promote_moe_layer`]). Empty for every run that never
+    /// promotes a layer: [`Self::weight_aliases`] takes one uncontended read lock per forward and
+    /// hands the adapter `None`, which costs one branch per resolved tensor and no lock per
+    /// dispatch.
+    ///
+    /// Same drop-ordering/ownership story as `moe_pager`/`bda_weight_arena` above: each alias is a
+    /// BDA sub-tensor whose block holds an `Arc<VulkanShared>` clone, so it must be dropped before
+    /// `shared` (declared last) or the backend leaks the device.
+    weight_aliases: std::sync::RwLock<crate::pager::WeightAliases>,
+    /// The expert layers still served by `moe_pager`, in layer order: `(placeholder identities,
+    /// resident bytes)` per layer (plan 14 Q). Recorded by the seam's weight-load closure
+    /// ([`Self::note_paged_layer`]) beside `register_paged_expert`, and removed by a successful
+    /// [`Self::promote_moe_layer`], so the safe-point policy's "next un-promoted layer" is the
+    /// first entry — a small map read, never a scan of the tensor set. Empty whenever nothing is
+    /// paged, and cleared when a pager session is installed.
+    moe_paged_layers: Mutex<Vec<(Vec<usize>, u64)>>,
     /// Placeholder for kernel bindings an op leaves unused — see [`Self::unused_binding`].
     unused_binding: OnceLock<Box<dyn Buffer>>,
+    /// RoPE frequency tables on the device — see [`Self::rope_freq_table`].
+    rope_freq_tables: Mutex<RopeFreqTables>,
     /// The engine configuration this backend reads its knobs from — one value, held for the
     /// backend's whole life, borrowed (never cloned) at every read site.
     ///
@@ -1680,6 +2383,75 @@ pub struct VulkanBackend {
     /// point remains for this crate's own GPU tests and for external library callers.
     cfg: Arc<Config>,
     shared: Arc<VulkanShared>,
+}
+
+/// One Vulkan memory heap's size, device-local flag, and optional `(budget, usage)` reading.
+#[derive(Clone, Copy)]
+struct HeapSnapshot {
+    size: u64,
+    device_local: bool,
+    reading: Option<(u64, u64)>,
+}
+
+/// Pure helper for [`vram_info`]: combines per-heap [`HeapSnapshot`] readings with an optional
+/// [`BudgetCeiling`] and `vram_limit`.
+///
+/// - [`BudgetCeiling::AnvTracked`]: ceiling is applied before [`VramInfo::capped`] so ANV's
+///   growing budget does not hide this process's usage.
+/// - [`BudgetCeiling::WddmPhysical`]: [`VramInfo::capped`] runs on the raw driver reading so a
+///   small `vram_limit` sees real driver usage instead of treating the 15% WDDM headroom as
+///   already-used VRAM; `available` is then clamped to the 85% physical ceiling when `held` is
+///   true.
+fn vram_info_from(
+    heaps: &[HeapSnapshot],
+    live: bool,
+    uma: bool,
+    held: bool,
+    budget_ceiling: Option<&BudgetCeiling>,
+    vram_limit: Option<SizeSpec>,
+) -> VramInfo {
+    let mut total = 0u64;
+    let mut driver_avail = 0u64;
+    let mut held_avail = 0u64;
+    for (i, heap) in heaps.iter().enumerate() {
+        if uma || heap.device_local {
+            total += heap.size;
+            let (raw_free, capped_free) = match heap.reading {
+                Some((budget, usage)) => {
+                    let raw = heap_free(budget, usage, heap.size, None);
+                    let ceil = held
+                        .then(|| budget_ceiling.and_then(|c| c.ceilings().get(i).copied()))
+                        .flatten();
+                    (raw, heap_free(budget, usage, heap.size, ceil))
+                }
+                None => (heap.size, heap.size),
+            };
+            driver_avail += raw_free;
+            held_avail += capped_free;
+        }
+    }
+    match (held, budget_ceiling) {
+        (true, Some(BudgetCeiling::WddmPhysical(_))) => {
+            let mut info = VramInfo {
+                total,
+                available: driver_avail,
+                live,
+                uma,
+                limited_from: None,
+            }
+            .capped(vram_limit);
+            info.available = info.available.min(held_avail);
+            info
+        }
+        _ => VramInfo {
+            total,
+            available: held_avail,
+            live,
+            uma,
+            limited_from: None,
+        }
+        .capped(vram_limit),
+    }
 }
 
 /// Device memory info for a backend's shared state — the body of [`VulkanBackend::vram`],
@@ -1698,66 +2470,45 @@ pub struct VulkanBackend {
 /// the guard budgets device-local alone. THIS IS THE PRE-EXISTING BEHAVIOR AND MUST NOT CHANGE.
 ///
 /// UNIFIED-MEMORY part (an APU — see [`Capabilities::unified_memory`]) — ALL heaps. There is no
-/// VRAM here to spill out of; both heaps are the same DDR at the same bandwidth, and the driver's
-/// split between them is bookkeeping, not physics. MEASURED on RADV RAPHAEL_MENDOCINO: it
-/// advertises a 21.47 GiB "DEVICE_LOCAL" heap and a 10.73 GiB host-visible one, which sum to
-/// EXACTLY `mem_info_vram_total` (2 GiB carveout) + `mem_info_gtt_total` (30.20 GiB) — RADV
-/// synthesizes the device-local heap as 2/3 of (carveout + GTT). The same 41 GiB device-local probe
-/// on that device landed as `mem_info_gtt_used` 30.01 GiB and `mem_info_vram_used` 1.03 GiB: the
-/// "device-local" heap IS system RAM through the GART, and the 2 GiB carveout is not where the
-/// weights go. So the honest capacity is the SUM of the heaps, and budgeting against the
-/// device-local slice alone refuses models (gemma-4-31B UD-Q5_K_XL: 20.37 GiB of weights against a
-/// 21.22 GiB budget) that fit the machine with room to spare.
+/// VRAM here to spill out of; both heaps are the same DDR, and for capacity the driver's split
+/// between them is bookkeeping, not physics. How fast each heap reads is the driver's: the AMD
+/// Windows driver reads its host-visible types at a fraction of its device-local one
+/// (`docs/perf/vulkan-uma-memory.md`), and no read bandwidth was measured under RADV. MEASURED on
+/// RADV RAPHAEL_MENDOCINO: it advertises a 21.47 GiB "DEVICE_LOCAL" heap and a 10.73 GiB
+/// host-visible one, which sum to EXACTLY `mem_info_vram_total` (2 GiB carveout) +
+/// `mem_info_gtt_total` (30.20 GiB) — RADV synthesizes the device-local heap as 2/3 of (carveout +
+/// GTT). The same 41 GiB device-local probe on that device landed as `mem_info_gtt_used` 30.01 GiB
+/// and `mem_info_vram_used` 1.03 GiB: the "device-local" heap IS system RAM through the GART, and
+/// the 2 GiB carveout is not where the weights go. So the honest capacity is the SUM of the heaps,
+/// and budgeting against the device-local slice alone refuses models (gemma-4-31B UD-Q5_K_XL: 20.37
+/// GiB of weights against a 21.22 GiB budget) that fit the machine with room to spare.
 ///
 /// Counting the overflow heap is only half of it — `probe_uma_overflow_type` is what lets bytes
 /// actually LAND there once the device-local heap is full. Above the summed budget the failure mode
 /// is the same on both classes (the driver oversubscribes and starts evicting), which is why the
 /// guard exists at all — it just now guards the right number on each.
-fn vram_info(s: &VulkanShared) -> VramInfo {
-    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    let mut props2 = vk::PhysicalDeviceMemoryProperties2::default();
-    if s.has_mem_budget {
-        props2 = props2.push_next(&mut budget);
-    }
-    unsafe {
-        s.instance
-            .get_physical_device_memory_properties2(s.physical_device, &mut props2)
-    };
-    let mp = props2.memory_properties;
+///
+/// `held` applies the device's budget ceiling ([`VulkanShared::budget_ceiling`]), as every
+/// admission and sizing decision does; without it the snapshot is the driver's reading as it is.
+fn vram_info(s: &VulkanShared, held: bool) -> VramInfo {
+    let (mp, reading) = memory_reading(s);
     let uma = s.caps.unified_memory;
 
     // Discrete: device-local heaps only. UMA: every heap (they are one pool of DDR). The live
     // VK_EXT_memory_budget figure is used on BOTH — it is what accounts for other processes, and
     // on a shared-memory part that matters more, not less: a second infr holding 21 GiB of the
     // same DDR is exactly the thing a UMA guard must see.
-    let mut total = 0u64;
-    let mut available = 0u64;
-    for i in 0..mp.memory_heap_count as usize {
-        let device_local = mp.memory_heaps[i]
-            .flags
-            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-        if uma || device_local {
-            total += mp.memory_heaps[i].size;
-            available += if s.has_mem_budget {
-                // Live free = budget - usage (the budget is a CEILING, not free bytes). Clamped to
-                // the heap size so a driver that reports usage past the heap (RADV on an APU, once
-                // something has oversubscribed the synthetic split) can't hand back a bogus figure.
-                budget.heap_budget[i]
-                    .saturating_sub(budget.heap_usage[i])
-                    .min(mp.memory_heaps[i].size)
-            } else {
-                mp.memory_heaps[i].size
-            };
-        }
-    }
-    VramInfo {
-        total,
-        available,
-        live: s.has_mem_budget,
-        uma,
-        limited_from: None,
-    }
-    .capped(s.vram_limit)
+    let heaps: Vec<HeapSnapshot> = mp.memory_heaps[..mp.memory_heap_count as usize]
+        .iter()
+        .enumerate()
+        .map(|(i, heap)| HeapSnapshot {
+            size: heap.size,
+            device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+            reading: reading.get(i).copied(),
+        })
+        .collect();
+    let ceiling = s.budget_ceiling.get().and_then(Option::as_ref);
+    vram_info_from(&heaps, s.has_mem_budget, uma, held, ceiling, s.vram_limit)
 }
 
 /// RAII scope for a weight-load progress bar (see [`VulkanBackend::weight_progress`]). While alive,
@@ -1773,9 +2524,8 @@ pub struct WeightProgress {
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl Drop for WeightProgress {
     fn drop(&mut self) {
-        // Drain the staging ring FIRST: its copies are still in flight (we fence per slot instead
-        // of stalling the queue per tensor), and the weights must be fully resident before the
-        // loader records a forward.
+        // Drain the staging ring FIRST: its copies may still be in flight (we fence per slot
+        // instead of stalling the queue per tensor), and the ring's slots are freed here.
         self.shared.drain_staging_ring();
         if let Some(pb) = self.shared.weight_pb.lock().unwrap().take() {
             pb.finish_and_clear();
@@ -1786,7 +2536,7 @@ impl Drop for WeightProgress {
         // dedicated-allocated (see `Backend::upload`), so by this drop it has fully returned
         // its device memory; what remains is weights + already-allocated session buffers.
         if self.vram_log {
-            let v = vram_info(&self.shared);
+            let v = vram_info(&self.shared, false);
             tracing::info!(
                 "post-load vram in use: {:.2} GiB of {:.2} GiB{} ({})",
                 v.total.saturating_sub(v.available) as f64 / (1u64 << 30) as f64,
@@ -1844,6 +2594,27 @@ impl VulkanBackend {
         Ok(self.unused_binding.get_or_init(|| b).as_ref())
     }
 
+    /// [`infr_core::math::rope_freqs`]`(theta, rope_dim)` in a device buffer, the per-pair
+    /// frequencies every rotary kernel binds, so each angle is the CPU reference's
+    /// `pos * freq` bit for bit. Uploaded on the first use of a shape and kept for the backend's
+    /// life: recordings that bind it, replay tapes included, never outlive it.
+    pub fn rope_freq_table(&self, theta: f32, rope_dim: usize) -> Result<Arc<dyn Buffer>> {
+        let mut tables = self.rope_freq_tables.lock().unwrap();
+        if let Some(b) = tables.get(&(theta.to_bits(), rope_dim)) {
+            return Ok(Arc::clone(b));
+        }
+        let freqs = infr_core::math::rope_freqs(theta, rope_dim);
+        let bytes: &[u8] = bytemuck::cast_slice(&freqs);
+        // A zero-sized buffer cannot be bound; a table with no pairs is never read.
+        let b = self.alloc(bytes.len().max(4), BufferUsage::Activations)?;
+        if !bytes.is_empty() {
+            self.upload(b.as_ref(), bytes)?;
+        }
+        let b: Arc<dyn Buffer> = Arc::from(b);
+        tables.insert((theta.to_bits(), rope_dim), Arc::clone(&b));
+        Ok(b)
+    }
+
     /// The resolved per-device kernel parameters (see the `tuning` module).
     #[inline]
     pub(crate) fn tuning(&self) -> &tuning::Tuning {
@@ -1883,6 +2654,33 @@ impl VulkanBackend {
             .collect();
         v.sort_unstable();
         v
+    }
+
+    /// Start recording which data type each dispatch computes in, for [`Self::op_math`]. Call it
+    /// on a fresh backend: a recording made before it is not seen. Off by default, where it costs
+    /// one bool per dispatch.
+    pub fn record_op_math(&self) {
+        self.shared.op_math.enable();
+    }
+
+    /// Which data type the dispatches recorded since [`Self::record_op_math`] computed in, per
+    /// phase the runner marked (`Backend::op_phase`); empty when recording is off.
+    pub fn op_math(&self) -> infr_core::op_math::OpMathReport {
+        self.shared.op_math.report()
+    }
+
+    /// Open `op` of `graph` in the op-math log before it is lowered (a no-op while it is off).
+    pub(crate) fn op_math_begin(&self, graph: &infr_core::Graph, op: &infr_core::Op) {
+        self.shared.op_math.begin_op(graph, op);
+    }
+
+    /// Close the last op of a forward in the op-math log.
+    pub(crate) fn op_math_end(&self) {
+        self.shared.op_math.end_op();
+    }
+
+    pub(crate) fn op_math_log(&self) -> &op_math::OpMathLog {
+        &self.shared.op_math
     }
 
     /// How many record-once decode recordings this backend has made. A caller that compiles one
@@ -1941,6 +2739,14 @@ impl VulkanBackend {
     /// and to say so when it skips.
     pub fn int8_coopmat_prefill(&self) -> bool {
         self.i8cm_kq_ready()
+    }
+
+    /// Whether the int8 cooperative-matrix GEMMs dispatch their gfx12-layout builds, whose kernel
+    /// names end in `_gfx12`: the init-time layout probe found this device's accumulator fragment
+    /// in the gfx12 (RDNA4) layout. A test that asserts which kernel a Linear took names the
+    /// build with it.
+    pub fn int8_coopmat_gfx12(&self) -> bool {
+        self.i8cm_build_layout() == crate::caps::I8cmLayout::Gfx12Blocked
     }
 
     /// How many int8 coopmat K-quant GEMMs this backend has recorded, per tile, and how many
@@ -2008,67 +2814,71 @@ impl VulkanBackend {
         Ok(())
     }
 
-    /// The historical default-device rule, EXACTLY preserved for the Vulkan case: honor
-    /// `INFR_DEV=VulkanN` (the CLI's `--dev`, matching llama.cpp's naming) if set, else the first
-    /// `DISCRETE_GPU`, else device 0. An out-of-range / unparseable Vulkan index is a hard error
-    /// (silently running on a different GPU than asked produces plausible-but-wrong numbers).
-    ///
-    /// `INFR_DEV` is now the SINGLE device-selection env, so it can also hold `metal`/`cpu` (the
-    /// non-Vulkan backends). The index resolver ([`resolve_infr_dev_index`]) TOLERATES those — a
-    /// `metal`/`cpu` (or empty/unset) value falls back to the discrete default rather than erroring
-    /// — since a process that reaches this Vulkan constructor built a Vulkan backend regardless.
-    /// Split out of `new()` so `new_on` can bypass it, and so the behavior is a single named unit.
-    ///
-    /// `spec` is `device.dev` off the caller's [`Config`] — the raw string, unparsed, exactly
-    /// as `INFR_DEV` delivered it before. The CLI's `parse_dev_spec` and this
-    /// crate's [`resolve_infr_dev_index`] are two DIFFERENT parsers of that one string and are
-    /// deliberately NOT unified.
-    /// Every physical GPU once, in enumeration order: the list `VulkanN` indexes.
+    /// Every physical GPU once, in enumeration order, without the CPU devices: the list `VulkanN`
+    /// indexes ([`listed_devices`]), each with what the selection rules read of it.
     ///
     /// The loader returns one entry per ICD that claims a device, so a box with two installs of
     /// the same vendor driver (one AMD package per GPU, say) lists every card twice, and every
     /// index past the first duplicate shifts. Entries whose `deviceUUID` was already seen are
     /// dropped; the first is kept. A device that cannot report a UUID (pre-1.1, or all zeros) is
     /// always kept, since nothing proves it is a duplicate.
-    fn physical_devices(instance: &ash::Instance) -> Result<Vec<vk::PhysicalDevice>> {
+    fn physical_devices(
+        instance: &ash::Instance,
+    ) -> Result<(Vec<vk::PhysicalDevice>, Vec<DeviceId>)> {
         let all = unsafe { instance.enumerate_physical_devices() }
             .map_err(|e| be(format!("enumerate_physical_devices: {e}")))?;
-        let uuids: Vec<_> = all.iter().map(|&pd| device_uuid(instance, pd)).collect();
-        Ok(distinct_devices(&uuids)
-            .into_iter()
-            .map(|i| all[i])
-            .collect())
-    }
-
-    fn pick_default_device(
-        instance: &ash::Instance,
-        pdevices: &[vk::PhysicalDevice],
-        spec: Option<&str>,
-    ) -> Result<vk::PhysicalDevice> {
-        // A pinned Vulkan index needs the device names for the "no such device" message; build them
-        // once (cold init path, a handful of devices).
-        let names: Vec<String> = pdevices
+        let raw: Vec<DeviceId> = all
             .iter()
-            .enumerate()
-            .map(|(i, &pd)| {
+            .map(|&pd| {
                 let p = unsafe { instance.get_physical_device_properties(pd) };
-                let n = unsafe { CStr::from_ptr(p.device_name.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned();
-                format!("Vulkan{i}={n}")
+                DeviceId {
+                    kind: p.device_type,
+                    uuid: device_uuid(instance, pd),
+                    name: unsafe { CStr::from_ptr(p.device_name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned(),
+                }
             })
             .collect();
-        match resolve_infr_dev_index(spec, &names)? {
-            Some(idx) => Ok(pdevices[idx]), // range already checked by the resolver
-            None => Ok(pdevices
-                .iter()
-                .copied()
-                .find(|&pd| {
-                    let p = unsafe { instance.get_physical_device_properties(pd) };
-                    p.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
-                })
-                .unwrap_or(pdevices[0])),
-        }
+        Ok(listed_devices(&raw)
+            .into_iter()
+            .map(|i| (all[i], raw[i].clone()))
+            .unzip())
+    }
+
+    /// The device rule, as `(VulkanN, position in ids)`: an explicit index (`new_on`) if given,
+    /// else `INFR_DEV=VulkanN` (the CLI's `--dev`, matching llama.cpp's naming) if set, else the
+    /// first `DISCRETE_GPU`, else device 0. An out-of-range / unparseable Vulkan index is a hard
+    /// error (silently running on a different GPU than asked produces plausible-but-wrong numbers).
+    /// Every index, the default's included, means the device it named in the process's first
+    /// listing (`snapshot`, taken here when there is none yet), found again by UUID or an error.
+    ///
+    /// `INFR_DEV` is the SINGLE device-selection env, so it can also hold `metal`/`cpu` (the
+    /// non-Vulkan backends). The index resolver ([`resolve_infr_dev_index`]) TOLERATES those — a
+    /// `metal`/`cpu` (or empty/unset) value falls back to the discrete default rather than erroring
+    /// — since a process that reaches this Vulkan constructor built a Vulkan backend regardless.
+    ///
+    /// `spec` is `device.dev` off the caller's [`Config`] — the raw string, unparsed, exactly
+    /// as `INFR_DEV` delivered it before. The CLI's `parse_dev_spec` and this
+    /// crate's [`resolve_infr_dev_index`] are two DIFFERENT parsers of that one string and are
+    /// deliberately NOT unified.
+    fn pick_device(
+        snapshot: &OnceLock<Vec<DeviceId>>,
+        ids: &[DeviceId],
+        explicit_index: Option<usize>,
+        spec: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        let (req, what) = match explicit_index {
+            Some(idx) => (Some(idx), format!("VulkanBackend::new_on({idx})")),
+            None => match resolve_infr_dev_index(spec)? {
+                Some(idx) => (
+                    Some(idx),
+                    format!("INFR_DEV/--dev `{}`", spec.unwrap_or("")),
+                ),
+                None => (None, "the default Vulkan device".to_string()),
+            },
+        };
+        resolve_device(req, device_snapshot(snapshot, ids), ids, &what)
     }
 
     /// Which queue family inference submits on, out of the device's families, and why: a pure
@@ -2122,80 +2932,84 @@ impl VulkanBackend {
             .map(|i| (i as u32, last_resort))
     }
 
-    /// Enumerate ALL Vulkan physical devices WITHOUT building a backend (a cheap instance +
-    /// `enumerate_physical_devices`, torn down before returning). Feeds the `infr devices` listing
-    /// and the interconnect probe. Each entry's `index` is the `VulkanN` / `INFR_DEV` / `new_on`
-    /// handle. Also reports the external-memory extensions each device exposes — the P2P /
-    /// host-less-transfer feasibility signal the multi-GPU campaign needs.
+    /// Enumerate the Vulkan GPUs WITHOUT building a backend (`enumerate_physical_devices` on the
+    /// process's shared instance, which every backend uses too, so a listing creates no instance
+    /// of its own). Feeds the `infr devices` listing and the interconnect probe. Each entry's
+    /// `index` is the `VulkanN` / `INFR_DEV` / `new_on` handle; CPU devices (llvmpipe, lavapipe)
+    /// are not listed and take no index. The indices are those of the process's first listing, so
+    /// they stay stable: a GPU gone since is left out and its index is not reused. Also reports the
+    /// external-memory extensions each device exposes — the P2P / host-less-transfer feasibility
+    /// signal the multi-GPU campaign needs.
     ///
     /// Takes the caller's [`Config`] because `is_default_pick` marks the device
     /// [`new_with`](Self::new_with) WOULD bind, which `device.dev` (`INFR_DEV`) steers.
     pub fn enumerate_devices(cfg: &Config) -> Result<Vec<DeviceInfo>> {
         Self::reject_on_apple()?;
-        let entry =
-            unsafe { ash::Entry::load() }.map_err(|e| be(format!("ash::Entry::load: {e}")))?;
-        let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-        let instance = unsafe {
-            entry.create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app_info),
-                None,
-            )
+        let instance = &shared_vk()?.instance;
+        let (pdevices, ids) = Self::physical_devices(instance)?;
+        let snapshot = device_snapshot_cell();
+        let default_pick = Self::pick_device(snapshot, &ids, None, cfg.device.dev.as_deref())
+            .ok()
+            .map(|(index, _)| index);
+        // Indexed as `--dev` and `new_on` bind them: a GPU gone since the process first looked
+        // is left out, and its index stays taken.
+        let listed = snapshot_positions(device_snapshot(snapshot, &ids), &ids);
+        // One read of the user's tuning file for the whole listing, not one per device, and its
+        // file- and config-level warnings once too (`llc::listed` resolves each device quietly).
+        let tuning_file = tuning::resolve::read_tuning_file(cfg);
+        if let Ok(file) = &tuning_file {
+            tuning::resolve::check_file(cfg, file.as_ref());
         }
-        .map_err(|e| be(format!("create_instance: {e}")))?;
-
-        let result = (|| -> Result<Vec<DeviceInfo>> {
-            let pdevices = Self::physical_devices(&instance)?;
-            let default_pick =
-                Self::pick_default_device(&instance, &pdevices, cfg.device.dev.as_deref()).ok();
-            let mut out = Vec::with_capacity(pdevices.len());
-            for (index, &pd) in pdevices.iter().enumerate() {
-                let p = unsafe { instance.get_physical_device_properties(pd) };
-                let name = unsafe { CStr::from_ptr(p.device_name.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned();
-                let mp = unsafe { instance.get_physical_device_memory_properties(pd) };
-                let vram_bytes: u64 = (0..mp.memory_heap_count as usize)
-                    .filter(|&h| {
-                        mp.memory_heaps[h]
-                            .flags
-                            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
-                    })
+        let mut out = Vec::with_capacity(listed.len());
+        for (index, pos) in listed {
+            let pd = pdevices[pos];
+            let p = unsafe { instance.get_physical_device_properties(pd) };
+            let name = ids[pos].name.clone();
+            let mp = unsafe { instance.get_physical_device_memory_properties(pd) };
+            let vram_bytes: u64 = (0..mp.memory_heap_count as usize)
+                .filter(|&h| {
+                    mp.memory_heaps[h]
+                        .flags
+                        .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                })
+                .map(|h| mp.memory_heaps[h].size)
+                .sum();
+            // The figure the guard counts on this device (`vram_info`): every heap on a
+            // unified-memory part, which is every integrated one.
+            let integrated = p.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+            let budgeted = if integrated {
+                (0..mp.memory_heap_count as usize)
                     .map(|h| mp.memory_heaps[h].size)
-                    .sum();
-                // The figure the guard counts on this device (`vram_info`): every heap on a
-                // unified-memory part, which is every integrated one.
-                let integrated = p.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
-                let budgeted = if integrated {
-                    (0..mp.memory_heap_count as usize)
-                        .map(|h| mp.memory_heaps[h].size)
-                        .sum()
-                } else {
-                    vram_bytes
-                };
-                let exts = unsafe { instance.enumerate_device_extension_properties(pd) }
-                    .unwrap_or_default();
-                let has = |name: &CStr| {
-                    exts.iter()
-                        .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
-                };
-                out.push(DeviceInfo {
-                    index,
-                    name,
-                    device_type: device_type_str(p.device_type),
-                    integrated,
-                    vram_bytes,
-                    is_default_pick: default_pick == Some(pd),
-                    vram_limit: vram_cap(cfg.kernels.vulkan.vram_limit, budgeted)
-                        .map(|cap| (cap, budgeted)),
-                    external_memory: has(c"VK_KHR_external_memory"),
-                    external_memory_fd: has(c"VK_KHR_external_memory_fd"),
-                    external_memory_dma_buf: has(c"VK_EXT_external_memory_dma_buf"),
-                });
-            }
-            Ok(out)
-        })();
-        unsafe { instance.destroy_instance(None) };
-        result
+                    .sum()
+            } else {
+                vram_bytes
+            };
+            let exts =
+                unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
+            let has = |name: &CStr| {
+                exts.iter()
+                    .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
+            };
+            out.push(DeviceInfo {
+                index,
+                name,
+                device_type: device_type_str(p.device_type),
+                integrated,
+                vram_bytes,
+                is_default_pick: default_pick == Some(index),
+                vram_limit: vram_cap(cfg.kernels.vulkan.vram_limit, budgeted)
+                    .map(|cap| (cap, budgeted)),
+                external_memory: has(c"VK_KHR_external_memory"),
+                external_memory_fd: has(c"VK_KHR_external_memory_fd"),
+                external_memory_dma_buf: has(c"VK_EXT_external_memory_dma_buf"),
+                llc: llc::listed(
+                    &listing_facts(instance, pd, &p, cfg, &has),
+                    cfg,
+                    &tuning_file,
+                ),
+            });
+        }
+        Ok(out)
     }
 
     /// **The real constructor.** Build a backend on the default device, reading every
@@ -2205,7 +3019,9 @@ impl VulkanBackend {
     /// (never cloned) at each read site.
     ///
     /// Device pick: `cfg.device.dev` (`INFR_DEV`) if it names a `VulkanN`, else the first discrete
-    /// GPU, else device 0. See [`new_on_with`](Self::new_on_with) to pin a SPECIFIC index.
+    /// GPU, else device 0, all counted in the process's first device listing and found again by
+    /// UUID: a GPU that has left the enumeration since is an error, never another device. See
+    /// [`new_on_with`](Self::new_on_with) to pin a SPECIFIC index.
     pub fn new_with(cfg: Arc<Config>) -> Result<Self> {
         Self::new_selected(None, cfg)
     }
@@ -2218,20 +3034,23 @@ impl VulkanBackend {
 
     /// Default-device constructor for callers that have no [`Config`] to hand in — this crate's own
     /// `#[cfg(test)]` GPU tests and external library users. Resolves `Default` < environment once
-    /// (the same fold [`Config::load_from_env`] performs, but FALLIBLE, so `INFR_SG` /
-    /// `INFR_SUBMIT_DISPATCHES` / the device lists still reject a bad value LOUDLY here exactly as
-    /// the old read sites did) and forwards to [`new_with`](Self::new_with). Every caller
-    /// inside `infr-llama` and `infr-cli` passes its own `Arc<Config>` instead.
+    /// (the same fold [`Config::load_from_env`] performs, but FALLIBLE, so `INFR_SUBMIT_DISPATCHES`
+    /// / the device lists / `INFR_TUNE` still reject a bad value LOUDLY here exactly as the old
+    /// read sites did) and forwards to [`new_with`](Self::new_with). Every caller inside
+    /// `infr-llama` and `infr-cli` passes its own `Arc<Config>` instead.
     pub fn new() -> Result<Self> {
         Self::new_with(Self::cfg_from_env()?)
     }
 
     /// Construct a backend pinned to physical-device `index` (enumeration order, matching
     /// [`enumerate_devices`](Self::enumerate_devices) and `INFR_DEV=VulkanN`), IGNORING the
-    /// `device.dev` spec and the discrete-default rule. This is the multi-device foundation: two
-    /// backends built with different indices can be held live simultaneously (each owns its own
-    /// instance + logical device + allocator), enabling later tensor/expert-parallel slices. An
-    /// out-of-range `index` is a hard error, never a silent fallback.
+    /// `device.dev` spec and the discrete-default rule. Like `INFR_DEV=VulkanN`, the index names the
+    /// device that held it in this process's first listing: a later call binds that device by
+    /// UUID or fails, never a device that has since taken its position. This is the multi-device
+    /// foundation: two backends built with different indices can be held live simultaneously (each
+    /// owns its own logical device + allocator, on the process's one shared instance), enabling
+    /// later tensor/expert-parallel slices. An out-of-range `index` is a hard error, never a silent
+    /// fallback.
     ///
     /// The environment-sourced twin of [`new_on_with`](Self::new_on_with); see [`new`](Self::new).
     pub fn new_on(index: usize) -> Result<Self> {
@@ -2244,7 +3063,7 @@ impl VulkanBackend {
     ///
     /// Deliberately NOT [`Config::load_from_env`]: that one is infallible (it needed to be, when
     /// the loud keys were still read — and still rejected — at their own sites). The last two of
-    /// those five (`INFR_SG`, `INFR_SUBMIT_DISPATCHES`) have since moved onto `Config`, so
+    /// those five (`INFR_SG`, since removed, and `INFR_SUBMIT_DISPATCHES`) moved onto `Config`, so
     /// swallowing a layer error here would SILENTLY drop an error a `VulkanBackend::new()` caller
     /// gets today (R1). No file layer either — these knobs were env-only, and a second diagnostics
     /// banner would print.
@@ -2275,89 +3094,65 @@ impl VulkanBackend {
         let vkcfg = &cfg.kernels.vulkan;
         check_vram_limit(vkcfg.vram_limit)?;
 
-        // ── entry ──────────────────────────────────────────────────────────────
-        let entry =
-            unsafe { ash::Entry::load() }.map_err(|e| be(format!("ash::Entry::load: {e}")))?;
+        // ── instance: the process's, shared (see `SharedVk`) ───────────────────
+        let SharedVk { entry, instance } = shared_vk()?;
 
-        // ── instance (Vulkan 1.3) ──────────────────────────────────────────────
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"infr")
-            .application_version(vk::make_api_version(0, 0, 1, 0))
-            .engine_name(c"infr-vulkan")
-            .engine_version(vk::make_api_version(0, 0, 1, 0))
-            .api_version(vk::API_VERSION_1_3);
-
-        // Native Vulkan drivers only (Linux/Windows AMD/NVIDIA/Intel). The MoltenVK portability
-        // opt-in that used to live here was removed with the Apple guard above — Apple is the only
-        // place a portability driver is enumerated, and infr no longer runs Vulkan there.
-        let instance = unsafe {
-            entry.create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app_info),
-                None,
-            )
-        }
-        .map_err(|e| be(format!("create_instance: {e}")))?;
-
-        // RAII cleanup for the partially-built device. `ash::Instance`/`Device` have NO `Drop`
-        // (only `VulkanShared::Drop` frees them), so every `Err`/`?` return below this point would
-        // otherwise leak the `VkInstance` — and, once they exist, the `VkDevice` + command pool —
-        // for the whole process life. That is a RECOVERABLE path (the seam catches the `Err` and
-        // falls back to CPU), so the leak is permanent per launch: the subgroup-32 rejection, the
-        // `INFR_SG`/`INFR_SUBMIT_DISPATCHES` env guards, `!has_bda`, a failed `create_command_pool`
-        // or allocator build all return here. Mirror `enumerate_devices`, which destroys its
-        // instance unconditionally on the way out. Holds independent handle CLONES (ash handles are
-        // trivially copyable and their `Drop` is a no-op), so the success path — which DISARMS this
-        // just before the originals move into `VulkanShared` — is byte-for-byte unchanged and never
+        // RAII cleanup for the partially-built device. `ash::Device` has NO `Drop` (only
+        // `VulkanShared::Drop` frees it), so every `Err`/`?` return below `create_device` would
+        // otherwise leak the `VkDevice` + command pool for the whole process life. That is a
+        // RECOVERABLE path (the seam catches the `Err` and falls back to CPU), so the leak is
+        // permanent per launch: the subgroup-32 rejection, the `INFR_SUBMIT_DISPATCHES` env guard,
+        // `!has_bda`, a failed `create_command_pool` or allocator build all return here. The
+        // instance is the process's and is never destroyed here. Holds independent handle CLONES
+        // (ash handles are trivially copyable and their `Drop` is a no-op), so the success path —
+        // which DISARMS this just before the originals move into `VulkanShared` — never
         // double-frees.
-        struct InstanceCleanup {
-            instance: ash::Instance,
+        struct DeviceCleanup {
             device: Option<ash::Device>,
             pool: vk::CommandPool,
             armed: bool,
         }
-        impl Drop for InstanceCleanup {
+        impl Drop for DeviceCleanup {
             fn drop(&mut self) {
                 if !self.armed {
                     return;
                 }
-                unsafe {
-                    if let Some(device) = &self.device {
+                if let Some(device) = &self.device {
+                    unsafe {
                         if self.pool != vk::CommandPool::null() {
                             device.destroy_command_pool(self.pool, None);
                         }
                         device.destroy_device(None);
                     }
-                    self.instance.destroy_instance(None);
                 }
             }
         }
-        let mut cleanup = InstanceCleanup {
-            instance: instance.clone(),
+        let mut cleanup = DeviceCleanup {
             device: None,
             pool: vk::CommandPool::null(),
             armed: true,
         };
 
         // ── physical device: `INFR_DEV` if set, else prefer discrete ──────────
-        // `INFR_DEV=VulkanN` (set by the CLI's `--dev`) pins the Nth device in ENUMERATION order,
-        // one entry per physical GPU (see `physical_devices`), meant to match llama.cpp's
-        // `--dev VulkanN` naming so the two tools address the same GPU on a multi-GPU box.
-        // Unset => the historical rule: first DISCRETE_GPU, else device 0.
+        // `INFR_DEV=VulkanN` (set by the CLI's `--dev`) names the Nth GPU of the process's device
+        // snapshot: its first listing, one entry per physical GPU and none for a CPU device (see
+        // `physical_devices`), meant to match llama.cpp's `--dev VulkanN` naming so the two tools
+        // address the same GPU on a multi-GPU box. Unset => the snapshot's first DISCRETE_GPU,
+        // else its device 0. Either way the device is found again by UUID in today's listing.
         //
         // An out-of-range / unparseable INFR_DEV is a hard error, NOT a fallback: silently running
         // on a different GPU than the one asked for produces numbers that look plausible and are
-        // wrong, which is far worse than refusing to start.
-        let pdevices = Self::physical_devices(&instance)?;
-        if pdevices.is_empty() {
-            return Err(be("no Vulkan physical devices"));
-        }
+        // wrong, which is far worse than refusing to start. So is a snapshot GPU that is gone,
+        // even when nothing at all is listed now (see `pick_device`).
+        let (pdevices, ids) = Self::physical_devices(instance)?;
 
         // Make enumeration VISIBLE (the campaign asked for it): one line per physical device at
         // init — index (the `VulkanN` / `INFR_DEV` / `new_on` handle), name, class, device-local
         // heap. Silent-picking one GPU on a multi-GPU box is exactly what hid device selection.
-        for (i, &pd) in pdevices.iter().enumerate() {
+        let snapshot = device_snapshot_cell();
+        for (i, pos) in snapshot_positions(device_snapshot(snapshot, &ids), &ids) {
+            let (pd, name) = (pdevices[pos], &ids[pos].name);
             let p = unsafe { instance.get_physical_device_properties(pd) };
-            let name = unsafe { CStr::from_ptr(p.device_name.as_ptr()) }.to_string_lossy();
             let mp = unsafe { instance.get_physical_device_memory_properties(pd) };
             let dev_local: u64 = (0..mp.memory_heap_count as usize)
                 .filter(|&h| {
@@ -2375,31 +3170,21 @@ impl VulkanBackend {
         }
 
         // Explicit index (`new_on`) wins outright and bypasses the env/discrete rule — the
-        // multi-device path. `None` = the historical default, byte-for-byte unchanged below.
-        let physical_device = match explicit_index {
-            Some(idx) => *pdevices.get(idx).ok_or_else(|| {
-                be(format!(
-                    "VulkanBackend::new_on({idx}): no such Vulkan device (this system has {})",
-                    pdevices.len()
-                ))
-            })?,
-            None => Self::pick_default_device(&instance, &pdevices, cfg.device.dev.as_deref())?,
-        };
+        // multi-device path.
+        let (picked, pos) =
+            Self::pick_device(snapshot, &ids, explicit_index, cfg.device.dev.as_deref())?;
+        let physical_device = pdevices[pos];
 
         // Fetched once: the selection log, the queue-family choice and the timestamp period all
         // read the same properties.
         let dev_props = unsafe { instance.get_physical_device_properties(physical_device) };
 
         // Selection log: which of the enumerated devices this backend actually bound.
-        {
-            let name = unsafe { CStr::from_ptr(dev_props.device_name.as_ptr()) }.to_string_lossy();
-            let idx = pdevices.iter().position(|&pd| pd == physical_device);
-            tracing::info!(
-                "[infr] vulkan: selected {}{name} ({})",
-                idx.map(|i| format!("Vulkan{i}=")).unwrap_or_default(),
-                device_type_str(dev_props.device_type),
-            );
-        }
+        tracing::info!(
+            "[infr] vulkan: selected Vulkan{picked}={} ({})",
+            ids[pos].name,
+            device_type_str(dev_props.device_type),
+        );
 
         // ── probe device extensions ────────────────────────────────────────────
         let avail_exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }
@@ -2415,29 +3200,35 @@ impl VulkanBackend {
         let has_16bit_storage = has_ext(c"VK_KHR_16bit_storage");
         let has_8bit_storage = has_ext(c"VK_KHR_8bit_storage");
         // Packed i8 (int8) dot (dp4a) — the decode i8 `mmv` accumulate. Promoted to core in Vulkan
-        // 1.3; probed via the KHR ext for pre-1.3 drivers. Detection-only here (caps.i8_dot); the
-        // adapter's i8-mmv gate consults it so a device without packed dot routes to the scalar
-        // dequant GEMV instead of dispatching a dp4a kernel it can't run.
+        // 1.3; probed via the KHR ext for pre-1.3 drivers and gated on hardware acceleration
+        // (`integerDotProduct4x8BitPackedSignedAccelerated`) below so emulated paths stay on float.
         let has_i8_dot_ext = has_ext(c"VK_KHR_shader_integer_dot_product");
         // f8 (== fp8, E4M3/E5M2) storage/convert support. ash 0.38 has no constant for the ext, so
         // match the raw name. Absent on RDNA3 → caps.f8 false.
         let has_f8_ext = has_ext(c"VK_EXT_shader_float8");
-        // bf16 (bfloat16) storage/convert. ash 0.38 has no constant for the ext → match the raw
-        // name. Absent on RDNA3 → caps.bf16 false; present on RDNA4/Navi44.
+        // OCP microscaling types (FP4 E2M1, Blackwell / CDNA4+). ash 0.38 predates this ext.
+        let has_ocp_ext = has_ext(c"VK_EXT_shader_ocp_microscaling_types");
+        // bf16 (bfloat16) storage/convert/dot. ash 0.38 has no constant for the ext → match the
+        // raw name. Absent on RDNA3 → caps.bf16 / caps.bf16_dot false; present on RDNA4/Navi44.
         let has_bf16_ext = has_ext(c"VK_KHR_shader_bfloat16");
-        // …and their FEATURE bits, which ash 0.38 also has no struct for (see `vkext`). These two
-        // were the only capabilities here gated on an extension string alone; the kernels that use
-        // them declare `bfloat16_t` / `floate4m3_t` coopmat operands, which the spec requires the
-        // matching feature to be enabled for — so "the string was present" was never the same claim
-        // as "the device will run it". Skipped entirely (all-false) unless the extension is
-        // advertised: chaining a struct a driver does not know is UB.
-        // UNEXERCISED ON THIS HARDWARE — RDNA3 advertises neither extension (see the module doc).
+        // Hardware cooperative-vector GEMV (`VK_NV_cooperative_vector`, Ada/Blackwell).
+        let has_coopvec_ext = has_ext(c"VK_NV_cooperative_vector");
+        // Hardware subgroup rotate (`VK_KHR_shader_subgroup_rotate`, promoted to Vulkan 1.4 core).
+        // Because this backend creates a Vulkan 1.3 instance, the extension string is still
+        // required when enabling the feature struct on the logical device.
+        let has_subgroup_rotate_ext = has_ext(c"VK_KHR_shader_subgroup_rotate");
+        // …and their FEATURE bits, which ash 0.38 also has no struct for (see `vkext`). Skipped
+        // individually (leaving their fields false) unless the matching extension is advertised:
+        // chaining a struct a driver does not know is UB.
         let post_ash = unsafe {
             crate::vkext::query_post_ash_features(
-                &instance,
+                instance,
                 physical_device,
                 has_bf16_ext,
                 has_f8_ext,
+                has_ocp_ext,
+                has_coopvec_ext,
+                has_subgroup_rotate_ext,
             )
         };
         let has_subgroup_ext = has_ext(c"VK_KHR_shader_subgroup_extended_types");
@@ -2453,6 +3244,9 @@ impl VulkanBackend {
         // default single-device path is untouched, and no P2P handle type is offered.
         let has_ext_mem_fd = has_ext(c"VK_KHR_external_memory_fd");
         let has_ext_mem_dma_buf = has_ext(c"VK_EXT_external_memory_dma_buf");
+        // Host-pointer import, for the unified-memory placement probe (`uma_probe.rs`) alone: no
+        // production path imports host memory, so only a test build enables it.
+        let has_ext_mem_host = cfg!(test) && has_ext(c"VK_EXT_external_memory_host");
         // External SEMAPHORE fd — the tensor-parallel all-reduce orders a peer's cross-device read
         // after this device's GPU-side signal with NO host round-trip: export a timeline semaphore as
         // an fd here, import it on the peer, signal a value on this device's submit and wait it on the
@@ -2567,7 +3361,7 @@ impl VulkanBackend {
         let has_sgsize = sgsize_feat.subgroup_size_control != 0;
         let has_full_sg = sgsize_feat.compute_full_subgroups != 0;
         // ── subgroup width ── decided before the coopmat tiers below, which wave64 turns off.
-        let (sg_mode, subgroup_shuffle) = {
+        let (sg_mode, sg_ops) = {
             let mut sg_props = vk::PhysicalDeviceSubgroupProperties::default();
             let mut sgsize_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default()
@@ -2591,17 +3385,9 @@ impl VulkanBackend {
             };
             let mode = crate::caps::subgroup_mode(&probe, vkcfg.force_wave64)
                 .map_err(|e| be(format!("{e} — falling back to another backend")))?;
-            let shuffle = sg_props
-                .supported_operations
-                .contains(vk::SubgroupFeatureFlags::SHUFFLE);
-            (mode, shuffle)
+            (mode, probe.operations)
         };
         let wave64 = matches!(sg_mode, crate::caps::SubgroupMode::Wave64 { .. });
-        // Packed i8 dot: ext advertised AND the feature bit set (same ext-AND-feature discipline as
-        // coopmat). Detection-only — the current i8 mmv is DEFAULT-OFF at m=1 (scalar wins), and no
-        // shader here uses the ext builtin yet, so we don't add it to the enabled feature chain; the
-        // adapter's i8-mmv gate reads `caps.i8_dot` before ever dispatching a dp4a kernel.
-        let has_i8_dot = has_i8_dot_ext && intdot_feat.shader_integer_dot_product != 0;
         // i8 (int8) shader storage/math — the same `shaderFloat16Int8` feature struct carries it.
         let has_int8 = f16_feat.shader_int8 != 0;
         // Extension presence alone doesn't guarantee the FEATURE bit (a driver may advertise
@@ -2625,12 +3411,14 @@ impl VulkanBackend {
             vk::ComponentTypeKHR,
             vk::ComponentTypeKHR,
             vk::ComponentTypeKHR,
+            vk::ScopeKHR,
         );
         let coopmat_configs: Vec<CoopmatConfig> = if has_coop_ext_feat {
-            let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+            let cm = ash::khr::cooperative_matrix::Instance::new(entry, instance);
             unsafe { cm.get_physical_device_cooperative_matrix_properties(physical_device) }
                 .map(|v| {
                     v.iter()
+                        .filter(|p| p.scope == vk::ScopeKHR::SUBGROUP)
                         .map(|p| {
                             (
                                 p.m_size,
@@ -2640,6 +3428,7 @@ impl VulkanBackend {
                                 p.b_type,
                                 p.c_type,
                                 p.result_type,
+                                p.scope,
                             )
                         })
                         .collect()
@@ -2655,7 +3444,7 @@ impl VulkanBackend {
         if cfg.debug.coopmat {
             let raws: Vec<(u32, u32, u32, i32, i32, i32, i32)> = coopmat_configs
                 .iter()
-                .map(|&(m, n, k, a, b, c, r)| {
+                .map(|&(m, n, k, a, b, c, r, _)| {
                     (m, n, k, a.as_raw(), b.as_raw(), c.as_raw(), r.as_raw())
                 })
                 .collect();
@@ -2684,7 +3473,7 @@ impl VulkanBackend {
         // `caps::coopmat_trust` for both rules and their upstream citation. The verdict is applied
         // as a FILTER over the enumerated shape list below, so a shape this driver may not be
         // believed about never reaches the tile preference order.
-        let device_probe = probe_device_facts(&instance, physical_device, &has_ext);
+        let device_probe = probe_device_facts(instance, physical_device, &dev_props, &has_ext);
         let device_arch = crate::caps::device_architecture(&device_probe);
         // A driver that never reported an id must not be PRINTED as one either (ash's `DriverId`
         // default is `AMD_PROPRIETARY`).
@@ -2715,14 +3504,12 @@ impl VulkanBackend {
             crate::caps::coopmat_shape_trusted(coopmat_trust, (m, n, k))
         };
 
-        // ── VK_NV_cooperative_matrix2: capability only, no kernel path ──────────────────────────
-        // There is no coopmat2 shader in this backend (the only coopmat2 code anywhere is
-        // `examples/coopmat2_test.rs`, a standalone research probe). This runs the full gate anyway
-        // and REPORTS it, so "would this box qualify?" is answered by the log line rather than by
-        // reading the extension list — the extension being present says almost nothing, which is the
-        // whole reason `caps::check_coopmat2_support` exists. Warn only when the extension IS
-        // advertised and the gate still says no; silent on every device that lacks it entirely.
-        let coopmat2_probe = probe_coopmat2(&entry, &instance, physical_device, &has_ext, has_bda);
+        // ── VK_NV_cooperative_matrix2 ───────────────────────────────────────────────────────────
+        // Gates opt-in coopmat2 kernels (such as `gemm_f8cm.coopmat2`'s `coopMatPerElementNV`
+        // epilogue). Runs the full `caps::check_coopmat2_support` gate and reports it on the
+        // startup banner — the extension string alone says almost nothing. Warn only when the
+        // extension IS advertised and the gate still says no; silent on devices that lack it.
+        let coopmat2_probe = probe_coopmat2(entry, instance, physical_device, &has_ext, has_bda);
         let coopmat2 = crate::caps::check_coopmat2_support(&coopmat2_probe);
         if let (true, Err(why)) = (coopmat2_probe.has_ext, &coopmat2) {
             tracing::warn!(
@@ -2737,41 +3524,40 @@ impl VulkanBackend {
             coopmat_configs
                 .iter()
                 .filter(trusted)
-                .filter(|&&(_, _, _, a, b, _, _)| a == f16c && b == f16c)
+                .filter(|&&(_, _, _, a, b, _, _, _)| a == f16c && b == f16c)
                 .map(|&(m, n, k, ..)| (m, n, k)),
             cm8_env,
         );
-        // Extension-added ComponentTypeKHR raw values (ash 0.38 predates these variants, so match by
-        // raw i32). CONFIRMED on RDNA4/Navi44 via INFR_DEBUG_COOPMAT — all CORE types are 0..=10
-        // (FLOAT16=0/FLOAT32=1/SINT8=3/UINT8=7/…), these are the KHR-standard ext values:
-        const CT_E4M3: i32 = 1_000_491_002; // VK_COMPONENT_TYPE_FLOAT_E4M3_KHR
-        const CT_E5M2: i32 = 1_000_491_003; // VK_COMPONENT_TYPE_FLOAT_E5M2_KHR
-        const CT_BF16: i32 = 1_000_141_000; // VK_COMPONENT_TYPE_BFLOAT16_KHR
-        let is_f8 = |t: i32| t == CT_E4M3 || t == CT_E5M2;
-        // f8 coopmat: configs with fp8 (E4M3/E5M2) A AND B operands, 16x16x16 ONLY (no f8 shader
-        // exists at any other shape → `allow_8x8x16 = false`). Uses the KHR-standard fp8 raw
-        // values (confirmed on RDNA4) rather than the older `>= 1e9` heuristic, which also
-        // matched bf16 (`CT_BF16` is ext-range too) and would false-positive f8 on a bf16-only
-        // unit. Also requires the float8 storage ext. NEVER Some on RDNA3 (enumerates no fp8
-        // config).
-        let coopmat_f8 = crate::caps::select_coopmat_shape(
+        // f8 coopmat: configs with fp8 E4M3 A AND B operands, 16x16x16 ONLY (`native_gemm_f8cm_q8_0`
+        // declares `floate4m3_t` operands, so E5M2-only configs are rejected by
+        // `select_coopmat_f8_shape`). Also requires the float8 extension + feature bit. NEVER Some
+        // on RDNA3 (enumerates no fp8 config).
+        let coopmat_f8 = crate::caps::select_coopmat_f8_shape(
             coopmat_configs
                 .iter()
                 .filter(trusted)
-                .filter(|&&(_, _, _, a, b, _, _)| is_f8(a.as_raw()) && is_f8(b.as_raw()))
-                .map(|&(m, n, k, ..)| (m, n, k)),
-            false,
+                .map(|&(m, n, k, a, b, _, _, _)| (m, n, k, a.as_raw(), b.as_raw())),
         )
         // The shader declares `floate4m3_t` coopmat operands, so the tier needs the extension AND
         // `shaderFloat8CooperativeMatrix` — not merely an enumerated fp8 config.
         .filter(|_| has_f8_ext && post_ash.f8_coopmat);
+        // f4 coopmat: subgroup-scoped configs with FP4 E2M1 A AND B operands, FLOAT32 C/result +
+        // `VK_EXT_shader_ocp_microscaling_types` (`shaderFloat4`). False on all pre-Blackwell /
+        // pre-CDNA4 hardware.
+        let coopmat_f4 =
+            crate::caps::select_coopmat_f4_shape(coopmat_configs.iter().filter(trusted).map(
+                |&(m, n, k, a, b, c, r, scope)| (m, n, k, a.as_raw(), b.as_raw(), c, r, scope),
+            ))
+            .filter(|_| has_ocp_ext && post_ash.f4);
         // bf16 coopmat: BFLOAT16 A AND B operands, 16x16x16 only. Confirmed on RDNA4/Navi44
         // (bf16×bf16→bf16 and →f32); RDNA3 enumerates none. Same discipline as f8/f16 above.
         let coopmat_bf16 = crate::caps::select_coopmat_shape(
             coopmat_configs
                 .iter()
                 .filter(trusted)
-                .filter(|&&(_, _, _, a, b, _, _)| a.as_raw() == CT_BF16 && b.as_raw() == CT_BF16)
+                .filter(|&&(_, _, _, a, b, _, _, _)| {
+                    a.as_raw() == crate::caps::CT_BF16 && b.as_raw() == crate::caps::CT_BF16
+                })
                 .map(|&(m, n, k, ..)| (m, n, k)),
             false,
         )
@@ -2787,7 +3573,7 @@ impl VulkanBackend {
         // on this driver, but int8 coopmat hung an OLDER Mesa (commit ad82a77) despite enumerating
         // fine there too — so detection alone does NOT make this capability a safe default; the
         // adapter requires `INFR_I8_COOPMAT=1` in addition to `caps.i8_coopmat()`, AND that the
-        // accumulator-layout known-answer probe passed on this driver
+        // accumulator-layout known-answer probe recognised this driver's layout
         // (`verify_i8_coopmat_layout`), before ever dispatching the kernel.
         let i8c = vk::ComponentTypeKHR::SINT8;
         let i32c = vk::ComponentTypeKHR::SINT32;
@@ -2795,7 +3581,7 @@ impl VulkanBackend {
             coopmat_configs
                 .iter()
                 .filter(trusted)
-                .filter(|&&(_, _, _, a, b, _, r)| a == i8c && b == i8c && r == i32c)
+                .filter(|&&(_, _, _, a, b, _, r, _)| a == i8c && b == i8c && r == i32c)
                 .map(|&(m, n, k, ..)| (m, n, k)),
             false,
         );
@@ -2837,6 +3623,9 @@ impl VulkanBackend {
         let has_coop_matrix = coopmat_f16.is_some();
         // f8 coopmat is a coopmat sub-tier, so dropping coopmat drops it too.
         let coopmat_f8 = coopmat_f8.filter(|_| has_coop_matrix);
+        // f4 coopmat: same coopmat sub-tier dependency.
+        let coopmat_f4 = coopmat_f4.filter(|_| has_coop_matrix);
+        let has_f4_coopmat = coopmat_f4.is_some();
         // bf16 coopmat: same coopmat sub-tier dependency (rides the coopmat device-feature enable).
         let coopmat_bf16 = coopmat_bf16.filter(|_| has_coop_matrix);
         // i8 coopmat rides the SAME device feature enable (coopmat_ci is only chained into
@@ -2844,7 +3633,25 @@ impl VulkanBackend {
         // logical device even if int8 configs were enumerated, so this is a real dependency, not
         // just symmetry with coopmat_f8 above. `!coopmat`/`!f16` drop it too.
         let coopmat_i8 = coopmat_i8.filter(|_| has_coop_matrix);
-        let has_i8_dot = has_i8_dot && vkcfg.i8_dot;
+        // Scalar/dot post-ash capabilities (independent of coopmat, so masking coopmat off still
+        // keeps scalar/dot bf16 and f8 enabled when supported by the device).
+        let has_bf16 = has_bf16_ext && post_ash.bf16_type;
+        let has_bf16_dot = has_bf16_ext && post_ash.bf16_dot;
+        let has_f8 = has_f8_ext && post_ash.f8;
+        let has_coopmat2 = coopmat2.is_ok() && has_coop_matrix;
+        let has_coopvec = has_coopvec_ext && post_ash.coopvec;
+        let has_subgroup_rotate = has_subgroup_rotate_ext && post_ash.subgroup_rotate;
+        let enable_bf16_ext = has_bf16 || has_bf16_dot || coopmat_bf16.is_some();
+        let enable_f8_ext = has_f8 || coopmat_f8.is_some();
+        // Packed i8 dot (dp4a): requires extension, feature bit, AND hardware acceleration
+        // (`integerDotProduct4x8BitPackedSignedAccelerated`) — software-emulated paths are slower
+        // than native float and are treated as unavailable.
+        let i8_dot_detected = crate::caps::i8_dot_available(
+            has_i8_dot_ext,
+            intdot_feat.shader_integer_dot_product != 0,
+            device_probe.dot4x8_signed_accelerated,
+        );
+        let has_i8_dot = i8_dot_detected && vkcfg.i8_dot;
         // INFR_CM_8X8=1 outcome notice (once, at device init): the tester A/B knob must be loud
         // about whether it actually engaged — on RADV (16x16x16 enumerated) or any device without
         // an 8x8x16 f16 config it changes NOTHING, and the kernel set stays identical.
@@ -2870,7 +3677,7 @@ impl VulkanBackend {
         if cfg.debug.coopmat {
             tracing::info!(
                 "[infr] coopmat chosen shapes (M,N,K): f16={coopmat_f16:?} bf16={coopmat_bf16:?} \
-                 f8={coopmat_f8:?} i8={coopmat_i8:?}"
+                 f8={coopmat_f8:?} f4={coopmat_f4:?} i8={coopmat_i8:?}"
             );
         }
 
@@ -2894,28 +3701,34 @@ impl VulkanBackend {
         if has_push_descriptor {
             ext_ptrs.push(c"VK_KHR_push_descriptor".as_ptr());
         }
-        // The int8 dp4a decode GEMVs (native_mmv.comp, native_mmv_mrow.comp, native_mmv_id_q4k.comp,
+        // The int8 dp4a decode GEMVs (native_mmv.comp, native_mmv_mrow.comp, native_mmv_id_q4_k.comp,
         // mul_mat_vec_q.comp's dotPacked builtins) compile to SPIR-V with the DotProduct /
         // DotProductInput4x8BitPacked capabilities, which VUID-VkShaderModuleCreateInfo-pCode-08740
-        // requires `shaderIntegerDotProduct` to be enabled on the DEVICE for — not just detected.
-        // This was previously probed into `caps.i8_dot` (detection-only, per an now-stale comment
-        // claiming no shader used the builtin yet) but never actually enabled, so vkCreateShaderModule
-        // for those kernels violated the VUID on any driver that validates it (reproduced on the
-        // 7900 XTX under validation layers with an 8B model, which is wide enough to select the mmv
-        // dp4a tier — the small model's shapes never hit it, hence the bug staying latent).
+        // requires `shaderIntegerDotProduct` to be enabled on the DEVICE when `has_i8_dot` is true.
         if has_i8_dot {
             ext_ptrs.push(c"VK_KHR_shader_integer_dot_product".as_ptr());
         }
-        // bf16/fp8: enabled ONLY when the coopmat tier that needs them survived the selection
-        // above, since that tier's shaders are the only code here declaring `bfloat16_t` /
-        // `floate4m3_t`. The matching feature structs are chained into `device_ci` below — a
-        // SPIR-V module using those types with the feature un-enabled violates its VUID, which is
-        // the gap the extension-string-only gate left. Never taken on this box (no such device).
-        if coopmat_bf16.is_some() {
+        // bf16/fp8: enabled whenever ANY scalar, dot, or coopmat feature bit for the extension is
+        // supported (decoupled from coopmat_* so scalar/dot kernels can key off `caps.bf16` /
+        // `caps.bf16_dot` / `caps.f8` without VUID violations). The matching feature structs are
+        // chained into `device_ci` below with only the active bits set.
+        if enable_bf16_ext {
             ext_ptrs.push(c"VK_KHR_shader_bfloat16".as_ptr());
         }
-        if coopmat_f8.is_some() {
+        if enable_f8_ext {
             ext_ptrs.push(c"VK_EXT_shader_float8".as_ptr());
+        }
+        if has_f4_coopmat {
+            ext_ptrs.push(c"VK_EXT_shader_ocp_microscaling_types".as_ptr());
+        }
+        if has_coopmat2 {
+            ext_ptrs.push(c"VK_NV_cooperative_matrix2".as_ptr());
+        }
+        if has_coopvec {
+            ext_ptrs.push(c"VK_NV_cooperative_vector".as_ptr());
+        }
+        if has_subgroup_rotate {
+            ext_ptrs.push(c"VK_KHR_shader_subgroup_rotate".as_ptr());
         }
         // External-memory fd ops + dma-buf handle type for the cross-device P2P transport (gated —
         // see the probe above). `VK_KHR_external_memory` itself is core in 1.1 and needs no enable.
@@ -2924,6 +3737,9 @@ impl VulkanBackend {
         }
         if has_ext_mem_dma_buf {
             ext_ptrs.push(c"VK_EXT_external_memory_dma_buf".as_ptr());
+        }
+        if has_ext_mem_host {
+            ext_ptrs.push(c"VK_EXT_external_memory_host".as_ptr());
         }
         // External-semaphore fd ops for the tensor-parallel all-reduce's GPU-side cross-device sync
         // (gated). `VK_KHR_external_semaphore` is core in 1.1 (no enable); the timeline-semaphore
@@ -2939,7 +3755,7 @@ impl VulkanBackend {
         // Diagnostics only: lets a lost device say what faulted (`gpu_wait::fault_report`).
         // Enabled wherever offered; nothing reads it until the device is lost.
         let has_device_fault =
-            gpu_wait::device_fault_supported(&instance, physical_device, &has_ext);
+            gpu_wait::device_fault_supported(instance, physical_device, &has_ext);
         if has_device_fault {
             ext_ptrs.push(ash::ext::device_fault::NAME.as_ptr());
         }
@@ -3031,9 +3847,19 @@ impl VulkanBackend {
             dot_accelerated: device_probe.dot4x8_signed_accelerated,
         };
         let tuning::resolve::Resolved {
-            tuning: tuned,
+            tuning: mut tuned,
             report: mut tuning_report,
         } = tuning::resolve::resolve(&facts, &cfg).map_err(be)?;
+        // `attn_flash_sg` passes each row's correction by shuffle and votes on the rescale skip,
+        // operations the device gate does not require: without them the build falls back to the
+        // warp kernel rather than failing to create.
+        if tuned.flash_sg_rows && !crate::caps::flash_sg_supported(sg_ops) {
+            tuned.flash_sg_rows = false;
+            tuning_report.note(
+                "attn_flash.sg_rows",
+                "off: the device lacks subgroup shuffle or vote in compute shaders",
+            );
+        }
 
         // ── compute queue family ───────────────────────────────────────────────
         // `queue.family` (see `tuning::families`) decides between a COMPUTE-only family and the
@@ -3145,22 +3971,49 @@ impl VulkanBackend {
         if has_device_fault {
             device_ci = device_ci.push_next(&mut fault_ci);
         }
-        // The two post-ash feature structs (see `vkext`): chained by hand, asking for exactly the
-        // bits the device reported, and only when their tier is live. Both must outlive
-        // `create_device`, which the block below guarantees.
-        let mut bf16_ci = crate::vkext::ShaderBfloat16Features::enable(&post_ash);
-        let mut f8_ci = crate::vkext::ShaderFloat8Features::enable(&post_ash);
-        if coopmat_bf16.is_some() {
+        // Post-ash feature structs (see `vkext`): chained by hand, asking for only the bits that
+        // survived capability selection and masking (so masking coopmat off never requests
+        // `shader*CooperativeMatrix` without `VK_KHR_cooperative_matrix`). All structs must
+        // outlive `create_device`, which the block below guarantees.
+        let post_ash_enable = crate::vkext::PostAshFeatures {
+            bf16_type: has_bf16,
+            bf16_dot: has_bf16_dot,
+            bf16_coopmat: coopmat_bf16.is_some(),
+            f8: has_f8,
+            f8_coopmat: coopmat_f8.is_some(),
+            f4: has_f4_coopmat,
+            coopvec: has_coopvec,
+            subgroup_rotate: has_subgroup_rotate,
+        };
+        let mut bf16_ci = crate::vkext::ShaderBfloat16Features::enable(&post_ash_enable);
+        let mut f8_ci = crate::vkext::ShaderFloat8Features::enable(&post_ash_enable);
+        let mut ocp_ci = crate::vkext::ShaderOcpMicroscalingFeatures::enable(&post_ash_enable);
+        let mut coopmat2_ci = crate::vkext::Coopmat2FeaturesNv::enable_all();
+        let mut coopvec_ci = crate::vkext::CooperativeVectorFeaturesNv::enable(&post_ash_enable);
+        let mut sgrot_ci = crate::vkext::ShaderSubgroupRotateFeatures::enable(&post_ash_enable);
+        if enable_bf16_ext {
             unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut bf16_ci) };
         }
-        if coopmat_f8.is_some() {
+        if enable_f8_ext {
             unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut f8_ci) };
+        }
+        if has_f4_coopmat {
+            unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut ocp_ci) };
+        }
+        if has_coopmat2 {
+            unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut coopmat2_ci) };
+        }
+        if has_coopvec {
+            unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut coopvec_ci) };
+        }
+        if has_subgroup_rotate {
+            unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut sgrot_ci) };
         }
 
         let device = unsafe { instance.create_device(physical_device, &device_ci, None) }
             .map_err(|e| be(format!("create_device: {e}")))?;
         // Register the device so any Err below (subgroup-32/env guards, allocator build) destroys
-        // it instead of leaking it — see `InstanceCleanup` above.
+        // it instead of leaking it — see `DeviceCleanup` above.
         cleanup.device = Some(device.clone());
 
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
@@ -3179,10 +4032,10 @@ impl VulkanBackend {
         cleanup.pool = cmd_pool;
 
         // ── sg_pref: pinned subgroup size for the decode GEMV/reduction family ────────────────
-        // `device.sg_pref`: its generic default is the capability rule in `tuning::families`, and
-        // `device.subgroup_pref` (`INFR_SG`) is its alias; a value other than 16 or 32 was refused
-        // by the resolver above, which names the setting. A 16 the device cannot pin (e.g.
-        // INFR_SG=16 on RADV wave32: subgroup_min == 32) already came back as 32, with a warning,
+        // `device.sg_pref`: its generic default is the capability rule in `tuning::families`; a
+        // value other than 16 or 32 was refused by the resolver above, which names the setting. A
+        // 16 the device cannot pin (e.g. `INFR_TUNE=device.sg_pref=16` on RADV wave32:
+        // subgroup_min == 32) already came back as 32, with a warning,
         // so the report and its hash carry the width in use (`tuning::families::in_use`). 32 is
         // always pinnable here (hard-required above).
         let sg_pref = tuned.sg_pref;
@@ -3192,19 +4045,26 @@ impl VulkanBackend {
             f16: has_f16,
             coopmat_f16,
             // Extension AND feature bit, like every other capability here (see `vkext`).
-            f8: has_f8_ext && post_ash.f8,
+            f8: has_f8,
             coopmat_f8,
+            f4_coopmat: has_f4_coopmat,
             i8: has_int8,
-            i8_dot: has_i8_dot,
-            i8_dot_fast: has_i8_dot && device_probe.dot4x8_signed_accelerated,
+            // The tuning was resolved from facts that do not include this capability
+            // (`DeviceFacts::dot_accelerated` is the driver's report), so no cycle.
+            i8_dot: i8_dot_in_use(has_i8_dot, &tuned),
             coopmat_i8,
-            bf16: has_bf16_ext && post_ash.bf16_type,
+            bf16: has_bf16,
+            bf16_dot: has_bf16_dot,
             coopmat_bf16,
+            coopmat2: has_coopmat2,
+            coopvec: has_coopvec,
             subgroup_min,
             subgroup_max,
             sg_pref,
+            subgroup_rotate: has_subgroup_rotate,
             integrated,
             compute_units,
+            default_ubatch: Some(tuned.submit_ubatch_rows),
             buffer_device_address: has_bda,
             max_shared_memory_bytes: props.limits.max_compute_shared_memory_size,
             // An INTEGRATED_GPU has no VRAM to be separate FROM: its "device-local" heap is system
@@ -3231,9 +4091,6 @@ impl VulkanBackend {
             // Every KV write/read kernel maps position -> row modulo the cache's row capacity
             // (identity on full-context caches), so SWA layers may get window-sized ring caches.
             kv_swa_ring: true,
-            // The KV kernels resolve a row through `TensorDesc::pages` when a cache carries a page
-            // map (see the adapter's paged read and store paths).
-            kv_paging: true,
             // `execute_static`/the replay tape dispatch straight against the bound buffers (only
             // `Internal` handles get backend scratch — see `alloc_scratch`), so an op writing a
             // bound `Input` writes the caller's memory and the next execute sees it.
@@ -3254,22 +4111,33 @@ impl VulkanBackend {
         // across `warmup()` + every turn (see `chat/vulkan.rs`'s `mtp_vk`), so an ordinary
         // `INFR_MTP=1` run prints exactly one banner again without needing this dedup.
         let yn = |b: bool| if b { "y" } else { "n" };
+        // `y(off)`: the device has the packed int8 dot and the backend does not use it
+        // (`kernels.vulkan.i8_dot` or the `device.i8_dot` tuning parameter).
+        let i8_dot_banner = match (i8_dot_detected, caps.i8_dot) {
+            (true, false) => "y(off)",
+            (_, used) => yn(used),
+        };
         tracing::info!(
-            "[infr] GPU: {} | {:?}/{} | f16:{} f16cm:{} bf16:{} bf16cm:{} f8:{} f8cm:{} i8:{} \
-             i8dot:{} i8cm:{} cm2:{} subgroup:{}-{} sgp:{} cores:{} shared:{}KB tune:{}",
+            "[infr] GPU: {} | {:?}/{} | f16:{} f16cm:{} bf16:{} bf16dot:{} bf16cm:{} f8:{} \
+             f8cm:{} f4cm:{} i8:{} i8dot:{} i8cm:{} cm2:{} cvec:{} sgrot:{} subgroup:{}-{} \
+             sgp:{} cores:{} shared:{}KB tune:{}",
             caps.name,
             device_arch,
             driver_label,
             yn(caps.f16),
             yn(caps.f16_coopmat()),
             yn(caps.bf16),
+            yn(caps.bf16_dot),
             yn(caps.bf16_coopmat()),
             yn(caps.f8),
             yn(caps.f8_coopmat()),
+            yn(caps.f4_coopmat()),
             yn(caps.i8),
-            yn(caps.i8_dot),
+            i8_dot_banner,
             yn(caps.i8_coopmat()),
-            yn(coopmat2.is_ok()),
+            yn(caps.coopmat2),
+            yn(caps.coopvec),
+            yn(caps.subgroup_rotate),
             caps.subgroup_min,
             caps.subgroup_max,
             caps.sg_pref,
@@ -3284,10 +4152,10 @@ impl VulkanBackend {
             tuning_report.hash(),
         );
         // The fp8 tier is opt-in and unvalidated (see `native_gemm_f8cm_q8_0.comp`): say so where
-        // the flag is read, so its output is never mistaken for a supported path's.
-        if cfg.kernels.vulkan.f8_coopmat {
+        // the tuning parameter is read, so its output is never mistaken for a supported path's.
+        if tuned.gemm_f8cm_enabled {
             tracing::warn!(
-                "[infr] INFR_F8_COOPMAT: EXPERIMENTAL, not validated on hardware — the fp8 Q8_0 \
+                "[infr] gemm_f8cm.enabled: EXPERIMENTAL, not validated on hardware — the fp8 Q8_0 \
                  prefill GEMM casts weights to E4M3 without a scale, losing most of their \
                  precision ({} on this device)",
                 if caps.f8_coopmat() {
@@ -3348,7 +4216,7 @@ impl VulkanBackend {
                 } else {
                     "?".to_string()
                 },
-                infr_core::integrated_ubatch_rows(caps.compute_units),
+                tuned.submit_ubatch_rows,
                 submit_dispatch_cap,
             );
         }
@@ -3406,20 +4274,20 @@ impl VulkanBackend {
             })
             .unwrap_or(vk::PipelineCache::null());
 
-        // Built before `instance`/`device` move into `VulkanShared` below.
+        // Built before `device` moves into `VulkanShared` below.
         let push_descriptor =
-            has_push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+            has_push_descriptor.then(|| ash::khr::push_descriptor::Device::new(instance, &device));
 
         // External-memory fd loader (`vkGetMemoryFdKHR`/`vkGetMemoryFdPropertiesKHR`) — present only
         // when the device extension was enabled above. `Some` here is the sole gate the P2P path
         // checks (`p2p.rs`); `None` = this backend offers no host-less cross-device transport.
         let external_memory_fd =
-            has_ext_mem_fd.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+            has_ext_mem_fd.then(|| ash::khr::external_memory_fd::Device::new(instance, &device));
         // External-semaphore fd loader (`vkGetSemaphoreFdKHR`/`vkImportSemaphoreFdKHR`) — the gate for
         // the tensor-parallel GPU-side all-reduce sync. `Some` only when the fd ext AND the timeline
         // feature are both present (both enabled above); else the all-reduce uses the host fence.
         let external_semaphore_fd =
-            has_ext_sem.then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
+            has_ext_sem.then(|| ash::khr::external_semaphore_fd::Device::new(instance, &device));
 
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
         // Probed for UMA parts ONLY — on a discrete card the non-device-local heap is host RAM
@@ -3435,22 +4303,25 @@ impl VulkanBackend {
         let gpu_wait = gpu_wait::GpuWait::new(
             &device,
             gpu_wait::checked_timeout_ms(cfg.device.gpu_wait_timeout_ms).map_err(be)?,
-            has_device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)),
+            has_device_fault.then(|| ash::ext::device_fault::Device::new(instance, &device)),
         )?;
 
-        // Success: the instance/device/pool now move into `VulkanShared` (which owns their
-        // destruction). Disarm so `cleanup`'s Drop is a no-op and never double-frees them.
+        // Success: the device/pool now move into `VulkanShared` (which owns their destruction).
+        // Disarm so `cleanup`'s Drop is a no-op and never double-frees them.
         cleanup.armed = false;
 
         let vram_limit = cfg.kernels.vulkan.vram_limit;
+        let llc_store = llc::store_dir(&cfg);
         let backend = Self {
             moe_pager: Mutex::new(None),
             dense_pager: Mutex::new(None),
             bda_weight_arena: Mutex::new(None),
+            weight_aliases: std::sync::RwLock::new(crate::pager::WeightAliases::default()),
+            moe_paged_layers: Mutex::new(Vec::new()),
             unused_binding: OnceLock::new(),
+            rope_freq_tables: Mutex::new(HashMap::new()),
             cfg,
             shared: Arc::new(VulkanShared {
-                _entry: entry,
                 instance,
                 physical_device,
                 device,
@@ -3466,6 +4337,7 @@ impl VulkanBackend {
                 )),
                 caps,
                 has_mem_budget,
+                budget_ceiling: OnceLock::new(),
                 vram_limit,
                 max_mem_alloc_size,
                 kv_alloc_cost: OnceLock::new(),
@@ -3477,12 +4349,16 @@ impl VulkanBackend {
                 kernel_limits: crate::caps::KernelLimits::of(&props.limits),
                 rte_f16: AtomicBool::new(false),
                 wave64,
-                subgroup_shuffle,
                 slow_device,
-                i8cm_layout_ok: OnceLock::new(),
+                i8cm_layout: OnceLock::new(),
                 push_descriptor,
                 external_memory_fd,
                 has_dma_buf: has_ext_mem_dma_buf,
+                #[cfg(test)]
+                external_memory_host: has_ext_mem_host,
+                driver_id: device_probe
+                    .driver_id_reported
+                    .then_some(device_probe.driver_id),
                 external_semaphore_fd,
                 kernels: Mutex::new(HashMap::new()),
                 base_pipelines: Mutex::new(HashMap::new()),
@@ -3494,6 +4370,7 @@ impl VulkanBackend {
                 act_live: AtomicU64::new(0),
                 act_peak: AtomicU64::new(0),
                 decode_recordings: AtomicU64::new(0),
+                op_math: op_math::OpMathLog::default(),
                 dense_epoch_move_in: AtomicU64::new(0),
                 i8cm_kq_counts: [const { AtomicU64::new(0) }; 3],
                 linear_tier_counts: [const { AtomicU64::new(0) }; 3],
@@ -3507,6 +4384,8 @@ impl VulkanBackend {
                 host_query_reset,
                 tuning: tuned,
                 tuning_report,
+                llc_store,
+                llc: OnceLock::new(),
                 segment_gpu_ns: AtomicU64::new(0),
                 untimed_segments: AtomicU64::new(0),
                 segment_cuts: [const { AtomicU64::new(0) }; SegmentCut::COUNT],
@@ -3525,12 +4404,25 @@ impl VulkanBackend {
 
         // Before anything reads the memory budget: see `probe_kv_alloc_cost`.
         backend.shared.kv_alloc_cost();
+        // After it, so the ceilings are read with none of its probes held, and before anything
+        // else reads the budget.
+        let ceiling = if budget_probe_applies(&device_probe, backend.shared.caps.unified_memory) {
+            probe_budget_ceiling(&backend.shared).map(BudgetCeiling::AnvTracked)
+        } else if cfg!(windows)
+            && !backend.shared.caps.unified_memory
+            && backend.shared.has_mem_budget
+        {
+            wddm_discrete_budget_ceiling(&backend.shared).map(BudgetCeiling::WddmPhysical)
+        } else {
+            None
+        };
+        backend.shared.budget_ceiling.get_or_init(|| ceiling);
 
         // `kernels.vulkan.vram_limit`: say what every budget on this device will be measured
         // against, beside the device's own figure, so a limited run's numbers are not read as the
         // device's — and say so too when the limit is set but changes nothing.
         if let Some(limit) = vram_limit {
-            let v = vram_info(&backend.shared);
+            let v = vram_info(&backend.shared, true);
             match v.limited_from {
                 Some(real) => tracing::warn!(
                     "[infr] GPU: VRAM LIMIT — budgeting against {} of this device's {} \
@@ -3706,25 +4598,45 @@ impl VulkanBackend {
         res
     }
 
+    /// The int8 coopmat accumulator layout the init-time probe recognised on this device, which
+    /// picks the build of every int8 coopmat GEMM: `None` when the probe refused or never ran, and
+    /// then nothing may dispatch one through the adapter (see
+    /// [`Self::verify_i8_coopmat_layout`]).
+    pub(crate) fn i8cm_layout(&self) -> Option<crate::caps::I8cmLayout> {
+        self.shared.i8cm_layout.get().copied().flatten()
+    }
+
+    /// The layout whose int8 coopmat GEMM build the recorder dispatches: the probed one, else the
+    /// RDNA3 build. The fallback only reaches a direct recorder caller that skips the adapter's
+    /// gate, which is the resident-vs-streamed parity test: it compares two spellings of one
+    /// build, which holds whatever the device's layout. Every production dispatch goes through
+    /// [`Self::i8_coopmat_ready`] or [`Self::i8cm_kq_ready`], which need a probed layout.
+    pub(crate) fn i8cm_build_layout(&self) -> crate::caps::I8cmLayout {
+        self.i8cm_layout()
+            .unwrap_or(crate::caps::I8cmLayout::Rdna3Interleaved)
+    }
+
     /// The int8 cooperative-matrix GEMM tier is usable on this device: the hardware enumerates the
     /// SINT8 16x16x16 config, the caller opted in (`INFR_I8_COOPMAT=1`), AND this driver was MEASURED
-    /// to lay its accumulator fragment out the way the kernel reads it (see
+    /// to lay its accumulator fragment out in a layout the kernel has a build for (see
     /// [`Self::verify_i8_coopmat_layout`]). The adapter's dispatch gate reads exactly this.
     pub(crate) fn i8_coopmat_ready(&self) -> bool {
-        self.cfg.kernels.vulkan.i8_coopmat && self.shared.i8cm_layout_ok.get() == Some(&true)
+        self.cfg.kernels.vulkan.i8_coopmat && self.i8cm_layout().is_some()
     }
 
     /// The int8 cooperative-matrix K-quant prefill GEMM (`native_gemm_i8cm_kq.comp`) may be
-    /// dispatched: the accumulator-layout probe passed (the kernel descales in-fragment exactly
-    /// like the Q8_0 one), and the `gemm_i8cm_kq.enabled` tuning parameter is on. Its generic
-    /// default is off; the built-in table's `amd-proprietary-i8cm-kq` row turns it on under the AMD
-    /// proprietary driver (`DriverId::AMD_PROPRIETARY`, which Linux AMDGPU-PRO reports as well as
-    /// the Windows driver; only the Windows driver was measured, CHANGELOG), and `INFR_NO_I8CM_KQ`
-    /// (`kernels.vulkan.i8cm_kq = false`) is its alias for off. RADV stays on the f16 coopmat GEMM
+    /// dispatched: the accumulator-layout probe recognised the layout (the kernel descales
+    /// in-fragment exactly like the Q8_0 one), and the `gemm_i8cm_kq.enabled` tuning parameter is
+    /// on. Its generic default is off; the built-in table's `amd-proprietary-i8cm-kq` row turns it
+    /// on under the AMD proprietary driver (`DriverId::AMD_PROPRIETARY`, which Linux AMDGPU-PRO
+    /// reports as well as the Windows driver; only the Windows driver was measured, CHANGELOG),
+    /// and `INFR_TUNE=gemm_i8cm_kq.enabled=false` turns it off. RADV stays on the f16 coopmat GEMM
     /// until someone measures it there: int8 coopmat hung an older Mesa (commit ad82a77), and the
-    /// earlier Q8_0 int8 coopmat kernel lost to f16 on RDNA4 RADV (docs/perf/playbook.md).
+    /// earlier Q8_0 int8 coopmat kernel lost to f16 on RDNA4 RADV (docs/perf/playbook.md). An
+    /// RDNA4 card stays off under the AMD proprietary driver too (the
+    /// `amd-proprietary-rdna4-i8cm-kq-off` row): the kernel was only timed on RDNA3.
     pub(crate) fn i8cm_kq_ready(&self) -> bool {
-        self.i8cm_kq_wanted() && self.shared.i8cm_layout_ok.get() == Some(&true)
+        self.i8cm_kq_wanted() && self.i8cm_layout().is_some()
     }
 
     /// Whether this run could dispatch the K-quant int8 coopmat GEMM, before the layout probe.
@@ -3737,12 +4649,12 @@ impl VulkanBackend {
     /// driver that lays that fragment out differently and silently wrong GEMM results.
     ///
     /// `native_gemm_i8cm_q8_0.comp` and `native_gemm_i8cm_kq.comp` apply their per-block descale
-    /// IN-FRAGMENT, reading `csub[i]` as matrix element `(2*i + (lane>>4), lane&15)`. `KHR_cooperative_matrix` fixes that mapping per
-    /// IMPLEMENTATION, not across implementations: it was derived empirically on RADV/RDNA3 and no
-    /// other device here has ever run it. So the tier is only armed once this device has multiplied
-    /// two known matrices and read the product back through that same mapping — anything else
-    /// leaves the tier OFF with a loud error, which is the one behaviour that cannot produce
-    /// plausible wrong numbers on hardware nobody can test.
+    /// IN-FRAGMENT, reading `csub[i]` as one matrix element. `KHR_cooperative_matrix` fixes that
+    /// mapping per IMPLEMENTATION, not across implementations, so each kernel has one build per
+    /// layout it was written for ([`crate::caps::I8cmLayout`]). The tier is only armed once this
+    /// device has multiplied two known matrices and its readback named one of those layouts, which
+    /// then picks the build; any other layout leaves the tier OFF with a loud error, the one
+    /// behaviour that cannot produce plausible wrong numbers on hardware nobody can test.
     ///
     /// Does nothing (and costs nothing) unless a tier is both enumerated and wanted (the Q8_0
     /// opt-in, or [`Self::i8cm_kq_wanted`]), so a run that could not use one pays no init
@@ -3754,15 +4666,16 @@ impl VulkanBackend {
         }
         match self.run_i8_coopmat_layout_probe() {
             Ok(out) => match crate::caps::check_i8_coopmat_layout(&out) {
-                Ok(()) => {
-                    let _ = self.shared.i8cm_layout_ok.set(true);
+                Ok(layout) => {
+                    let _ = self.shared.i8cm_layout.set(Some(layout));
                     tracing::info!(
                         "[infr] int8 coopmat: accumulator fragment layout verified on this driver \
-                         — int8 coopmat GEMM tiers armed"
+                         as {} — int8 coopmat GEMM tiers armed",
+                        layout.name()
                     );
                 }
                 Err(why) => {
-                    let _ = self.shared.i8cm_layout_ok.set(false);
+                    let _ = self.shared.i8cm_layout.set(None);
                     tracing::error!(
                         "[infr] int8 coopmat REFUSED: {why}. The int8 coopmat GEMMs would \
                          return plausible wrong numbers on this driver, so they stay off and the \
@@ -3771,7 +4684,7 @@ impl VulkanBackend {
                 }
             },
             Err(e) => {
-                let _ = self.shared.i8cm_layout_ok.set(false);
+                let _ = self.shared.i8cm_layout.set(None);
                 tracing::error!(
                     "[infr] int8 coopmat REFUSED: the accumulator layout probe could not run \
                      on this device ({e}) — the int8 coopmat GEMMs stay off."
@@ -4028,7 +4941,47 @@ impl VulkanBackend {
         self.shared.live()?;
         let session = crate::pager::MoePagerSession::new(self, layout)?;
         *self.moe_pager.lock().unwrap() = Some(session);
+        self.moe_paged_layers.lock().unwrap().clear();
         Ok(())
+    }
+
+    /// Record one paged layer's role tensor identity, beside
+    /// [`Self::register_paged_expert`] in the seam's weight-load closure: `layer`'s layer index,
+    /// the placeholder's `buffer_identity`, and the resident bytes promoting that role bank takes
+    /// (plan 14 Q). [`Self::paged_moe_layers`] reads it back in layer order, so the promotion
+    /// policy asks for its next layer without scanning the tensor set.
+    pub fn note_paged_layer(&self, layer: usize, buf_id: usize, bank_bytes: u64) {
+        let mut table = self.moe_paged_layers.lock().unwrap();
+        if table.len() <= layer {
+            table.resize_with(layer + 1, Default::default);
+        }
+        table[layer].0.push(buf_id);
+        table[layer].1 = table[layer].1.saturating_add(bank_bytes);
+    }
+
+    /// The expert layers still served by the pager, in layer order — the live table
+    /// [`Self::note_paged_layer`] fills and a successful [`Self::promote_moe_layer`] shrinks. Empty
+    /// whenever nothing is paged — and empty once the last promotion has dropped the session, since
+    /// then every expert layer is resident whatever the table still holds.
+    pub fn paged_moe_layers(&self) -> Vec<infr_core::backend::PagedMoeLayer> {
+        // The session is the truth: without it nothing can page. This also covers a promotion
+        // taken through `promote_moe_layer` directly rather than the `Backend` wrapper, which is
+        // what clears the table entry.
+        if self.moe_pager.lock().unwrap().is_none() {
+            return Vec::new();
+        }
+        self.moe_paged_layers
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, (ids, _))| !ids.is_empty())
+            .map(|(layer, (ids, bytes))| infr_core::backend::PagedMoeLayer {
+                layer,
+                buf_ids: ids.clone(),
+                bytes: *bytes,
+            })
+            .collect()
     }
 
     /// Register one paged layer's role tensor with the session `init_moe_pager` already installed
@@ -4050,14 +5003,177 @@ impl VulkanBackend {
             .register(role, buf_id, source, n_expert)
     }
 
+    /// Promote ONE paged MoE layer into resident VRAM (plan 14, slice P): upload each of the
+    /// layer's role banks into an owned `BufferUsage::Weights` buffer, alias the layer's
+    /// placeholder buffers to them (see `pager::WeightAliases`) so the adapter's resident
+    /// `MoeFfn` arm reads them, and then unregister the layer from the pager — all roles
+    /// together, because the paged check reads only the gate role.
+    ///
+    /// `buf_ids` are the layer's placeholder identities (`pager::buffer_identity`), one per role
+    /// tensor — the set `register_paged_expert` was called with. A layer that is resident or
+    /// already promoted has none of them registered: `Ok(())`, nothing done.
+    ///
+    /// Call it between forwards, never during one. It stops the background fill reader first, so
+    /// nothing is read or admitted for a layer the pager is about to stop owning.
+    ///
+    /// Failure is atomic with respect to the pager: every buffer is allocated and filled before
+    /// any alias is installed or any registration removed, so a refused allocation (the VRAM
+    /// guard, the addressing cap, the driver) drops the buffers it made and leaves the aliases
+    /// untouched and the layer registered and paged exactly as before — the run keeps working the
+    /// way it did. That is the failure mode worth guaranteeing: promotion is an optimization a run
+    /// may never get.
+    ///
+    /// The bytes come from where the pager serves them (the mmap'd bank, or the pool's host tier),
+    /// never from the arena: an expert may be in either, and one copy of the source is what every
+    /// residency state needs.
+    pub fn promote_moe_layer(&self, buf_ids: &[usize]) -> Result<()> {
+        // One lock section: snapshot what to upload and stop the layer's fills. Nothing holds the
+        // session across the uploads below.
+        let (stopped, banks) = {
+            let mut guard = self.moe_pager.lock().unwrap();
+            let Some(sess) = guard.as_mut() else {
+                return Ok(()); // no paged model: nothing is paged, nothing to promote
+            };
+            let banks = sess.layer_banks(buf_ids);
+            if banks.is_empty() {
+                // Nothing in `buf_ids` is still paged: resident, promoted already, or a stray id.
+                // A session whose last layer went resident but whose reader was still held when
+                // the drop was first tried gets the drop retried here, so a later safe point can
+                // still retire it; otherwise this is the no-op it looks like.
+                drop(guard);
+                self.retire_pager();
+                return Ok(());
+            }
+            (sess.stop_fills(), banks)
+        };
+        // Joining the reader thread waits for its read in progress: outside the session's lock.
+        drop(stopped);
+
+        let resident = self.upload_resident_layer(&banks);
+        // Aliases before unregistration, both only once every role is resident — and under the
+        // same lock order the adapter uses (`weight_aliases` then `moe_pager`), so a forward that
+        // starts in between finds the alias and records against the resident bank.
+        {
+            let mut aliases = self.weight_aliases.write().unwrap();
+            let mut guard = self.moe_pager.lock().unwrap();
+            let sess = guard
+                .as_mut()
+                .ok_or_else(|| be("promote_moe_layer: the MoE pager session went away"))?;
+            sess.commit_promotion(&mut aliases, buf_ids, resident)?;
+        }
+        // The last paged layer committed: the session has nothing left to serve, so drop it and
+        // let the adapter's decode replay come back (plan 14, slice D). The aliases stay — they are
+        // now the only way those layers resolve.
+        self.retire_pager();
+        Ok(())
+    }
+
+    /// Drop the paged-MoE session once every layer it registered has been promoted (plan 14, slice
+    /// D), so [`Backend::moe_paged`] answers false and the record-once decode replay returns.
+    ///
+    /// A no-op while any layer is still paged, and no-op-safe when no session is installed. If the
+    /// fill reader cannot be stopped — an in-flight recording still reads its staging memory —
+    /// the session is kept and paging keeps working; that is reported, never fatal. `true` when
+    /// the session is gone.
+    fn retire_pager(&self) -> bool {
+        let stopped = {
+            let mut guard = self.moe_pager.lock().unwrap();
+            let Some(sess) = guard.as_mut() else {
+                return false;
+            };
+            if sess.has_paged_layers() {
+                return false;
+            }
+            let Some(stopped) = sess.retire() else {
+                tracing::warn!(
+                    "[moe pager] every expert layer is resident, but a fill copy still reads the \
+                     reader's staging memory; keeping the paged session until it is released"
+                );
+                return false;
+            };
+            *guard = None;
+            stopped
+        };
+        // Stopping the reader joins its thread, which waits for a read in progress: outside the
+        // session's lock. The pools are already freed above; the reader's own memory goes with it.
+        drop(stopped);
+        tracing::info!("[moe pager] all expert layers resident; pager session dropped");
+        true
+    }
+
+    /// Allocate one resident `Weights` buffer per role of `banks` and fill it with that role's
+    /// whole expert bank (see [`MoePagerSession::bank_bytes`] for where the bytes come from). The
+    /// buffer is padded to a whole `u32` exactly as a resident weight upload is — the resident
+    /// kernels read the tail in 4-byte units.
+    ///
+    /// All-or-nothing: a refused allocation or upload drops whatever was made so far and returns
+    /// the error, so the caller can leave the pager untouched (see [`Self::promote_moe_layer`]).
+    fn upload_resident_layer(
+        &self,
+        banks: &[(usize, crate::pager::Role, crate::pager::ExpertSource, usize)],
+    ) -> Result<Vec<(usize, Box<dyn Buffer>)>> {
+        let mut resident = Vec::with_capacity(banks.len());
+        for (buf_id, role, source, n_expert) in banks {
+            let bytes = source.stride_bytes.checked_mul(*n_expert).ok_or_else(|| {
+                be(format!(
+                    "promote_moe_layer: a {role:?} bank of {n_expert} experts x {} bytes overflows",
+                    source.stride_bytes
+                ))
+            })?;
+            let bank = {
+                let guard = self.moe_pager.lock().unwrap();
+                guard
+                    .as_ref()
+                    .ok_or_else(|| be("promote_moe_layer: the MoE pager session went away"))?
+                    .bank_bytes(*buf_id)?
+            };
+            debug_assert_eq!(
+                bank.len(),
+                bytes,
+                "bank_bytes sized the bank it was asked for"
+            );
+            let padded = crate::linear::pad_to_u32_align(&bank);
+            let buffer = self.alloc_uninit(padded.len(), BufferUsage::Weights)?;
+            self.upload(buffer.as_ref(), &padded)?;
+            resident.push((*buf_id, buffer));
+        }
+        Ok(resident)
+    }
+
+    /// The resident replacements for promoted expert banks, held for one forward.
+    ///
+    /// The lock is taken even when the map is empty, and that is the point of returning it rather
+    /// than an `Option`: holding it is what keeps a promotion from landing between a forward's
+    /// snapshot and its paged-or-resident decision (which would leave it reading a placeholder
+    /// after the layer was unregistered). With no aliases — every run that never promotes — it is
+    /// an uncontended read lock taken once per forward, no allocation, and the caller's `None`
+    /// drops per-resolution cost to one branch.
+    pub(crate) fn weight_aliases(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, crate::pager::WeightAliases> {
+        self.weight_aliases
+            .read()
+            .expect("weight alias lock is never poisoned")
+    }
+
     /// `INFR_PAGER_STATS=1` reporting hook — a no-op when no paged model is loaded. Also where
     /// `paging.trace` is flushed, so the trace on disk covers what the printed counters cover.
+    ///
+    /// A run whose every expert layer was promoted has no session left, but it is not a run that
+    /// never paged: the aliases say the layers are resident. That is what the line below reports.
     pub fn print_moe_pager_stats(&self) {
-        if let Some(s) = self.moe_pager.lock().unwrap().as_mut() {
-            if let Err(e) = s.flush_trace() {
-                tracing::warn!("[moe pager] {e}");
+        let promoted = !self.weight_aliases.read().unwrap().is_empty();
+        match self.moe_pager.lock().unwrap().as_mut() {
+            Some(s) => {
+                if let Err(e) = s.flush_trace() {
+                    tracing::warn!("[moe pager] {e}");
+                }
+                s.print_stats_if_enabled();
             }
-            s.print_stats_if_enabled();
+            None if promoted && self.cfg().paging.stats => {
+                tracing::info!("[moe pager] all expert layers resident; pager session dropped");
+            }
+            None => {}
         }
     }
 
@@ -4151,13 +5267,28 @@ impl VulkanBackend {
     /// Create a `vk::Buffer` + gpu-allocator sub-allocation of the requested size/location.
     /// Device-local VRAM: total heap size and currently-available bytes. `available` comes from
     /// VK_EXT_memory_budget (live, accounts for other processes + our own allocations) when the
-    /// extension is present; otherwise it falls back to the total heap size (best effort).
+    /// extension is present, held at `budget_ceiling` where installed (the Mesa ANV
+    /// unified-memory probe where the driver's free figure does not drop with our own
+    /// allocations, and the Windows WDDM discrete 85% device-local heap cap where idle
+    /// `heapBudget` dynamically contracts under heavy allocation); otherwise it falls back to the
+    /// total heap size (best effort).
     /// NOTE: the extension's `heapBudget` is a CEILING (how much this process may use in total),
     /// not free bytes — live free = `heapBudget - heapUsage`. Reporting the raw budget here once
     /// made `available` sit ~constant while we allocated GBs, which let the VRAM guard sail past
     /// a 53 GiB KV cache into VK_ERROR_DEVICE_LOST.
     pub fn vram(&self) -> VramInfo {
-        vram_info(&self.shared)
+        vram_info(&self.shared, true)
+    }
+
+    /// [`vram`](Self::vram) as the driver reports it, without the ceiling this backend holds the
+    /// reading at where the driver's free figure does not drop with its own allocations: the
+    /// figure a backend opened now would start from. For measuring what the device holds (a test
+    /// building a `kernels.vulkan.vram_limit` on the memory in use reads it over time on one
+    /// backend); every admission and sizing decision reads [`vram`](Self::vram). Hidden: only a
+    /// test calls it.
+    #[doc(hidden)]
+    pub fn driver_vram(&self) -> VramInfo {
+        vram_info(&self.shared, false)
     }
 
     /// Bytes a new device-local allocation may still take before `check_vram_budget` REFUSES it:
@@ -4178,12 +5309,11 @@ impl VulkanBackend {
         self.vram().alloc_room()
     }
 
-    /// [`kv_spill_armed`] for this backend: whether a `[[kv.window]]` is declared at all (the
-    /// only thing that arms a spill), whether it is unified-memory, and whether its driver
-    /// reports a live budget.
+    /// [`kv_spill_armed`] for this backend: its `kv.overflow`, whether it is unified-memory, and
+    /// whether its driver reports a live budget.
     fn spill_armed(&self) -> bool {
         kv_spill_armed(
-            matches!(kv_spill_plan(&self.cfg), Ok(Some(_))),
+            kv_overflow_enabled(&self.cfg),
             self.shared.caps.unified_memory,
             self.shared.has_mem_budget,
         )
@@ -4281,15 +5411,16 @@ impl VulkanBackend {
 
     /// [`check_vram_budget`](Self::check_vram_budget) for what an allocation commits (see
     /// [`pool::Commit`]). The live budget counts every gpu-allocator block whole from the moment
-    /// it is opened, so a pooled buffer that lands in an open block's free space is charged
-    /// nothing, and is let through unasked, while one that opens a block is charged the whole
-    /// block, whatever its own size. Exact as far as the ledger of shared blocks (`pool`) is
-    /// exact; `make_buf_ex` runs it under the pool's lock, so no other allocation can take the
-    /// free range it counted on. The live budget it reads can still move between the check and
-    /// the allocation: with other processes, and with this process's own allocations that do not
-    /// go through the pool and so do not wait for its lock — the unified-memory spill and
-    /// `INFR_KV_OVERFLOW`'s host KV (`alloc_vram_mapped`), and P2P exports and imports (`p2p.rs`)
-    /// — made on another thread.
+    /// it is opened (held at the budget at open where the driver's own figure does not:
+    /// [`VulkanShared::budget_ceiling`]), so a pooled buffer that lands in an open block's free
+    /// space is charged nothing, and is let through unasked, while one that opens a block is
+    /// charged the whole block, whatever its own size. Exact as far as the ledger of shared blocks
+    /// (`pool`) is exact; `make_buf_ex` runs it under the pool's lock, so no other allocation can
+    /// take the free range it counted on. The live budget it reads can still move between the
+    /// check and the allocation: with other processes, and with this process's own allocations
+    /// that do not go through the pool and so do not wait for its lock — the unified-memory spill
+    /// and `INFR_KV_OVERFLOW`'s host KV (`alloc_vram_mapped`), and P2P exports and imports
+    /// (`p2p.rs`) — made on another thread.
     fn check_vram_commit(&self, commit: pool::Commit) -> Result<()> {
         if self.cfg.kernels.vulkan.no_vram_guard {
             return Ok(());
@@ -4341,17 +5472,29 @@ impl VulkanBackend {
         )))
     }
 
-    /// Non-erroring budget probe: would a device-local allocation of `want` bytes fit under the SAME
-    /// budget [`check_vram_budget`](Self::check_vram_budget) enforces? The VRAM-first KV window
-    /// path (`make_alloc`'s `KvCache` arm with a `[[kv.window]]` plan) needs "would this fit?" to choose
-    /// VRAM vs host placement, not "error if not" — but it must agree with the guard to the byte, so
-    /// this and the guard share `GUARD_HEADROOM` and the same `used`/`budget` math. A `true` here
-    /// means `check_vram_budget(want)` returns `Ok` (the guard errors iff this returns `false`);
-    /// unlike the guard it ignores `INFR_NO_VRAM_GUARD` and the sub-MiB skip — it is a placement
-    /// decision, not a safety gate, so it always reports the honest budget answer.
-    fn vram_budget_fits(&self, want: u64) -> bool {
+    /// Whether `INFR_KV_OVERFLOW`'s VRAM-first placement keeps a KV buffer of `bytes` in device
+    /// memory: [`kv_stays_in_vram`] over the used/budget figures
+    /// [`check_vram_budget`](Self::check_vram_budget) reads, this backend's KV tally and cap, the
+    /// buffer priced at what `Backend::kv_alloc_cost` says the device commits for it, and the
+    /// session's spill reserve held free. It prices the buffer at that commitment where the guard
+    /// checks the driver's `requirements.size` for it, and it ignores `INFR_NO_VRAM_GUARD` and the
+    /// sub-MiB skip — a placement decision, not a safety gate — so a `true` with a zero reserve is
+    /// the guard's admission only as far as the two sizes agree (B13: the driver can take a few KB
+    /// more), and a VRAM allocation the guard then refuses goes to system RAM instead.
+    fn kv_stays_in_vram(&self, bytes: u64) -> bool {
         let (_, used, budget) = self.budget_snapshot();
-        used.saturating_add(want) <= budget
+        let committed = self.shared.kv_alloc_cost().0.committed(bytes);
+        let reserve = self.shared.kv_spill_reserve.load(Ordering::Relaxed);
+        let cap = kv_overflow_vram_cap(&self.cfg);
+        kv_stays_in_vram(
+            used,
+            budget,
+            reserve,
+            committed,
+            &self.shared.kv_spill,
+            cap,
+            bytes,
+        )
     }
 
     /// The device memory snapshot the guard decides against, with the bytes it counts as used
@@ -4413,6 +5556,16 @@ impl VulkanBackend {
         if budget_check {
             self.check_vram_budget(requirements.size)?;
         }
+        // The host writes and reads this memory through `ptr` with no flush or invalidate.
+        let mp = unsafe {
+            self.shared
+                .instance
+                .get_physical_device_memory_properties(self.shared.physical_device)
+        };
+        check_host_mappable(
+            &format!("a mapped allocation in memory type {ty}"),
+            mp.memory_types[ty as usize].property_flags,
+        )?;
 
         let mut flags_info =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -4483,7 +5636,6 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr,
             act_bytes: 0,
-            kv_live: None,
         })
     }
 
@@ -4491,66 +5643,9 @@ impl VulkanBackend {
         self.make_buf_ex(size, location, label, false, false)
     }
 
-    /// Place one KV buffer by `plan`: device-local while it fits the device part and the VRAM guard,
-    /// else host. Each memory's bytes are claimed BEFORE the allocation (atomically, so racing
-    /// allocations cannot jointly pass a limit), the claim follows the buffer until it drops, and a
-    /// failed allocation returns it.
-    ///
-    /// The VRAM probe agrees with the guard to the byte, but the rounding slop at the exact budget
-    /// edge can still fail the allocation, so a device failure spills to host rather than erroring:
-    /// the point of a host plan is to degrade, never to hard-fail. The device part gates KV
-    /// placement alone, never the real guard, which keeps protecting weights and activations.
-    fn alloc_kv_planned(
-        &self,
-        bytes: usize,
-        plan: infr_core::config::WindowPlan,
-    ) -> Result<VkBuffer> {
-        let tally = &self.shared.kv_spill;
-        let size = bytes as u64;
-        if let Ok(claim) = tally.claim(KvMemory::Device, size, plan.device_cap) {
-            if self.vram_budget_fits(size) {
-                if let Ok(buf) =
-                    self.make_buf_ex(bytes, MemoryLocation::GpuOnly, "kv-cache", false, true)
-                {
-                    if kv_memory(&buf.backing) == KvMemory::Device {
-                        return Ok(keep_kv(buf, claim));
-                    }
-                    // A unified-memory part answered from its host heap: that is the host tier's.
-                    drop(claim);
-                    let claim = self.claim_kv_host(size, plan.host_cap)?;
-                    return Ok(keep_kv(buf, claim));
-                }
-            }
-        }
-        let claim = self.claim_kv_host(size, plan.host_cap)?;
-        let buf = self.alloc_kv_host(bytes)?;
-        Ok(keep_kv(buf, claim))
-    }
-
-    /// Claim `size` bytes of the host window, refusing past its `size`. Without a host window
-    /// there is nowhere to spill, which is its own error.
-    fn claim_kv_host(&self, size: u64, host_cap: Option<u64>) -> Result<KvClaim<'_>> {
-        let Some(cap) = host_cap else {
-            return Err(be(format!(
-                "the vram kv window has no room for another {size} bytes of KV cache and no host \
-                 window is declared to take them: grow the vram window's `size` or add a \
-                 `[[kv.window]]` with `backend = \"host\"`"
-            )));
-        };
-        self.shared
-            .kv_spill
-            .claim(KvMemory::Host, size, Some(cap))
-            .map_err(|held| {
-                be(format!(
-                    "the host kv window (size {cap} bytes) cannot take another {size} bytes of KV \
-                     cache: {held} bytes are already placed in it"
-                ))
-            })
-    }
-
     /// Allocate one KV-cache buffer in SYSTEM RAM (host-visible, non-device-local heap) WITH a
-    /// device address — the `host` window's path. The KV read seam is 100%
-    /// `bufferDeviceAddress` (issue #74: `attn_partial`/`attention_kv`/dequant read K/V only
+    /// device address — the opt-in `INFR_KV_OVERFLOW` path. The KV read seam is 100%
+    /// `bufferDeviceAddress` (issue #74: `attn_partial`/`attn_kv`/dequant read K/V only
     /// through `k_addr`/`v_addr` pointers), so a KV buffer whose bytes live off-device is read by
     /// attention over PCIe with NO shader change; only the store→read barrier's inert bound
     /// descriptors still bind the same buffer, which is valid on any heap. Same bytes, different
@@ -4564,8 +5659,8 @@ impl VulkanBackend {
     fn alloc_kv_host(&self, size: usize) -> Result<VkBuffer> {
         let ty =
             self.shared.host_overflow_type.ok_or_else(|| {
-                be("host KV placement (a host `[[kv.window]]`) is set but this device exposes no host-visible non-device-local \
-                memory type to place the KV cache in — remove the window to run in VRAM".to_string())
+                be("INFR_KV_OVERFLOW set but this device exposes no host-visible non-device-local \
+                memory type to place the KV cache in — unset it to run in VRAM".to_string())
             })?;
         // KV buffers are addressed by device address (issue #74), so this buffer needs the
         // SHADER_DEVICE_ADDRESS usage exactly like the VRAM KV path (`make_buf_ex(.., true)`).
@@ -4584,7 +5679,7 @@ impl VulkanBackend {
         if requirements.memory_type_bits & (1 << ty) == 0 {
             unsafe { self.shared.device.destroy_buffer(buffer, None) };
             return Err(be(
-                "host KV placement: the host-visible overflow memory type is not compatible with a \
+                "INFR_KV_OVERFLOW: the host-visible overflow memory type is not compatible with a \
                  KV storage buffer on this device"
                     .to_string(),
             ));
@@ -4641,7 +5736,11 @@ impl VulkanBackend {
         let mut guard = self.bda_weight_arena.lock().unwrap();
         let arena = guard.get_or_insert_with(BdaWeightArena::default);
 
-        // Reuse older tails after exact-sized blocks.
+        // First-fit over ALL open blocks, not just the last: a big tensor opens an exact-size
+        // (fully consumed) block, so last-block-only would strand every earlier block's tail and
+        // open a fresh `BDA_BLOCK_MIN` block for EACH tiny tensor that follows a big one — ~64 MiB
+        // stranded per norm gamma, GiBs across a model's layers (caught live: Qwen3-30B-A3B
+        // tripped the VRAM guard flag-on while fitting comfortably flag-off).
         for b in arena.blocks.iter_mut() {
             let off = b.cursor.div_ceil(BDA_WEIGHT_ALIGN) * BDA_WEIGHT_ALIGN;
             if off + want <= b.size {
@@ -4658,12 +5757,16 @@ impl VulkanBackend {
                     // `sub_offset` — no own address needed here.
                     own_addr: None,
                     act_bytes: 0,
-                    kv_live: None,
                 });
             }
         }
 
-        let block_bytes = bda_weight_block_size(want, self.shared.max_mem_alloc_size);
+        // The current block (if any) has no room: open a fresh dedicated block sized to the
+        // request, floored at `BDA_BLOCK_MIN` and capped at `max_mem_alloc_size` — a whole
+        // multi-GiB model can't be one `vkAllocateMemory`, same reasoning as `WeightArena`'s block
+        // cap. A single tensor bigger than the cap can't be placed at all; report it rather than
+        // silently truncating.
+        let block_bytes = want.max(BDA_BLOCK_MIN).min(self.shared.max_mem_alloc_size);
         if want > block_bytes {
             return Err(be(format!(
                 "resident-BDA weight tensor ({want} bytes) exceeds max_mem_alloc_size ({} bytes) \
@@ -4703,7 +5806,6 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr: None,
             act_bytes: 0,
-            kv_live: None,
         })
     }
 
@@ -4775,13 +5877,14 @@ impl VulkanBackend {
         };
 
         // ── UMA spill: device-local heap full, put this on the other heap ─────────────────────
-        // UNIFIED-MEMORY PARTS ONLY (`uma_overflow_type` is `None` on every discrete GPU, so a
-        // dGPU never even evaluates this — it falls straight through to gpu-allocator exactly as
+        // UNIFIED-MEMORY PARTS ONLY (`uma_overflow_type` is `None` on every discrete GPU, so a dGPU
+        // never even evaluates this — it falls straight through to gpu-allocator exactly as
         // before). Once the synthetic device-local heap is full, gpu-allocator would keep resolving
         // GpuOnly to it and RADV would keep saying yes, right up until the kernel can't validate
         // the buffer list and the SUBMIT dies. Place the overflow on the non-device-local heap
-        // instead: same DDR, same bandwidth on an APU. See `probe_uma_overflow_type`. Decided
-        // before the guard, which charges a spilled buffer the memory of its own it takes.
+        // instead: the same DDR on an APU, though not read as fast under every driver (see
+        // `probe_uma_overflow_type`). Decided before the guard, which charges a spilled buffer the
+        // memory of its own it takes.
         let spill = match (location, self.shared.uma_overflow_type) {
             (MemoryLocation::GpuOnly, Some(ty)) => {
                 // Leave the device-local heap a little slack rather than filling it to the last
@@ -4862,6 +5965,18 @@ impl VulkanBackend {
                 unsafe { self.shared.device.destroy_buffer(buffer, None) };
             })?;
 
+        // A host-visible location is one the host reads or writes through the mapping.
+        // gpu-allocator asks for a coherent type there; this holds the rule whatever it picks.
+        if location != MemoryLocation::GpuOnly {
+            if let Err(e) = check_host_mappable(label, allocation.memory_properties()) {
+                unsafe { self.shared.device.destroy_buffer(buffer, None) };
+                return Err(match self.shared.pool.free(allocation) {
+                    Ok(()) => e,
+                    Err(fe) => be(format!("{e} (freeing its allocation also failed: {fe})")),
+                });
+            }
+        }
+
         let bound = unsafe {
             self.shared
                 .device
@@ -4915,7 +6030,6 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr,
             act_bytes: 0,
-            kv_live: None,
         })
     }
 
@@ -5021,15 +6135,44 @@ impl VulkanBackend {
         // (another thread may allocate between them), and only KV allocations are admitted this
         // way — any other class past the limit still fails inside the driver.
         if usage == BufferUsage::KvCache {
-            // Opt-in overflow (issue: KV-in-system-RAM), VRAM-FIRST: keep this KV buffer resident in
-            // device-local VRAM while it fits the guard's budget; once VRAM is full, place it — and,
-            // since the budget only shrinks as later buffers land, every subsequent one — in host RAM,
-            // read by attention over PCIe via its device address (the read seam is 100% BDA — see
-            // `alloc_kv_host`). This bounds PCIe cost to the overflow tail instead of paying it on the
-            // whole cache; whole-host (slice-1 behavior) is now just the case where nothing fits.
-            // Off by default ⇒ unchanged device-local VRAM KV.
-            if let Some(plan) = kv_spill_plan(&self.cfg)? {
-                return self.alloc_kv_planned(bytes, plan);
+            admit_memory_allocation(
+                self.memory_allocations_bound(),
+                || self.device_memory_allocations(),
+                self.shared.max_memory_allocations,
+            )?;
+            // Opt-in overflow (issue: KV-in-system-RAM), VRAM-FIRST: keep this KV buffer resident
+            // in device-local VRAM while it leaves the session's spill reserve free (what the run
+            // allocates after its cache: activations, the driver's pipelines); else place it in
+            // host RAM, read by attention over PCIe via its device address (the read seam is 100%
+            // BDA — see `alloc_kv_host`). This bounds PCIe cost to the overflow tail instead of
+            // paying it on the whole cache; whole-host (slice-1 behavior) is now just the case
+            // where nothing fits. Off by default ⇒ unchanged device-local VRAM KV.
+            if self.spill_armed() {
+                // The placement reads the guard's own budget (`kv_stays_in_vram`), so a `true` here
+                // with any reserve means the VRAM alloc's own guard will pass. Guard against the
+                // rounding slop between the requested `bytes` and the allocation's aligned size at
+                // the exact budget edge by treating a VRAM alloc failure as "spill it" rather than
+                // propagating — the whole point of overflow mode is to degrade to host, never to
+                // hard-error.
+                //
+                // `INFR_KV_OVERFLOW_VRAM_MB` (diagnostic) additionally caps CUMULATIVE KV-in-VRAM
+                // bytes: it forces a partial (or, at 0, whole-host) spill on a model that would
+                // otherwise fit entirely, so the mix path is exercisable on small models and the
+                // whole-host case is reproducible apples-to-apples for benchmarking. It gates ONLY
+                // this KV placement — never the real guard
+                // (`kv_stays_in_vram`/`check_vram_budget`), which keeps protecting weights +
+                // activations against true VRAM.
+                if self.kv_stays_in_vram(bytes as u64) {
+                    if let Ok(buf) =
+                        self.make_buf_ex(bytes, MemoryLocation::GpuOnly, "kv-cache", true, true)
+                    {
+                        self.shared.kv_spill.record_vram(bytes as u64);
+                        return Ok(buf);
+                    }
+                }
+                let buf = self.alloc_kv_host(bytes)?;
+                self.shared.kv_spill.record_host(bytes as u64);
+                return Ok(buf);
             }
             return self.make_buf_ex(bytes, MemoryLocation::GpuOnly, "kv-cache", true, true);
         }
@@ -5075,8 +6218,9 @@ impl VulkanBackend {
     /// copy. With `RING_SLOTS` slots in flight the host's memcpy for chunk N+1 overlaps the DMA of
     /// chunk N, instead of the old `queue_wait_idle`-after-every-tensor lockstep.
     ///
-    /// Uploads are not awaited here; [`WeightProgress::drop`] drains the ring, which happens long
-    /// before any forward is submitted.
+    /// Uploads are not awaited here. Each copy ends with a barrier to later compute and copies on
+    /// the queue; a recorder waits for the copies still in flight before it records
+    /// ([`VulkanShared::settle_staging_ring`]), and [`WeightProgress::drop`] drains the ring.
     ///
     /// `dst_base` is added to every chunk's destination offset — `0` for an ordinary weight buffer
     /// (the tensor owns `dst_buf` outright, so its region starts at byte 0), or a resident-BDA
@@ -5134,6 +6278,26 @@ impl VulkanBackend {
                         size: n as u64,
                     }],
                 );
+                // Make the copy visible to every later compute read and copy on the queue: a
+                // recorder opens with no barrier of its own, and its first dispatch may read
+                // this weight.
+                let mb = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE
+                            | vk::AccessFlags::TRANSFER_READ
+                            | vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[mb],
+                    &[],
+                    &[],
+                );
                 device
                     .end_command_buffer(cmd)
                     .map_err(|e| be(format!("staging ring end_command_buffer: {e}")))?;
@@ -5153,6 +6317,14 @@ impl VulkanBackend {
 
     /// Allocate the staging ring's slots, command buffers and fences — ONCE per load.
     fn make_staging_ring(&self) -> Result<StagingRing> {
+        self.staging_ring_with(|| {
+            self.make_buf(RING_SLOT_BYTES, MemoryLocation::CpuToGpu, "upload_staging")
+        })
+    }
+
+    /// [`Self::make_staging_ring`] with each slot's buffer made by `slot`, so the placement probe
+    /// (`uma_probe.rs`) can put the slots in a memory type of its choosing.
+    fn staging_ring_with(&self, mut slot: impl FnMut() -> Result<VkBuffer>) -> Result<StagingRing> {
         let device = &self.shared.device;
         let pool = *self.shared.cmd_pool.lock().unwrap();
         let cmds = unsafe {
@@ -5168,11 +6340,7 @@ impl VulkanBackend {
         let mut bufs = Vec::with_capacity(RING_SLOTS);
         let mut fences = Vec::with_capacity(RING_SLOTS);
         for _ in 0..RING_SLOTS {
-            bufs.push(self.make_buf(
-                RING_SLOT_BYTES,
-                MemoryLocation::CpuToGpu,
-                "upload_staging",
-            )?);
+            bufs.push(slot()?);
             fences.push(
                 unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
                     .map_err(|e| be(format!("staging ring create_fence: {e}")))?,
@@ -5243,8 +6411,8 @@ impl VulkanBackend {
 
         f(cmd);
 
-        unsafe { device.end_command_buffer(cmd) }
-            .map_err(|e| be(format!("end_command_buffer: {e}")))?;
+        // `download` reads its staging copy on the host once this returns.
+        unsafe { end_for_host(device, cmd) }.map_err(|e| be(format!("end_command_buffer: {e}")))?;
 
         let cmds = [cmd];
         // The wait fence rides on this submit. A submit that failed with an ordinary error queued
@@ -5321,8 +6489,45 @@ impl Backend for VulkanBackend {
         self.shared.caps.clone()
     }
 
+    /// `VK_EXT_memory_budget` present: the free figure the guard reads is live, so the delta the
+    /// safe-point MoE promotion policy measures is meaningful (plan 14 Q).
+    fn live_budget(&self) -> bool {
+        self.shared.has_mem_budget
+    }
+
+    fn moe_paged_layers(&self) -> Vec<infr_core::backend::PagedMoeLayer> {
+        self.paged_moe_layers()
+    }
+
+    /// [`VulkanBackend::promote_moe_layer`], after which the layer leaves the live paged set the
+    /// policy reads (plan 14 Q) — including when the pager no longer holds it, so a stale entry
+    /// cannot be asked for on every safe point.
+    fn promote_paged_moe_layer(&self, layer: usize, buf_ids: &[usize]) -> Result<()> {
+        VulkanBackend::promote_moe_layer(self, buf_ids)?;
+        let mut table = self.moe_paged_layers.lock().unwrap();
+        if let Some(entry) = table.get_mut(layer) {
+            if entry.0 == buf_ids {
+                *entry = (Vec::new(), 0);
+            }
+        }
+        Ok(())
+    }
+
     fn kv_alloc_cost(&self) -> KvAllocCost {
         self.shared.kv_alloc_cost().0
+    }
+
+    /// The coopmat prefill kernels read KV in `NONFA_KV_TILE`-row tiles and the flash kernels in
+    /// `FLASH_KV_TILE` ones, and their read-fit gate admits a kernel only when the padded read
+    /// width fits the cache's row capacity. A cache sized for a context that is not already a
+    /// multiple of the largest tile therefore refuses both for the last tile's worth of rows —
+    /// which is exactly the short-suffix-prefill-at-depth shape (a 32000-token context pads to
+    /// 32064 rows against a 32024-row cache, so the deep rows fell back to the split-K partial).
+    /// Rounding the capacity up to the largest tile costs under one tile of rows per layer and
+    /// makes every prefill that fits the context read-fit, as Metal's caches already are
+    /// (`infr_metal::policy::KV_ROW_ALIGN`).
+    fn kv_row_align(&self) -> usize {
+        crate::recorder::NONFA_KV_TILE
     }
 
     fn weight_progress(
@@ -5400,111 +6605,6 @@ impl Backend for VulkanBackend {
 
     /// persistent mapped pointer.  Otherwise, creates a temporary staging buffer,
     /// writes there, then submits a `cmd_copy_buffer` to the compute queue.
-    fn upload_at(&self, dst: &dyn Buffer, offset: usize, src: &[u8]) -> Result<()> {
-        let vk_dst = as_vk_buf(dst)?;
-        let end = offset
-            .checked_add(src.len())
-            .ok_or_else(|| be("upload_at: range overflows"))?;
-        check_extent("upload_at", "into", end, vk_dst.size)?;
-        let base = vk_dst.sub_offset as u64 + offset as u64;
-        if let Some(ptr) = vk_dst.mapped_ptr() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(offset), src.len());
-            }
-            return Ok(());
-        }
-        let staging = self.make_buf(src.len(), MemoryLocation::CpuToGpu, "upload_at_staging")?;
-        let stg_ptr = staging
-            .mapped_ptr()
-            .ok_or_else(|| be("staging buffer is not mapped"))?;
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), stg_ptr, src.len()) };
-        let (stg_buf, dst_buf) = (staging.buffer, vk_dst.buffer);
-        let size = src.len() as u64;
-        let shared = Arc::clone(&self.shared);
-        self.one_shot(move |cmd| {
-            let region = vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: base,
-                size,
-            };
-            unsafe {
-                shared
-                    .device
-                    .cmd_copy_buffer(cmd, stg_buf, dst_buf, &[region])
-            };
-        })
-    }
-
-    fn download_at(&self, src: &dyn Buffer, offset: usize, dst: &mut [u8]) -> Result<()> {
-        let vk_src = as_vk_buf(src)?;
-        let end = offset
-            .checked_add(dst.len())
-            .ok_or_else(|| be("download_at: range overflows"))?;
-        check_extent("download_at", "out of", end, vk_src.size)?;
-        let base = vk_src.sub_offset as u64 + offset as u64;
-        if let Some(ptr) = vk_src.mapped_ptr() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    ptr.add(offset) as *const u8,
-                    dst.as_mut_ptr(),
-                    dst.len(),
-                )
-            };
-            return Ok(());
-        }
-        let staging = self.make_buf(dst.len(), MemoryLocation::GpuToCpu, "download_at_staging")?;
-        let (src_buf, stg_buf) = (vk_src.buffer, staging.buffer);
-        let size = dst.len() as u64;
-        let shared = Arc::clone(&self.shared);
-        self.one_shot(move |cmd| {
-            let region = vk::BufferCopy {
-                src_offset: base,
-                dst_offset: 0,
-                size,
-            };
-            unsafe {
-                shared
-                    .device
-                    .cmd_copy_buffer(cmd, src_buf, stg_buf, &[region])
-            };
-        })?;
-        let ptr = staging
-            .mapped_ptr()
-            .ok_or_else(|| be("readback staging is not mapped"))? as *const u8;
-        unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len()) };
-        Ok(())
-    }
-
-    fn copy_buffer_at(
-        &self,
-        src: &dyn Buffer,
-        src_offset: usize,
-        dst: &dyn Buffer,
-        dst_offset: usize,
-        bytes: usize,
-    ) -> Result<()> {
-        let (s, d) = (as_vk_buf(src)?, as_vk_buf(dst)?);
-        let s_end = src_offset
-            .checked_add(bytes)
-            .ok_or_else(|| be("copy_buffer_at: source range overflows"))?;
-        let d_end = dst_offset
-            .checked_add(bytes)
-            .ok_or_else(|| be("copy_buffer_at: destination range overflows"))?;
-        check_extent("copy_buffer_at", "out of", s_end, s.size)?;
-        check_extent("copy_buffer_at", "into", d_end, d.size)?;
-        let (sb, db) = (s.buffer, d.buffer);
-        let so = s.sub_offset as u64 + src_offset as u64;
-        let do_ = d.sub_offset as u64 + dst_offset as u64;
-        self.one_shot(move |cmd| unsafe {
-            let region = vk::BufferCopy {
-                src_offset: so,
-                dst_offset: do_,
-                size: bytes as u64,
-            };
-            self.shared.device.cmd_copy_buffer(cmd, sb, db, &[region]);
-        })
-    }
-
     fn upload(&self, dst: &dyn Buffer, src: &[u8]) -> Result<()> {
         // Poisoned: the GPU may still be using that memory (see `gpu_wait`).
         self.shared.live()?;
@@ -5516,9 +6616,10 @@ impl Backend for VulkanBackend {
         // ── Direct write: any PERSISTENTLY MAPPED destination ─────────────────────────────────
         // Host-visible staging/readback buffers, AND a UMA overflow-spill buffer (`Backing::Vram`):
         // the host writes straight through the mapped pointer. One pass over the bytes, no staging
-        // buffer, no `vkCmdCopyBuffer`, no queue stall. The memory is HOST_COHERENT so no explicit
-        // flush is needed, and the host writes are made visible to the device by the implicit
-        // host-write domain operation that `vkQueueSubmit` performs.
+        // buffer, no `vkCmdCopyBuffer`, no queue stall. The memory is HOST_COHERENT (`mapped_ptr`
+        // hands out no other mapping) so no explicit flush is needed, and the host writes are
+        // made visible to the device by the implicit host-write domain operation that
+        // `vkQueueSubmit` performs.
         if let Some(ptr) = vk_dst.mapped_ptr() {
             copy_to_mapped(src, ptr);
             return Ok(());
@@ -5575,9 +6676,9 @@ impl Backend for VulkanBackend {
     /// one_shot copy + `queue_wait_idle` PER TOKEN — the exact per-token full-sync cost `read_pos0`
     /// already dodges for `positions`. The mapped read carries the same contract the `GpuToCpu`
     /// path always had: the caller must have completed the GPU work that wrote `src` (every decode
-    /// site does — `execute`/`replay` end in a wait on their last submit's fence; the buffers are
-    /// HOST_COHERENT so
-    /// the write is visible with no explicit invalidate).
+    /// site does — `execute`/`replay` end in a wait on their last submit's fence). That command
+    /// buffer ends with the host-read dependency (`end_for_host`), and the memory is
+    /// HOST_COHERENT, so the write is visible with no explicit invalidate.
     fn download(&self, src: &dyn Buffer, dst: &mut [u8]) -> Result<()> {
         // Poisoned: the memory may be what dropped work never wrote (see `gpu_wait`).
         self.shared.live()?;
@@ -5617,7 +6718,8 @@ impl Backend for VulkanBackend {
                 };
             })?;
 
-            // GPU→staging transfer is complete (`one_shot` waited for it).
+            // GPU→staging transfer is complete and available to the host (`one_shot` ends with
+            // `end_for_host` and waited for it).
             let ptr = staging
                 .mapped_ptr()
                 .ok_or_else(|| be("readback staging is not mapped"))?
@@ -5633,16 +6735,12 @@ impl Backend for VulkanBackend {
     /// partial split is visible. All-resident (nothing spilled) and all-spilled (slice-1 whole-host)
     /// are both reported. Nothing printed with the flag off or when no KV was allocated.
     fn kv_overflow_report(&self) {
-        if !matches!(kv_spill_plan(&self.cfg), Ok(Some(_))) {
+        if !self.spill_armed() {
             return;
         }
         if let Some(line) = spill_report_line(self.shared.kv_spill.counts(), &KV_SPILL, fmt_bytes) {
             tracing::info!("{line}");
         }
-    }
-
-    fn kv_placement(&self) -> Option<infr_core::budget::SpillCounts> {
-        matches!(kv_spill_plan(&self.cfg), Ok(Some(_))).then(|| self.shared.kv_spill.counts())
     }
 
     /// The dyn-`Backend` spelling of [`alloc_room`](Self::alloc_room) — always `Some` here, because
@@ -5717,9 +6815,8 @@ impl Backend for VulkanBackend {
             .wait_queue_idle(&|| "the backend's outstanding work (`sync`)".to_string())
     }
 
-    /// A Q8_0 KV side here is planar (`store_q8.comp`): the codes, then every block's scale.
-    fn kv_q8_planar(&self) -> bool {
-        true
+    fn op_phase(&self, phase: infr_core::op_math::Phase) {
+        self.shared.op_math.set_phase(phase);
     }
 
     fn moe_paged(&self) -> bool {
@@ -5775,29 +6872,14 @@ impl Backend for VulkanBackend {
     }
 }
 
-// ── VK_NV_cooperative_matrix2 structs (ash 0.38 has no bindings for this extension) ──────────────
-// Field order, types and `sType` values transcribed from the locally installed
-// /usr/include/vulkan/vulkan_core.h. `#[repr(C)]` and the field ORDER are the driver ABI — do not
-// reorder. Nothing here is ever chained unless the device advertises the extension (see
-// `probe_coopmat2`), because chaining a struct a driver does not know is undefined behaviour.
+// ── VK_NV_cooperative_matrix2 property structs (ash 0.38 has no bindings for this extension) ───
+// Feature struct (`Coopmat2FeaturesNv`) lives in `vkext.rs` alongside the other post-ash feature
+// structs. Field order, types and `sType` values transcribed from `vulkan_core.h`. `#[repr(C)]`
+// and field ORDER are the driver ABI — do not reorder. Nothing here is ever chained unless the
+// device advertises the extension (see `probe_coopmat2`).
 
-const ST_COOPMAT2_FEATURES_NV: i32 = 1_000_593_000;
 const ST_COOPMAT2_FLEXIBLE_DIMENSIONS_NV: i32 = 1_000_593_001;
 const ST_COOPMAT2_PROPERTIES_NV: i32 = 1_000_593_002;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Coopmat2FeaturesNv {
-    s_type: vk::StructureType,
-    p_next: *mut std::ffi::c_void,
-    workgroup_scope: vk::Bool32,
-    flexible_dimensions: vk::Bool32,
-    reductions: vk::Bool32,
-    conversions: vk::Bool32,
-    per_element_operations: vk::Bool32,
-    tensor_addressing: vk::Bool32,
-    block_loads: vk::Bool32,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -5838,10 +6920,11 @@ type PfnGetCoopmatFlexibleDimensionsNv = unsafe extern "system" fn(
 /// the gate refuse.
 ///
 /// NOT VALIDATED against a device that PASSES the gate. The only device on this machine advertising
-/// the extension is lavapipe (the software rasterizer), and it is refused; the discrete RX 7900 XTX
-/// on RADV does not advertise it at all, so this function returns at the first line there. What has
-/// been run here is the extension-absent path and lavapipe's extension-present path — never a
-/// successful one.
+/// the extension was lavapipe (the software rasterizer), which the gate refused; the discrete
+/// RX 7900 XTX on RADV does not advertise it at all, so this function returns at the first line
+/// there. What has been run here is the extension-absent path and lavapipe's extension-present
+/// path — never a successful one. lavapipe is no longer listed (CPU devices take no `VulkanN`
+/// index), so the extension-present path is not exercised any more.
 fn probe_coopmat2(
     entry: &ash::Entry,
     instance: &ash::Instance,
@@ -5860,17 +6943,7 @@ fn probe_coopmat2(
 
     // Feature bits. ash cannot `push_next` a struct it has no `Extends` impl for, so splice it in
     // as the chain head by raw pointer — `p_next` is a public field in ash 0.38.
-    let mut feats = Coopmat2FeaturesNv {
-        s_type: vk::StructureType::from_raw(ST_COOPMAT2_FEATURES_NV),
-        p_next: std::ptr::null_mut(),
-        workgroup_scope: vk::FALSE,
-        flexible_dimensions: vk::FALSE,
-        reductions: vk::FALSE,
-        conversions: vk::FALSE,
-        per_element_operations: vk::FALSE,
-        tensor_addressing: vk::FALSE,
-        block_loads: vk::FALSE,
-    };
+    let mut feats = crate::vkext::Coopmat2FeaturesNv::default();
     let mut feat2 = vk::PhysicalDeviceFeatures2::default();
     feats.p_next = feat2.p_next;
     feat2.p_next = std::ptr::addr_of_mut!(feats).cast();
@@ -5956,6 +7029,51 @@ fn probe_coopmat2(
     probe
 }
 
+/// The tuning facts of a device that is listed but not opened (`infr devices`), for
+/// [`llc::listed`]. The facts a table row can match on are read from the physical device as an
+/// open reads them, but for the subgroup range: an open takes it from the subgroup-size-control
+/// properties only when the device enables that feature, and the listing takes it whenever the
+/// properties can be chained. `matrix_units` (the cooperative-matrix tier, which an open settles
+/// from the device's enumerated shapes, its trust rules and the config's masks) is left `false`,
+/// and `wave64` (the subgroup path) is `true` only where the config forces it. None of these
+/// changes what a listing resolves: no row that sets `device.llc_bytes` matches on the subgroup
+/// range (`llc::tests::rows_giving_the_figure_match_only_on_listed_facts` holds that), no row can
+/// match on the other two, and the figure's default reads no fact.
+fn listing_facts(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    props: &vk::PhysicalDeviceProperties,
+    cfg: &Config,
+    has_ext: &dyn Fn(&CStr) -> bool,
+) -> tuning::DeviceFacts {
+    let probe = probe_device_facts(instance, physical_device, props, has_ext);
+    let (subgroup_min, subgroup_max) = if cfg.kernels.vulkan.force_wave64 {
+        (64, 64)
+    } else {
+        (probe.subgroup_min, probe.subgroup_max)
+    };
+    tuning::DeviceFacts {
+        name: unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned(),
+        vendor_id: probe.vendor_id,
+        device_id: probe.device_id,
+        driver: probe
+            .driver_id_reported
+            .then(|| tuning::driver_name(probe.driver_id)),
+        driver_version: props.driver_version,
+        arch: tuning::arch_name(crate::caps::device_architecture(&probe)),
+        integrated: probe.integrated,
+        compute_units: crate::caps::shader_core_count(&probe),
+        subgroup_min,
+        subgroup_max,
+        wave64: cfg.kernels.vulkan.force_wave64,
+        max_shared_memory: props.limits.max_compute_shared_memory_size,
+        matrix_units: false,
+        dot_accelerated: probe.dot4x8_signed_accelerated,
+    }
+}
+
 /// Read the device facts [`crate::caps`]'s decisions are stated over — the PROBE half of the
 /// capability split. No policy here: every field is a straight copy of a Vulkan query result.
 ///
@@ -5967,9 +7085,9 @@ fn probe_coopmat2(
 fn probe_device_facts(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
+    base: &vk::PhysicalDeviceProperties,
     has_ext: &dyn Fn(&CStr) -> bool,
 ) -> crate::caps::DeviceProbe {
-    let base = unsafe { instance.get_physical_device_properties(physical_device) };
     let (major, minor) = (
         vk::api_version_major(base.api_version),
         vk::api_version_minor(base.api_version),
@@ -6040,6 +7158,7 @@ fn probe_device_facts(
         dot4x8_mixed_accelerated: intdot
             .integer_dot_product4x8_bit_packed_mixed_signedness_accelerated
             != 0,
+        has_shader_float8: has_ext(c"VK_EXT_shader_float8"),
         has_coopmat_ext: has_ext(c"VK_KHR_cooperative_matrix"),
         has_nv_sm_builtins: want_nv_sm,
         warps_per_sm: nv_sm.shader_warps_per_sm,
@@ -6074,6 +7193,25 @@ pub(crate) fn test_config() -> Config {
         .dev
         .clone();
     cfg
+}
+
+/// The Vulkan devices the environment lists (GPUs only: CPU devices take no `VulkanN` index), for
+/// the unit tests that use more than one device; `None`, saying so, when the listing fails
+/// ([`infr_testkit::gpu_devices_or_skip_noted`]).
+#[cfg(test)]
+pub(crate) fn test_gpus() -> Option<Vec<DeviceInfo>> {
+    infr_testkit::gpu_devices_or_skip_noted(VulkanBackend::enumerate_devices_from_env(), |d| {
+        d.is_default_pick
+    })
+}
+
+/// `Capabilities::i8_dot`: the device has the packed int8 dot (`enabled`: detected, and not masked
+/// by `kernels.vulkan.i8_dot`) and the `device.i8_dot` tuning parameter lets the kernels use it.
+/// The parameter gates use only: the tuning is resolved after the extension list is built, so the
+/// device keeps `VK_KHR_shader_integer_dot_product` enabled either way. Pure, so the rule is
+/// testable without a GPU.
+fn i8_dot_in_use(enabled: bool, tuned: &tuning::Tuning) -> bool {
+    enabled && tuned.i8_dot
 }
 
 /// Whether the initial submit cap protects prefill only (`VulkanShared::split_prefill_only`): only
@@ -6211,7 +7349,7 @@ pub(crate) struct ForwardClock {
 impl ForwardClock {
     /// The time this forward is judged by: its summed GPU segment time, or its wall time when any
     /// of its segments went untimed.
-    fn busy_ns(&self, be_: &VulkanBackend) -> u64 {
+    pub(crate) fn busy_ns(&self, be_: &VulkanBackend) -> u64 {
         let untimed = be_.shared.untimed_segments.load(Ordering::Relaxed) - self.untimed;
         if untimed > 0 {
             self.wall.elapsed().as_nanos() as u64
@@ -6673,6 +7811,221 @@ mod tests {
         TEST_BIND_LIMIT.with(|l| l.set(None));
     }
 
+    /// The host reads and writes mappings without flushing or invalidating them, so only memory
+    /// both host-visible and host-coherent counts as mappable.
+    #[test]
+    fn host_mappable_memory_is_host_visible_and_coherent() {
+        use vk::MemoryPropertyFlags as F;
+        let cases = [
+            (F::HOST_VISIBLE | F::HOST_COHERENT, true),
+            (F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, true),
+            (F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT, true),
+            (F::HOST_VISIBLE, false),
+            (F::HOST_VISIBLE | F::HOST_CACHED, false),
+            (F::DEVICE_LOCAL | F::HOST_VISIBLE, false),
+            (F::HOST_COHERENT, false),
+            (F::DEVICE_LOCAL, false),
+        ];
+        for (flags, want) in cases {
+            assert_eq!(host_mappable(flags), want, "{flags:?}");
+            assert_eq!(
+                check_host_mappable("probe", flags).is_ok(),
+                want,
+                "{flags:?}"
+            );
+        }
+        let err = check_host_mappable("staging", F::HOST_VISIBLE | F::HOST_CACHED)
+            .expect_err("a non-coherent type must be refused")
+            .to_string();
+        assert!(
+            err.contains("staging") && err.contains("HOST_CACHED"),
+            "the refusal names the allocation and the memory's flags: {err}"
+        );
+    }
+
+    /// The overflow and KV-overflow placements map their memory, so their type search passes over
+    /// a host-visible type that is not coherent, even when it comes first.
+    #[test]
+    fn overflow_type_skips_non_coherent_host_memory() {
+        use vk::MemoryPropertyFlags as F;
+        let mut mp = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 3,
+            memory_heap_count: 2,
+            ..Default::default()
+        };
+        mp.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        mp.memory_heaps[0].size = 1 << 30;
+        mp.memory_heaps[1].size = 1 << 30;
+        mp.memory_types[0] = vk::MemoryType {
+            property_flags: F::DEVICE_LOCAL,
+            heap_index: 0,
+        };
+        mp.memory_types[1] = vk::MemoryType {
+            property_flags: F::HOST_VISIBLE | F::HOST_CACHED,
+            heap_index: 1,
+        };
+        mp.memory_types[2] = vk::MemoryType {
+            property_flags: F::HOST_VISIBLE | F::HOST_COHERENT,
+            heap_index: 1,
+        };
+        assert_eq!(probe_uma_overflow_type(&mp), Some(2));
+        mp.memory_type_count = 2;
+        assert_eq!(probe_uma_overflow_type(&mp), None);
+    }
+
+    /// Every command buffer whose writes the host reads ends through `end_for_host`, so a host
+    /// read after its wait sees what the GPU wrote. No test can watch the missing dependency fail
+    /// on the AMD drivers here, so this holds the rule in the source: a raw `end_command_buffer`
+    /// call, in any spelling (`device.end_command_buffer(..)`,
+    /// `ash::Device::end_command_buffer(..)`, `(device.fp_v1_0().end_command_buffer)(..)`, a call
+    /// split after the method name), is allowed only in the functions listed, where the host reads
+    /// nothing back.
+    #[test]
+    fn submitted_command_buffers_end_with_the_host_read_dependency() {
+        // Split so this file's own copy of it is not counted.
+        const METHOD: &str = concat!("end_command", "_buffer");
+        // Whether a source line calls the method: `.end_command_buffer(` or a path call
+        // (`ash::Device::end_command_buffer(`) with any whitespace before the parenthesis, the raw
+        // function pointer (`(device.fp_v1_0().end_command_buffer)(..)`), or the name ending a
+        // line that continues with it.
+        fn calls(line: &str) -> bool {
+            let code = line.split("//").next().unwrap_or("");
+            code.match_indices(METHOD).any(|(i, _)| {
+                (code[..i].ends_with('.') || code[..i].ends_with("::"))
+                    && code[i + METHOD.len()..]
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c == '(' || c == ')')
+            })
+        }
+        let m = METHOD;
+        assert!(calls(&format!(
+            "        unsafe {{ ash::Device::{m}(device, cmd) }}"
+        )));
+        assert!(calls(&format!(
+            "    unsafe {{ (device.fp_v1_0().{m})(cmd) }};"
+        )));
+        assert!(calls(&format!("            .{m} (cmd)")));
+        assert!(calls(&format!("            .{m}")));
+        assert!(!calls(&format!("        // device.{m}(cmd)")));
+        assert!(!calls(&format!(
+            "        be(format!(\"staging ring {m}: {{e}}\"))"
+        )));
+        // (file under `src/`, enclosing function, why a raw end is right there)
+        let allowed: &[(&str, &str, &str)] = &[
+            ("lib.rs", "end_for_host", "the helper itself"),
+            (
+                "lib.rs",
+                "upload_staged_ring",
+                "host-to-device weight copies; the host reads nothing back",
+            ),
+            (
+                "recorder.rs",
+                "discard",
+                "a recording abandoned unsubmitted",
+            ),
+            (
+                "tp_sem.rs",
+                "tp_record_copies",
+                "device-to-device copies between peers, never read by the host",
+            ),
+        ];
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).expect("read src") {
+                let p = e.expect("dir entry").path();
+                if p.is_dir() {
+                    sources(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        // The name of the nearest `fn` declared on or above `lines[at]`.
+        fn enclosing_fn(lines: &[&str], at: usize) -> String {
+            lines[..=at]
+                .iter()
+                .rev()
+                .find_map(|l| {
+                    let rest = l.split("fn ").nth(1)?;
+                    let code = l.split("//").next().unwrap_or("");
+                    code.contains("fn ").then(|| {
+                        rest.chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect::<String>()
+                    })
+                })
+                .unwrap_or_default()
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        assert!(files.len() > 10, "found the crate's sources under {src:?}");
+        let mut found = Vec::new();
+        for f in &files {
+            let text = std::fs::read_to_string(f).expect("read source");
+            let lines: Vec<&str> = text.lines().collect();
+            let rel = f
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (i, l) in lines.iter().enumerate() {
+                if calls(l) {
+                    found.push((rel.clone(), enclosing_fn(&lines, i)));
+                }
+            }
+        }
+        for (file, func) in &found {
+            assert!(
+                allowed.iter().any(|(f, n, _)| f == file && n == func),
+                "{file}: `{func}` ends a command buffer without end_for_host; end one whose \
+                 writes the host reads with end_for_host, or list the site here with its reason"
+            );
+        }
+        for (file, func, _) in allowed {
+            assert_eq!(
+                found.iter().filter(|(f, n)| f == file && n == func).count(),
+                1,
+                "{file}: `{func}` should hold exactly one raw end"
+            );
+        }
+    }
+
+    /// A recorder opened inside a weight-load scope waits for the staging ring's copies still in
+    /// flight, so nothing it records can run before a weight it reads has landed.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn a_recorder_in_a_load_scope_waits_for_staged_uploads() {
+        let Some(be_) = infr_testkit::gpu_or_skip_noted(VulkanBackend::new()) else {
+            return; // no GPU — self-skip
+        };
+        let bytes: Vec<u8> = (0..RING_SLOT_BYTES + 4096)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let dst = be_.alloc(bytes.len(), BufferUsage::Activations).unwrap();
+        assert!(
+            as_vk_buf(dst.as_ref()).unwrap().mapped_ptr().is_none(),
+            "an Activations buffer is filled by a copy, not through a mapping"
+        );
+        let scope = be_.weight_progress_scope(None);
+        be_.upload(dst.as_ref(), &bytes).unwrap();
+        assert!(
+            be_.shared.staging_ring_busy(),
+            "the upload went through the staging ring and was not waited for"
+        );
+        let rec = be_.recorder().unwrap();
+        assert!(
+            !be_.shared.staging_ring_busy(),
+            "opening a recorder waits for the ring's copies"
+        );
+        rec.discard().unwrap();
+        drop(scope);
+        let mut back = vec![0u8; bytes.len()];
+        be_.download(dst.as_ref(), &mut back).unwrap();
+        assert!(back == bytes, "the staged upload landed");
+    }
+
     /// `tp_record_copies` builds `vkCmdCopyBuffer` regions from caller byte counts; one that runs
     /// past either buffer must be refused before anything is recorded or submitted.
     #[test]
@@ -6740,44 +8093,43 @@ mod tests {
     /// Vulkan index (typo protection preserved).
     #[test]
     fn infr_dev_index_tolerates_non_vulkan_specs() {
-        let names: Vec<String> = vec!["Vulkan0=A".into(), "Vulkan1=B".into()];
         // Unset / empty → discrete default.
-        assert_eq!(resolve_infr_dev_index(None, &names).unwrap(), None);
-        assert_eq!(resolve_infr_dev_index(Some(""), &names).unwrap(), None);
-        assert_eq!(resolve_infr_dev_index(Some("  "), &names).unwrap(), None);
+        assert_eq!(resolve_infr_dev_index(None).unwrap(), None);
+        assert_eq!(resolve_infr_dev_index(Some("")).unwrap(), None);
+        assert_eq!(resolve_infr_dev_index(Some("  ")).unwrap(), None);
         // metal / cpu (case-insensitive) → tolerated, discrete default (NOT an error).
-        assert_eq!(resolve_infr_dev_index(Some("metal"), &names).unwrap(), None);
-        assert_eq!(resolve_infr_dev_index(Some("cpu"), &names).unwrap(), None);
-        assert_eq!(resolve_infr_dev_index(Some("Metal"), &names).unwrap(), None);
-        assert_eq!(resolve_infr_dev_index(Some("CPU"), &names).unwrap(), None);
+        assert_eq!(resolve_infr_dev_index(Some("metal")).unwrap(), None);
+        assert_eq!(resolve_infr_dev_index(Some("cpu")).unwrap(), None);
+        assert_eq!(resolve_infr_dev_index(Some("Metal")).unwrap(), None);
+        assert_eq!(resolve_infr_dev_index(Some("CPU")).unwrap(), None);
         // Valid Vulkan indices (VulkanN / bare N), case-insensitive.
-        assert_eq!(
-            resolve_infr_dev_index(Some("Vulkan0"), &names).unwrap(),
-            Some(0)
-        );
-        assert_eq!(
-            resolve_infr_dev_index(Some("vulkan1"), &names).unwrap(),
-            Some(1)
-        );
-        assert_eq!(resolve_infr_dev_index(Some("1"), &names).unwrap(), Some(1));
-        // Out-of-range → HARD ERROR (typo protection).
-        assert!(resolve_infr_dev_index(Some("Vulkan99"), &names).is_err());
+        assert_eq!(resolve_infr_dev_index(Some("Vulkan0")).unwrap(), Some(0));
+        assert_eq!(resolve_infr_dev_index(Some("vulkan1")).unwrap(), Some(1));
+        assert_eq!(resolve_infr_dev_index(Some("1")).unwrap(), Some(1));
         // Unparseable Vulkan spec → HARD ERROR.
-        assert!(resolve_infr_dev_index(Some("VulkanX"), &names).is_err());
+        assert!(resolve_infr_dev_index(Some("VulkanX")).is_err());
+        // Out-of-range → HARD ERROR (typo protection), against the listing it is matched with.
+        let ids = [gpu(DISCRETE, 1, "A"), gpu(DISCRETE, 2, "B")];
+        let err = resolve_device(Some(99), &ids, &ids, "INFR_DEV/--dev `Vulkan99`")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no such Vulkan device") && err.contains("Vulkan1=B"),
+            "{err}"
+        );
     }
 
-    /// A `Config` built as a VALUE reaches `pick_default_device`: `device.dev` is threaded in
+    /// A `Config` built as a VALUE reaches `pick_device`: `device.dev` is threaded in
     /// as a parameter, so the two consumers of the one raw string (`infr-cli`'s `parse_dev_spec`
     /// and this crate's index resolver) each keep their own parse and neither reads the
     /// environment. No GPU needed — this pins the plumbing, `dev_from_config_selects_the_device`
     /// below pins the effect.
     #[test]
     fn config_device_dev_feeds_the_index_resolver() {
-        let names: Vec<String> = vec!["Vulkan0=A".into(), "Vulkan1=B".into()];
         let spec = |v: Option<&str>| {
             let mut cfg = Config::default();
             cfg.device.dev = v.map(str::to_string);
-            resolve_infr_dev_index(cfg.device.dev.as_deref(), &names)
+            resolve_infr_dev_index(cfg.device.dev.as_deref())
         };
         assert_eq!(spec(None).unwrap(), None, "unset ⇒ the discrete default");
         assert_eq!(spec(Some("Vulkan1")).unwrap(), Some(1));
@@ -6786,7 +8138,358 @@ mod tests {
             None,
             "tolerated, not an error"
         );
-        assert!(spec(Some("Vulkan99")).is_err(), "typo protection preserved");
+        assert!(spec(Some("VulkanX")).is_err(), "typo protection preserved");
+    }
+
+    /// Backends built one after another get the one value `init_once` created first: the shared
+    /// instance is created once per process, not once per backend.
+    #[test]
+    fn init_once_creates_once_for_sequential_callers() {
+        let (cell, creating) = (OnceLock::new(), Mutex::new(()));
+        let calls = AtomicUsize::new(0);
+        let first: *const usize =
+            init_once(
+                &cell,
+                &creating,
+                || Ok(calls.fetch_add(1, Ordering::SeqCst)),
+            )
+            .unwrap();
+        for _ in 0..30 {
+            let again = init_once(
+                &cell,
+                &creating,
+                || Ok(calls.fetch_add(1, Ordering::SeqCst)),
+            );
+            assert!(std::ptr::eq(again.unwrap(), first));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Backends built at once on several threads still create it once, and all get that one.
+    #[test]
+    fn init_once_creates_once_for_concurrent_callers() {
+        const THREADS: usize = 8;
+        let (cell, creating) = (OnceLock::new(), Mutex::new(()));
+        let calls = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(THREADS);
+        let got: Vec<usize> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        let v = init_once(&cell, &creating, || {
+                            // Long enough for every thread to reach the cell while it is empty.
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            Ok(calls.fetch_add(1, Ordering::SeqCst))
+                        })
+                        .unwrap();
+                        v as *const usize as usize
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(got.iter().all(|&p| p == got[0]), "{got:?}");
+    }
+
+    /// A failed creation (no loader, no driver) is not kept: the next caller creates again.
+    #[test]
+    fn init_once_does_not_keep_a_failure() {
+        let (cell, creating) = (OnceLock::new(), Mutex::new(()));
+        let failed: Result<&u32> = init_once(&cell, &creating, || Err(be("no driver")));
+        assert!(failed.is_err());
+        assert!(cell.get().is_none());
+        assert_eq!(*init_once(&cell, &creating, || Ok(7)).unwrap(), 7);
+        assert_eq!(*init_once(&cell, &creating, || Ok(8)).unwrap(), 7);
+    }
+
+    /// The crate creates one `VkInstance` and never destroys it or an instance-level child object
+    /// (see `SharedVk`): a second creation would bring back an instance per backend, and a
+    /// destruction would free the instance under every live backend, or need the lock it is
+    /// shared without. A text scan of the crate's `src/`: a destroy function's name anywhere (a
+    /// call, a path such as `Instance::name` passed as a value, or the raw function-table field)
+    /// fails it, and so does the creation function's name anywhere but the one call and the line
+    /// holding its error text. It cannot see a name built by a macro, nor anything outside
+    /// `src/`. The names are assembled at run time, so this test does not match itself.
+    ///
+    /// GPU-free tests cover `init_once` and this scan, not that `shared_vk` reaches the instance
+    /// through `init_once`; only the ignored GPU test `many_backends_keep_their_device` covers that
+    /// wiring.
+    #[test]
+    fn the_shared_instance_is_never_destroyed() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        assert!(
+            files.iter().any(|f| f.ends_with("lib.rs")),
+            "scanned no lib.rs under {}",
+            src.display()
+        );
+        let lines_where = |is_hit: &dyn Fn(&str) -> bool| -> Vec<String> {
+            let mut hits = Vec::new();
+            for f in &files {
+                let text = std::fs::read_to_string(f).expect("read source");
+                for (n, line) in text.lines().enumerate() {
+                    if is_hit(line) {
+                        hits.push(format!("{}:{}", f.display(), n + 1));
+                    }
+                }
+            }
+            hits
+        };
+        let name = |verb: &str, what: &str| format!("{verb}_{what}");
+        let create = name("create", "instance");
+        let (call, error_text) = (format!("{create}("), format!("\"{create}: "));
+        let created = lines_where(&|l| l.contains(&call));
+        assert_eq!(
+            created.len(),
+            1,
+            "one instance creation, in `create_shared_vk`: {created:?}"
+        );
+        // Any other mention: the function table's field (`fp_v1_0().name`), a path used as a value.
+        let stray =
+            lines_where(&|l| l.contains(&create) && !l.contains(&call) && !l.contains(&error_text));
+        assert!(stray.is_empty(), "{create}: {stray:?}");
+        for what in [
+            "instance",
+            "debug_utils_messenger",
+            "debug_report_callback",
+            "surface",
+        ] {
+            let destroy = name("destroy", what);
+            let hits = lines_where(&|l| l.contains(&destroy));
+            assert!(hits.is_empty(), "{destroy}: {hits:?}");
+        }
+    }
+
+    const DISCRETE: vk::PhysicalDeviceType = vk::PhysicalDeviceType::DISCRETE_GPU;
+    const INTEGRATED: vk::PhysicalDeviceType = vk::PhysicalDeviceType::INTEGRATED_GPU;
+    const CPU: vk::PhysicalDeviceType = vk::PhysicalDeviceType::CPU;
+
+    /// A listed device of class `kind` whose UUID is `tag` repeated.
+    fn gpu(kind: vk::PhysicalDeviceType, tag: u8, name: &str) -> DeviceId {
+        DeviceId {
+            kind,
+            uuid: Some([tag; vk::UUID_SIZE]),
+            name: name.into(),
+        }
+    }
+
+    /// A CPU device (llvmpipe) takes no `VulkanN` index, wherever the loader puts it, and the
+    /// UUID dedupe still applies to what is left. The laptop this was found on enumerates
+    /// Intel iGPU, llvmpipe, MX550; llama.cpp lists only the two GPUs.
+    #[test]
+    fn listed_devices_leave_out_cpu_devices() {
+        let (igpu, cpu, dgpu) = (
+            gpu(INTEGRATED, 1, "Intel"),
+            gpu(CPU, 2, "llvmpipe"),
+            gpu(DISCRETE, 3, "MX550"),
+        );
+        let raw = [igpu.clone(), cpu.clone(), dgpu.clone()];
+        assert_eq!(listed_devices(&raw), vec![0, 2]);
+        assert_eq!(
+            listed_devices(std::slice::from_ref(&cpu)),
+            Vec::<usize>::new()
+        );
+        // The dedupe runs over the GPUs: a repeated GPU UUID is still dropped.
+        assert_eq!(listed_devices(&[cpu, dgpu.clone(), igpu, dgpu]), vec![1, 2]);
+    }
+
+    /// A snapshot device that has since dropped out of the enumeration is an error naming it —
+    /// never the device that slid into its position (on the laptop, llvmpipe took `Vulkan1` when
+    /// the MX550 vanished). Covers an index request and the discrete default.
+    #[test]
+    fn a_snapshot_device_that_vanished_is_an_error() {
+        let snap = [gpu(INTEGRATED, 1, "Intel"), gpu(DISCRETE, 3, "MX550")];
+        let later = [gpu(INTEGRATED, 1, "Intel"), gpu(INTEGRATED, 4, "Other")];
+        for req in [Some(1), None] {
+            assert_eq!(resolve_device(req, &snap, &snap, "r").unwrap(), (1, 1));
+            let err = resolve_device(req, &snap, &later, "r")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("MX550")
+                    && err.contains(&"03".repeat(vk::UUID_SIZE))
+                    && err.contains("no longer enumerated"),
+                "{err}"
+            );
+        }
+    }
+
+    /// Two indices never alias one GPU. With `[A, B, C]` first seen, `B` bound as `Vulkan1`, and
+    /// then `A` dropping out, `Vulkan0` must fail rather than take position 0, which is `B` now:
+    /// the multi-device paths (`infr multi`, the pipeline and expert-parallel backends) would
+    /// otherwise put two "devices" on one GPU.
+    #[test]
+    fn an_index_never_aliases_another_snapshot_device() {
+        let (a, b, c) = (
+            gpu(DISCRETE, 1, "A"),
+            gpu(DISCRETE, 2, "B"),
+            gpu(DISCRETE, 3, "C"),
+        );
+        let snap = [a, b.clone(), c.clone()];
+        let later = [b, c];
+        assert_eq!(resolve_device(Some(1), &snap, &later, "r").unwrap(), (1, 0));
+        let err = resolve_device(Some(0), &snap, &later, "r")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no longer enumerated") && err.contains(" A "),
+            "{err}"
+        );
+        assert_eq!(resolve_device(Some(2), &snap, &later, "r").unwrap(), (2, 1));
+        // Past the snapshot is no such device, even where today's listing is longer.
+        let err = resolve_device(Some(3), &snap, &snap, "r")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no such Vulkan device"), "{err}");
+    }
+
+    /// The normal case: a snapshot device is found by UUID wherever it now sits.
+    #[test]
+    fn a_snapshot_device_is_found_after_a_reorder() {
+        let (a, b) = (gpu(INTEGRATED, 1, "Intel"), gpu(DISCRETE, 3, "MX550"));
+        let snap = [a.clone(), b.clone()];
+        let reordered = [b, a];
+        assert_eq!(
+            resolve_device(Some(0), &snap, &reordered, "r").unwrap(),
+            (0, 1)
+        );
+        assert_eq!(
+            resolve_device(Some(1), &snap, &reordered, "r").unwrap(),
+            (1, 0)
+        );
+        assert_eq!(
+            resolve_device(None, &snap, &reordered, "r").unwrap(),
+            (1, 0)
+        );
+    }
+
+    /// A device without a UUID keeps its position only while the same kind of device (no UUID,
+    /// same class and name) is still there. Snapshot `[X, A]` with today's `[A]` must not make
+    /// `Vulkan0` a second name for `A`, and another UUID-less device in its place is not it either.
+    #[test]
+    fn a_device_without_a_uuid_never_aliases_another() {
+        let anon = |name: &str| DeviceId {
+            uuid: None,
+            ..gpu(DISCRETE, 0, name)
+        };
+        let a = gpu(DISCRETE, 1, "A");
+        let snap = [anon("X"), a.clone()];
+        assert_eq!(resolve_device(Some(0), &snap, &snap, "r").unwrap(), (0, 0));
+        let later = [a.clone()];
+        let err = resolve_device(Some(0), &snap, &later, "r")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("X (no UUID, position 0) is no longer enumerated"),
+            "{err}"
+        );
+        assert_eq!(resolve_device(Some(1), &snap, &later, "r").unwrap(), (1, 0));
+        assert!(resolve_device(Some(0), &snap, &[anon("Y"), a], "r").is_err());
+    }
+
+    /// A process whose GPUs have all gone gets the error naming the device it had, not the
+    /// generic "no devices" one, which the bench harness turns into a skip; only a process that
+    /// never listed a GPU gets that.
+    #[test]
+    fn an_empty_listing_after_the_snapshot_names_the_gone_device() {
+        let cell = OnceLock::new();
+        let none: [DeviceId; 0] = [];
+        let msg = |r: Result<(usize, usize)>| r.unwrap_err().to_string();
+        let never = msg(VulkanBackend::pick_device(&cell, &none, None, None));
+        assert!(never.ends_with("no Vulkan physical devices"), "{never}");
+        let gpu0 = gpu(DISCRETE, 3, "MX550");
+        VulkanBackend::pick_device(&cell, std::slice::from_ref(&gpu0), None, None).unwrap();
+        for (explicit, spec) in [(None, None), (None, Some("Vulkan0")), (Some(0), None)] {
+            let gone = msg(VulkanBackend::pick_device(&cell, &none, explicit, spec));
+            assert!(
+                gone.contains("the selected Vulkan device MX550")
+                    && gone.contains("no longer enumerated"),
+                "{gone}"
+            );
+        }
+    }
+
+    /// What a listing reports once a snapshot exists: snapshot indices, stable after a dropout.
+    /// The gone device is left out and its index is not reused, so each index shown is one
+    /// `--dev` and `new_on` bind to the same device.
+    #[test]
+    fn listing_indices_stay_stable_after_a_dropout() {
+        let (a, b, c) = (
+            gpu(DISCRETE, 1, "A"),
+            gpu(DISCRETE, 2, "B"),
+            gpu(DISCRETE, 3, "C"),
+        );
+        let snap = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(
+            snapshot_positions(&snap, &snap),
+            vec![(0, 0), (1, 1), (2, 2)]
+        );
+        assert_eq!(
+            snapshot_positions(&snap, &[b.clone(), c.clone()]),
+            vec![(1, 0), (2, 1)]
+        );
+        // A device the snapshot never saw takes no index.
+        let d = gpu(DISCRETE, 4, "D");
+        assert_eq!(snapshot_positions(&snap, &[d, c, b]), vec![(1, 2), (2, 1)]);
+    }
+
+    /// The first non-empty listing is the snapshot, and a later listing does not replace it; an
+    /// empty one is not taken.
+    #[test]
+    fn the_first_non_empty_listing_is_the_snapshot() {
+        let cell = OnceLock::new();
+        let (a, b) = (gpu(DISCRETE, 1, "A"), gpu(DISCRETE, 2, "B"));
+        assert!(device_snapshot(&cell, &[]).is_empty());
+        assert!(cell.get().is_none(), "an empty listing must not be taken");
+        assert_eq!(
+            device_snapshot(&cell, &[a.clone(), b.clone()]),
+            [a.clone(), b.clone()]
+        );
+        assert_eq!(device_snapshot(&cell, std::slice::from_ref(&b)), [a, b]);
+    }
+
+    /// `pick_device` maps each request onto the snapshot index it asks for, and names it in the
+    /// errors: `INFR_DEV=VulkanN` is `N`, `new_on(N)` is `N` whatever `INFR_DEV` says, anything
+    /// else (unset, `metal`, `cpu`) the discrete default.
+    #[test]
+    fn pick_device_maps_each_request_to_its_index() {
+        let cell = OnceLock::new();
+        let (a, b) = (gpu(INTEGRATED, 1, "A"), gpu(DISCRETE, 2, "B"));
+        let ids = [a.clone(), b];
+        let pick = |explicit, spec| VulkanBackend::pick_device(&cell, &ids, explicit, spec);
+        assert_eq!(pick(None, Some("Vulkan0")).unwrap(), (0, 0));
+        assert_eq!(pick(None, Some("vulkan1")).unwrap(), (1, 1));
+        assert_eq!(
+            pick(Some(0), Some("Vulkan1")).unwrap(),
+            (0, 0),
+            "new_on wins"
+        );
+        assert_eq!(pick(None, None).unwrap(), (1, 1), "the discrete default");
+        assert_eq!(pick(None, Some("metal")).unwrap(), (1, 1));
+        let err = |explicit, spec| pick(explicit, spec).unwrap_err().to_string();
+        assert!(err(None, Some("Vulkan5")).contains("INFR_DEV/--dev `Vulkan5`: no such"));
+        assert!(err(Some(5), None).contains("VulkanBackend::new_on(5): no such"));
+        assert!(err(None, Some("VulkanX")).contains("expected `VulkanN`"));
+        // The default's label shows once its device is gone.
+        let gone = VulkanBackend::pick_device(&cell, std::slice::from_ref(&a), None, None);
+        let msg = gone.unwrap_err().to_string();
+        assert!(
+            msg.contains("the default Vulkan device: the selected"),
+            "{msg}"
+        );
     }
 
     /// `kernels.vulkan.pipeline_cache_disk = false` (`INFR_NO_PIPELINE_CACHE`) must suppress DISK
@@ -6816,8 +8519,8 @@ mod tests {
     /// probe result. Clearing `kernels.vulkan.f16` must drop `caps.f16` AND `caps.f16_coopmat()`
     /// (f16 is a coopmat prerequisite — the AND `INFR_NO_F16` has always implied); clearing
     /// `coopmat` alone must drop the coopmat tiers while LEAVING `caps.f16` up; clearing `i8_dot`
-    /// must drop `caps.i8_dot` alone. Each backend is built from a VALUE — no env, no `EnvGuard`,
-    /// no ordering hazard (R7).
+    /// must drop `caps.i8_dot` alone, and so must the `device.i8_dot` tuning parameter. Each
+    /// backend is built from a VALUE — no env, no `EnvGuard`, no ordering hazard (R7).
     #[test]
     #[ignore = "requires a Vulkan-capable GPU"]
     fn config_masks_the_capability_probe() {
@@ -6854,25 +8557,64 @@ mod tests {
         );
         drop(no_cm);
 
-        let no_i8 = build(&|c| c.kernels.vulkan.i8_dot = false);
+        // `device.i8_dot` set at the command line's level, over any table row, so neither check
+        // below passes because a row already turned the dot off at the defaults.
+        let tune_dot = |c: &mut Config, on: bool| {
+            c.kernels
+                .vulkan
+                .tune
+                .entries
+                .push(infr_core::config::TuneEntry {
+                    key: "device.i8_dot".into(),
+                    value: on.to_string(),
+                    level: infr_core::config::TuneLevel::Cli,
+                })
+        };
+        let has_dot = build(&|c| tune_dot(c, true)).caps().i8_dot;
+        assert!(
+            has_dot,
+            "the device reports no packed int8 dot, so neither switch below can be seen to clear it"
+        );
+
+        let no_i8 = build(&|c| {
+            tune_dot(c, true);
+            c.kernels.vulkan.i8_dot = false;
+        });
         assert!(
             !no_i8.caps().i8_dot,
             "`i8_dot = false` must clear caps.i8_dot"
         );
         assert_eq!(no_i8.caps().f16, f16, "i8_dot must not perturb f16");
+        drop(no_i8);
+
+        let tuned_off = build(&|c| tune_dot(c, false));
+        assert!(
+            !tuned_off.caps().i8_dot,
+            "`device.i8_dot = false` must clear caps.i8_dot"
+        );
+        assert_eq!(
+            tuned_off.caps().f16,
+            f16,
+            "device.i8_dot must not perturb f16"
+        );
     }
 
-    /// `device.subgroup_pref` (`INFR_SG`) reaches `caps.sg_pref`, and a value the kernel set has no
-    /// builds for is still refused LOUDLY — the policy moved to the consumer (R5) but did not
+    /// The `device.sg_pref` tuning parameter reaches `caps.sg_pref`, and a value the kernel set has
+    /// no builds for is still refused LOUDLY — the policy moved to the consumer (R5) but did not
     /// vanish. `16` is only pinnable where the device's subgroup range admits it; on RADV wave32
     /// the documented fallback to 32 applies, so assert the reachable outcome rather than the
     /// request.
     #[test]
     #[ignore = "requires a Vulkan-capable GPU"]
-    fn config_subgroup_pref_drives_sg_pref() {
+    fn tuned_sg_pref_drives_caps_sg_pref() {
         let build = |sg: Option<u32>| {
             let mut cfg = test_config();
-            cfg.device.subgroup_pref = sg;
+            if let Some(sg) = sg {
+                cfg.kernels
+                    .vulkan
+                    .tune
+                    .pin("device.sg_pref", &sg.to_string());
+            }
             VulkanBackend::new_with(Arc::new(cfg))
         };
         let be32 = build(Some(32)).expect("sg_pref 32 is always pinnable");
@@ -6890,11 +8632,11 @@ mod tests {
         drop(be16);
 
         let msg = match build(Some(17)) {
-            Ok(_) => panic!("subgroup_pref 17 must be refused: no subgroup-17 kernel builds exist"),
+            Ok(_) => panic!("sg_pref 17 must be refused: no subgroup-17 kernel builds exist"),
             Err(e) => e.to_string(),
         };
         assert!(
-            msg.contains("must be 16 or 32") && msg.contains("INFR_SG"),
+            msg.contains("must be 16 or 32") && msg.contains("device.sg_pref"),
             "the loud rejection kept its wording: {msg}"
         );
     }
@@ -7129,6 +8871,20 @@ mod tests {
         assert!(!prefill_only_seed(None, true, false, true, 0));
     }
 
+    /// `caps.i8_dot` needs both the device's dot (after `kernels.vulkan.i8_dot`'s mask) and
+    /// `device.i8_dot`: either one off turns it off. No built-in row sets `device.i8_dot` now,
+    /// so the parameter is set off here directly, on a fixture whose dot is otherwise on.
+    #[test]
+    fn device_i8_dot_false_clears_caps_i8_dot() {
+        let on = crate::tuning::tests::fixture_tuning("intel-rplu-igpu-anv");
+        let mut off = on.clone();
+        off.i8_dot = false;
+        assert!(i8_dot_in_use(true, &on));
+        assert!(!i8_dot_in_use(true, &off));
+        assert!(!i8_dot_in_use(false, &on));
+        assert!(!i8_dot_in_use(false, &off));
+    }
+
     #[test]
     fn next_submit_cap_arms_only_on_long_gpu_forwards() {
         let danger = infr_core::SUBMIT_DANGER_NS;
@@ -7323,69 +9079,559 @@ mod tests {
         assert_eq!(rounding_that_covers(4, 12, 4), 16);
     }
 
-    /// The cost the probes support, on hand-made drivers, each probe at memory-requirements
-    /// alignment 16. Every measured probe is priced at no less than it committed, and:
+    /// How a fake driver's `heapBudget` answers ([`FakeHeap`]).
+    #[derive(Clone, Copy, PartialEq)]
+    enum BudgetShape {
+        /// What the other processes leave of the heap: an allocation of this process's lowers
+        /// the free figure the moment it is made, as RADV and the discrete drivers do.
+        Honest,
+        /// Mesa ANV on a unified-memory iGPU, as measured on the RPL-U: the budget is the usage
+        /// plus nine tenths of the host's available memory, which an allocation lowers only once
+        /// its pages are written.
+        Anv,
+    }
+
+    /// One heap of a fake driver answering `VK_EXT_memory_budget`.
+    struct FakeHeap {
+        shape: BudgetShape,
+        size: u64,
+        /// What everything outside this process holds.
+        others: std::cell::Cell<u64>,
+        /// What this process has allocated.
+        usage: std::cell::Cell<u64>,
+        /// What of `usage` has had its pages written.
+        written: std::cell::Cell<u64>,
+        /// Whether an allocation succeeds.
+        allocates: bool,
+    }
+
+    impl FakeHeap {
+        fn new(shape: BudgetShape, size: u64, others: u64) -> Self {
+            FakeHeap {
+                shape,
+                size,
+                others: others.into(),
+                usage: 0.into(),
+                written: 0.into(),
+                allocates: true,
+            }
+        }
+
+        fn reading(&self) -> Vec<(u64, u64)> {
+            let usage = self.usage.get();
+            let budget = match self.shape {
+                BudgetShape::Honest => self.size - self.others.get(),
+                BudgetShape::Anv => {
+                    usage + (self.size - self.others.get() - self.written.get()) / 10 * 9
+                }
+            };
+            vec![(budget, usage)]
+        }
+
+        fn alloc(&self, bytes: u64) {
+            self.usage.set(self.usage.get() + bytes);
+        }
+
+        fn free(&self, bytes: u64) {
+            self.usage.set(self.usage.get() - bytes);
+            self.written.set(self.written.get().min(self.usage.get()));
+        }
+
+        /// [`budget_ceiling`] probed on this heap.
+        fn ceiling(&self) -> Option<Vec<u64>> {
+            budget_ceiling(
+                0,
+                || self.reading(),
+                || {
+                    self.allocates.then(|| self.alloc(BUDGET_PROBE_BYTES))?;
+                    Some(BUDGET_PROBE_BYTES)
+                },
+                |bytes| self.free(bytes),
+            )
+        }
+
+        /// The heap's free figure as `vram_info` reads it under `ceiling`.
+        fn room(&self, ceiling: &Option<Vec<u64>>) -> u64 {
+            let (budget, usage) = self.reading()[0];
+            heap_free(budget, usage, self.size, ceiling.as_ref().map(|c| c[0]))
+        }
+
+        /// The free figure as it was read before any ceiling existed: budget less usage, at most
+        /// the heap.
+        fn unheld_room(&self) -> u64 {
+            let (budget, usage) = self.reading()[0];
+            budget.saturating_sub(usage).min(self.size)
+        }
+    }
+
+    /// A driver whose free figure drops with this process's allocations gets no ceiling, so every
+    /// reading is what it was before the ceiling existed: after allocations, after their pages
+    /// are written, after other processes take memory and after they free it (where the room
+    /// grows again).
+    #[test]
+    fn an_honest_budget_reading_is_used_as_it_is() {
+        const GIB: u64 = 1 << 30;
+        let heap = FakeHeap::new(BudgetShape::Honest, 24 * GIB, 2 * GIB);
+        let ceiling = heap.ceiling();
+        assert_eq!(ceiling, None, "an honest reading gets no ceiling");
+        let same = |when: &str| {
+            assert_eq!(heap.room(&ceiling), heap.unheld_room(), "{when}");
+        };
+        same("at open");
+        assert_eq!(heap.room(&ceiling), 22 * GIB);
+        heap.alloc(5 * GIB);
+        same("after an allocation");
+        assert_eq!(heap.room(&ceiling), 17 * GIB);
+        heap.written.set(5 * GIB);
+        same("once it is written");
+        heap.others.set(6 * GIB);
+        same("after another process took memory");
+        heap.others.set(GIB);
+        same("after other processes freed memory");
+        assert_eq!(heap.room(&ceiling), 18 * GIB, "the room grows back");
+        heap.free(5 * GIB);
+        same("after the free");
+    }
+
+    /// A driver shaped like ANV gets the budget read at open as its ceiling, and the free figure
+    /// drops by what the process allocates from the moment it allocates — where the reading alone
+    /// does not move until the pages are written. Once they are and the host takes more, the live
+    /// figure, now the lower, is what counts; a free gives the room back as soon as the usage
+    /// drops; and memory the host frees later never raises the room above the budget at open.
+    #[test]
+    fn a_budget_that_grows_with_the_usage_is_held_at_open() {
+        const GIB: u64 = 1 << 30;
+        let heap = FakeHeap::new(BudgetShape::Anv, 16 * GIB, 6 * GIB);
+        let ceiling = heap.ceiling();
+        assert_eq!(
+            ceiling,
+            Some(vec![9 * GIB]),
+            "nine tenths of the 10 GiB available"
+        );
+        let open = heap.room(&ceiling);
+        assert_eq!(open, 9 * GIB);
+        heap.alloc(2 * GIB);
+        assert_eq!(
+            heap.unheld_room(),
+            open,
+            "the reading alone does not see an unwritten allocation"
+        );
+        assert_eq!(heap.room(&ceiling), open - 2 * GIB, "held, it does");
+        heap.alloc(8 * GIB);
+        assert_eq!(heap.room(&ceiling), 0, "no room past the budget at open");
+        assert_eq!(
+            heap.unheld_room(),
+            open,
+            "where the reading alone has it all"
+        );
+        heap.free(8 * GIB);
+        heap.written.set(2 * GIB);
+        heap.others.set(9 * GIB);
+        let live = heap.unheld_room();
+        assert!(
+            live < open - 2 * GIB,
+            "the written pages and the host's own use lower the live figure"
+        );
+        assert_eq!(heap.room(&ceiling), live, "the lower of the two counts");
+        heap.others.set(6 * GIB);
+        heap.free(2 * GIB);
+        assert_eq!(heap.room(&ceiling), open, "a free gives the room back");
+        heap.others.set(2 * GIB);
+        assert_eq!(
+            heap.room(&ceiling),
+            open,
+            "memory the host frees later does not raise the room past the budget at open"
+        );
+        assert!(heap.unheld_room() > open);
+    }
+
+    /// A device that refuses the probe's allocation cannot say whether its reading counts
+    /// allocations. ANV does not back unwritten pages, so a refusal points at an honest driver on
+    /// a full device: the reading is used as it is, with no ceiling.
+    #[test]
+    fn a_refused_probe_sets_no_ceiling() {
+        const GIB: u64 = 1 << 30;
+        for shape in [BudgetShape::Honest, BudgetShape::Anv] {
+            let mut heap = FakeHeap::new(shape, 24 * GIB, 2 * GIB);
+            heap.allocates = false;
+            assert_eq!(heap.ceiling(), None);
+            assert_eq!(heap.usage.get(), 0, "nothing left allocated");
+        }
+    }
+
+    /// With less free than the probe can show a drop against ([`BUDGET_PROBE_MIN_FREE`]), the free
+    /// figure stops at zero, so an honest driver would show a drop under the threshold: the probe
+    /// does not measure, allocates nothing, and sets no ceiling.
+    #[test]
+    fn too_little_free_to_probe_sets_no_ceiling() {
+        const MIB: u64 = 1 << 20;
+        let heap = FakeHeap::new(BudgetShape::Honest, 8192 * MIB, 8192 * MIB - 20 * MIB);
+        assert!(heap.room(&None) < BUDGET_PROBE_THRESHOLD);
+        assert_eq!(heap.ceiling(), None);
+        assert_eq!(heap.usage.get(), 0, "nothing left allocated");
+    }
+
+    /// [`budget_ceiling`] on an ANV-shaped heap whose free figure is `free` and never moves with
+    /// an allocation, with how many allocations the probe made.
+    fn anv_ceiling_at(free: u64) -> (Option<Vec<u64>>, u64) {
+        let usage = std::cell::Cell::new(0u64);
+        let allocations = std::cell::Cell::new(0u64);
+        let ceiling = budget_ceiling(
+            0,
+            || vec![(usage.get() + free, usage.get())],
+            || {
+                allocations.set(allocations.get() + 1);
+                usage.set(usage.get() + BUDGET_PROBE_BYTES);
+                Some(())
+            },
+            |()| usage.set(usage.get() - BUDGET_PROBE_BYTES),
+        );
+        (ceiling, allocations.get())
+    }
+
+    /// The skip's boundary, on a driver whose free figure never drops (so only the skip can say
+    /// `None`): one byte under [`BUDGET_PROBE_MIN_FREE`] the probe allocates nothing and sets no
+    /// ceiling; at exactly it the probe runs and sets the ceiling.
+    #[test]
+    fn the_probe_skip_starts_below_its_minimum_free() {
+        assert_eq!(anv_ceiling_at(BUDGET_PROBE_MIN_FREE - 1), (None, 0));
+        assert_eq!(
+            anv_ceiling_at(BUDGET_PROBE_MIN_FREE),
+            (
+                Some(vec![BUDGET_PROBE_MIN_FREE]),
+                BUDGET_PROBE_ROUNDS as u64
+            )
+        );
+    }
+
+    /// Only the heap the probe allocates into is measured. A discrete card with its device-local
+    /// heap nearly full beside a free host heap: the sum of the two has room for the probe, but
+    /// the probe's heap does not, so an honest driver's drop would stop at the little left there.
+    /// No measurement, no ceiling.
+    #[test]
+    fn a_full_probe_heap_beside_a_free_one_sets_no_ceiling() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let vram_usage = std::cell::Cell::new(0u64);
+        // Honest: the device-local heap's budget is fixed at 10 MiB above what the process held.
+        let read = || vec![(10 * MIB, vram_usage.get()), (16 * GIB, 0)];
+        let ceiling = budget_ceiling(
+            0,
+            read,
+            || {
+                vram_usage.set(vram_usage.get() + BUDGET_PROBE_BYTES);
+                Some(())
+            },
+            |()| vram_usage.set(vram_usage.get() - BUDGET_PROBE_BYTES),
+        );
+        assert_eq!(ceiling, None);
+        assert_eq!(vram_usage.get(), 0);
+    }
+
+    /// The probe leaves nothing allocated, and a drop of exactly [`BUDGET_PROBE_THRESHOLD`] still
+    /// counts as tracking.
+    #[test]
+    fn the_budget_probe_frees_what_it_takes() {
+        const GIB: u64 = 1 << 30;
+        let heap = FakeHeap::new(BudgetShape::Anv, 16 * GIB, 6 * GIB);
+        heap.ceiling();
+        assert_eq!(heap.usage.get(), 0);
+        let half = std::cell::Cell::new(0u64);
+        let ceiling = budget_ceiling(
+            0,
+            || vec![(10 * GIB, half.get())],
+            || {
+                half.set(BUDGET_PROBE_THRESHOLD);
+                Some(())
+            },
+            |()| half.set(0),
+        );
+        assert_eq!(ceiling, None);
+    }
+
+    /// The budget probe runs on Mesa ANV with unified memory only: not on another driver, not
+    /// without unified memory, and not where the driver id was never reported.
+    #[test]
+    fn the_budget_probe_runs_on_anv_with_unified_memory_only() {
+        let probe = |driver_id, driver_id_reported| crate::caps::DeviceProbe {
+            driver_id,
+            driver_id_reported,
+            ..Default::default()
+        };
+        let anv = probe(vk::DriverId::INTEL_OPEN_SOURCE_MESA, true);
+        assert!(budget_probe_applies(&anv, true));
+        assert!(!budget_probe_applies(&anv, false));
+        assert!(!budget_probe_applies(
+            &probe(vk::DriverId::INTEL_OPEN_SOURCE_MESA, false),
+            true
+        ));
+        for other in [
+            vk::DriverId::AMD_PROPRIETARY,
+            vk::DriverId::MESA_RADV,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+            vk::DriverId::NVIDIA_PROPRIETARY,
+        ] {
+            assert!(!budget_probe_applies(&probe(other, true), true));
+        }
+    }
+
+    /// Windows WDDM discrete heap ceilings cap device-local heaps at 85% (`17/20`) of their
+    /// physical size, leave host heaps uncapped at `u64::MAX`, and compose with `heap_free` so
+    /// both a lower live budget and the 85% ceiling are honored.
+    #[test]
+    fn wddm_discrete_heap_ceilings_cap_device_local_heaps_at_85_percent() {
+        let vram_24g: u64 = 24 << 30;
+        let host_64g: u64 = 64 << 30;
+        let ceilings = wddm_discrete_heap_ceilings(&[(host_64g, false), (vram_24g, true)]);
+        let expected_cap = (vram_24g as u128 * 17 / 20) as u64;
+        assert_eq!(ceilings, vec![u64::MAX, expected_cap]);
+
+        // Idle WDDM reading (~97% budget, 0.5 GiB usage) is held at the 85% ceiling.
+        let idle_budget = (vram_24g as u128 * 97 / 100) as u64;
+        let idle_usage = 512 << 20;
+        assert_eq!(
+            heap_free(idle_budget, idle_usage, vram_24g, Some(ceilings[1])),
+            expected_cap - idle_usage,
+            "idle 97% WDDM budget must be capped at 85%"
+        );
+
+        // A live budget that has already contracted below 85% (e.g. another app holding VRAM) is
+        // still honored verbatim.
+        let low_budget = (vram_24g as u128 * 75 / 100) as u64;
+        let usage = 16 << 30;
+        assert_eq!(
+            heap_free(low_budget, usage, vram_24g, Some(ceilings[1])),
+            low_budget - usage,
+            "a live budget below the 85% ceiling must win over the ceiling"
+        );
+
+        // Host heap ceiling is `u64::MAX`, so its live budget is passed through untouched.
+        let host_budget = 40 << 30;
+        let host_usage = 8 << 30;
+        assert_eq!(
+            heap_free(host_budget, host_usage, host_64g, Some(ceilings[0])),
+            host_budget - host_usage,
+            "host heaps stay uncapped"
+        );
+
+        // Composing `WddmPhysical` with `INFR_VRAM_LIMIT` (`VramInfo::capped`):
+        // - A small limit (4 GiB on a 24 GiB card with 0.5 GiB used and 24 GiB idle budget) sees
+        //   real driver usage (~3.5 GiB available), NOT 0 from subtracting the 15% WDDM headroom.
+        // - A large limit (22 GiB) is still clamped to the 85% WDDM physical ceiling (~19.9 GiB).
+        let wddm = BudgetCeiling::WddmPhysical(ceilings);
+        let heaps_idle = [
+            HeapSnapshot {
+                size: host_64g,
+                device_local: false,
+                reading: Some((host_budget, host_usage)),
+            },
+            HeapSnapshot {
+                size: vram_24g,
+                device_local: true,
+                reading: Some((vram_24g, idle_usage)),
+            },
+        ];
+        let small = vram_info_from(
+            &heaps_idle,
+            true,
+            false,
+            true,
+            Some(&wddm),
+            Some(SizeSpec::Bytes(4 << 30)),
+        );
+        assert_eq!(
+            small.available,
+            (4 << 30) - idle_usage,
+            "a 4 GiB vram_limit on a 24 GiB WDDM card must leave ~3.5 GiB, not 0"
+        );
+        let large = vram_info_from(
+            &heaps_idle,
+            true,
+            false,
+            true,
+            Some(&wddm),
+            Some(SizeSpec::Bytes(22 << 30)),
+        );
+        assert_eq!(
+            large.available,
+            expected_cap - idle_usage,
+            "a 22 GiB vram_limit on a 24 GiB WDDM card must still be capped at the 85% WDDM ceiling"
+        );
+    }
+
+    /// An attempt's rounds are taken at their largest when they agree, and not at all when they
+    /// disagree or any lies past what one allocation can commit: rounds that all saw the same
+    /// gigabytes of another backend's memory land agree, and must still be refused.
+    #[test]
+    fn a_probe_attempt_takes_agreeing_plausible_rounds_at_their_largest() {
+        let size = KV_PROBE_EXACT;
+        assert_eq!(
+            probe_attempt_commit(&[size, size + 4096, size], size),
+            Some(size + 4096)
+        );
+        assert_eq!(
+            probe_attempt_commit(&[size, size + KV_COST_PROBE_SPREAD + 1, size], size),
+            None,
+            "rounds further apart than the spread"
+        );
+        let past = size + KV_COST_PROBE_MAX_OVER + 1;
+        assert_eq!(
+            probe_attempt_commit(&[past, past, past], size),
+            None,
+            "agreeing rounds past what an allocation can commit"
+        );
+        assert_eq!(
+            probe_attempt_commit(&[size, size + KV_COST_PROBE_SPREAD], size),
+            Some(size + KV_COST_PROBE_SPREAD),
+            "rounds exactly the spread apart"
+        );
+        let edge = size + KV_COST_PROBE_MAX_OVER;
+        assert_eq!(probe_attempt_commit(&[edge, edge, edge], size), Some(edge));
+        assert_eq!(probe_attempt_commit(&[], size), None, "no rounds");
+    }
+
+    /// The most a KV buffer of `size` bytes may be priced past what it commits by `cost`: a small
+    /// one (below `cost`'s split) one [`KV_PROBE_EXACT`], a large one one [`KV_LARGE_FROM`] (the
+    /// most a large-page step rounds it up by) and a [`KV_PRICE_SLACK_PART`]th of its size, for
+    /// steps coarser than a large page. A price past that is a probe that measured something
+    /// other than the buffer.
+    fn kv_price_slack(size: u64, cost: &KvAllocCost) -> u64 {
+        if size < cost.large_from() {
+            KV_PROBE_EXACT
+        } else {
+            KV_LARGE_FROM + size / KV_PRICE_SLACK_PART
+        }
+    }
+
+    /// The share of its size [`kv_price_slack`] lets a large buffer be priced past what it
+    /// commits beyond one large page.
+    const KV_PRICE_SLACK_PART: u64 = 16;
+
+    /// The cost the probes support, on hand-made drivers, each a commitment for every size and
+    /// each probe at memory-requirements alignment 16. Every size of a sweep through both
+    /// classes and across both splits, not only the probes, is priced at no less than its driver
+    /// commits, and at no more than the GPU test's slack past it; and:
     /// - the figures RADV gave on the integrated GPU (every allocation rounded up to 4 KiB) price
     ///   both classes at 4 KiB with no overhead;
     /// - a driver mapping large allocations with 2 MiB pages charges that step to the large class
     ///   only, so a placeholder still costs a page, not 2 MiB;
-    /// - a driver using 64 KiB pages past 64 KiB charges that step to the whole small class, a
-    ///   placeholder included: the classes are no finer than the probes;
-    /// - a fixed cost per allocation is read off the exact-multiple probe and added to every
-    ///   buffer, an exact page multiple included;
+    /// - a driver whose pages grow past `KV_PROBE_MID` splits the classes just past it, so a
+    ///   placeholder still costs the smaller page, and that growth is not read as a cost per
+    ///   allocation; one whose pages grow below it prices its small class at the page there;
+    /// - a fixed cost per allocation is added to every buffer, an exact page multiple included,
+    ///   also where it is larger than a page;
     /// - nothing measured takes the guesses.
     #[test]
     fn kv_alloc_cost_prices_every_probe_by_its_class() {
         const KIB: u64 = 1 << 10;
         const MIB: u64 = 1 << 20;
-        let probes = |committed: [Option<u64>; 4]| -> Vec<KvProbe> {
-            KV_COST_PROBES
-                .iter()
-                .zip(committed)
-                .map(|(&size, committed)| KvProbe {
-                    size,
-                    alignment: 16,
-                    committed,
-                })
-                .collect()
+        let pages = |small: u64, large: u64, from: u64, overhead: u64| {
+            move |size: u64| {
+                size.next_multiple_of(if size < from { small } else { large }) + overhead
+            }
         };
-        // In `KV_COST_PROBES` order: 4 B, 64 KiB, 64 KiB + 4, 2 MiB + 4.
-        let cases = [
+        // A hand-made driver: its name, what it commits for every size, and the cost pinned for it.
+        type Driver = (&'static str, Box<dyn Fn(u64) -> u64>, Option<KvAllocCost>);
+        let cases: [Driver; 9] = [
             (
                 "4 KiB pages",
-                [4 * KIB, 64 * KIB, 68 * KIB, 2 * MIB + 4 * KIB],
-                KvAllocCost::new(4 * KIB, 4 * KIB, 2 * MIB, 0),
+                Box::new(pages(4 * KIB, 4 * KIB, 0, 0)),
+                Some(KvAllocCost::new(4 * KIB, 4 * KIB, 2 * MIB, 0)),
             ),
             (
                 "2 MiB pages from 2 MiB",
-                [4 * KIB, 64 * KIB, 68 * KIB, 4 * MIB],
-                KvAllocCost::new(4 * KIB, 2 * MIB, 2 * MIB, 0),
+                Box::new(pages(4 * KIB, 2 * MIB, 2 * MIB, 0)),
+                Some(KvAllocCost::new(4 * KIB, 2 * MIB, 2 * MIB, 0)),
             ),
             (
                 "64 KiB pages past 64 KiB",
-                [4 * KIB, 64 * KIB, 128 * KIB, 2 * MIB + 64 * KIB],
-                KvAllocCost::new(64 * KIB, 64 * KIB, 2 * MIB, 0),
+                Box::new(pages(4 * KIB, 64 * KIB, 64 * KIB + 1, 0)),
+                Some(KvAllocCost::new(4 * KIB, 64 * KIB, KV_PROBE_MID + 1, 0)),
+            ),
+            (
+                "64 KiB pages from 32 KiB",
+                Box::new(pages(4 * KIB, 64 * KIB, 32 * KIB, 0)),
+                Some(KvAllocCost::new(64 * KIB, 64 * KIB, 2 * MIB, 0)),
+            ),
+            (
+                "32 KiB pages from 16 KiB",
+                Box::new(pages(4 * KIB, 32 * KIB, 16 * KIB, 0)),
+                None,
+            ),
+            (
+                "4 KiB pages below 64 KiB, 256 KiB from it (the AMD Windows driver)",
+                Box::new(pages(4 * KIB, 256 * KIB, 64 * KIB, 0)),
+                Some(KvAllocCost::new(16, 256 * KIB, KV_PROBE_MID + 1, 4092)),
+            ),
+            (
+                "64 KiB pages, 2 MiB from 2 MiB (the NVIDIA MX550)",
+                Box::new(pages(64 * KIB, 2 * MIB, 2 * MIB, 0)),
+                Some(KvAllocCost::new(64 * KIB, 2 * MIB, 2 * MIB, 0)),
             ),
             (
                 "512 B per allocation",
-                [
-                    4 * KIB + 512,
-                    64 * KIB + 512,
-                    68 * KIB + 512,
-                    2 * MIB + 4 * KIB + 512,
-                ],
-                KvAllocCost::new(4 * KIB, 4 * KIB, 2 * MIB, 512),
+                Box::new(pages(4 * KIB, 4 * KIB, 0, 512)),
+                Some(KvAllocCost::new(4 * KIB, 4 * KIB, 2 * MIB, 512)),
+            ),
+            (
+                "8 KiB per allocation, past the page",
+                Box::new(pages(4 * KIB, 4 * KIB, 0, 8 * KIB)),
+                Some(KvAllocCost::new(4 * KIB, 4 * KIB, 2 * MIB, 8 * KIB)),
             ),
         ];
-        for (name, committed, want) in cases {
-            let (cost, measured) = kv_alloc_cost_from(&probes(committed.map(Some)));
+        let sweep = [
+            4,
+            16,
+            100,
+            4096,
+            4100,
+            20_000,
+            30_000,
+            33_000,
+            40_000,
+            KV_PROBE_EXACT / 2,
+            KV_PROBE_MID,
+            KV_PROBE_EXACT - 4,
+            KV_PROBE_EXACT,
+            KV_PROBE_EXACT + 4,
+            73_728,
+            100_000,
+            MIB,
+            MIB + 4,
+            2 * MIB - 4,
+            2 * MIB,
+            2 * MIB + 4,
+            3 * MIB,
+            5 * MIB + 12,
+            48 * MIB + 8,
+        ];
+        let probes = |commit: &dyn Fn(u64) -> u64| -> Vec<KvProbe> {
+            KV_COST_PROBES
+                .iter()
+                .map(|&size| KvProbe {
+                    size,
+                    alignment: 16,
+                    committed: Some(commit(size)),
+                })
+                .collect()
+        };
+        for (name, commit, want) in &cases {
+            let (cost, measured) = kv_alloc_cost_from(&probes(commit.as_ref()));
             assert!(measured, "{name}");
-            assert_eq!(cost, want, "{name}");
-            for (&size, c) in KV_COST_PROBES.iter().zip(committed) {
+            if let Some(want) = want {
+                assert_eq!(cost, *want, "{name}");
+            }
+            for size in sweep {
+                let (priced, c) = (cost.committed(size), commit(size));
+                let slack = kv_price_slack(size, &cost);
                 assert!(
-                    cost.committed(size) >= c,
-                    "{name}: {size} B priced {} under the {c} committed",
-                    cost.committed(size)
+                    priced >= c,
+                    "{name}: {size} B priced {priced} under the {c} committed, by {cost:?}"
+                );
+                assert!(
+                    priced <= c + slack,
+                    "{name}: {size} B priced {priced}, more than {slack} B past the {c} committed, \
+                     by {cost:?}"
                 );
             }
         }
@@ -7393,8 +9639,16 @@ mod tests {
             KvAllocCost::new(4 * KIB, 4 * KIB, 2 * MIB, 512).committed(64 * KIB),
             64 * KIB + 512
         );
+        let unmeasured: Vec<KvProbe> = KV_COST_PROBES
+            .iter()
+            .map(|&size| KvProbe {
+                size,
+                alignment: 16,
+                committed: None,
+            })
+            .collect();
         assert_eq!(
-            kv_alloc_cost_from(&probes([None; 4])),
+            kv_alloc_cost_from(&unmeasured),
             (
                 KvAllocCost::new(
                     KV_SMALL_STEP_UNMEASURED,
@@ -7441,6 +9695,10 @@ mod tests {
     /// measured; where it was, a buffer must move the usage. Before KV buffers were dedicated, the
     /// first small one opened a shared block of gpu-allocator's, far past its price, and several
     /// shared one allocation.
+    ///
+    /// Nor is a buffer priced further past what it commits than [`kv_price_slack`] allows: a price
+    /// past that is a probe that measured something other than the buffer, and it refuses
+    /// contexts that fit.
     #[test]
     #[ignore = "requires a Vulkan-capable GPU"]
     fn kv_buffers_commit_no_more_than_their_price() {
@@ -7508,6 +9766,12 @@ mod tests {
             assert!(
                 committed <= priced,
                 "{size} B: {N} KV buffers committed {committed} B, past the {priced} B priced"
+            );
+            let slack = N * kv_price_slack(size as u64, &cost);
+            assert!(
+                priced <= committed + slack,
+                "{size} B: {N} KV buffers committed {committed} B and are priced {priced} B by \
+                 {cost:?}, more than {slack} B past it"
             );
         }
     }
@@ -7901,27 +10165,5 @@ mod ssm_tests {
             "conv state err {}",
             maxerr(&st, &s_gpu)
         );
-    }
-}
-
-#[cfg(test)]
-mod kv_memory_tests {
-    use super::*;
-
-    /// A unified-memory part answers a device request from its host heap with `spilled: true`; that
-    /// buffer is host memory and must be charged to the host tier, not the device one.
-    #[test]
-    fn a_unified_memory_overflow_buffer_counts_as_host() {
-        let vram = |spilled| Backing::Vram {
-            memory: vk::DeviceMemory::null(),
-            ptr: std::ptr::null_mut(),
-            spilled,
-        };
-        assert_eq!(kv_memory(&vram(true)), KvMemory::Host);
-        assert_eq!(kv_memory(&vram(false)), KvMemory::Device);
-        let external = Backing::External {
-            memory: vk::DeviceMemory::null(),
-        };
-        assert_eq!(kv_memory(&external), KvMemory::Device);
     }
 }

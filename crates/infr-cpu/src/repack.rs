@@ -4,6 +4,7 @@
 use crate::pool::SendPtr;
 #[cfg(target_arch = "x86_64")]
 use crate::quant::Q8;
+pub(crate) use infr_core::config::PackedTile;
 use infr_core::tensor::DType;
 #[cfg(target_arch = "x86_64")]
 use infr_gguf::dequant::{k4, rdf16};
@@ -262,6 +263,19 @@ impl<'a> GemmOut<'a> {
         }
     }
 
+    /// The same output seen from token `r0` on: its token `r` is this one's `r0 + r`, so a GEMM
+    /// over a block of tokens that starts at `r0` stores where a GEMM over all of them would.
+    pub(crate) fn tokens_from(self, r0: usize) -> Self {
+        let skip = r0 * self.r_stride;
+        assert!(skip <= self.len, "GemmOut: token {r0} is past the end");
+        GemmOut {
+            // SAFETY: `skip <= len`, so the offset pointer stays inside (or one past) the buffer.
+            ptr: SendPtr::new(unsafe { self.ptr.get().add(skip) }),
+            len: self.len - skip,
+            ..self
+        }
+    }
+
     /// Store one token's eight results, given in PERM lane order, at rows `o0..o0 + 8`.
     ///
     /// # Safety
@@ -306,15 +320,33 @@ impl<'a> GemmOut<'a> {
     }
 }
 
+/// The bytes one packed 8-row group of `nb` super-blocks holds ([`Q4kPackGroup`] for Q4_K and
+/// Q5_K, [`Q6kPackGroup`] for Q6_K): what a GEMM task keeps in cache per group while its token
+/// blocks pass over it.
+// Only the x86 packed GEMM reads it outside the tests.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn packed_group_bytes(dt: DType, nb: usize) -> usize {
+    match dt {
+        // ilv, sc16 and msc, then d and dmin.
+        DType::Q4K | DType::Q5K => nb * (2048 + 4 * (128 + 64) + 4 * (8 + 8)),
+        // ilv and sc16, then d.
+        DType::Q6K => nb * (2048 + 4 * 256 + 4 * 8),
+        _ => panic!("packed_group_bytes: {dt:?} has no packed GEMM"),
+    }
+}
+
 /// Fewest tokens for which the packed GEMM beats the per-row batch kernels, per dtype: below
 /// it, packing an 8-row group costs more than it saves. Measured single-threaded on a Ryzen 9
 /// 9950X3D (AVX-512 VNNI), 4096-in × 2048-row weights, packed time over the per-row batch
 /// kernels' (`vec_dot_q*k_batch`) time, best of 5, three runs: Q6_K m=1 1.02-1.04, m=2
 /// 0.98-1.01, m=3 0.91-0.94, m=4 0.74-0.79. Q4_K (0.79 at m=1) and Q5_K (0.75 at m=1, with
 /// its fifth bit expanded in AVX2) win at every count.
+// The packed GEMM, whose routes read it, is x86-64 only.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) const Q6K_PACKED_MIN_TOKENS: usize = 3;
 
 /// [`Q6K_PACKED_MIN_TOKENS`] by dtype: the packed GEMM's break-even token count (1 = always).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn packed_min_tokens(dt: DType) -> usize {
     match dt {
         DType::Q6K => Q6K_PACKED_MIN_TOKENS,
@@ -322,11 +354,45 @@ pub(crate) fn packed_min_tokens(dt: DType) -> usize {
     }
 }
 
-/// Tokens a GEMM tile carries through one pass over a packed group's weights: each 64-byte
-/// weight load then feeds this many independent dpbusd chains instead of one. Defined on every
-/// arch because the route tests size their token counts by it.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(crate) const TILE_TOKENS: usize = 4;
+/// The widest token tile the packed GEMM runs: each 64-byte weight load of a pass over a packed
+/// group feeds up to this many independent dpbusd chains, and `with_width!` has an arm for every
+/// width from one to it. Every [`PackedTile`] must fit (checked below, at compile time). Defined
+/// on every arch because the route tests size their token counts past it, so every tile width
+/// also runs a remainder.
+pub(crate) const MAX_TILE_TOKENS: usize = 8;
+
+// A `PackedTile` wider than `MAX_TILE_TOKENS` fails the build here, rather than reaching
+// `with_width!`'s unreachable arm at run time.
+const _: () = {
+    let mut i = 0;
+    while i < PackedTile::ALL.len() {
+        assert!(PackedTile::ALL[i].tokens() <= MAX_TILE_TOKENS);
+        i += 1;
+    }
+};
+
+/// The packed GEMM's token tile when `kernels.cpu.packed_tile` is unset (`docs/perf/cpu.md`,
+/// "Packed GEMM token tiles"). A wider tile reads a packed group fewer times per token.
+pub(crate) const DEFAULT_PACKED_TILE: PackedTile = PackedTile::T8;
+
+/// Expands `$f::<W>(args)` for the const width `W` equal to the runtime `$w`, 1 to
+/// [`MAX_TILE_TOKENS`]: one arm per width, so raising that bound means adding arms here.
+#[cfg(target_arch = "x86_64")]
+macro_rules! with_width {
+    ($w:expr, $f:ident($($a:expr),* $(,)?)) => {
+        match $w {
+            1 => $f::<1>($($a),*),
+            2 => $f::<2>($($a),*),
+            3 => $f::<3>($($a),*),
+            4 => $f::<4>($($a),*),
+            5 => $f::<5>($($a),*),
+            6 => $f::<6>($($a),*),
+            7 => $f::<7>($($a),*),
+            8 => $f::<8>($($a),*),
+            w => unreachable!("no {w}-token tile"),
+        }
+    };
+}
 
 /// [`q4k_gemm_group_out`]'s core for `T` tokens at once, returning each token's eight sums in
 /// PERM lane order. Per token the integer sums and the f32 sequence are exactly the
@@ -406,9 +472,37 @@ unsafe fn q4k_gemm_tile<const T: usize>(
     out
 }
 
+/// [`q4k_gemm_tile`] over the tokens of `q8s` from `r0` in whole `T`-token tiles, stored at their
+/// own tokens of `out`; returns the first token no whole tile reached.
+///
+/// # Safety
+/// As [`q4k_gemm_group_out`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw,avx512vnni")]
+#[inline]
+unsafe fn q4k_gemm_tiles<const T: usize>(
+    pg: &Q4kPackGroup,
+    nb: usize,
+    q8s: &[Q8],
+    out: GemmOut<'_>,
+    o0: usize,
+    r0: usize,
+) -> usize {
+    let mut r = r0;
+    while r + T <= q8s.len() {
+        let sums = q4k_gemm_tile::<T>(pg, nb, std::array::from_fn(|t| &q8s[r + t]));
+        for (t, s) in sums.into_iter().enumerate() {
+            out.store8(o0, r + t, s);
+        }
+        r += T;
+    }
+    r
+}
+
 /// The GEMM over a packed [`Q4kPackGroup`]: its eight output rows for every token of `q8s`,
-/// stored at rows `o0..o0 + 8` of `out`. Bit-identical to the scalar oracles `vec_dot_q4k` and
-/// `vec_dot_q5k` (whichever dtype the group was packed from).
+/// stored at rows `o0..o0 + 8` of `out`, `tile` tokens a pass over the group and the remainder in
+/// one narrower pass. Bit-identical to the scalar oracles `vec_dot_q4k` and `vec_dot_q5k`
+/// (whichever dtype the group was packed from), at every tile width.
 ///
 /// # Safety
 /// The CPU must have AVX-512BW and AVX-512 VNNI, and `out` must satisfy [`GemmOut::store8`]'s
@@ -422,18 +516,11 @@ pub(crate) unsafe fn q4k_gemm_group_out(
     q8s: &[Q8],
     out: GemmOut<'_>,
     o0: usize,
+    tile: PackedTile,
 ) {
-    let mut r = 0;
-    while r + TILE_TOKENS <= q8s.len() {
-        let sums = q4k_gemm_tile::<TILE_TOKENS>(pg, nb, std::array::from_fn(|t| &q8s[r + t]));
-        for (t, s) in sums.into_iter().enumerate() {
-            out.store8(o0, r + t, s);
-        }
-        r += TILE_TOKENS;
-    }
-    for (rr, q8) in q8s.iter().enumerate().skip(r) {
-        let [s] = q4k_gemm_tile::<1>(pg, nb, [q8]);
-        out.store8(o0, rr, s);
+    let r = with_width!(tile.tokens(), q4k_gemm_tiles(pg, nb, q8s, out, o0, 0));
+    if r < q8s.len() {
+        with_width!(q8s.len() - r, q4k_gemm_tiles(pg, nb, q8s, out, o0, r));
     }
 }
 
@@ -461,10 +548,11 @@ pub(crate) unsafe fn q4k_pack_and_gemm_group(
     q8s: &[Q8],
     out: GemmOut<'_>,
     o0: usize,
+    tile: PackedTile,
 ) {
     Q4K_GROUP_SCRATCH.with_borrow_mut(|pg| {
         q4k_pack_group_into(pg, dt, rows, nb);
-        q4k_gemm_group_out(pg, nb, q8s, out, o0);
+        q4k_gemm_group_out(pg, nb, q8s, out, o0, tile);
     });
 }
 
@@ -574,15 +662,104 @@ pub(crate) unsafe fn q6k_pack_and_gemm_group(
     q8s: &[Q8],
     out: GemmOut<'_>,
     o0: usize,
+    tile: PackedTile,
 ) {
     Q6K_GROUP_SCRATCH.with_borrow_mut(|pg| {
         q6k_pack_group_into(pg, rows, nb);
-        q6k_gemm_group_out(pg, nb, q8s, out, o0);
+        q6k_gemm_group_out(pg, nb, q8s, out, o0, tile);
     });
 }
 
+thread_local! {
+    /// Each pool thread's scratch groups for [`pack_and_gemm_groups`], one per group a task holds.
+    #[cfg(target_arch = "x86_64")]
+    static Q4K_GROUPS_SCRATCH: std::cell::RefCell<Vec<Q4kPackGroup>> =
+        std::cell::RefCell::default();
+    /// [`Q4K_GROUPS_SCRATCH`]'s Q6_K twin.
+    #[cfg(target_arch = "x86_64")]
+    static Q6K_GROUPS_SCRATCH: std::cell::RefCell<Vec<Q6kPackGroup>> =
+        std::cell::RefCell::default();
+}
+
+/// The packed GEMM over the 8-row groups `groups` of a Q4_K, Q5_K or Q6_K (`dt`) weight, cache
+/// blocked: pack every group into this thread's scratch once, then for each token block of
+/// `blocks` run every group's GEMM over that block, `tile` tokens a pass, so the block's
+/// activations are read from cache once per group rather than streamed from further out.
+/// `rows(g)` gives group `g`'s eight weight rows; `blocks` are ranges of `q8s`, stored at their
+/// own tokens of `out`.
+///
+/// Every value is still one [`q4k_gemm_group_out`] / [`q6k_gemm_group_out`] call's, whose
+/// per-token result does not depend on which tokens share its call, so the blocking changes
+/// only the order values are produced in, not their bits.
+///
+/// # Safety
+/// As [`q4k_gemm_group_out`], for rows `8 * groups.start..8 * groups.end` of `out`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw,avx512vnni")]
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn pack_and_gemm_groups<'w>(
+    dt: DType,
+    rows: &dyn Fn(usize) -> [&'w [u8]; 8],
+    groups: std::ops::Range<usize>,
+    nb: usize,
+    q8s: &[Q8],
+    blocks: impl Iterator<Item = std::ops::Range<usize>>,
+    out: GemmOut<'_>,
+    tile: PackedTile,
+) {
+    /// Size `scratch` to the task's groups, pack each, then run the block-outer GEMM loop.
+    fn blocked<P: Default>(
+        scratch: &mut Vec<P>,
+        groups: std::ops::Range<usize>,
+        pack: impl Fn(&mut P, usize),
+        gemm: impl Fn(&P, &[Q8], GemmOut<'_>, usize),
+        q8s: &[Q8],
+        blocks: impl Iterator<Item = std::ops::Range<usize>>,
+        out: GemmOut<'_>,
+    ) {
+        scratch.resize_with(scratch.len().max(groups.len()), P::default);
+        for (pg, g) in scratch.iter_mut().zip(groups.clone()) {
+            pack(pg, g);
+        }
+        for t in blocks {
+            for (pg, g) in scratch.iter().zip(groups.clone()) {
+                gemm(pg, &q8s[t.clone()], out.tokens_from(t.start), 8 * g);
+            }
+        }
+    }
+    match dt {
+        DType::Q4K | DType::Q5K => Q4K_GROUPS_SCRATCH.with_borrow_mut(|sc| {
+            blocked(
+                sc,
+                groups,
+                // SAFETY (both closures): this function's contract, which they run under:
+                // AVX-512BW + VNNI (so AVX2), and `out` writable at this task's groups' rows.
+                |pg, g| unsafe { q4k_pack_group_into(pg, dt, rows(g), nb) },
+                |pg, q, o, o0| unsafe { q4k_gemm_group_out(pg, nb, q, o, o0, tile) },
+                q8s,
+                blocks,
+                out,
+            )
+        }),
+        DType::Q6K => Q6K_GROUPS_SCRATCH.with_borrow_mut(|sc| {
+            blocked(
+                sc,
+                groups,
+                // SAFETY (both closures): as for the Q4_K arm.
+                |pg, g| unsafe { q6k_pack_group_into(pg, rows(g), nb) },
+                |pg, q, o, o0| unsafe { q6k_gemm_group_out(pg, nb, q, o, o0, tile) },
+                q8s,
+                blocks,
+                out,
+            )
+        }),
+        _ => panic!("pack_and_gemm_groups: {dt:?} has no packed GEMM"),
+    }
+}
+
 /// [`q6k_gemm_group_out`]'s core for `T` tokens at once, returning each token's eight sums in
-/// PERM lane order. Same integer core as `vec_dot_q6k_batch_vnni` (dpbusd on biased codes,
+/// PERM lane order. Same integer core as `vec_dot_q6k_dec_vnni` (dpbusd on biased codes,
 /// `-32·bsum16` split as `-16·bsum16` per pair lane — exact) and the same per-super-block f32
 /// sequence (`(d · q8.d) · isum`) per token, so results are bit-identical to the batch/single
 /// kernels.
@@ -646,8 +823,36 @@ unsafe fn q6k_gemm_tile<const T: usize>(
     out
 }
 
+/// [`q6k_gemm_tile`] over the tokens of `q8s` from `r0` in whole `T`-token tiles, as
+/// [`q4k_gemm_tiles`].
+///
+/// # Safety
+/// As [`q6k_gemm_group_out`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw,avx512vnni")]
+#[inline]
+unsafe fn q6k_gemm_tiles<const T: usize>(
+    pg: &Q6kPackGroup,
+    nb: usize,
+    q8s: &[Q8],
+    out: GemmOut<'_>,
+    o0: usize,
+    r0: usize,
+) -> usize {
+    let mut r = r0;
+    while r + T <= q8s.len() {
+        let sums = q6k_gemm_tile::<T>(pg, nb, std::array::from_fn(|t| &q8s[r + t]));
+        for (t, s) in sums.into_iter().enumerate() {
+            out.store8(o0, r + t, s);
+        }
+        r += T;
+    }
+    r
+}
+
 /// The GEMM over a prebuilt [`Q6kPackGroup`]: its eight output rows for every token of `q8s`,
-/// stored at rows `o0..o0 + 8` of `out`. Bit-identical to the batch/single Q6_K kernels.
+/// stored at rows `o0..o0 + 8` of `out`, tiled as [`q4k_gemm_group_out`]. Bit-identical to the
+/// batch/single Q6_K kernels, at every tile width.
 ///
 /// # Safety
 /// The CPU must have AVX-512BW and AVX-512 VNNI, and `out` must satisfy [`GemmOut::store8`]'s
@@ -661,24 +866,48 @@ pub(crate) unsafe fn q6k_gemm_group_out(
     q8s: &[Q8],
     out: GemmOut<'_>,
     o0: usize,
+    tile: PackedTile,
 ) {
-    let mut r = 0;
-    while r + TILE_TOKENS <= q8s.len() {
-        let sums = q6k_gemm_tile::<TILE_TOKENS>(pg, nb, std::array::from_fn(|t| &q8s[r + t]));
-        for (t, s) in sums.into_iter().enumerate() {
-            out.store8(o0, r + t, s);
-        }
-        r += TILE_TOKENS;
-    }
-    for (rr, q8) in q8s.iter().enumerate().skip(r) {
-        let [s] = q6k_gemm_tile::<1>(pg, nb, [q8]);
-        out.store8(o0, rr, s);
+    let r = with_width!(tile.tokens(), q6k_gemm_tiles(pg, nb, q8s, out, o0, 0));
+    if r < q8s.len() {
+        with_width!(q8s.len() - r, q6k_gemm_tiles(pg, nb, q8s, out, o0, r));
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod bench;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`packed_group_bytes`] is what a packed group really holds, for each packed dtype.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_group_bytes_matches_a_real_pack() {
+        if !is_x86_feature_detected!("avx2") {
+            eprintln!("SKIP packed_group_bytes_matches_a_real_pack: no AVX2");
+            return;
+        }
+        let nb = 3;
+        for (dt, blk) in [(DType::Q4K, 144usize), (DType::Q5K, 176)] {
+            let w = vec![0u8; 8 * nb * blk];
+            let rows = std::array::from_fn(|i| &w[i * nb * blk..(i + 1) * nb * blk]);
+            let mut pg = Q4kPackGroup::default();
+            // SAFETY: AVX2 checked above.
+            unsafe { q4k_pack_group_into(&mut pg, dt, rows, nb) };
+            let held =
+                pg.ilv.len() + 4 * (pg.sc16.len() + pg.msc.len() + pg.d.len() + pg.dmin.len());
+            assert_eq!(packed_group_bytes(dt, nb), held, "{dt:?}");
+        }
+        let w = vec![0u8; 8 * nb * 210];
+        let rows = std::array::from_fn(|i| &w[i * nb * 210..(i + 1) * nb * 210]);
+        let mut pg = Q6kPackGroup::default();
+        // SAFETY: AVX2 checked above.
+        unsafe { q6k_pack_group_into(&mut pg, rows, nb) };
+        let held = pg.ilv.len() + 4 * (pg.sc16.len() + pg.d.len());
+        assert_eq!(packed_group_bytes(DType::Q6K, nb), held);
+    }
 
     // #4: `cache_insert_if_absent` closes the check-then-insert race — the re-check under the lock
     // must (a) insert + count bytes exactly once for a fresh key, (b) NOT re-count or overwrite when

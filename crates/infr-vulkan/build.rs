@@ -17,33 +17,9 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders");
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     gen_grids(&out);
+    gen_rope_limits(&out);
     // (source stem, output stem, extra glslc defines)
     let builds: &[(&str, &str, &[&str])] = &[
-        ("exl3_hadamard", "exl3_hadamard_in", &[]),
-        (
-            "exl3_hadamard",
-            "exl3_hadamard_out",
-            &["-DOUTPUT_TRANSFORM"],
-        ),
-        ("exl3_dot", "exl3_gemv", &["-DK_SLICES=16"]),
-        ("exl3_dot", "exl3_gemv_f16", &["-DK_SLICES=16", "-DUSE_F16"]),
-        ("exl3_dot", "exl3_gemv_sh", &["-DK_SLICES=16", "-DSHUFFLE"]),
-        (
-            "exl3_dot",
-            "exl3_gemv_f16_sh",
-            &["-DK_SLICES=16", "-DUSE_F16", "-DSHUFFLE"],
-        ),
-        (
-            "exl3_dot",
-            "exl3_gemv_sh_b4",
-            &["-DK_SLICES=16", "-DSHUFFLE", "-DBITS=4"],
-        ),
-        (
-            "exl3_dot",
-            "exl3_gemv_f16_sh_b4",
-            &["-DK_SLICES=16", "-DUSE_F16", "-DSHUFFLE", "-DBITS=4"],
-        ),
-        ("exl3_dot", "exl3_prefill", &["-DB_ROWS=8"]),
         ("gemm_coopmat_tiled", "gemm_coopmat_tiled", &[]),
         ("gemm_warp", "gemm_warp", &[]),
         ("quant_q8", "quant_q8", &[]),
@@ -95,11 +71,11 @@ fn main() {
         ),
         // KV-cache u64/BDA twins (#74, slice 2): `-DKV_BDA` reads the K/V cache by 64-bit device
         // address (kv_addr.glsl, wide KV2 b64 for the f16 vec4 loads / scalar kv_word for Q8) instead
-        // of bound SSBOs at bindings 1/2 — the flash-decoding mirror of slice 1's scalar attention_kv.
+        // of bound SSBOs at bindings 1/2 — the flash-decoding mirror of slice 1's scalar attn_kv.
         // The bound builds above stay compiled — attn_partial stays DUAL-ARM (its .comp also serves
         // the quantized-KV-prefill split read off the dequant f16 scratch, which is Activations with no
         // device address → bound). Production forks to these when the KV buffers report a device address
-        // (see Recorder::attention_kv_split_at / _dynac_at and adapter.rs's `device_addr()` fork).
+        // (see Recorder::attn_kv_split_at / _dynac_at and adapter.rs's `device_addr()` fork).
         ("attn_partial", "attn_partial_bda", &["-DKV_BDA"]),
         (
             "attn_partial",
@@ -213,15 +189,30 @@ fn main() {
         ),
         // B7 slice 3a — DECODE-ONLY specialization of the split-K pass 1 (`INFR_NO_ATTN_DECODE=1`
         // falls the whole thing back to `attn_partial`). Same kernel source in the two form-factors
-        // production dispatches: the STATIC push-constant build (Recorder::attention_kv_split_impl,
+        // production dispatches: the STATIC push-constant build (Recorder::attn_kv_split_impl,
         // used under INFR_SEAM_NO_REPLAY and by small-m callers at rows==1) and the record-once
-        // SELF_CHUNK replay build (attention_kv_split_dynac_impl, what real decode runs). K/V are
+        // SELF_CHUNK replay build (attn_kv_split_dynac_impl, what real decode runs). K/V are
         // always read by device address, so there is no bound-SSBO twin — the host gate requires it.
         ("attn_decode", "attn_decode", &[]),
         (
             "attn_decode",
             "attn_decode_dynac",
             &["-DUSE_PARAMS", "-DSELF_CHUNK"],
+        ),
+        // `attn_split.decode_gqa_heads`: one workgroup takes 2 or 4 query heads of one kv head, so
+        // each K/V row it loads serves them all (hd 128 without a window; bit-identical to the
+        // one-head builds above).
+        ("attn_decode", "attn_decode_g2", &["-DGQA_G=2"]),
+        (
+            "attn_decode",
+            "attn_decode_g2_dynac",
+            &["-DGQA_G=2", "-DUSE_PARAMS", "-DSELF_CHUNK"],
+        ),
+        ("attn_decode", "attn_decode_g4", &["-DGQA_G=4"]),
+        (
+            "attn_decode",
+            "attn_decode_g4_dynac",
+            &["-DGQA_G=4", "-DUSE_PARAMS", "-DSELF_CHUNK"],
         ),
         // B7 slice 3b — the same decode-only kernel widened to the shapes that were falling back,
         // as a FAMILY of build-time specializations (one kernel handling every axis at runtime is
@@ -289,7 +280,7 @@ fn main() {
         // always share the cache dtype, so both sides route through one FMT (-DKMAINLINE -DVMAINLINE).
         // Always -DKV_BDA (the inline decode reads by device address). `_nohd` twin for
         // INFR_NO_ATTN_HD A/B (matches the f16 `attn_partial_nohd_bda`). Selected by
-        // Recorder::attention_kv_split_impl's `kv_ml` arm; adapter.rs's `decode_inline` gate.
+        // Recorder::attn_kv_split_impl's `kv_ml` arm; adapter.rs's `decode_inline` gate.
         (
             "attn_partial",
             "attn_partial_ml_q4_0_bda",
@@ -388,7 +379,8 @@ fn main() {
         // f16 in the stage via native_decode's coalesced `dqblk`, skipping the dequant_kv_f16
         // prepass (Lever 2, INFR_FLASH_DEQUANT). Both keep the default path (above) untouched — the
         // staging code is entirely under `#ifdef STAGE`, so the base .spv is byte-identical. bm32
-        // twins mirror the base tile pick (small-m split tiles / INFR_FLASH_BM=32 parity coverage).
+        // twins mirror the base tile pick (small-m split tiles / `attn_flash.force_bm32` parity
+        // coverage).
         (
             "attn_flash_partial",
             "attn_flash_partial_stage",
@@ -445,9 +437,31 @@ fn main() {
         // needs a bespoke planar decoder + a `cap` push constant; out of scope for the GGUF-block
         // substrate. iq4_nl (codebook gather) is likewise left on the prepass.
         ("attn_flash_warp", "attn_flash_warp", &[]),
-        // BM=32 tile: 29056 B shared (vs 58112 B), fits NVIDIA (48 KB) / MoltenVK (32 KB) devices
+        // BM=32 tile: 31104 B shared (vs 62208 B), fits NVIDIA (48 KB) / MoltenVK (32 KB) devices
         // whose maxComputeSharedMemorySize is under the 64 KB the default BM=64 tile needs.
         ("attn_flash_warp", "attn_flash_warp_bm32", &["-DBM_TILE=32"]),
+        // Plan 27 S1: O in the loop-carried accumulators, rescale through a per-subgroup scratch
+        // instead of the Os slab (BM*588 B: BM=64 → 37632 B, BM=32 → 18816, BM=16 → 9408).
+        // Selected by `attn_flash.row_own`; bit-identical to the attn_flash_warp builds.
+        ("attn_flash_own", "attn_flash_own", &[]),
+        ("attn_flash_own", "attn_flash_own_bm32", &["-DBM_TILE=32"]),
+        ("attn_flash_own", "attn_flash_own_bm16", &["-DBM_TILE=16"]),
+        // Plan 27 S5: the GQA fold over the accumulator-O build — a tile row is a (token, query
+        // head) pair, so a few tokens fill the BM-row tile at depth. Off by default, selected by
+        // `attn_flash.gqa_fold`; stages Q through `Ps` in BN-column passes (same BM*588 B shared).
+        ("attn_flash_own", "attn_flash_own_fold", &["-DGQA_FOLD"]),
+        (
+            "attn_flash_own",
+            "attn_flash_own_fold_bm32",
+            &["-DGQA_FOLD", "-DBM_TILE=32"],
+        ),
+        (
+            "attn_flash_own",
+            "attn_flash_own_fold_bm16",
+            &["-DGQA_FOLD", "-DBM_TILE=16"],
+        ),
+        // Each subgroup owns 16 rows outright (attn_flash.sg_rows): bit-identical to the above.
+        ("attn_flash_sg", "attn_flash_sg", &[]),
         // KV-cache u64/BDA twins (#74 slice 4 resurrection): the hd==128 register-O DEFAULT prefill
         // kernel reading K/V by device address (INFR_KV_COOPMAT_BDA=1, default OFF). See the
         // attn_flash_partial_bda note above; base .spv byte-identical (all new code under the ifdef).
@@ -465,8 +479,9 @@ fn main() {
         // register-tiled warp path (unlike attn_flash_partial's Lever-2 arm, which forfeits warp).
         // The quantized GGUF block cache is decoded to f16 in the QK/PV stage via native_decode's
         // coalesced `dqblk` (32-wide KVstg slab, +4096 B), skipping the dequant_kv_f16 prepass. The
-        // staging is entirely under `#ifdef STAGE`, so the base warp .spv above stays byte-identical.
-        // bm32 twins mirror the small-m deep-kv split tiles (rows 24..64) / INFR_FLASH_BM=32 parity.
+        // staging is entirely under `#ifdef STAGE`, so the base warp .spv above stays
+        // byte-identical. bm32 twins mirror the small-m deep-kv split tiles (rows 24..64) /
+        // `attn_flash.force_bm32` parity.
         (
             "attn_flash_warp",
             "attn_flash_warp_deq_q4_0",
@@ -508,7 +523,7 @@ fn main() {
             &["-DSTAGE", "-DDEQUANT", "-DFMT_Q5_1", "-DBM_TILE=32"],
         ),
         ("attn_flash_reg", "attn_flash_reg", &[]),
-        // BR=64 tile: 29440 B shared (vs 58880 B) for sub-64 KB shared devices (NVIDIA, MoltenVK).
+        // BR=64 tile: 31488 B shared (vs 62976 B) for sub-64 KB shared devices (NVIDIA, MoltenVK).
         ("attn_flash_reg", "attn_flash_reg_br64", &["-DBR_TILE=64"]),
         // KV-cache u64/BDA twins (#74 slice 4 resurrection): K/V by device address (INFR_KV_COOPMAT_BDA
         // =1, default OFF). See the attn_flash_partial_bda note; base .spv byte-identical.
@@ -531,7 +546,7 @@ fn main() {
         // head's math. Dispatched by `Recorder::mla`.
         ("mla", "mla", &[]),
         // YaRN freq_factors variant: the internal q_pe rope DIVIDES its angle by ff[pair]
-        // (`-DFREQ_FACTORS` adds the binding-4 ff buffer — see `Recorder::mla`).
+        // (`-DFREQ_FACTORS` adds the binding-5 ff buffer — see `Recorder::mla`).
         ("mla", "mla_ff", &["-DFREQ_FACTORS"]),
         // deepseek32: `-DKEY_BIAS` adds the `[rows, kv_len]` additive score mask the lightning
         // indexer's top-k expands into (`Op::Mla::key_bias`). Independent of FREQ_FACTORS, so all
@@ -715,8 +730,12 @@ fn main() {
         ("dequant_turbo_f16", "dequant_turbo_t3", &["-DTURBO3"]),
         ("dequant_turbo_f16", "dequant_turbo_t4", &["-DTURBO4"]),
         ("rope", "rope", &[]),
+        // Test-only: drives rope_angle.glsl for `ops::tests::rope_angle_matches_f64`.
+        ("rope_angle_test", "rope_angle_test", &[]),
+        // Test-only: drives math.glsl for `ops::math_glsl_tests` (`math_glsl_matches_cpu`).
+        ("math_test", "math_test", &[]),
         // YaRN freq_factors variant: the rotation angle is DIVIDED by ff[pair] (`-DFREQ_FACTORS`
-        // adds the binding-2 ff buffer — see `Recorder::rope`).
+        // adds the ff buffer after the frequency table — see `Recorder::rope`).
         ("rope", "rope_ff", &["-DFREQ_FACTORS"]),
         // NEOX split-half pairing (`Op::Rope::neox`) — deepseek32's lightning indexer, whose rope
         // is NEOX where the MLA rope beside it is NORM. Static f32 in place only, which is the one
@@ -741,6 +760,16 @@ fn main() {
             &["-DOUT_F16", "-DUSE_PARAMS", "-DFREQ_FACTORS"],
         ),
         ("linear_f16", "linear_f16", &[]),
+        // Opt-in VK_NV_cooperative_vector F16 decode GEMV (`gemv.coopvec = true`, gated on
+        // `caps.f16 && caps.coopvec && rows == 1 && in_f % 32 == 0 && out_f % 16 == 0` and
+        // 64-byte BDA alignment). Default-off; compile-checked and spirv-val validated, ready for
+        // NVIDIA Ada/Blackwell.
+        ("native_gemv_f16_coopvec", "native_f16_coopvec", &[]),
+        (
+            "native_gemv_f16_coopvec",
+            "native_f16_coopvec_res",
+            &["-DUSE_RES"],
+        ),
         // !caps.f16 fallback (no shaderFloat16 ext): reads the f16 weight buffer as packed u32 +
         // unpackHalf2x16 (core GLSL) instead of a float16_t SSBO read.
         ("linear_f16_noext", "linear_f16_noext", &[]),
@@ -849,46 +878,67 @@ fn main() {
             "native_gemv_kq_fma_q6k_res_nr4",
             &["-DFMT_Q6K", "-DUSE_RES", "-DNR=4"],
         ),
-        // `kernels.vulkan.weights_as_ssbo` twins: the weight bound as a storage buffer.
+        // 1-warp (local_size_x = 32), zero-barrier fp32 K-quant decode GEMV + bit-identical
+        // multi-row verify twin (`native_gemv_kq_warp.comp` / `native_gemv_kq_warp_mrow.comp`).
         (
-            "native_gemv_kq_fma",
-            "native_gemv_kq_fma_q4k_ssbo",
-            &["-DFMT_Q4K", "-DWEIGHTS_SSBO"],
+            "native_gemv_kq_warp",
+            "native_gemv_kq_warp_q4k",
+            &["-DFMT_Q4K"],
         ),
         (
-            "native_gemv_kq_fma",
-            "native_gemv_kq_fma_q4k_res_ssbo",
-            &["-DFMT_Q4K", "-DUSE_RES", "-DWEIGHTS_SSBO"],
+            "native_gemv_kq_warp",
+            "native_gemv_kq_warp_q4k_res",
+            &["-DFMT_Q4K", "-DUSE_RES"],
         ),
         (
-            "native_gemv_kq_fma",
-            "native_gemv_kq_fma_q6k_ssbo",
-            &["-DFMT_Q6K", "-DWEIGHTS_SSBO"],
+            "native_gemv_kq_warp",
+            "native_gemv_kq_warp_q6k",
+            &["-DFMT_Q6K"],
         ),
         (
-            "native_gemv_kq_fma",
-            "native_gemv_kq_fma_q6k_res_ssbo",
-            &["-DFMT_Q6K", "-DUSE_RES", "-DWEIGHTS_SSBO"],
+            "native_gemv_kq_warp",
+            "native_gemv_kq_warp_q6k_res",
+            &["-DFMT_Q6K", "-DUSE_RES"],
         ),
         (
-            "native_gemv_kq_fma",
-            "native_gemv_kq_fma_q4k_nr4_ssbo",
-            &["-DFMT_Q4K", "-DNR=4", "-DWEIGHTS_SSBO"],
+            "native_gemv_kq_warp",
+            "native_gemv_kq_warp_q4k_nr4",
+            &["-DFMT_Q4K", "-DNR=4"],
         ),
         (
-            "native_gemv_kq_fma",
-            "native_gemv_kq_fma_q4k_res_nr4_ssbo",
-            &["-DFMT_Q4K", "-DUSE_RES", "-DNR=4", "-DWEIGHTS_SSBO"],
+            "native_gemv_kq_warp",
+            "native_gemv_kq_warp_q4k_res_nr4",
+            &["-DFMT_Q4K", "-DUSE_RES", "-DNR=4"],
         ),
         (
-            "native_gemv_kq_fma",
-            "native_gemv_kq_fma_q6k_nr4_ssbo",
-            &["-DFMT_Q6K", "-DNR=4", "-DWEIGHTS_SSBO"],
+            "native_gemv_kq_warp",
+            "native_gemv_kq_warp_q6k_nr4",
+            &["-DFMT_Q6K", "-DNR=4"],
         ),
         (
-            "native_gemv_kq_fma",
-            "native_gemv_kq_fma_q6k_res_nr4_ssbo",
-            &["-DFMT_Q6K", "-DUSE_RES", "-DNR=4", "-DWEIGHTS_SSBO"],
+            "native_gemv_kq_warp",
+            "native_gemv_kq_warp_q6k_res_nr4",
+            &["-DFMT_Q6K", "-DUSE_RES", "-DNR=4"],
+        ),
+        (
+            "native_gemv_kq_warp_mrow",
+            "native_gemv_kq_warp_mrow_q4k",
+            &["-DFMT_Q4K"],
+        ),
+        (
+            "native_gemv_kq_warp_mrow",
+            "native_gemv_kq_warp_mrow_q6k",
+            &["-DFMT_Q6K"],
+        ),
+        (
+            "native_gemv_kq_warp_mrow",
+            "native_gemv_kq_warp_mrow_q4k_nr4",
+            &["-DFMT_Q4K", "-DNR=4"],
+        ),
+        (
+            "native_gemv_kq_warp_mrow",
+            "native_gemv_kq_warp_mrow_q6k_nr4",
+            &["-DFMT_Q6K", "-DNR=4"],
         ),
         ("linear_f32r", "linear_f32r_mrow8", &["-DMROW=8"]),
         // One row, vec4 K stream: the decode-hot router GEMV (ERNIE-4.5 2560→64, qwen3moe
@@ -912,86 +962,58 @@ fn main() {
         // to exercise. Both builds and the shader itself (shaders/e2b_proj.comp) are gone too.
         ("matmul_f32", "matmul_f32", &[]),
         ("linear_res", "linear_res", &[]),
-        ("attention", "attention", &[]),
+        ("attn", "attention", &[]),
         ("attn_combine", "attn_combine", &[]),
         ("attn_combine", "attn_combine_live", &["-DUSE_LIVE"]),
         ("attn_live", "attn_live", &[]),
-        ("attention_kv", "attention_kv", &[]),
-        ("attention_kv", "attention_kv_dyn", &["-DUSE_PARAMS"]),
+        ("attn_kv", "attn_kv", &[]),
+        ("attn_kv", "attn_kv_dyn", &["-DUSE_PARAMS"]),
         // Per-head attention sinks (`Op::Attention::sinks`, deepseek4's `attn_sinks`): one extra
         // logit per head in the softmax max + denominator, no value contribution. ONE build — plain
         // f16 KV, static, bound (no Q8 / BDA / params twins): the adapter forces a sinks op onto
         // this scalar path and errors on the shapes it can't serve.
-        ("attention_kv", "attention_kv_sinks", &["-DSINKS"]),
+        ("attn_kv", "attn_kv_sinks", &["-DSINKS"]),
         // `Op::Attention::key_bias` (deepseek4 CSA's top-k mask, `Op::TopkMask`'s output): the same
         // ONE-build rule as SINKS above, and the two combine independently (`-DBIAS`, and
         // `-DSINKS -DBIAS` for CSA layers which carry both) — the mirror of `mla`'s
         // FREQ_FACTORS x KEY_BIAS axes.
-        ("attention_kv", "attention_kv_bias", &["-DBIAS"]),
-        (
-            "attention_kv",
-            "attention_kv_sinks_bias",
-            &["-DSINKS", "-DBIAS"],
-        ),
+        ("attn_kv", "attn_kv_bias", &["-DBIAS"]),
+        ("attn_kv", "attn_kv_sinks_bias", &["-DSINKS", "-DBIAS"]),
         // `Op::Attention::comp` (deepseek4's compressed CSA/HCA keys): the same ONE-build rule,
         // on the sinks and segment-bias axes V4 actually combines it with (HCA: sinks; CSA: sinks
         // and the top-k bias). The raw-side `-DBIAS` never combines with it.
-        ("attention_kv", "attention_kv_comp", &["-DCOMP"]),
+        ("attn_kv", "attn_kv_comp", &["-DCOMP"]),
+        ("attn_kv", "attn_kv_comp_bias", &["-DCOMP", "-DCOMP_BIAS"]),
+        ("attn_kv", "attn_kv_comp_sinks", &["-DCOMP", "-DSINKS"]),
         (
-            "attention_kv",
-            "attention_kv_comp_bias",
-            &["-DCOMP", "-DCOMP_BIAS"],
-        ),
-        (
-            "attention_kv",
-            "attention_kv_comp_sinks",
-            &["-DCOMP", "-DSINKS"],
-        ),
-        (
-            "attention_kv",
-            "attention_kv_comp_sinks_bias",
+            "attn_kv",
+            "attn_kv_comp_sinks_bias",
             &["-DCOMP", "-DSINKS", "-DCOMP_BIAS"],
         ),
         // Planar Q8_0 KV cache: scalar dequant-on-read variants. K/V decouple (-DKQ8 / -DVQ8) → 3
         // quant combos for the STATIC scalar path; coupled-only for the record-once (dead for Q8).
-        ("attention_kv", "attention_kv_q8", &["-DKQ8", "-DVQ8"]),
-        ("attention_kv", "attention_kv_kq8", &["-DKQ8"]),
-        ("attention_kv", "attention_kv_vq8", &["-DVQ8"]),
+        ("attn_kv", "attn_kv_q8", &["-DKQ8", "-DVQ8"]),
+        ("attn_kv", "attn_kv_kq8", &["-DKQ8"]),
+        ("attn_kv", "attn_kv_vq8", &["-DVQ8"]),
         (
-            "attention_kv",
-            "attention_kv_dyn_q8",
+            "attn_kv",
+            "attn_kv_dyn_q8",
             &["-DKQ8", "-DVQ8", "-DUSE_PARAMS"],
         ),
         // KV-cache u64/BDA twins (#74, slice 1): `-DKV_BDA` reads the K/V cache by 64-bit device
         // address (kv_addr.glsl) instead of bound SSBOs at bindings 1/2 — the mirror of the weight
-        // side's `-DSTREAMED`. The bound builds above stay compiled — attention_kv stays DUAL-ARM (its
+        // side's `-DSTREAMED`. The bound builds above stay compiled — attn_kv stays DUAL-ARM (its
         // .comp also serves the quantized-KV-prefill scalar read off the dequant f16 scratch, which is
         // Activations with no device address → bound). Production forks to these when the KV buffers
-        // report a device address (see Recorder::attention_kv_at / adapter.rs's `device_addr()` fork).
-        ("attention_kv", "attention_kv_bda", &["-DKV_BDA"]),
+        // report a device address (see Recorder::attn_kv_at / adapter.rs's `device_addr()` fork).
+        ("attn_kv", "attn_kv_bda", &["-DKV_BDA"]),
+        ("attn_kv", "attn_kv_dyn_bda", &["-DUSE_PARAMS", "-DKV_BDA"]),
+        ("attn_kv", "attn_kv_q8_bda", &["-DKQ8", "-DVQ8", "-DKV_BDA"]),
+        ("attn_kv", "attn_kv_kq8_bda", &["-DKQ8", "-DKV_BDA"]),
+        ("attn_kv", "attn_kv_vq8_bda", &["-DVQ8", "-DKV_BDA"]),
         (
-            "attention_kv",
-            "attention_kv_dyn_bda",
-            &["-DUSE_PARAMS", "-DKV_BDA"],
-        ),
-        (
-            "attention_kv",
-            "attention_kv_q8_bda",
-            &["-DKQ8", "-DVQ8", "-DKV_BDA"],
-        ),
-        (
-            "attention_kv",
-            "attention_kv_kq8_bda",
-            &["-DKQ8", "-DKV_BDA"],
-        ),
-        (
-            "attention_kv",
-            "attention_kv_vq8_bda",
-            &["-DVQ8", "-DKV_BDA"],
-        ),
-        (
-            "attention_kv",
-            "attention_kv_dyn_q8_bda",
+            "attn_kv",
+            "attn_kv_dyn_q8_bda",
             &["-DKQ8", "-DVQ8", "-DUSE_PARAMS", "-DKV_BDA"],
         ),
         ("qk_norm_rope", "qk_norm_rope", &[]),
@@ -1022,7 +1044,6 @@ fn main() {
         // unconditional) BDA shader and their bound twins were deleted — always-KV-cache, no scratch
         // caller. See adapter.rs (the `device_addr()`-driven fork) and tests/kv_addr_parity.rs.
         ("store_f16", "store_f16_bda", &["-DKV_BDA"]),
-        ("store_f16", "store_f16_f16_bda", &["-DSRC_F16", "-DKV_BDA"]),
         (
             "store_f16",
             "store_f16_dyn_bda",
@@ -1071,12 +1092,21 @@ fn main() {
             &["-DUSE_PARAMS", "-DKV_BDA"],
         ),
         // Native-block dequant GEMVs: one .spv per (quant format, residual) from one source.
+        // BF16 uses the dedicated coalesced uvec4 shader (native_gemv_bf16.comp).
         ("native_gemv", "native_q8_0", &["-DFMT_Q8_0"]),
-        ("native_gemv", "native_bf16", &["-DFMT_BF16"]),
+        ("native_gemv_bf16", "native_bf16", &[]),
+        ("native_gemv_bf16", "native_bf16_res", &["-DUSE_RES"]),
+        ("native_gemv_bf16", "native_bf16_dot", &["-DUSE_BF16_DOT"]),
         (
-            "native_gemv",
-            "native_bf16_res",
-            &["-DFMT_BF16", "-DUSE_RES"],
+            "native_gemv_bf16",
+            "native_bf16_dot_res",
+            &["-DUSE_BF16_DOT", "-DUSE_RES"],
+        ),
+        ("native_gemv_bf16", "native_bf16_sgrot", &["-DUSE_SGROT"]),
+        (
+            "native_gemv_bf16",
+            "native_bf16_sgrot_res",
+            &["-DUSE_SGROT", "-DUSE_RES"],
         ),
         (
             "native_gemv",
@@ -1294,8 +1324,7 @@ fn main() {
         // Reassociation-tolerant subgroup + NUM_ROWS decode GEMV (wave32, subgroupAdd, no shared
         // reduce) for the latency-STARVED out_f≈2048-8192 Q6_K projections (ffn_down / o / attn_qkv).
         // NOT bit-identical to the tree GEMV (reordered accumulation); gated to that band only. Q6_K
-        // ONLY — on Q4_K the tree/RM kernel already saturates and SG regressed at every measured shape
-        // (decode_gemv_bw A/B), so no Q4_K SG build exists. NR ∈ {2,4,8} × {plain,res}.
+        // ONLY: no Q4_K SG build exists (see `native_sg_choice`). NR ∈ {2,4,8} × {plain,res}.
         ("native_gemv_sg", "native_q6k_sg2", &["-DFMT_Q6K", "-DNR=2"]),
         (
             "native_gemv_sg",
@@ -1317,7 +1346,17 @@ fn main() {
         // Multi-row GEMV (m = 2..8: spec verify / short suffix prefill) — mainstream dense
         // projection formats only; the rest fall back to the tiled GEMM.
         ("native_gemv_mrow", "native_mrow_q8_0", &["-DFMT_Q8_0"]),
-        ("native_gemv_mrow", "native_mrow_bf16", &["-DFMT_BF16"]),
+        ("native_gemv_bf16", "native_mrow_bf16", &["-DMROW"]),
+        (
+            "native_gemv_bf16",
+            "native_mrow_bf16_dot",
+            &["-DMROW", "-DUSE_BF16_DOT"],
+        ),
+        (
+            "native_gemv_bf16",
+            "native_mrow_bf16_sgrot",
+            &["-DMROW", "-DUSE_SGROT"],
+        ),
         ("native_gemv_mrow", "native_mrow_q4_0", &["-DFMT_Q4_0"]),
         ("native_gemv_mrow", "native_mrow_q4_1", &["-DFMT_Q4_1"]),
         ("native_gemv_mrow", "native_mrow_q5_0", &["-DFMT_Q5_0"]),
@@ -1796,7 +1835,7 @@ fn main() {
         ),
         ("moe_accumulate", "moe_accumulate", &[]),
         ("moe_accumulate_scaled", "moe_accumulate_scaled", &[]),
-        ("native_mmv_id_q4k", "native_mmv_id_q4k", &[]),
+        ("native_mmv_id_q4_k", "native_mmv_id_q4k", &[]),
         // Int8 dp4a decode GEMV (m=1, NUM_ROWS=2): one .spv per (format, residual).
         ("native_mmv", "native_mmv_q4k", &["-DFMT_Q4K"]),
         (
@@ -1811,8 +1850,8 @@ fn main() {
             &["-DFMT_Q6K", "-DUSE_RES"],
         ),
         // Multi-warp int8 dp4a decode GEMV (llama mul_mat_vec_q block, warp-per-row subgroupAdd).
-        // WARPS ∈ {4,8} rows/block × {plain,res}. Gated by adapter.rs `mmv_mw_choice`
-        // (default-on Intel, INFR_MMV_MW=1 opt-in elsewhere).
+        // WARPS ∈ {4,8} rows/block × {plain,res}. No decode tier dispatches it (the decode takes
+        // native_mmv_mrow at rows=1); its parity tests do.
         (
             "native_mmv_mw",
             "native_mmv_mw_q4k_w4",
@@ -1836,8 +1875,8 @@ fn main() {
         // Dispatch-shape sweep (Q4_K only, root cause #2 in README footnote 3): WARPS ∈ {1,2,16}
         // extends the {4,8} set above. WARPS=1 is llama.cpp's rm_kq_int=1 shape (one output row
         // per workgroup, single-subgroup reduce, no cross-warp anything) — the AMD non-GCN mmvq
-        // config footnote 3 names as the untried lever. Gated through the same INFR_MMV_MW_WARPS
-        // env escape as {4,8}; not part of the default policy set.
+        // config footnote 3 names as the untried lever. Reached by the parity tests only, like
+        // {4,8}.
         (
             "native_mmv_mw",
             "native_mmv_mw_q4k_w1",
@@ -1932,7 +1971,7 @@ fn main() {
             &["-DFMT_Q3K", "-DWARPS=8", "-DUSE_RES"],
         ),
         // Q5_K mmv_mw: NEW int8 decode arm (previously no int8 tier in either stream — see
-        // adapter.rs's `mmv_int8_decode_dtypes` doc). Same {plain,res} × WARPS∈{4,8} set as
+        // adapter.rs's `mmv_mw_choice` doc). Same {plain,res} × WARPS∈{4,8} set as
         // Q2_K/Q3_K; no dispatch-shape sweep (AMD-only measurement). `native_mmv_mw` is in
         // SG16_SOURCES below, so a `_sg16` twin gets auto-compiled too, but `gemm.rs`
         // deliberately leaves the sg16 match arms unwired — Q5_K isn't in Intel's decode-dtype
@@ -1998,9 +2037,9 @@ fn main() {
             &["-DFMT_Q6K", "-DOUTS4"],
         ),
         // rows=1 DECODE builds (-DUSE_RES, always -DMRV=4 since decode's rows is always 1): the fix
-        // for the mmv_mw/mrow reassociation gap (README footnote 3) — on AMD, decode (m=1) now
-        // dispatches THIS shader, not native_mmv_mw.comp, for the dtypes that need decode/verify
-        // bit-identity (see adapter.rs; Intel keeps mmv_mw, unchanged, untested here).
+        // for the mmv_mw/mrow reassociation gap (README footnote 3) — decode (m=1) now
+        // dispatches THIS shader, not native_mmv_mw.comp, on every vendor, for the dtypes that
+        // need decode/verify bit-identity (see adapter.rs's `mmv_mw_choice`).
         (
             "native_mmv_mrow",
             "native_mmv_mrow_q4k_m4_res",
@@ -2021,7 +2060,7 @@ fn main() {
             "native_mmv_mrow_q6k_o4_m4_res",
             &["-DFMT_Q6K", "-DOUTS4", "-DMRV=4", "-DUSE_RES"],
         ),
-        // IQ4_XS multi-row (m=2..8): codebook-gather-then-dp4a, Q4_K-style single-dp accumulation.
+        // IQ4_XS multi-row (m=1..8): codebook-gather-then-dp4a, Q4_K-style single-dp accumulation.
         ("native_mmv_mrow", "native_mmv_mrow_iq4xs", &["-DFMT_IQ4XS"]),
         (
             "native_mmv_mrow",
@@ -2037,6 +2076,16 @@ fn main() {
             "native_mmv_mrow",
             "native_mmv_mrow_iq4xs_o4_m4",
             &["-DFMT_IQ4XS", "-DOUTS4", "-DMRV=4"],
+        ),
+        (
+            "native_mmv_mrow",
+            "native_mmv_mrow_iq4xs_m4_res",
+            &["-DFMT_IQ4XS", "-DMRV=4", "-DUSE_RES"],
+        ),
+        (
+            "native_mmv_mrow",
+            "native_mmv_mrow_iq4xs_o4_m4_res",
+            &["-DFMT_IQ4XS", "-DOUTS4", "-DMRV=4", "-DUSE_RES"],
         ),
         // Q2_K / Q3_K multi-row (m=2..8): symmetric-decode partners for `mmv_mw_choice`'s Q2_K/Q3_K
         // decode tier (adapter.rs) — without these the MTP verify batch would keep the f32-exact
@@ -2076,7 +2125,7 @@ fn main() {
         ),
         // rows=1 DECODE builds (-DUSE_RES) — see the Q4_K/Q6_K -DUSE_RES block above; same
         // reasoning, needed here too since Q2_K/Q3_K's decode tier is policy-gated symmetric with
-        // their mrow tier (`mmv_int8_decode_dtypes`/`mrow_int8_dtype_ok`).
+        // their mrow tier (`mmv_mw.decode_int8`/`mrow_int8_dtype_ok`).
         (
             "native_mmv_mrow",
             "native_mmv_mrow_q2k_m4_res",
@@ -2414,8 +2463,82 @@ fn main() {
             "native_mmv_mrow_iq4nl_m16",
             &["-DFMT_IQ4NL", "-DMRV=16"],
         ),
-        ("native_gemm_mmq_q4k", "native_gemm_mmq_q4k", &[]),
-        ("native_gemm_mmq_q6k", "native_gemm_mmq_q6k", &[]),
+        ("native_mmv_mrow", "native_mmv_mrow_q2_0", &["-DFMT_Q2_0"]),
+        (
+            "native_mmv_mrow",
+            "native_mmv_mrow_q2_0_m4",
+            &["-DFMT_Q2_0", "-DMRV=4"],
+        ),
+        (
+            "native_mmv_mrow",
+            "native_mmv_mrow_q2_0_o4",
+            &["-DFMT_Q2_0", "-DOUTS4"],
+        ),
+        (
+            "native_mmv_mrow",
+            "native_mmv_mrow_q2_0_o4_m4",
+            &["-DFMT_Q2_0", "-DOUTS4", "-DMRV=4"],
+        ),
+        (
+            "native_mmv_mrow",
+            "native_mmv_mrow_q2_0_m4_res",
+            &["-DFMT_Q2_0", "-DMRV=4", "-DUSE_RES"],
+        ),
+        (
+            "native_mmv_mrow",
+            "native_mmv_mrow_q2_0_o4_m4_res",
+            &["-DFMT_Q2_0", "-DOUTS4", "-DMRV=4", "-DUSE_RES"],
+        ),
+        (
+            "native_mmv_mrow",
+            "native_mmv_mrow_q2_0_m16",
+            &["-DFMT_Q2_0", "-DMRV=16"],
+        ),
+        // 1-warp (32-lane) int8 dp4a Q2_0 decode GEMV + bit-identical multi-row MTP-verify twin
+        // (`mmv_mw.q2_warp`: 32-K-lane `nr2`, or 2×16-K-lane `-DK16` `k16_nr1`/`k16_nr2`).
+        ("native_mmv_q2_warp", "native_mmv_q2_warp_nr2", &["-DNR=2"]),
+        (
+            "native_mmv_q2_warp",
+            "native_mmv_q2_warp_nr2_res",
+            &["-DNR=2", "-DUSE_RES"],
+        ),
+        (
+            "native_mmv_q2_warp",
+            "native_mmv_q2_warp_k16_nr1",
+            &["-DK16", "-DNR=1"],
+        ),
+        (
+            "native_mmv_q2_warp",
+            "native_mmv_q2_warp_k16_nr1_res",
+            &["-DK16", "-DNR=1", "-DUSE_RES"],
+        ),
+        (
+            "native_mmv_q2_warp",
+            "native_mmv_q2_warp_k16_nr2",
+            &["-DK16", "-DNR=2"],
+        ),
+        (
+            "native_mmv_q2_warp",
+            "native_mmv_q2_warp_k16_nr2_res",
+            &["-DK16", "-DNR=2", "-DUSE_RES"],
+        ),
+        (
+            "native_mmv_q2_warp_mrow",
+            "native_mmv_q2_warp_mrow_nr2",
+            &["-DNR=2"],
+        ),
+        (
+            "native_mmv_q2_warp_mrow",
+            "native_mmv_q2_warp_mrow_k16_nr1",
+            &["-DK16", "-DNR=1"],
+        ),
+        (
+            "native_mmv_q2_warp_mrow",
+            "native_mmv_q2_warp_mrow_k16_nr2",
+            &["-DK16", "-DNR=2"],
+        ),
+        ("native_gemm_mmq_q4_k", "native_gemm_mmq_q4k", &[]),
+        ("native_gemm_mmq_q6_k", "native_gemm_mmq_q6k", &[]),
         // DENSE (non-expert-grid) builds of the remaining mmq dtypes — the non-coopmat prefill
         // GEMM tier (adapter.rs `nc_mmq`): on a device without a usable 16x16x16 f16 coopmat
         // (Intel Arc/ANV) but WITH packed int8 dot, dense prefill GEMMs of every
@@ -2426,7 +2549,7 @@ fn main() {
         // Q4_K-mmq arm); these 12 complete the set.
         ("native_gemm_mmq_q8_0", "native_gemm_mmq_q8_0", &[]),
         ("native_gemm_mmq_q5_0", "native_gemm_mmq_q5_0", &[]),
-        ("native_gemm_mmq_q5k", "native_gemm_mmq_q5k", &[]),
+        ("native_gemm_mmq_q5_k", "native_gemm_mmq_q5k", &[]),
         ("native_gemm_mmq_q5_1", "native_gemm_mmq_q5_1", &[]),
         ("native_gemm_mmq_q2_k", "native_gemm_mmq_q2_k", &[]),
         ("native_gemm_mmq_q3_k", "native_gemm_mmq_q3_k", &[]),
@@ -2453,13 +2576,83 @@ fn main() {
         ("native_gemm_fma", "native_gemm_fma_bf16", &["-DFMT_BF16"]),
         ("native_gemm_fma", "native_gemm_fma_f32", &["-DFMT_F32"]),
         // Non-coopmat shared-memory fma flash-attention prefill (adapter.rs `nc_fa_ok`, see
-        // attn_nc_fa.comp): the attention companion of the fma GEMM tier above. The base builds
-        // use no subgroup ops; only the `_sg64` twin does. One build per shared-memory budget:
-        // hd<=128 and hd<=256 (31.4 KB base, 29.3 KB twin), hd<=512 (BM=16, 24.7 KB base,
-        // 22.6 KB twin) — the recorder picks the smallest that fits the layer's head dim.
+        // attn_nc_fa.comp): the attention companion of the fma GEMM tier above. No subgroup ops.
+        // One build per shared-Os ceiling: hd<=128 (37.6 KB), hd<=256 (54.0 KB), hd<=512 (BM=16,
+        // 47.6 KB) — the recorder picks the smallest that fits the layer's head dim.
         ("attn_nc_fa", "attn_nc_fa_hd128", &[]),
         ("attn_nc_fa", "attn_nc_fa_hd256", &["-DHD_MAX=256"]),
         ("attn_nc_fa", "attn_nc_fa_hd512", &["-DHD_MAX=512"]),
+        // Each again with the P·V loop left whole for the driver to unroll (`-DPV_FULL_UNROLL`):
+        // the builds `attn_nc_fa.pv_unroll8 = false` selects.
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd128_pvfull",
+            &["-DPV_FULL_UNROLL"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd256_pvfull",
+            &["-DHD_MAX=256", "-DPV_FULL_UNROLL"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd512_pvfull",
+            &["-DHD_MAX=512", "-DPV_FULL_UNROLL"],
+        ),
+        // Each of the six again with GQA-shared tiles (`-DGQA_G`): 2 or 4 heads of one kv group
+        // per workgroup, the builds `attn_nc_fa.gqa_heads` selects.
+        ("attn_nc_fa", "attn_nc_fa_hd128_g2", &["-DGQA_G=2u"]),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd128_pvfull_g2",
+            &["-DPV_FULL_UNROLL", "-DGQA_G=2u"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd256_g2",
+            &["-DHD_MAX=256", "-DGQA_G=2u"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd256_pvfull_g2",
+            &["-DHD_MAX=256", "-DPV_FULL_UNROLL", "-DGQA_G=2u"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd512_g2",
+            &["-DHD_MAX=512", "-DGQA_G=2u"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd512_pvfull_g2",
+            &["-DHD_MAX=512", "-DPV_FULL_UNROLL", "-DGQA_G=2u"],
+        ),
+        ("attn_nc_fa", "attn_nc_fa_hd128_g4", &["-DGQA_G=4u"]),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd128_pvfull_g4",
+            &["-DPV_FULL_UNROLL", "-DGQA_G=4u"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd256_g4",
+            &["-DHD_MAX=256", "-DGQA_G=4u"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd256_pvfull_g4",
+            &["-DHD_MAX=256", "-DPV_FULL_UNROLL", "-DGQA_G=4u"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd512_g4",
+            &["-DHD_MAX=512", "-DGQA_G=4u"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd512_pvfull_g4",
+            &["-DHD_MAX=512", "-DPV_FULL_UNROLL", "-DGQA_G=4u"],
+        ),
         // int8 coopmat (WMMA) prefill GEMM, Q8_0 only — measurement kernel gated behind
         // INFR_I8_COOPMAT=1 (see adapter.rs / docs in the .comp file). Default-off; correctness
         // validated against native_gemm_mmq_q8_0/native_gemm_warp_q8_0.
@@ -2472,8 +2665,9 @@ fn main() {
             "native_gemm_i8cm_q8_0_rowscale",
             &["-DROW_SCALE"],
         ),
-        // int8 coopmat (WMMA) prefill GEMM for the K-quants, weight read by device address
-        // (native_gemm_i8cm_kq.comp; adapter.rs `i8cm_kq_ok`). Two tiles per format: `_l`
+        // int8 coopmat (WMMA) prefill GEMM for the K-quants, Q2_0, IQ4_NL, IQ4_XS and legacy
+        // 32-element formats (Q8_0, Q4_0, Q4_1), weight read by device address
+        // (native_gemm_i8cm_kq.comp; adapter.rs `i8cm_kq_choice`). Two tiles per format: `_l`
         // (128 tokens x 128 rows, 512 threads) for grids that fill the device, `_m` (64 x 64,
         // 128 threads) for the narrower ones.
         (
@@ -2536,6 +2730,166 @@ fn main() {
                 "-DTILE_BKS=4u",
             ],
         ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q2_0_l",
+            &[
+                "-DFMT_Q2_0",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=128u",
+                "-DTILE_BKS=2u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q2_0_m",
+            &[
+                "-DFMT_Q2_0",
+                "-DTILE_BT=64u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=4u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q8_0_l",
+            &[
+                "-DFMT_Q8_0",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=128u",
+                "-DTILE_BKS=2u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q8_0_m",
+            &[
+                "-DFMT_Q8_0",
+                "-DTILE_BT=64u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=4u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q4_0_l",
+            &[
+                "-DFMT_Q4_0",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=128u",
+                "-DTILE_BKS=2u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q4_0_m",
+            &[
+                "-DFMT_Q4_0",
+                "-DTILE_BT=64u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=4u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q4_1_l",
+            &[
+                "-DFMT_Q4_1",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=128u",
+                "-DTILE_BKS=2u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q4_1_m",
+            &[
+                "-DFMT_Q4_1",
+                "-DTILE_BT=64u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=4u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_iq4_nl_l",
+            &[
+                "-DFMT_IQ4_NL",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=128u",
+                "-DTILE_BKS=2u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_iq4_nl_m",
+            &[
+                "-DFMT_IQ4_NL",
+                "-DTILE_BT=64u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=4u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_iq4_xs_l",
+            &[
+                "-DFMT_IQ4_XS",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=128u",
+                "-DTILE_BKS=2u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_iq4_xs_m",
+            &[
+                "-DFMT_IQ4_XS",
+                "-DTILE_BT=64u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=4u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q3k_l",
+            &[
+                "-DFMT_Q3K",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=128u",
+                "-DTILE_BKS=2u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q3k_m",
+            &[
+                "-DFMT_Q3K",
+                "-DTILE_BT=64u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=4u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q2k_l",
+            &[
+                "-DFMT_Q2K",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=128u",
+                "-DTILE_BKS=2u",
+            ],
+        ),
+        (
+            "native_gemm_i8cm_kq",
+            "native_gemm_i8cm_q2k_m",
+            &[
+                "-DFMT_Q2K",
+                "-DTILE_BT=64u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=4u",
+            ],
+        ),
         // Packed-int8-dot K-quant prefill GEMM for devices without an int8 cooperative matrix
         // (native_gemm_dp4a_kq.comp; adapter.rs `dp4a_kq_ok`): BT tokens x BW weight rows per
         // workgroup, TT x TW outputs per thread. MIRRORS `gemm::DP4A_KQ_TILE`.
@@ -2553,6 +2907,19 @@ fn main() {
         ),
         (
             "native_gemm_dp4a_kq",
+            "native_gemm_dp4a_q4k_lo",
+            &[
+                "-DFMT_Q4K",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=2u",
+                "-DTILE_TT=8u",
+                "-DTILE_TW=8u",
+                "-DACT_LO",
+            ],
+        ),
+        (
+            "native_gemm_dp4a_kq",
             "native_gemm_dp4a_q5k",
             &[
                 "-DFMT_Q5K",
@@ -2561,6 +2928,19 @@ fn main() {
                 "-DTILE_BKS=2u",
                 "-DTILE_TT=8u",
                 "-DTILE_TW=8u",
+            ],
+        ),
+        (
+            "native_gemm_dp4a_kq",
+            "native_gemm_dp4a_q5k_lo",
+            &[
+                "-DFMT_Q5K",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=2u",
+                "-DTILE_TT=8u",
+                "-DTILE_TW=8u",
+                "-DACT_LO",
             ],
         ),
         (
@@ -2575,10 +2955,126 @@ fn main() {
                 "-DTILE_TW=8u",
             ],
         ),
+        (
+            "native_gemm_dp4a_kq",
+            "native_gemm_dp4a_q6k_lo",
+            &[
+                "-DFMT_Q6K",
+                "-DTILE_BT=128u",
+                "-DTILE_BW=64u",
+                "-DTILE_BKS=2u",
+                "-DTILE_TT=8u",
+                "-DTILE_TW=8u",
+                "-DACT_LO",
+            ],
+        ),
+        // Wide, low-register, barrier-amortized non-coopmat dp4a prefill MMQ GEMM
+        // (`native_gemm_mmq_wide.comp`; `gemm.mmq_wide`): 5 formats x 2 widths (128x64, 128x128)
+        // x 2 modes (plain, -DACT_LO). Resident BDA only.
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q4k_128x64",
+            &["-DFMT_Q4K", "-DBN_TILE=64"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q4k_128x64_lo",
+            &["-DFMT_Q4K", "-DBN_TILE=64", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q4k_128x128",
+            &["-DFMT_Q4K", "-DBN_TILE=128"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q4k_128x128_lo",
+            &["-DFMT_Q4K", "-DBN_TILE=128", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q6k_128x64",
+            &["-DFMT_Q6K", "-DBN_TILE=64"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q6k_128x64_lo",
+            &["-DFMT_Q6K", "-DBN_TILE=64", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q6k_128x128",
+            &["-DFMT_Q6K", "-DBN_TILE=128"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q6k_128x128_lo",
+            &["-DFMT_Q6K", "-DBN_TILE=128", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q5_0_128x64",
+            &["-DFMT_Q5_0", "-DBN_TILE=64"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q5_0_128x64_lo",
+            &["-DFMT_Q5_0", "-DBN_TILE=64", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q5_0_128x128",
+            &["-DFMT_Q5_0", "-DBN_TILE=128"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q5_0_128x128_lo",
+            &["-DFMT_Q5_0", "-DBN_TILE=128", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q8_0_128x64",
+            &["-DFMT_Q8_0", "-DBN_TILE=64"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q8_0_128x64_lo",
+            &["-DFMT_Q8_0", "-DBN_TILE=64", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q8_0_128x128",
+            &["-DFMT_Q8_0", "-DBN_TILE=128"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q8_0_128x128_lo",
+            &["-DFMT_Q8_0", "-DBN_TILE=128", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q2_0_128x64",
+            &["-DFMT_Q2_0", "-DBN_TILE=64"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q2_0_128x64_lo",
+            &["-DFMT_Q2_0", "-DBN_TILE=64", "-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q2_0_128x128",
+            &["-DFMT_Q2_0", "-DBN_TILE=128"],
+        ),
+        (
+            "native_gemm_mmq_wide",
+            "native_gemm_mmq_wide_q2_0_128x128_lo",
+            &["-DFMT_Q2_0", "-DBN_TILE=128", "-DACT_LO"],
+        ),
         // Row-wise activation quant for the int8-coopmat GEMM's "Idea 2" measurement (whole-K
         // scale instead of per-32-block; see quant_q8_row.comp). Gated by INFR_I8_ROW_SCALE=1.
         ("quant_q8_row", "quant_q8_row", &[]),
-        // fp8 (E4M3) coopmat prefill GEMM, Q8_0 only — gated behind INFR_F8_COOPMAT=1 +
+        // fp8 (E4M3) coopmat prefill GEMM, Q8_0 only — gated behind gemm_f8cm.enabled=true +
         // caps.f8_coopmat (RDNA4 native fp8 WMMA; see adapter.rs `f8cm_ok` / the .comp file's
         // design doc). Default-off; correctness UNVALIDATED on this box (no fp8 coopmat hardware
         // here — compile-checked only), pending an RDNA4 run. Same 256-thread/8-warp warptile as
@@ -2590,13 +3086,27 @@ fn main() {
             "native_gemm_f8cm_q8_0_n128",
             &["-DNARROW_N"],
         ),
+        // Opt-in VK_NV_cooperative_matrix2 epilogue variant (`gemm_f8cm.coopmat2 = true`, gated
+        // on `caps.f8_coopmat() && caps.coopmat2 && gemm_f8cm.enabled && gemm_f8cm.coopmat2`):
+        // uses `coopMatPerElementNV` to descale each 16x16 accumulator fragment in-register and
+        // `coopMatStore`s full interior tiles directly to `c[]`.
+        (
+            "native_gemm_f8cm_q8_0",
+            "native_gemm_f8cm_cm2_q8_0",
+            &["-DUSE_CM2"],
+        ),
+        (
+            "native_gemm_f8cm_q8_0",
+            "native_gemm_f8cm_cm2_q8_0_n128",
+            &["-DUSE_CM2", "-DNARROW_N"],
+        ),
         // Row-wise activation quant for the fp8-coopmat GEMM (whole-K amax -> scale = amax/448,
         // range-scales activations into E4M3 before the cast; see quant_f8_row.comp). Gated by
-        // the same INFR_F8_COOPMAT=1 + caps.f8_coopmat as native_gemm_f8cm_q8_0 above.
+        // the same gemm_f8cm.enabled=true + caps.f8_coopmat as native_gemm_f8cm_q8_0 above.
         ("quant_f8_row", "quant_f8_row", &[]),
         // -DPREPACK measurement variant: reads a pre-packed E4M3 weight buffer directly (no
         // in-shader Q8_0 dequant) — tests whether removing the dqblk bottleneck lets fp8 beat f16
-        // (see native_gemm_f8cm_q8_0.comp header). Gated behind INFR_F8_COOPMAT=1 +
+        // (see native_gemm_f8cm_q8_0.comp header). Gated behind gemm_f8cm.enabled=true +
         // INFR_F8_PREPACK=1 (adapter.rs `f8cm_ok`'s INFR_F8_PREPACK arm). Default path (unset) is
         // completely unaffected — these are new, additive SPIR-V entries.
         (
@@ -2611,10 +3121,10 @@ fn main() {
         ),
         // Bakes each Q8_0 32-block's scale into an E4M3 output (decode-once via dqblk), producing
         // the pre-packed weight buffer the PREPACK GEMM variants above read directly. Gated by the
-        // same INFR_F8_COOPMAT=1 + INFR_F8_PREPACK=1.
+        // same gemm_f8cm.enabled=true + INFR_F8_PREPACK=1.
         ("repack_q8_to_f8", "repack_q8_to_f8", &[]),
         (
-            "native_gemm_mmq_q4k",
+            "native_gemm_mmq_q4_k",
             "native_gemm_mmq_q4k_xp",
             &["-DEXPERT_GRID"],
         ),
@@ -2627,18 +3137,18 @@ fn main() {
             // Doubling BN to 128 halves that As traffic and halves the workgroup count, without
             // adding a second row tile (which is what makes `_xp32*` lose here — it re-reads the
             // much larger weight bank). THREADS = (64/4)·(128/4) = 512. Needs n%128.
-            "native_gemm_mmq_q4k",
+            "native_gemm_mmq_q4_k",
             "native_gemm_mmq_q4k_xp128",
             &["-DEXPERT_GRID", "-DBN_TILE=128u"],
         ),
         (
-            "native_gemm_mmq_q6k",
+            "native_gemm_mmq_q6_k",
             "native_gemm_mmq_q6k_xp",
             &["-DEXPERT_GRID"],
         ),
         (
             // BN=128 wide-N twin of the default BM=64 expert tile — see q4k_xp128 above.
-            "native_gemm_mmq_q6k",
+            "native_gemm_mmq_q6_k",
             "native_gemm_mmq_q6k_xp128",
             &["-DEXPERT_GRID", "-DBN_TILE=128u"],
         ),
@@ -2653,7 +3163,7 @@ fn main() {
             &["-DEXPERT_GRID"],
         ),
         (
-            "native_gemm_mmq_q5k",
+            "native_gemm_mmq_q5_k",
             "native_gemm_mmq_q5k_xp",
             &["-DEXPERT_GRID"],
         ),
@@ -2753,7 +3263,7 @@ fn main() {
         // (128 experts, ~32/expert) still gets BM=64 by default at pp512, so this is additive, not
         // a blanket swap.
         (
-            "native_gemm_mmq_q4k",
+            "native_gemm_mmq_q4_k",
             "native_gemm_mmq_q4k_xp32",
             &["-DEXPERT_GRID", "-DBM_TILE=32u"],
         ),
@@ -2762,12 +3272,12 @@ fn main() {
             // count and the per-output As staging at the shallow-k (k=512-768) 256-expert
             // down shapes. Selected by matmul_mmq_experts when n%128==0 (Ornith-35B pp512
             // +6.5%, Qwen3.6-35B +4.5%, measured interleaved); n%128!=0 keeps the BN=64 tile.
-            "native_gemm_mmq_q4k",
+            "native_gemm_mmq_q4_k",
             "native_gemm_mmq_q4k_xp32w",
             &["-DEXPERT_GRID", "-DBM_TILE=32u", "-DBN_TILE=128u"],
         ),
         (
-            "native_gemm_mmq_q6k",
+            "native_gemm_mmq_q6_k",
             "native_gemm_mmq_q6k_xp32",
             &["-DEXPERT_GRID", "-DBM_TILE=32u"],
         ),
@@ -2776,7 +3286,7 @@ fn main() {
             // count and the per-output As staging at the shallow-k (k=512-768) 256-expert
             // down shapes. Selected by matmul_mmq_experts when n%128==0 (Ornith-35B pp512
             // +6.5%, Qwen3.6-35B +4.5%, measured interleaved); n%128!=0 keeps the BN=64 tile.
-            "native_gemm_mmq_q6k",
+            "native_gemm_mmq_q6_k",
             "native_gemm_mmq_q6k_xp32w",
             &["-DEXPERT_GRID", "-DBM_TILE=32u", "-DBN_TILE=128u"],
         ),
@@ -2791,7 +3301,7 @@ fn main() {
             &["-DEXPERT_GRID", "-DBM_TILE=32u"],
         ),
         (
-            "native_gemm_mmq_q5k",
+            "native_gemm_mmq_q5_k",
             "native_gemm_mmq_q5k_xp32",
             &["-DEXPERT_GRID", "-DBM_TILE=32u"],
         ),
@@ -2939,32 +3449,32 @@ fn main() {
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
         (
-            "native_gemm_mmq_q4k",
+            "native_gemm_mmq_q4_k",
             "native_gemm_mmq_q4k_xpg",
             &["-DEXPERT_GRID", "-DPAGED"],
         ),
         (
-            "native_gemm_mmq_q4k",
+            "native_gemm_mmq_q4_k",
             "native_gemm_mmq_q4k_xpg32",
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
         (
-            "native_gemm_mmq_q5k",
+            "native_gemm_mmq_q5_k",
             "native_gemm_mmq_q5k_xpg",
             &["-DEXPERT_GRID", "-DPAGED"],
         ),
         (
-            "native_gemm_mmq_q5k",
+            "native_gemm_mmq_q5_k",
             "native_gemm_mmq_q5k_xpg32",
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
         (
-            "native_gemm_mmq_q6k",
+            "native_gemm_mmq_q6_k",
             "native_gemm_mmq_q6k_xpg",
             &["-DEXPERT_GRID", "-DPAGED"],
         ),
         (
-            "native_gemm_mmq_q6k",
+            "native_gemm_mmq_q6_k",
             "native_gemm_mmq_q6k_xpg32",
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
@@ -3014,6 +3524,100 @@ fn main() {
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
         ("quant_q8", "quant_q8_gather", &["-DGATHER"]),
+        // The routed experts' outlier quantizer and the expert GEMMs that read it (tuning
+        // parameter `quant_q8.experts_hi`): quant_q8.comp's `-DHI` doc. Q4_K and Q6_K, every
+        // resident expert tile.
+        ("quant_q8", "quant_q8_hi", &["-DHI"]),
+        // The non-coopmat tier's two-code activations (tuning parameter `gemm.mmq_lo`): quant_q8.comp's
+        // `-DLO` doc.
+        ("quant_q8", "quant_q8_lo", &["-DLO"]),
+        // The dense mmq tiles that read both codes against one staged weight tile (`-DACT_LO`).
+        (
+            "native_gemm_mmq_q4_k",
+            "native_gemm_mmq_q4k_lo",
+            &["-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_q6_k",
+            "native_gemm_mmq_q6k_lo",
+            &["-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_q5_0",
+            "native_gemm_mmq_q5_0_lo",
+            &["-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_q8_0",
+            "native_gemm_mmq_q8_0_lo",
+            &["-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_q4_1",
+            "native_gemm_mmq_q4_1_lo",
+            &["-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_q5_1",
+            "native_gemm_mmq_q5_1_lo",
+            &["-DACT_LO"],
+        ),
+        (
+            "native_gemm_mmq_q5_k",
+            "native_gemm_mmq_q5k_lo",
+            &["-DACT_LO"],
+        ),
+        ("quant_q8", "quant_q8_gather_hi", &["-DGATHER", "-DHI"]),
+        (
+            "native_gemm_mmq_q4_k",
+            "native_gemm_mmq_q4k_xp_hi",
+            &["-DEXPERT_GRID", "-DACT_HI"],
+        ),
+        (
+            "native_gemm_mmq_q4_k",
+            "native_gemm_mmq_q4k_xp128_hi",
+            &["-DEXPERT_GRID", "-DBN_TILE=128u", "-DACT_HI"],
+        ),
+        (
+            "native_gemm_mmq_q4_k",
+            "native_gemm_mmq_q4k_xp32_hi",
+            &["-DEXPERT_GRID", "-DBM_TILE=32u", "-DACT_HI"],
+        ),
+        (
+            "native_gemm_mmq_q4_k",
+            "native_gemm_mmq_q4k_xp32w_hi",
+            &[
+                "-DEXPERT_GRID",
+                "-DBM_TILE=32u",
+                "-DBN_TILE=128u",
+                "-DACT_HI",
+            ],
+        ),
+        (
+            "native_gemm_mmq_q6_k",
+            "native_gemm_mmq_q6k_xp_hi",
+            &["-DEXPERT_GRID", "-DACT_HI"],
+        ),
+        (
+            "native_gemm_mmq_q6_k",
+            "native_gemm_mmq_q6k_xp128_hi",
+            &["-DEXPERT_GRID", "-DBN_TILE=128u", "-DACT_HI"],
+        ),
+        (
+            "native_gemm_mmq_q6_k",
+            "native_gemm_mmq_q6k_xp32_hi",
+            &["-DEXPERT_GRID", "-DBM_TILE=32u", "-DACT_HI"],
+        ),
+        (
+            "native_gemm_mmq_q6_k",
+            "native_gemm_mmq_q6k_xp32w_hi",
+            &[
+                "-DEXPERT_GRID",
+                "-DBM_TILE=32u",
+                "-DBN_TILE=128u",
+                "-DACT_HI",
+            ],
+        ),
         ("moe_scatter_reduce", "moe_scatter_reduce", &[]),
         ("moe_topk", "moe_topk", &[]),
         // Embedding-row gather+dequant (Op::EmbedGather): one .spv per table format.
@@ -3182,16 +3786,16 @@ fn main() {
             &["-DFMT_BF16", "-DNARROW_N"],
         ),
         // NATIVE bf16 cooperative-matrix (WMMA) variant of the SAME production warptile above —
-        // gated behind INFR_BF16_COOPMAT=1 + caps.bf16_coopmat (RDNA4 native bf16 WMMA; see
+        // gated behind gemm_bf16cm.enabled=true + caps.bf16_coopmat (RDNA4 native bf16 WMMA; see
         // adapter.rs `bf16cm_ok` / native_gemm_warp.comp's BF16CM doc). -DBF16CM swaps ONLY the
-        // coopmat A/B operand type (float16_t -> bfloat16_t, dropping the f16 clamp on FMT_BF16
-        // weights) — every other structural choice (staging, tiling, dqblk, epilogue) is the
-        // IDENTICAL tuned production kernel `native_gemm_warp_bf16` uses, so this should match its
-        // speed while keeping bf16's full exponent range. Replaces the old standalone
+        // coopmat A/B operand type (float16_t -> bfloat16_t, so FMT_BF16 weights are not
+        // narrowed to f16) — every other structural choice (staging, tiling, dqblk, epilogue) is
+        // the IDENTICAL tuned production kernel `native_gemm_warp_bf16` uses, so this should match
+        // its speed while keeping bf16's full exponent range. Replaces the old standalone
         // native_gemm_bf16cm.comp measurement kernel (retired: this variant subsumes it).
         // Default-off; correctness UNVALIDATED on this box (no bf16 coopmat hardware here —
         // compile-checked only), pending an RDNA4 run. No A_GLOBAL variant: the existing
-        // `native_gemm_warp_bf16` f16-clamp path doesn't use A_GLOBAL either (Bf16 isn't in
+        // `native_gemm_warp_bf16` f16-operand path doesn't use A_GLOBAL either (Bf16 isn't in
         // `native_gemm_warp_ag_build_spv`'s dtype match), so there's nothing to mirror there.
         (
             "native_gemm_warp",
@@ -3559,10 +4163,15 @@ fn main() {
             ],
         ),
         ("splitk_reduce", "splitk_reduce", &[]),
+        ("splitk_reduce", "splitk_reduce_kahan", &["-DKAHAN"]),
         ("bw_scan", "bw_scan", &[]),
-        // Known-answer probe for the int8 coopmat accumulator fragment layout the i8cm GEMM reads
-        // its `csub[i]` elements with — dispatched at init when that tier is opted into, and the
-        // tier is REFUSED when the readback disagrees (see caps.rs `check_i8_coopmat_layout`).
+        ("bw_check", "bw_check", &[]),
+        // The last-level cache sweep's read (`llc.rs`), run when the figure is first read.
+        ("bw_check", "bw_sweep", &["-DSWEEP"]),
+        // Known-answer probe for the int8 coopmat accumulator fragment layout the i8cm GEMMs read
+        // their `csub[i]` elements with — dispatched at init when such a tier could run; the
+        // readback picks the GEMM build, and the tier is REFUSED when it is a layout no build
+        // reads (see caps.rs `check_i8_coopmat_layout`).
         ("coopmat_i8_layout", "coopmat_i8_layout", &[]),
         // Known-answer probe for the wave64 path's one-subgroup-per-small-workgroup assumption —
         // dispatched at init on a device that takes that path, which is REFUSED when it fails
@@ -3621,6 +4230,32 @@ fn main() {
             "native_gemm_iq1m",
             &["-DFMT_IQ1M", "-DUSE_GRID"],
         ),
+        // EXL3 ternary/trellis decode GEMVs and the Hadamard transform (fork feature).
+        ("exl3_hadamard", "exl3_hadamard_in", &[]),
+        (
+            "exl3_hadamard",
+            "exl3_hadamard_out",
+            &["-DOUTPUT_TRANSFORM"],
+        ),
+        ("exl3_dot", "exl3_gemv", &["-DK_SLICES=16"]),
+        ("exl3_dot", "exl3_gemv_f16", &["-DK_SLICES=16", "-DUSE_F16"]),
+        ("exl3_dot", "exl3_gemv_sh", &["-DK_SLICES=16", "-DSHUFFLE"]),
+        (
+            "exl3_dot",
+            "exl3_gemv_f16_sh",
+            &["-DK_SLICES=16", "-DUSE_F16", "-DSHUFFLE"],
+        ),
+        (
+            "exl3_dot",
+            "exl3_gemv_sh_b4",
+            &["-DK_SLICES=16", "-DSHUFFLE", "-DBITS=4"],
+        ),
+        (
+            "exl3_dot",
+            "exl3_gemv_f16_sh_b4",
+            &["-DK_SLICES=16", "-DUSE_F16", "-DSHUFFLE", "-DBITS=4"],
+        ),
+        ("exl3_dot", "exl3_prefill", &["-DB_ROWS=8"]),
     ];
     // Subgroup-16 twins for the bandwidth-critical decode GEMV/reduction family (Intel R2, see
     // caps.sg_pref): every build of these SOURCES also gets a `<stem>_sg16` variant compiled with
@@ -3634,14 +4269,6 @@ fn main() {
         "native_mmv_mw",
         "quant_q8_row",
     ];
-    // Subgroup-64 NATIVE twins for wave64-only devices (GCN, EXL3 #6): every build of these
-    // SOURCES also gets a `<stem>_sg64` variant compiled with -DSG=64 — each wave is one pinned
-    // 64-lane subgroup with plain (un-emulated) subgroup ops (`W64=false` at pipeline time, so the
-    // wave64.glsl macros fold back to the native builtins). Selected by
-    // `kernels.vulkan.wave64_native` on wave64 devices with shuffle support; never created
-    // elsewhere. The decode GEMV and the nc_fa softmax twin; the id/multi and mmv/quant families
-    // keep the emulated path until a measurement says otherwise.
-    const SG64_SOURCES: &[&str] = &["native_gemv_sg", "attn_nc_fa"];
     let builds: Vec<(String, String, Vec<String>)> = builds
         .iter()
         .flat_map(|(src_stem, dst_stem, defines)| {
@@ -3651,56 +4278,39 @@ fn main() {
                 defines.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
             );
             let mut out = vec![base.clone()];
-            // Packed Q4_K header loads for the OUTS4 decode/verify layout. Derive
-            // its three row-cap/residual twins; keep scalar builds for exact A/B.
-            if *src_stem == "native_mmv_mrow"
-                && defines.contains(&"-DFMT_Q4K")
-                && defines.contains(&"-DOUTS4")
-                && !defines.contains(&"-DFUSE_QUANT")
+            // Packed-metadata Q4_K twin of the OUTS4 int8 decode/verify layout (`-DQ4K_PACKED_META`):
+            // one aligned 16-byte header load per sub-block instead of the byte/half loads of d,
+            // dmin and the twelve packed scale bytes. Same dots, same lane layout — the scalar build
+            // stays beside it for an exact A/B. The fused-quant builds get no twin, so
+            // `mmv_mrow.q4k_packed_meta` does not reach them.
+            let f = &base.2;
+            if base.0 == "native_mmv_mrow"
+                && f.iter().any(|d| d == "-DFMT_Q4K")
+                && f.iter().any(|d| d == "-DOUTS4")
+                && !f.iter().any(|d| d == "-DFUSE_QUANT")
             {
-                let mut meta_defines = base.2.clone();
-                meta_defines.push("-DQ4K_PACKED_META".into());
-                out.push((
-                    src_stem.to_string(),
-                    format!("{dst_stem}_packed_meta"),
-                    meta_defines,
-                ));
+                let mut meta = base.2.clone();
+                meta.push("-DQ4K_PACKED_META".to_string());
+                out.push((base.0.clone(), format!("{}_packed_meta", base.1), meta));
+            }
+            // gfx12 twin of every int8 coopmat GEMM build (`-DI8CM_GFX12`): the same kernel
+            // reading its accumulator elements through the gfx12 (RDNA4) fragment layout instead
+            // of the RDNA3 one. The layout is the hardware's, so the backend picks the build the
+            // init-time probe recognised (`caps::I8cmLayout`); the define only swaps the
+            // `FRAG_ROW` macro, so the default build stays byte-identical.
+            if matches!(*src_stem, "native_gemm_i8cm_q8_0" | "native_gemm_i8cm_kq") {
+                let mut gfx12 = base.2.clone();
+                gfx12.push("-DI8CM_GFX12".to_string());
+                out.push((base.0.clone(), format!("{}_gfx12", base.1), gfx12));
             }
             if SG16_SOURCES.contains(src_stem) {
                 let mut sg_defines = base.2.clone();
                 sg_defines.push("-DSG=16".to_string());
                 out.push((src_stem.to_string(), format!("{dst_stem}_sg16"), sg_defines));
             }
-            if SG64_SOURCES.contains(src_stem) {
-                let mut sg_defines = base.2.clone();
-                sg_defines.push("-DSG=64".to_string());
-                out.push((src_stem.to_string(), format!("{dst_stem}_sg64"), sg_defines));
-            }
             out
         })
         .collect();
-    // GQA-batched decode pass 1 (`attn_decode_gqa.comp`): every (head dim, heads per kv head,
-    // sliding-window, record-once) combination `gemm::attn_decode_gqa_kernel` can select.
-    let mut builds = builds;
-    for hd in [128u32, 256, 512] {
-        for g in [4u32, 8] {
-            for swa in [false, true] {
-                for dynac in [false, true] {
-                    let mut defines = vec![format!("-DHD={hd}"), format!("-DG={g}")];
-                    let mut name = format!("attn_decode_gqa_hd{hd}_g{g}");
-                    if swa {
-                        defines.extend(["-DSWA".to_string(), "-DRING".to_string()]);
-                        name.push_str("_swa");
-                    }
-                    if dynac {
-                        defines.extend(["-DUSE_PARAMS".to_string(), "-DSELF_CHUNK".to_string()]);
-                        name.push_str("_dynac");
-                    }
-                    builds.push(("attn_decode_gqa".to_string(), name, defines));
-                }
-            }
-        }
-    }
     // STREAMED weight builds (resident-BDA): the `-DSTREAMED` build reads the weight from a
     // `bufferDeviceAddress` arena pool (native_weight_addr.glsl) instead of a bound SSBO, lifting the
     // ~4 GiB `maxStorageBufferRange` cap one SSBO binding imposes. `wants_streamed_twin` marks the
@@ -3754,6 +4364,9 @@ fn main() {
             // decode (not native_decode.glsl's), so each declares the `NW(i)` chokepoint locally —
             // see native_mmv.comp.
             "native_mmv" | "native_mmv_mrow" | "native_mmv_mw" => true,
+            // `native_gemm_mmq_wide` is natively BDA-only (no bound-SSBO or `-DSTREAMED` toggle)
+            // and dispatched through `gemm::native_gemm_mmq_wide_spv`, not `native_gemm_map.rs`.
+            "native_gemm_mmq_wide" => false,
             // The tiled dp4a expert-GEMM family (base + every EXPERT_GRID tile variant). The
             // `-DPAGED` builds already read the arena by device address (LUT/slot form) and never
             // get a `_streamed` twin — STREAMED is the LUT-less resident form of the same read.
@@ -3765,7 +4378,7 @@ fn main() {
             "native_gemv_id"
             | "native_gemv_id_multi"
             | "native_gemv_id_multi_sg"
-            | "native_mmv_id_q4k" => !defines.iter().any(|d| d == "-DPAGED"),
+            | "native_mmv_id_q4_k" => !defines.iter().any(|d| d == "-DPAGED"),
             // The float-weight resident family: the dedicated f16/bf16 linear GEMVs (typed
             // buffer_reference reads — see linear_f16.comp's STREAMED doc), the mrow/vec4-tiled
             // `linear_f32r` family, and the non-coopmat fma prefill GEMM. `linear_f32.comp` (the
@@ -3834,7 +4447,7 @@ fn main() {
         match src {
             "native_gemm_i8cm_q8_0" | "repack_q8_to_f8" => true,
             "native_gemm_warp" => defines.iter().any(|d| d == "-DCM_M=8" || d == "-DBF16CM"),
-            "native_gemm_mmq_q4k" | "native_gemm_mmq_q6k" => defines.is_empty(),
+            "native_gemm_mmq_q4_k" | "native_gemm_mmq_q6_k" => defines.is_empty(),
             _ => false,
         }
     };
@@ -3939,6 +4552,20 @@ fn main() {
     }
     map += "        _ => panic!(\"no dense GEMM SPIR-V for kernel {name}\"),\n    }\n}\n";
     std::fs::write(format!("{out}/native_gemm_map.rs"), map).expect("write native_gemm_map.rs");
+}
+
+/// Generate `rope_limits.glsl`: `ROPE_SINCOS_MAX`, the largest angle `rope_angle.glsl` takes,
+/// from `infr_core::math::ROPE_ANGLE_MAX`, the same constant the seam's context refusal reads, so
+/// the two cannot drift. Written as a decimal literal, because older glslang (shaderc 2026.3) does
+/// not fold `uintBitsToFloat` in a global `const` initializer. `{:?}` prints the shortest decimal
+/// that parses back to the same `f32`, so the literal is the constant's exact value.
+fn gen_rope_limits(out: &str) {
+    let literal = format!("{:?}", infr_core::math::ROPE_ANGLE_MAX);
+    let s = format!(
+        "// Generated by build.rs from infr_core::math::ROPE_ANGLE_MAX. Do not edit.\n\
+         const float ROPE_SINCOS_MAX = {literal};\n"
+    );
+    std::fs::write(format!("{out}/rope_limits.glsl"), s).expect("write rope_limits.glsl");
 }
 
 /// Generate `native_grids.glsl` (the i-quant lookup tables) from `infr_core::iquant_grids` —
@@ -4096,12 +4723,6 @@ fn compile_parallel(glslc: &Path, out: &str, builds: &[&Build]) -> Result<(), St
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(1);
-    // Every variant is content-addressed: an unchanged shader and define set reuses the SPIR-V a
-    // previous build produced, so a one-shader edit no longer recompiles the whole set.
-    let cache = spv_hoard::Cache::new(glslc, spv_hoard::default_cache_dir(Path::new(out)))
-        .map_err(|e| format!("cannot run {}: {e}\n{GLSLC_HELP}", glslc_display(glslc)))?
-        .flags(GLSLC_FLAGS.map(String::from))
-        .include(out);
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let first: Mutex<Option<String>> = Mutex::new(None);
@@ -4116,17 +4737,21 @@ fn compile_parallel(glslc: &Path, out: &str, builds: &[&Build]) -> Result<(), St
                         break;
                     };
                     let src = format!("shaders/{src_stem}.comp");
-                    let job = spv_hoard::Job {
-                        src: PathBuf::from(&src),
-                        defines: defines.clone(),
-                        out: PathBuf::from(format!("{out}/{dst_stem}.spv")),
-                    };
-                    let err = match cache.compile(&job) {
-                        Ok(()) => continue,
-                        Err(spv_hoard::Error::Glslc { status, stderr, .. }) => {
-                            GlslcError::Failed { status, stderr }
-                        }
-                        Err(spv_hoard::Error::Io(e)) => GlslcError::Spawn(e),
+                    let run = Command::new(glslc)
+                        .args(GLSLC_FLAGS)
+                        .arg(format!("-I{out}"))
+                        .args(defines)
+                        .arg(&src)
+                        .arg("-o")
+                        .arg(format!("{out}/{dst_stem}.spv"))
+                        .output();
+                    let err = match run {
+                        Ok(o) if o.status.success() => continue,
+                        Ok(o) => GlslcError::Failed {
+                            status: o.status,
+                            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                        },
+                        Err(e) => GlslcError::Spawn(e),
                     };
                     failed.store(true, Ordering::Relaxed);
                     let mut first = first.lock().unwrap_or_else(|e| e.into_inner());

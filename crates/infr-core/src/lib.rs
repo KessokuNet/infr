@@ -26,6 +26,8 @@ pub mod iquant_grids;
 pub mod kernel_cache;
 pub mod loader;
 pub mod math;
+/// Which data type each GPU dispatch computed in, per phase of a run (the op-math report).
+pub mod op_math;
 pub mod pager;
 /// The paged-KV budget's typed refusal (`KvPagesExhausted`), shared with the server.
 pub mod paging;

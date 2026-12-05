@@ -1,0 +1,388 @@
+#version 460
+// Tiled dp4a (mmq) GEMM for stacked Q4_K experts: C[m,n] = A[m,k]·W[ids]ᵀ via hardware int8
+// dot-product. Activations are pre-quantized to int8 per 32-block (qa/dact/sact from quant_q8); the
+// Q4_K weight stays packed and is decoded ONCE per tile into shared (4-bit quants → int8, plus the
+// 6-bit sub-scale/min). Mirrors gemm_proj_mmq but reads native Q4_K blocks and uses the native sign
+// (w = dl·q4 − mm). w_base = expert·stride. Register-blocked 64×64 tile, TM×TN=4×4 outputs/thread
+// (RADV int8 WMMA hangs → scalar dp4a). Requires n%64, k%32 (=Q4_K sub-block).
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef BM_TILE
+#define BM_TILE 64u
+#endif
+const uint BM = BM_TILE; // row tile — 64 default, EXPERT_GRID batched-MoE callers may
+                         // override smaller (e.g. 32) to fit small per-expert row counts
+
+#ifndef BN_TILE
+#define BN_TILE 64u
+#endif
+const uint BN = BN_TILE; // col tile — 64 default, EXPERT_GRID small-row callers may widen (128)
+#if defined(ACT_HI) && (!defined(EXPERT_GRID) || defined(PAGED))
+#error "ACT_HI is built for the resident expert grid only"
+#endif
+// -DACT_LO (the non-coopmat tier's two-code activations, the tuning parameter `gemm.mmq_lo`): a second int8
+// code per activation with its own scale and sum (quant_q8.comp's `-DLO`), dotted against the
+// same staged weight tile, so the weight is read once for both codes.
+#if defined(ACT_LO) && (defined(EXPERT_GRID) || defined(PAGED) || defined(ACT_HI))
+#error "ACT_LO is built for the dense GEMM only"
+#endif
+const uint BLK = 32u;
+const uint WPB = BLK / 4u; // 8 packed-int8 u32 words per 32-block
+const uint TM = 4u;
+const uint TN = 4u;
+const uint THREADS = (BM / TM) * (BN / TN); // 256
+const uint SP = WPB + 1u;
+
+layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
+#ifdef PAGED
+// -DPAGED appends the arena's 64-bit base address (lo/hi) + per-slot byte stride — see
+// native_weight_addr.glsl. pc.w_base carries the layer's LUT window base; pc.m is unused.
+layout(push_constant) uniform PC {
+    uint m; uint n; uint k; uint w_base; uint arena_lo; uint arena_hi; uint slot_bytes;
+} pc;
+#elif defined(STREAMED)
+// -DSTREAMED (resident-BDA): the stacked weight tensor lives in a resident BDA arena at the 64-bit
+// base passed as arena_lo/arena_hi — same rb() pointer read as PAGED but with NO LUT and NO slot
+// stride (the base already points at THIS tensor). Under EXPERT_GRID, pc.m is the per-expert
+// BYTE stride applied on the pointer; pc.w_base keeps only the small within-bank element offset.
+// Additive: non-STREAMED builds are byte-identical.
+layout(push_constant) uniform PC {
+    uint m; uint n; uint k; uint w_base; uint arena_lo; uint arena_hi;
+} pc;
+#else
+layout(push_constant) uniform PC { uint m; uint n; uint k; uint w_base; } pc;
+#endif
+// [m, k/4] packed int8 activations, read 16 bytes at a time: a row's block of WPB words starts on
+// a 16-byte boundary (k%32 ⇒ kw%8), so staging issues 128-bit loads.
+layout(binding = 0) readonly buffer QA4 { uvec4 qa4[]; };
+layout(binding = 1) readonly buffer DA { float16_t dact[]; };   // [m, nblk]
+layout(binding = 2) readonly buffer SA { float16_t sact[]; };   // [m, nblk]
+#if !defined(PAGED) && !defined(STREAMED)
+layout(binding = 3) readonly buffer WB { uint nw[]; };          // stacked Q4_K weight bytes
+#endif
+#ifdef PAGED
+// PAGED (implies EXPERT_GRID): `nw` is a GpuPager arena of uniform slots; see
+// native_gemm_mmq_q2_k.comp's PAGED doc (word base not slot index, pc.w_base = layer_base, pc.m
+// unused, rb() chokepoint).
+layout(binding = 4) readonly buffer LUT { uint lut[]; };
+layout(binding = 5) readonly buffer CNT { uint counts[]; };
+layout(binding = 6) readonly buffer OFF { uint offsets[]; };
+layout(binding = 7) writeonly buffer CB { float c[]; };         // [n_pairs, n] packed
+#elif defined(EXPERT_GRID)
+// Batched-MoE all-experts-in-one-dispatch: gl_WorkGroupID.y = expert id; the packed activation
+// rows for expert e live at [offsets[e], offsets[e]+counts[e]) (bucket layout). pc.m is repurposed
+// as the per-expert weight stride (elements). Row tiles past the segment exit immediately; row
+// stores are clipped to the segment (rows are packed — no per-expert padding to stomp). The two
+// extra readonly inputs sit before `c` so the recorder's inputs-first/outputs-last order holds.
+layout(binding = 4) readonly buffer CNT { uint counts[]; };
+layout(binding = 5) readonly buffer OFF { uint offsets[]; };
+#ifdef ACT_HI
+// -DACT_HI: activations from quant_q8.comp's HI build — a block whose `dact` has its sign bit set
+// carries its outlier's remainder and lane in `hres` (written for those blocks only), added below
+// as remainder × weight.
+layout(binding = 6) readonly buffer HB { vec2 hres[]; };        // [n_pairs, nblk]
+layout(binding = 7) writeonly buffer CB { float c[]; };         // [n_pairs, n] packed
+#else
+layout(binding = 6) writeonly buffer CB { float c[]; };         // [n_pairs, n] packed
+#endif
+#elif defined(ACT_LO)
+layout(binding = 4) readonly buffer QL4 { uvec4 qlo4[]; };     // [m, k] second codes
+layout(binding = 5) readonly buffer SL { float slo[]; }; // [m, nblk]
+layout(binding = 6) writeonly buffer CB { float c[]; };         // [m, n]
+#else
+layout(binding = 4) writeonly buffer CB { float c[]; };         // [m, n]
+#endif
+
+shared uint As[BM * SP];
+#ifdef ACT_LO
+#include "quant_lo.glsl"
+shared uint As2[BM * SP];
+#endif
+shared uint Bs[BN * SP];
+shared float Bdl[BN];
+shared float Bmm[BN];
+
+#if defined(PAGED) || defined(STREAMED)
+// Arena read via 64-bit device address (see native_weight_addr.glsl): `w_addr` (set in main) is
+// this expert's slot byte base; rb() reads a byte through it. The LUT stores the SLOT INDEX,
+// scaled onto the arena base with a 64-bit multiply (replaces the u32 word-base SSBO read).
+#include "native_weight_addr.glsl"
+uint rb(uint byte) { return (arena_word(byte >> 2) >> ((byte & 3u) * 8u)) & 0xFFu; }
+#else
+uint rb(uint byte) { return (nw[byte >> 2] >> ((byte & 3u) * 8u)) & 0xFFu; }
+#endif
+uint ru16(uint byte) { return rb(byte) | (rb(byte + 1u) << 8u); }
+float f16tof32(uint bits) { return unpackHalf2x16(bits & 0xffffu).x; }
+// Four consecutive weight words starting at word `wi` (one 128-bit load where the path allows it).
+#if defined(PAGED) || defined(STREAMED)
+uvec4 w4(uint wi) { return arena_word4(wi); }
+#else
+uvec4 w4(uint wi) { return uvec4(nw[wi], nw[wi + 1u], nw[wi + 2u], nw[wi + 3u]); }
+#endif
+// k4() over a Q4_K block's 12 scale bytes already in registers (header words 1..3).
+uint sbyte(uvec3 sw, uint i) { return (sw[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+uvec2 k4r(uint i, uvec3 sw) {
+    if (i < 4u) { return uvec2(sbyte(sw, i) & 63u, sbyte(sw, i + 4u) & 63u); }
+    uint sc = (sbyte(sw, i + 4u) & 0xFu) | ((sbyte(sw, i - 4u) >> 6u) << 4u);
+    uint mn = (sbyte(sw, i + 4u) >> 4u) | ((sbyte(sw, i) >> 6u) << 4u);
+    return uvec2(sc, mn);
+}
+uvec2 k4(uint i, uint sb) {
+    if (i < 4u) { return uvec2(rb(sb + i) & 63u, rb(sb + i + 4u) & 63u); }
+    uint sc = (rb(sb + i + 4u) & 0xFu) | ((rb(sb + i - 4u) >> 6u) << 4u);
+    uint mn = (rb(sb + i + 4u) >> 4u) | ((rb(sb + i) >> 6u) << 4u);
+    return uvec2(sc, mn);
+}
+
+void main() {
+#ifdef STREAMED
+    w_addr = arena_base(pc.arena_lo, pc.arena_hi); // resident tensor base byte address; NO LUT/slot multiply
+#endif
+    uint nblk = pc.k / BLK;
+    uint kw = pc.k / 4u;
+    uint tilesN = pc.n / BN;
+#ifdef EXPERT_GRID
+    uint ex = gl_WorkGroupID.y;
+    uint cnt = counts[ex];
+    if ((gl_WorkGroupID.x / tilesN) * BM >= cnt) { return; }
+    uint wgRow = offsets[ex] + (gl_WorkGroupID.x / tilesN) * BM;
+    uint rowEnd = offsets[ex] + cnt;
+#ifdef PAGED
+    // Resolved AFTER the count early-exit: a bucket with count 0 was never routed, so its LUT
+    // entry may be stale/absent — no workgroup that would read it gets here.
+    w_addr = arena_base(pc.arena_lo, pc.arena_hi)
+             + uint64_t(lut[pc.w_base + ex]) * uint64_t(pc.slot_bytes);
+    uint wbase = 0u;
+#elif defined(STREAMED)
+    // Expert base scaled onto the 64-bit pointer — pc.m is REPURPOSED as the per-expert BYTE
+    // stride in this build (same convention as native_gemv_id.comp's STREAMED arm); pc.w_base
+    // keeps its small within-bank element offset. Kills the u32 `ex * stride` element multiply.
+    w_addr += uint64_t(ex) * uint64_t(pc.m);
+    uint wbase = pc.w_base;
+#else
+    uint wbase = pc.w_base + ex * pc.m;
+#endif
+    uint wgCol = (gl_WorkGroupID.x % tilesN) * BN;
+#else
+    // `Recorder::dispatch_wide`'s flat index: a tile grid wider than `Recorder::MAX_GROUP_COUNT_X`
+    // arrives as rows of gl_NumWorkGroups.x tiles, and the padding tiles of its last row exit
+    // here. The exit is uniform across the workgroup, so no barrier is left half-reached.
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (tile >= ((pc.m + BM - 1u) / BM) * tilesN) { return; }
+    uint wgRow = (tile / tilesN) * BM;
+    uint wbase = pc.w_base;
+    uint wgCol = (tile % tilesN) * BN;
+#endif
+    uint li = gl_LocalInvocationIndex;
+    uint tr = li / (BN / TN);
+    uint tc = li % (BN / TN);
+
+    float acc[TM][TN];
+    [[unroll]] for (uint i = 0u; i < TM; i++)
+        [[unroll]] for (uint j = 0u; j < TN; j++) acc[i][j] = 0.0;
+
+#ifdef EXPERT_GRID
+    // A tile is only skipped WHOLESALE above (first row past the segment). Inside a partial tile
+    // the rows past `rowEnd` still ran the full dp4a loop and had their results thrown away by the
+    // clipped store at the bottom — and at the mid rows/expert band that is HALF the tile
+    // (qwen3-30B-A3B: 128 experts × top-8 ⇒ ~32 routed rows in a BM=64 tile). Skip that work.
+    //
+    // This is why shrinking BM is the WRONG fix for the same waste: BM=32 would also add a second
+    // row tile for any expert over 32 rows, and each row tile re-stages the expert's whole (much
+    // larger) weight bank — measured a net LOSS. Masking keeps BM=64's one-row-tile weight
+    // staging AND drops the dead math.
+    //
+    // Thread→row is `tr = li / (BN/TN)`, so `live` is uniform across each 8-row-per-wave stripe —
+    // fully-dead waves retire the loop body instead of diverging. Staging and BOTH barriers stay
+    // UNCONDITIONAL: every invocation must reach every barrier, and dead threads still stage the
+    // As/Bs/Bdl/Bmm the live ones read.
+    bool live = (wgRow + tr * TM) < rowEnd;
+#else
+    const bool live = true;
+#endif
+
+    // Register prefetch: block blk+1's global loads issue BEFORE block blk's dp4a work and only
+    // reach shared after the trailing barrier, so their latency hides behind the math (staging,
+    // not the dp4a, bounds this kernel). Each thread owns at most NA/NB/NH of the tile's 128-bit
+    // loads. Rows past m read whatever follows them; their output is never stored.
+    const uint NA = (BM * (WPB / 4u) + THREADS - 1u) / THREADS;
+    const uint NB = (BN * (WPB / 4u) + THREADS - 1u) / THREADS;
+    const uint NH = (BN + THREADS - 1u) / THREADS;
+    uvec4 ra[NA];
+#ifdef ACT_LO
+    uvec4 ra2[NA];
+#define LOAD_LO(u, i) ra2[u] = qlo4[i];
+#define STORE_LO(u, o) As2[o] = ra2[u].x; As2[o + 1u] = ra2[u].y; As2[o + 2u] = ra2[u].z; As2[o + 3u] = ra2[u].w;
+#else
+#define LOAD_LO(u, i)
+#define STORE_LO(u, o)
+#endif
+    uvec4 rbw[NB];
+    uvec4 rh[NH];
+    uint rsub[NH];
+    uint rsh[NB];
+    // Issue block `b`'s loads into registers.
+#define PREFETCH(b) \
+    [[unroll]] for (uint u = 0u; u < NA; u++) { \
+        uint idx = li + u * THREADS; \
+        if (idx < BM * (WPB / 4u)) { \
+            uint r = idx / (WPB / 4u); \
+            uint h = idx % (WPB / 4u); \
+            ra[u] = qa4[((wgRow + r) * kw + (b) * WPB) / 4u + h]; \
+            LOAD_LO(u, ((wgRow + r) * kw + (b) * WPB) / 4u + h) \
+        } \
+    } \
+    [[unroll]] for (uint u = 0u; u < NH; u++) { \
+        uint cc = li + u * THREADS; \
+        if (cc < BN) { \
+            uint gelem = wbase + (wgCol + cc) * pc.k + (b) * BLK; \
+            rsub[u] = (gelem / 32u) & 7u; \
+            rh[u] = w4(((gelem / 256u) * 144u) >> 2u); \
+        } \
+    } \
+    [[unroll]] for (uint u = 0u; u < NB; u++) { \
+        uint idx = li + u * THREADS; \
+        if (idx < BN * (WPB / 4u)) { \
+            uint cc = idx / (WPB / 4u); \
+            uint h = idx % (WPB / 4u); \
+            uint gelem = wbase + (wgCol + cc) * pc.k + (b) * BLK; \
+            uint sub = (gelem / 32u) & 7u; \
+            uint qbase = (gelem / 256u) * 144u + 16u + (sub >> 1u) * 32u; \
+            rsh[u] = (sub & 1u) * 4u; \
+            rbw[u] = w4((qbase >> 2u) + h * 4u); \
+        } \
+    }
+    PREFETCH(0u)
+    for (uint blk = 0u; blk < nblk; blk++) {
+        // Write the prefetched block to shared (activations, per-col scale/min, weight nibbles).
+        [[unroll]] for (uint u = 0u; u < NA; u++) {
+            uint idx = li + u * THREADS;
+            if (idx < BM * (WPB / 4u)) {
+                uint o = (idx / (WPB / 4u)) * SP + (idx % (WPB / 4u)) * 4u;
+                As[o] = ra[u].x; As[o + 1u] = ra[u].y; As[o + 2u] = ra[u].z; As[o + 3u] = ra[u].w;
+                STORE_LO(u, o)
+            }
+        }
+        [[unroll]] for (uint u = 0u; u < NH; u++) {
+            uint cc = li + u * THREADS;
+            if (cc < BN) {
+                uvec2 km = k4r(rsub[u], rh[u].yzw);
+                Bdl[cc] = f16tof32(rh[u].x) * float(km.x);
+                Bmm[cc] = f16tof32(rh[u].x >> 16u) * float(km.y);
+            }
+        }
+        [[unroll]] for (uint u = 0u; u < NB; u++) {
+            uint idx = li + u * THREADS;
+            if (idx < BN * (WPB / 4u)) {
+                uvec4 w = (rbw[u] >> rsh[u]) & 0x0F0F0F0Fu;
+                uint o = (idx / (WPB / 4u)) * SP + (idx % (WPB / 4u)) * 4u;
+                Bs[o] = w.x; Bs[o + 1u] = w.y; Bs[o + 2u] = w.z; Bs[o + 3u] = w.w;
+            }
+        }
+        barrier();
+        if (blk + 1u < nblk) {
+            PREFETCH(blk + 1u)
+        }
+
+        if (live) {
+        int qsum[TM][TN];
+        [[unroll]] for (uint i = 0u; i < TM; i++)
+            [[unroll]] for (uint j = 0u; j < TN; j++) qsum[i][j] = 0;
+#ifdef ACT_LO
+        int qsum2[TM][TN];
+        [[unroll]] for (uint i = 0u; i < TM; i++)
+            [[unroll]] for (uint j = 0u; j < TN; j++) qsum2[i][j] = 0;
+#endif
+        [[unroll]] for (uint p = 0u; p < WPB; p++) {
+            int av[TM];
+            int bv[TN];
+            [[unroll]] for (uint i = 0u; i < TM; i++) av[i] = int(As[(tr * TM + i) * SP + p]);
+            [[unroll]] for (uint j = 0u; j < TN; j++) bv[j] = int(Bs[(tc * TN + j) * SP + p]);
+            [[unroll]] for (uint i = 0u; i < TM; i++)
+                [[unroll]] for (uint j = 0u; j < TN; j++)
+                    qsum[i][j] += dotPacked4x8EXT(av[i], bv[j]);
+#ifdef ACT_LO
+            [[unroll]] for (uint i = 0u; i < TM; i++) av[i] = int(As2[(tr * TM + i) * SP + p]);
+            [[unroll]] for (uint i = 0u; i < TM; i++)
+                [[unroll]] for (uint j = 0u; j < TN; j++)
+                    qsum2[i][j] += dotPacked4x8EXT(av[i], bv[j]);
+#endif
+        }
+
+        float dval[TM];
+        float sval[TM];
+#ifdef ACT_HI
+        bool carried[TM];
+        bool anyCarried = false;
+#endif
+        [[unroll]] for (uint i = 0u; i < TM; i++) {
+            dval[i] = float(dact[(wgRow + tr * TM + i) * nblk + blk]);
+            sval[i] = float(sact[(wgRow + tr * TM + i) * nblk + blk]);
+#ifdef ACT_HI
+            carried[i] = (floatBitsToUint(dval[i]) >> 31u) != 0u;
+            anyCarried = anyCarried || carried[i];
+            dval[i] = abs(dval[i]);
+#endif
+        }
+        [[unroll]] for (uint j = 0u; j < TN; j++) {
+            float dl = Bdl[tc * TN + j];
+            float mm = Bmm[tc * TN + j];
+            [[unroll]] for (uint i = 0u; i < TM; i++) {
+                acc[i][j] += dval[i] * dl * float(qsum[i][j]) - mm * sval[i];
+            }
+        }
+#ifdef ACT_LO
+        // The second code's term on the first's scale, then scaled down to its own step.
+        [[unroll]] for (uint i = 0u; i < TM; i++) {
+            float sval2 = slo[(wgRow + tr * TM + i) * nblk + blk];
+            [[unroll]] for (uint j = 0u; j < TN; j++) {
+                float t2 = Bdl[tc * TN + j] * float(qsum2[i][j]) - Bmm[tc * TN + j] * sval2;
+                acc[i][j] += dval[i] * t2 * (1.0 / QUANT_Q8_LO_DIV);
+            }
+        }
+#endif
+#ifdef ACT_HI
+        // The outlier's remainder times the weight element at its lane, `dl·q4 − mm`: `As` holds
+        // its clamped code, so the block's dot is whole again. Only a marked block reads `hres`.
+        // The lane is masked: the rows past the segment read whatever the padding holds, and
+        // their results are dropped at the store.
+        // A thread none of whose rows is marked (nearly every one) takes a single branch.
+        if (anyCarried) {
+            [[unroll]] for (uint i = 0u; i < TM; i++) {
+                if (!carried[i]) { continue; }
+                vec2 h = hres[(wgRow + tr * TM + i) * nblk + blk];
+                if (h.x != 0.0) {
+                    uint e = uint(h.y) & 31u;
+                    [[unroll]] for (uint j = 0u; j < TN; j++) {
+                        uint cc = tc * TN + j;
+                        float q4 = float((Bs[cc * SP + (e >> 2u)] >> ((e & 3u) * 8u)) & 0xFFu);
+                        acc[i][j] += h.x * (Bdl[cc] * q4 - Bmm[cc]);
+                    }
+                }
+            }
+        }
+#endif
+        }
+        // Placed AFTER the shared-scale reads above (Bdl/Bmm), not after the qsum loop: every
+        // shared read of this iteration (As/Bs in qsum AND the per-col scales here) must complete
+        // before any thread loops around and restages — a barrier between qsum and this block let
+        // a fast thread overwrite Bdl/Bmm while a slow one was still reading them (data race,
+        // exposed by the BN=128 wide tile's fuller occupancy; nondeterministic expert GEMM output).
+        barrier();
+    }
+
+    [[unroll]] for (uint i = 0u; i < TM; i++) {
+        uint rr = wgRow + tr * TM + i;
+#ifdef EXPERT_GRID
+        if (rr >= rowEnd) { continue; }
+#endif
+        [[unroll]] for (uint j = 0u; j < TN; j++) {
+            c[rr * pc.n + (wgCol + tc * TN + j)] = acc[i][j];
+        }
+    }
+}

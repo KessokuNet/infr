@@ -29,9 +29,8 @@ allowlist.
 **Platforms.** The bits depend on nothing but IEEE 754 arithmetic, so they
 should be the same everywhere. What has been run: Windows (MSVC) and Linux
 (glibc, under WSL) on one AVX-512 Ryzen, each with `target-cpu=native` and with
-a baseline `x86-64` build, all giving identical grid hashes. aarch64 has only
-been compiled (`cargo clippy --target aarch64-apple-darwin`); CI's macOS job is
-the first run there, and its grid hashes will say.
+a baseline `x86-64` build, all giving identical grid hashes. aarch64 runs in
+CI's macOS job, where `grid_hashes` holds the same checked-in values.
 
 **`powf`.** The fast path's error bound and the exact-result handling are argued
 in `crates/infr-core/src/math/pow.rs`: `x^y` can be exactly a rounding boundary
@@ -300,18 +299,18 @@ job running (`tasklist`), desktop apps idle:
 Read the rounds in pairs (each round ran the three builds back to back), because
 a criterion on middle values and ranges does not separate these builds: `head`'s
 gemma-3-1b pp512 middle value sits inside `main`'s range too. Paired against
-`main` on gemma-3-1b pp512, `head` is below in 7 of 8 rounds, a mean difference
-of -12.1 t/s (-2.1%); `after5` is below in 5 of 8, a mean difference of +1.6 t/s
+`main` on gemma-3-1b pp512, `head` is below in 7 of 8 rounds (the delta is in
+`perf/cpu.md`); `after5` is below in 5 of 8, a mean difference of +1.6 t/s
 (+0.3%), with middle values (the mean of the 4th and 5th of 8) 566.8 against
-566.4. On Qwen3-1.7B pp512 `after5` is below in 2 of 8, mean +6.7 t/s (+0.6%).
-So the fix shows no measurable cost at this protocol's resolution, which is
-about ±2%; a smaller cost would not be seen. Decode is the same on Qwen3 and
-faster on gemma in every round. That gemma decode gain is not traced: it shows
-only on the native builds (the baseline pair below is level), which points at
-code generation or layout under `target-cpu=native` and not at a change in
-sampling or the KV quantizer, which would show on both. The baseline builds
-(`-C target-cpu=x86-64`, where `main`'s check was a run-time load already), main
-against after, same protocol:
+566.4. On Qwen3-1.7B pp512 `after5` is below in 2 of 8 (the delta is in
+`perf/cpu.md`). So the fix shows no measurable cost at this protocol's
+resolution, which is about ±2%; a smaller cost would not be seen. Decode is the
+same on Qwen3 and faster on gemma in every round. That gemma decode gain is not
+traced: it shows only on the native builds (the baseline pair below is level),
+which points at code generation or layout under `target-cpu=native` and not at a
+change in sampling or the KV quantizer, which would show on both. The baseline
+builds (`-C target-cpu=x86-64`, where `main`'s check was a run-time load
+already), main against after, same protocol:
 
 | Model, run           | `mainbase`                                             | `afterbase`                                            |
 | -------------------- | ------------------------------------------------------ | ------------------------------------------------------ |
@@ -320,11 +319,11 @@ against after, same protocol:
 | Qwen3-1.7B, pp512    | 330.3, 335.0, 335.8, 333.1, 329.6, 328.5, 317.7, 322.1 | 329.8, 327.0, 334.3, 331.1, 330.3, 327.9, 318.5, 321.4 |
 | Qwen3-1.7B, tg64     | 47.3, 49.6, 50.9, 51.0, 49.7, 51.1, 49.2, 50.0         | 50.4, 46.7, 47.2, 50.4, 50.1, 51.0, 50.1, 46.7         |
 
-Paired the same way: gemma-3-1b pp512 is below main in 5 of 8 rounds, a mean
-difference of -4.0 t/s (-1.1%), middle values 372.9 against 377.3; Qwen3-1.7B
-pp512 is below in 6 of 8, mean -1.5 t/s (-0.4%), middle values 328.9 against
-329.9; decode level. Both lean toward `main` by less than the protocol resolves,
-so a cost of about 1% on baseline builds is neither shown nor ruled out.
+Paired the same way, both lean toward `main` by less than the protocol resolves:
+gemma-3-1b pp512 is below in 5 of 8 rounds (the delta is in `perf/cpu.md`),
+middle values 372.9 against 377.3; Qwen3-1.7B pp512 is below in 6 of 8 (the
+delta is in `perf/cpu.md`), middle values 328.9 against 329.9; decode level. So
+a cost of about 1% on baseline builds is neither shown nor ruled out.
 
 ### aarch64: the `dotprod` tier
 
@@ -381,53 +380,32 @@ activation row pair, so the two kinds' absolute figures are comparable.
 Two runs so far, both on CI's `macos-15` (GitHub-hosted Apple Silicon) runner on
 2026-11-19, release. The first at commit `a9bbc3ed`, the second at `bd599f6a`
 (after the batch tiles' scale unpacking was hoisted out of the per-activation
-loop):
-
-| Kernel     | run 1 `scalar` ns/row | run 1 `dotprod` ns/row | run 1 speed | run 2 `scalar` ns/row | run 2 `dotprod` ns/row | run 2 speed |
-| ---------- | --------------------: | ---------------------: | ----------: | --------------------: | ---------------------: | ----------: |
-| q4k        |                 450.9 |                   81.3 |       5.54x |                 551.6 |                   72.3 |       7.63x |
-| q6k        |                1546.8 |                   86.5 |      17.88x |                2112.0 |                   91.8 |      23.00x |
-| q8_0       |                  74.8 |                   61.4 |       1.22x |                 127.9 |                   87.4 |       1.46x |
-| q4k_batch  |                 196.5 |                   76.6 |       2.57x |                 312.8 |                  103.0 |       3.04x |
-| q6k_batch  |                 237.5 |                   51.5 |       4.61x |                 284.6 |                   56.0 |       5.08x |
-| q8_0_batch |                  85.6 |                   50.8 |       1.68x |                  95.2 |                   74.8 |       1.27x |
+loop). The per-kernel table is in `perf/cpu.md`.
 
 Shared runners: the ratio within a run is the result; the nanoseconds are not
 comparable across runs or machines. The two runs show why: they ran on different
-runner sessions whose scalar baselines differ by 20 to 70% (450.9 against 551.6,
-1546.8 against 2112.0, 74.8 against 127.9 ns/row). Q6_K gains most (18 to 23x
-one-row, about 5x batch) because its scalar one-row kernel decodes the 6-bit
-codes slowly, element by element; Q4_K gains 5.5 to 7.6x one-row and 2.6 to 3.0x
-batch; Q8_0 gains little either way (1.2 to 1.5x one-row, 1.3 to 1.7x batch),
-its scalar kernel being a plain byte product the compiler already vectorizes
-well. Between the runs the Q4_K and Q6_K batch ratios rose (2.57 to 3.04, 4.61
-to 5.08), Q8_0's batch ratio fell (1.68 to 1.27) and its one-row ratio rose
-(1.22 to 1.46). With baselines moving this much from run to run, two runs cannot
-attribute those moves to the hoist: its own effect is unresolved by this data
-(`docs/backlog.md` B206 records the controlled comparison that would settle it).
+runner sessions whose scalar baselines differ by 20 to 70%. Q6_K gains most
+because its scalar one-row kernel decodes the 6-bit codes slowly, element by
+element; Q8_0 gains little either way, its scalar kernel being a plain byte
+product the compiler already vectorizes well. With baselines moving this much
+from run to run, two runs cannot attribute those moves to the hoist: its own
+effect is unresolved by this data (`docs/backlog.md` B206 records the controlled
+comparison that would settle it).
 
 **Whole model**, the bench job of the second run: `unsloth/Qwen3-0.6B-GGUF`
 Q4_K_M, `infr bench --dev cpu`, release, three interleaved rounds of `-r 2`,
-`scalar` = `INFR_CPU_MAX_TIER=scalar`, `uncapped` = the `dotprod` tier, in
-tokens per second:
+`scalar` = `INFR_CPU_MAX_TIER=scalar`, `uncapped` = the `dotprod` tier. The
+table is in `perf/cpu.md`.
 
-| Test  | `scalar` rounds     | `uncapped` rounds     | Medians        | Ratio |
-| ----- | ------------------- | --------------------- | -------------- | ----: |
-| pp512 | 51.39, 54.07, 61.94 | 88.26, 101.80, 105.04 | 54.07 → 101.80 | 1.88x |
-| tg64  | 5.88, 8.45, 10.58   | 63.76, 78.30, 72.10   | 8.45 → 72.10   | 8.53x |
-
-On a shared GitHub Apple Silicon runner, one model, three rounds: decode about
-8.5x and prefill about 1.9x faster than with the scalar kernels. The scalar
-decode figures range from 5.88 to 10.58 t/s between rounds, so the decode ratio
-is roughly 7 to 11x, not a precise number. Decode runs the one-row kernels,
-where the ratios are largest. Prefill gains less, presumably (an inference, not
-measured: no per-op profile was taken) because aarch64 has no packed or tiled
-GEMM yet, so its batch kernels are the weaker ones, and the families still
-scalar and the work outside the int8 kernels take a larger share; about 100 t/s
-of pp512 on Qwen3-0.6B is low next to x86, which also points at the GEMM as
-where prefill time still is. B206 lists what is left. The job took about 11
-minutes, most of it the cold release build. A real Mac's numbers are requested
-on issue 100, with the commands above.
+On a shared GitHub Apple Silicon runner, one model, three rounds, decode gains
+most and prefill gains less. Decode runs the one-row kernels, where the ratios
+are largest. Prefill gains less, presumably (an inference, not measured: no
+per-op profile was taken) because aarch64 has no packed or tiled GEMM yet, so
+its batch kernels are the weaker ones, and the families still scalar and the
+work outside the int8 kernels take a larger share; pp512 on Qwen3-0.6B is low
+next to x86, which also points at the GEMM as where prefill time still is. B206
+lists what is left. The job took about 11 minutes, most of it the cold release
+build. A real Mac's numbers are requested on issue 100, with the commands above.
 
 ## The f32 dots on baseline builds: the FMA tier (plan 11 S6)
 
@@ -533,10 +511,8 @@ separate calls, and `dequant_dot_rows` decodes its spans in baseline code.
 
 **What it buys a forward.** Per-op profile of one Qwen3-1.7B Q4_K_M pp512
 (`INFR_PROF_OPS=1`, the last of two reps, 16 threads, three alternations, the
-other agent's GPU test spinning one core): `Attention` per call, baseline build
-39.0-40.3 ms before and 3.09-3.19 ms after, native 2.90-3.10 (`origin/main`) and
-2.93-3.14 (this branch); `WriteKv` baseline 744-794 µs before and 128-142 after,
-native 202-224 before and 134-139 after.
+other agent's GPU test spinning one core): the `Attention` and `WriteKv` times
+are in `perf/cpu.md`.
 
 `infr bench --dev cpu` (three reps a run, tok/s), Windows, re-measured on a
 quiet machine on 2026-11-19: no other build, test or model run, the process list
@@ -567,12 +543,12 @@ twelve: Qwen3-1.7B pp512 +0.95% (after lower in 4 of 12), gemma-3-1b pp512 +0.5%
 (3 of 12), Qwen3-1.7B tg64 -0.7% (8 of 12), reference tg64 -0.2% (6 of 12 lower,
 2 tied).
 
-**The baseline build** gains 3.1x on Qwen3-1.7B prefill (median paired +207.9%),
-1.55x on gemma-3-1b prefill (+54.9%) and 1.9x on reference-mode decode (+90.5%);
-production decode is level (+1.25%). Against the native build of the same commit
-it is at 90% on Qwen3-1.7B prefill (median paired -9.6%, 12 of 12), 99% on
-gemma-3-1b prefill (-1.0%), 92% on Qwen3-1.7B decode (-8.4%) and 90% on
-gemma-3-1b decode (-9.7%); what is left is outside the f32 dots (backlog B208).
+**The baseline build** gains on Qwen3-1.7B prefill, gemma-3-1b prefill and
+reference-mode decode (the deltas are in `perf/cpu.md`); production decode is
+level (+1.25%). Against the native build of the same commit it is at 90% on
+Qwen3-1.7B prefill (median paired -9.6%, 12 of 12), 99% on gemma-3-1b prefill
+(-1.0%), 92% on Qwen3-1.7B decode (-8.4%) and 90% on gemma-3-1b decode (-9.7%);
+what is left is outside the f32 dots (backlog B208).
 
 **Reference mode runs faster on the baseline build**, 8.1% (median paired, 12 of
 12), and the native build was as slow before the tier (median 26.0 on both), so
@@ -674,6 +650,131 @@ the CPU has. On a Mac (or any aarch64 machine), where nothing has been measured
 yet, run it as is: the build has no `target-cpu` flags there, so `baseline` is
 the NEON path.
 
+## On the GPU: `math.glsl`
+
+The Vulkan shaders get the same guarantee one function at a time
+([plan 24](plan/24-gpu-math-on-every-driver.md)), from
+`crates/infr-vulkan/shaders/math.glsl`. Vulkan holds the GLSL built-ins (`/`,
+`sqrt`, `inversesqrt`, `exp`, `log`, `tanh`, ...) only to loose bounds, and
+drivers differ inside them; the library builds its functions from what Vulkan
+does require to be correctly rounded (binary32 add, subtract and multiply, under
+`precise`, never `fma`) and from integer arithmetic, so every conformant driver
+gives the same bits. Its functions so far:
+
+- `math_two_prod`, `math_two_sum`: the error-free product (Dekker's splitting)
+  and sum (Knuth's).
+- `math_div`, `math_sqrt`: correctly rounded, ties to even, for every input
+  (subnormal operands and results, overflow, signed zeros, infinities; NaN in,
+  or 0/0, inf/inf and the root of a negative number, gives NaN). A float
+  estimate (a reciprocal or inverse-root seed and `MATH_NEWTON_STEPS` Newton
+  steps) lands within a few ulp; the exact integer remainder of the significand
+  division or root then steps it to the truncated result (at most
+  `MATH_CORRECTION_STEPS` steps) and gives its round and sticky bits, and one
+  rounding step places them at the result's binary32 position, so a subnormal
+  result is rounded once.
+- `math_rsqrt`: `math_div(1, math_sqrt(x))`, the CPU norms' `1.0 / x.sqrt()`, so
+  the same bits as the CPU and not the correctly rounded inverse square root.
+- `math_round`: the CPU's `f32::round`, ties away from zero, taken from the
+  exponent and significand bits, so the quantizer codes do not depend on the
+  driver's `round` (Vulkan leaves its tie direction implementation-defined).
+  Plan 24 S4 moved the int8 activation quantizers onto it (`quant_q8.comp`,
+  `quant_q8_row.comp`, `store_q8.comp` and `native_mmv_mrow.comp`'s fused
+  quantizer), together with `math_div` for their `amax / 127` and `1 / d` scales
+  — and then moved them off it the same day, onto `math_round_even`: the
+  correctly rounded scale and reciprocal make exact ties common, and rounding
+  every one of them away from zero biased the block (gemma-3's Int8 row went
+  2.4× over its mean bound; `B-GEMMA3-INT8-MARGIN`). The KV quantizer
+  (`quant_kv.comp`) takes only `math_div`: its code rounding was already the
+  CPU's expression (`int(x * id + 8.5)`, truncation), not a `round`.
+- `math_exp2`: `2^x` exactly for an integer-valued `x`, built from the binary32
+  exponent bits, the NVFP4 scale decode's `powi(2.0, n)` on the CPU (S4). A
+  non-integer is not an exponent and gives NaN; a correctly rounded general
+  `exp2` is not what a scale decode needs.
+
+The rotary shaders take their angle's two-product and divide from it
+(`rope_angle.glsl` holds only the RoPE-specific reduction and sine and cosine);
+the quantizers (`quant_q8.comp`, `quant_q8_row.comp`, `store_q8.comp`,
+`quant_kv.comp`, `quant_turbo.comp` and `quant_f8_row.comp`) take their
+divisions from it too (`math_div`; `math_round` only in the four int8 quantizers
+named above, since the KV, TurboQuant and E4M3 paths round by other rules), and
+the NVFP4 scale decode (`native_decode.glsl`, `native_gemm_mmq_nvfp4.comp`) its
+powers of two (`math_exp2`). Plan 24's later slices move the remaining call
+sites.
+
+**Names.** A public function is `math_` and the name of the CPU function its
+test holds it to (`math_ln`, not `log`). For `math_div`, `math_sqrt` and
+`math_rsqrt` that CPU function is an IEEE operation rather than an
+`infr_core::math` function: binary32 `/`, `f32::sqrt`, and the norms'
+`1.0 / x.sqrt()`; `math_round`'s is `f32::round` and `math_exp2`'s is the scale
+decode's exact `f32::powi(2.0, n)`. `math_unpack`, `math_round_pack`,
+`math_div_traced` and `math_sqrt_traced` (the last two report the correction
+steps for the probe test) are internal helpers.
+
+**Rounding direction.** Vulkan's "correctly rounded" does not fix the direction:
+without a `RoundingModeRTE` execution mode, which no shader declares yet (plan
+24 S9), each such operation returns either neighbour of the exact result, which
+one being implementation-defined (Vulkan specification, appendix "Vulkan
+Environment for SPIR-V", "Precision and Operation of SPIR-V Instructions").
+`math_div`, `math_sqrt` and `math_rsqrt` do not depend on it, since their float
+arithmetic is only the estimate the integer correction absorbs. `math_two_prod`,
+`math_two_sum` and RoPE's reduction need round to nearest, which every device
+tested has; `math_glsl_matches_cpu` compares their high parts with the CPU's
+round-to-nearest results, so a device that rounds otherwise fails it.
+
+**Loose operations the library does not replace yet,** recorded in
+`docs/backlog.md` (B-GPU-MATH-LEFT): division `/` outside these functions, `dot`
+and `mix` (their multiplies and adds may be ordered and contracted by the
+driver), and the f16 conversions (`packHalf2x16`, `unpackHalf2x16`, `float16_t`
+casts), whose rounding direction is the driver's unless the module declares it.
+The quantizers' f16 scale rounding (`roundEven` in `quant_q8.comp`'s
+`f16_round`) is ties-to-even on purpose: it reproduces the f16 conversion's own
+rule, not the int8 code rounding.
+
+Tests, in `crates/infr-vulkan`:
+
+- `math_glsl_matches_cpu` (ignored, needs a GPU): each function bit for bit
+  against the CPU through the probe kernel `math_test.comp`, over every pair of
+  special values, every divisor significand against a few dividends (every
+  reciprocal estimate), every square-root significand at both exponent parities
+  (every inverse-root estimate) and every subnormal, random bit patterns, and
+  the hard cases (quotients and roots next to a rounding midpoint, quotients at
+  the subnormal and overflow boundaries), the exact `.5` ties on both sides of
+  every integer up to 2^20 and every significand of [0.5, 2) for `math_round`,
+  and every integer exponent in [-200, 128] and every positive subnormal for
+  `math_exp2`. A NaN matches any NaN: the CPU's NaN bits are not specified.
+- `math_corrections_stay_below_their_bound` (ignored, needs a GPU): over the
+  same division and square-root sweeps, the correction steps taken stay strictly
+  below `MATH_CORRECTION_STEPS`, which the test reads from `math.glsl`.
+- `math_glsl_matches_cpu_on_every_input` (ignored): `math_sqrt` over all 2^32
+  inputs and `math_div` over all 2^32 dividends for each of a set of divisors,
+  among them 2 and 2^24, whose exact quotients put a tie at every subnormal
+  rounding position.
+- `no_shader_calls_a_loose_builtin_outside_math_glsl` (in the normal suite,
+  `tests/shader_builtin_lint.rs`): no shader, `math.glsl` included, calls `exp`,
+  `exp2`, `log`, `log2`, `pow`, `sqrt`, `inversesqrt`, `fma`, `round`, the
+  trigonometric or hyperbolic functions or their inverses, or `length`,
+  `distance` and `normalize` (built on a square root), beyond what its `ALLOWED`
+  list still allows: a count of calls per file, function and built-in, with no
+  entry for `math.glsl`. More calls than an entry allows fail it, and so do
+  fewer, so the list only shrinks: 81 entries, 148 calls, after S4 removed the
+  quantizers' five `round` and the NVFP4 decode's four `exp2` (87 and 157 at
+  S2). Its doc lists what it does not lint and what its scanner does not see.
+
+**Devices that pass all three GPU tests:** the RX 7900 XTX and a Raphael iGPU on
+the AMD Windows driver, and the RX 9060 XT and a Raphael iGPU under RADV (Mesa
+25.3.5). On all four the correction probe reports at most 2 steps in `math_div`
+and 4 in `math_sqrt`. Not run yet: Intel, NVIDIA and Apple.
+
+The quick tests, then the exhaustive one (`test(=...)` matches one test by its
+full name, so the first command leaves the exhaustive test out):
+
+```sh
+INFR_DEV=Vulkan0 cargo nextest run -p infr-vulkan --release --lib --run-ignored all \
+  --no-capture -E 'test(=ops::math_glsl_tests::tests::math_glsl_matches_cpu) | test(math_corrections)'
+INFR_DEV=Vulkan0 cargo nextest run -p infr-vulkan --release --lib --run-ignored all \
+  --no-capture -E 'test(math_glsl_matches_cpu_on_every_input)'
+```
+
 ## Regenerating the tables
 
 ```sh
@@ -702,25 +803,25 @@ one per operating system ("Win / Linux" below). Five of the 17 cases changed
 text on each system, every one at a near tie, and each new text is still
 coherent.
 
-| Test, case                                            | Before (Win / Linux)                      | After                |
-| ----------------------------------------------------- | ----------------------------------------- | -------------------- |
-| `cpu_golden_qwen3` (Qwen3-0.6B), France               | `0xfd63781ea3bfa785`                      | unchanged            |
-| `cpu_golden_qwen3`, explain a computer                | `0xec2b171ab4126f09 / 0xcf56ba8c4bb5c455` | `0xcf56ba8c4bb5c455` |
-| `cpu_golden_qwen3`, ocean                             | `0xfb31f388412112f1 / 0x29f45fb169b84b9a` | `0x92ef4b86905d27dc` |
-| `cpu_golden_qwen3_quants`, Q4_K_M (the cached quant)  | `0xfd63781ea3bfa785`                      | unchanged            |
-| `cpu_golden_gemma3` (gemma-3-1b), France              | `0xe5a37ab078db3a2c`                      | unchanged            |
-| `cpu_golden_gemma3`, knight                           | `0x5147de9a0ddfae50`                      | `0x4f1efdec82f477e5` |
-| `cpu_golden_smollm3` (SmolLM3-3B), France             | `0x8bfd779284f134df`                      | unchanged            |
-| `cpu_golden_smollm3`, ocean                           | `0x44563169e114b778`                      | unchanged            |
-| `cpu_golden_ernie4_5` (ERNIE-4.5-0.3B), France        | `0xfd644a0cebde4e73`                      | unchanged            |
-| `cpu_golden_ernie4_5`, ocean                          | `0x1a643a859ae6ff58`                      | `0x055f6196af273214` |
-| `cpu_golden_ernie4_5_moe` (ERNIE-4.5-21B-A3B), France | `0x2bdcaa6640a6c155`                      | unchanged            |
-| `cpu_golden_ernie4_5_moe`, count to twenty            | `0x181422562a27a9dd`                      | unchanged            |
-| `cpu_golden_qwen35` (Qwen3.5-0.8B), France            | `0x542a9dd055c58884`                      | unchanged            |
-| `cpu_golden_qwen35`, knight                           | `0xbe06c5580ea33d78`                      | unchanged            |
-| `cpu_golden_lfm3` (LFM3-1.7B), France                 | `0x8d3a3dd9844d239f`                      | `0xcaeef40f04920074` |
-| `cpu_golden_lfm3`, lighthouse keeper                  | `0x6e5098d3a5bec173`                      | unchanged            |
-| `cpu_golden_qwen3moe` (Qwen3-30B-A3B), France         | `0xe1a4ed6cecc5eb14 / 0xbc4f22b22d3e3c1d` | `0xe1a4ed6cecc5eb14` |
+| Test, case                                                                                 | Before (Win / Linux)                      | After                |
+| ------------------------------------------------------------------------------------------ | ----------------------------------------- | -------------------- |
+| `cpu_golden_qwen3` (Qwen3-0.6B), France                                                    | `0xfd63781ea3bfa785`                      | unchanged            |
+| `cpu_golden_qwen3`, explain a computer                                                     | `0xec2b171ab4126f09 / 0xcf56ba8c4bb5c455` | `0xcf56ba8c4bb5c455` |
+| `cpu_golden_qwen3`, ocean                                                                  | `0xfb31f388412112f1 / 0x29f45fb169b84b9a` | `0x92ef4b86905d27dc` |
+| `cpu_golden_qwen3_quants` (now `cpu_golden_qwen3_quant_q4_k_m`), Q4_K_M (the cached quant) | `0xfd63781ea3bfa785`                      | unchanged            |
+| `cpu_golden_gemma3` (gemma-3-1b), France                                                   | `0xe5a37ab078db3a2c`                      | unchanged            |
+| `cpu_golden_gemma3`, knight                                                                | `0x5147de9a0ddfae50`                      | `0x4f1efdec82f477e5` |
+| `cpu_golden_smollm3` (SmolLM3-3B), France                                                  | `0x8bfd779284f134df`                      | unchanged            |
+| `cpu_golden_smollm3`, ocean                                                                | `0x44563169e114b778`                      | unchanged            |
+| `cpu_golden_ernie4_5` (ERNIE-4.5-0.3B), France                                             | `0xfd644a0cebde4e73`                      | unchanged            |
+| `cpu_golden_ernie4_5`, ocean                                                               | `0x1a643a859ae6ff58`                      | `0x055f6196af273214` |
+| `cpu_golden_ernie4_5_moe` (ERNIE-4.5-21B-A3B), France                                      | `0x2bdcaa6640a6c155`                      | unchanged            |
+| `cpu_golden_ernie4_5_moe`, count to twenty                                                 | `0x181422562a27a9dd`                      | unchanged            |
+| `cpu_golden_qwen35` (Qwen3.5-0.8B), France                                                 | `0x542a9dd055c58884`                      | unchanged            |
+| `cpu_golden_qwen35`, knight                                                                | `0xbe06c5580ea33d78`                      | unchanged            |
+| `cpu_golden_lfm3` (LFM3-1.7B), France                                                      | `0x8d3a3dd9844d239f`                      | `0xcaeef40f04920074` |
+| `cpu_golden_lfm3`, lighthouse keeper                                                       | `0x6e5098d3a5bec173`                      | unchanged            |
+| `cpu_golden_qwen3moe` (Qwen3-30B-A3B), France                                              | `0xe1a4ed6cecc5eb14 / 0xbc4f22b22d3e3c1d` | `0xe1a4ed6cecc5eb14` |
 
 Plan 11's S4 then changed one case once more: the AVX-512 Q8_0 kernels
 associated their block sums differently from the scalar and AVX2 ones (see

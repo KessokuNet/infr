@@ -11,8 +11,14 @@
 //!   INFR_TEMP=0 cargo test --release -p infr-llama --test cpu_backend -- \
 //!     --include-ignored --nocapture
 
+#[path = "support/hostroom.rs"]
+mod hostroom;
+#[path = "support/placement_room.rs"]
+mod placement_room;
 #[path = "support/row_identity.rs"]
 mod row_identity;
+#[path = "support/vram_settle.rs"]
+mod vram_settle;
 
 use infr_core::WeightSource;
 use std::path::PathBuf;
@@ -45,53 +51,6 @@ macro_rules! need_model {
     };
 }
 
-/// Host memory a model resident on a unified-memory device must still leave free. The gate runs
-/// on a box other sessions share, and a gate run on the integrated GPU that took the host down to
-/// its last few GB was killed for low memory and took other sessions' runs with it, so the floor
-/// is the headroom those sessions are owed, not what this run needs to finish.
-const UNIFIED_HOST_MARGIN: u64 = 12 << 30;
-
-/// Host bytes a resident load takes on a unified-memory device per byte of GGUF: the device copy,
-/// which is system RAM there, plus the mapped file pages the upload read through, which stay in the
-/// process's working set while the model is up. Measured on Windows on 2026-11-15 with the
-/// integrated GPU, each test run alone: Qwen3-30B-A3B Q4_K_M's 18.56 GB file took available memory
-/// from 38058 MiB to 3596 MiB (1.95 bytes per file byte), and ERNIE-4.5-21B-A3B Q4_K_M's 13.33 GB
-/// file from 35444 MiB to 11135 MiB (1.91), rounded up here.
-const UNIFIED_RESIDENT_FACTOR: u64 = 2;
-
-/// Whether a test may load a `model_bytes` model, given whether the device's memory is the host's
-/// (`unified`) and the host memory `available` now. `Err` carries why not.
-///
-/// A discrete device always runs: its VRAM is its own pool and the host only maps the file. A
-/// unified device runs when the load, priced at [`UNIFIED_RESIDENT_FACTOR`] per file byte, leaves
-/// [`UNIFIED_HOST_MARGIN`] free, and skips when it would not — or when the platform cannot say how
-/// much is free, since that is no evidence it fits.
-fn resident_verdict(unified: bool, available: Option<u64>, model_bytes: u64) -> Result<(), String> {
-    if !unified {
-        return Ok(());
-    }
-    let gb = |b: u64| b as f64 / 1e9;
-    let need = model_bytes
-        .saturating_mul(UNIFIED_RESIDENT_FACTOR)
-        .saturating_add(UNIFIED_HOST_MARGIN);
-    match available {
-        None => Err(format!(
-            "({:.1} GB) on a unified-memory device: no host-memory probe on this platform, so \
-             nothing shows it fits",
-            gb(model_bytes)
-        )),
-        Some(avail) if avail < need => Err(format!(
-            "({:.1} GB) on a unified-memory device needs {:.1} GB of host memory \
-             ({UNIFIED_RESIDENT_FACTOR} x the model + a {:.1} GB margin); {:.1} GB available",
-            gb(model_bytes),
-            gb(need),
-            gb(UNIFIED_HOST_MARGIN),
-            gb(avail)
-        )),
-        Some(_) => Ok(()),
-    }
-}
-
 /// The model at `path`'s size on disk, summed over every shard of a split GGUF (opening any one
 /// shard opens the whole set).
 fn model_file_bytes(path: &std::path::Path) -> u64 {
@@ -103,16 +62,12 @@ fn model_file_bytes(path: &std::path::Path) -> u64 {
         .sum()
 }
 
-/// [`resident_verdict`] for a `model_bytes` model on `dev`, with the reason naming the device. The
-/// unified flag is the device listing's `integrated`, the same device-type test the Vulkan backend
-/// sets `Capabilities::unified_memory` from, so nothing is allocated before the decision.
+/// [`hostroom::host_room`] for a `model_bytes` model on `dev`, with the reason naming the device.
+/// The unified flag is the device listing's `integrated`, the same device-type test the Vulkan
+/// backend sets `Capabilities::unified_memory` from, so nothing is allocated before the decision.
 fn device_room(dev: &infr_vulkan::DeviceInfo, model_bytes: u64) -> Result<(), String> {
-    resident_verdict(
-        dev.integrated,
-        infr_core::hostmem::available_bytes(),
-        model_bytes,
-    )
-    .map_err(|why| format!("{why}, on Vulkan{} ({})", dev.index, dev.name))
+    hostroom::host_room(dev.integrated, model_bytes)
+        .map_err(|why| format!("{why}, on Vulkan{} ({})", dev.index, dev.name))
 }
 
 /// [`device_room`] for the model at `path` on the device these tests load on (`INFR_DEV`, else the
@@ -134,6 +89,327 @@ fn resident_room(path: &std::path::Path) -> Result<(), String> {
 macro_rules! need_resident_room {
     ($path:expr, $what:expr) => {
         if let Err(why) = resident_room(&$path) {
+            eprintln!("skip: {} {why}", $what);
+            return;
+        }
+    };
+}
+
+/// Wait until the memory the GPU runs before this point freed has landed in the driver's figure
+/// for device `dev` (`None`: the device these tests load on, `INFR_DEV` else the default pick).
+///
+/// Every Vulkan run a `SeamModel` makes (`generate_vulkan_ids`, a `vulkan_session`) opens a
+/// backend of its own and frees all of it when that backend drops, but the driver goes on counting
+/// the freed memory for a while ([`vram_settle::settled_use`]). A run opened at once is placed
+/// and admitted beside it: an explicit `paging.cache` arena is refused by the allocation guard,
+/// and an automatic placement pages what it would have held resident. So a test that runs a large
+/// model on the GPU twice in a row calls this between the two. A device that does not open
+/// decides nothing: the next run reports that failure itself.
+fn settle_freed_vram(dev: Option<usize>) {
+    if let Some(reader) = vram_reader(dev) {
+        vram_settle::settled_use(reader);
+    }
+}
+
+/// The backend this test process reads device `dev`'s memory in use with (`None`: the device
+/// these tests load on), or `None` when no backend opens there. Opened once per device and never
+/// dropped, so no reader's own release lands in a later reading (as in `vram_limit_tests`).
+fn vram_reader(dev: Option<usize>) -> Option<&'static infr_vulkan::VulkanBackend> {
+    type Readers = Vec<(Option<usize>, Option<&'static infr_vulkan::VulkanBackend>)>;
+    static READERS: std::sync::Mutex<Readers> = std::sync::Mutex::new(Vec::new());
+    let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, reader)) = readers.iter().find(|(d, _)| *d == dev) {
+        return reader;
+    }
+    let mut cfg = env_cfg();
+    // Never dropped, so its disk pipeline cache would exit with the crash tripwire armed and the
+    // next process would discard the shared blob.
+    cfg.kernels.vulkan.pipeline_cache_disk = false;
+    let cfg = std::sync::Arc::new(cfg);
+    let reader = match dev {
+        Some(index) => infr_vulkan::VulkanBackend::new_on_with(index, cfg),
+        None => infr_vulkan::VulkanBackend::new_with(cfg),
+    };
+    let reader = reader.ok().map(|b| &*Box::leak(Box::new(b)));
+    readers.push((dev, reader));
+    reader
+}
+
+/// Device memory a run of the model at `path` may take beyond its weights' own bytes and its
+/// cache: the KV cache and activations at the short contexts these tests run, the weight-upload
+/// staging ring, the resident weight arena's last partly used block, and the pager's lookup
+/// tables. None of these is priced before the load, so this is a stated allowance, not a sum.
+const PAGED_RUN_SLACK: u64 = 512 << 20;
+
+/// An upper bound on the device memory a run of the model at `path` takes on the GPU with an
+/// explicit `paging.cache` of `cache` bytes, from what the seam's placement allocates
+/// (`vulkan_moe_binder`):
+///
+/// - The pager's upload ring, `infr_core::pager::ring_bytes` of the cache, taken out of it. The
+///   session floors each of the ring's two halves at its largest slot, so the term is the larger
+///   of the two; a slot is one expert of a bank, or for a dense model bounded by a whole layer's
+///   projections (a block is one projection group of one layer).
+/// - The arena: the cache left after the ring, but never more than the pageable bytes; each pool
+///   is floored at a minimum slot count, which can lift it above its share, so the floors are
+///   added on top. An MoE pool (one per expert role and bank size) is floored at a whole bank;
+///   a dense pool at two blocks, bounded here by two of the largest layer's projections (one
+///   pool per projection group, as on a model of one weight type).
+/// - Everything that is not paged, resident. On a dense model the attention q and k projections
+///   count as resident: a model whose loader rewrites them keeps them so, and counting them
+///   resident on one that does not only raises the bound.
+/// - [`PAGED_RUN_SLACK`].
+fn paged_run_need(path: &std::path::Path, cache: u64) -> u64 {
+    const EXPERT_BANKS: [&str; 4] = [
+        "ffn_gate_exps.weight",
+        "ffn_up_exps.weight",
+        "ffn_down_exps.weight",
+        "ffn_gate_up_exps.weight",
+    ];
+    const STREAMED: [&str; 5] = [
+        "attn_v.weight",
+        "attn_output.weight",
+        "ffn_gate.weight",
+        "ffn_up.weight",
+        "ffn_down.weight",
+    ];
+    let g = infr_gguf::Gguf::open(path).expect("open gguf");
+    let total: u64 = g.tensors().iter().map(|t| t.nbytes as u64).sum();
+    let layer_of = |name: &str| {
+        name.strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.'))
+            .map(|(l, rest)| (l.to_string(), rest.to_string()))
+    };
+    let mut pageable = 0u64;
+    let mut moe_pools: Vec<(String, usize)> = Vec::new();
+    let mut dense_layers: std::collections::HashMap<String, u64> = Default::default();
+    let mut whole_layers: std::collections::HashMap<String, u64> = Default::default();
+    let mut max_expert = 0u64;
+    for t in g.tensors() {
+        let Some((layer, rest)) = layer_of(&t.name) else {
+            continue;
+        };
+        if EXPERT_BANKS.contains(&rest.as_str()) {
+            pageable += t.nbytes as u64;
+            // The bank's outermost dimension is its expert count.
+            let n_expert = t.shape.last().copied().unwrap_or(1).max(1);
+            max_expert = max_expert.max((t.nbytes / n_expert) as u64);
+            if !moe_pools.contains(&(rest.clone(), t.nbytes)) {
+                moe_pools.push((rest, t.nbytes));
+            }
+        } else if STREAMED.contains(&rest.as_str()) {
+            *dense_layers.entry(layer.clone()).or_default() += t.nbytes as u64;
+            *whole_layers.entry(layer).or_default() += t.nbytes as u64;
+        } else if rest == "attn_q.weight" || rest == "attn_k.weight" {
+            *whole_layers.entry(layer).or_default() += t.nbytes as u64;
+        }
+    }
+    let (floors, max_slot) = if moe_pools.is_empty() {
+        pageable = dense_layers.values().sum();
+        (
+            2 * dense_layers.values().copied().max().unwrap_or(0),
+            whole_layers.values().copied().max().unwrap_or(0),
+        )
+    } else {
+        (
+            moe_pools.iter().map(|&(_, bank)| bank as u64).sum(),
+            max_expert,
+        )
+    };
+    let ring = infr_core::pager::ring_bytes(cache, env_cfg().paging.ring) as u64;
+    let arena = (cache.saturating_sub(ring).min(pageable) + floors).min(pageable);
+    ring.max(2 * max_slot) + arena + (total - pageable) + PAGED_RUN_SLACK
+}
+
+/// The context the ERNIE tests' resident runs are priced at: they use at most this (a 512-token
+/// session, or a prompt and a few dozen tokens).
+const RESIDENT_CTX: usize = 512;
+
+/// What the allocator may commit per KV buffer beyond its bytes (`KvAllocCost`'s commit rounding),
+/// as a stated step per K and per V buffer in every layer; the real step is the device's and is
+/// probed at backend construction, which these checks run before.
+const KV_BUFFER_STEP: u64 = 2 << 20;
+
+/// What the dense placement's own figures may exceed this test's bound by: its weight term
+/// (`weight_footprint`) is the tensors' upload sizes, which the file bytes already hold, and its KV
+/// and activation terms are bounded here, so this is a stated allowance for what neither prices.
+const DENSE_RESIDENT_ALLOWANCE: u64 = 128 << 20;
+
+/// An upper bound on the KV cache the placement prices for the model `cfg` at `ctx` tokens: K and V
+/// at f32 in every layer at the widest head, plus [`KV_BUFFER_STEP`] per buffer.
+fn kv_bound(cfg: &infr_llama::Config, ctx: usize) -> u64 {
+    let head_dim = cfg.max_head_dim() as u64;
+    let n_kv = cfg.max_n_kv() as u64;
+    let buffers = 2 * cfg.n_layer as u64;
+    buffers * (ctx as u64 * n_kv * head_dim * 4 + KV_BUFFER_STEP)
+}
+
+/// The upload staging a Vulkan load keeps live on this box (`VulkanBackend::weight_load_cost`):
+/// its fixed 4 x 32 MiB host-visible ring, which `moe_expert_budget` charges beside the resident
+/// weights. A device whose host-visible coherent memory is not device-local allocates no ring the
+/// budget counts, so this only overstates the bound there.
+const MOE_UPLOAD_STAGING: u64 = 128 << 20;
+
+/// The room the seam's placement needs to keep the model at `path` wholly resident for a `ctx`-token
+/// run, priced by the rule the placement decides with. Short of it the placement pages or streams,
+/// and a test comparing with an "all-resident" run would compare with a paged one.
+///
+/// The weights are the model's file bytes, which hold every tensor's upload size (raw bytes padded
+/// to u32, inside the file's own alignment) for the models checked here, none of them a BitNet
+/// `I2S` one the loader widens. The KV cache is [`kv_bound`], whose rows are `n_kv x head_dim`
+/// wide: this covers GQA/MHA attention models only, and refuses (failing the test, not pricing it
+/// wrong) MLA's compressed row (deepseek2/deepseek32, `kv_lora_rank`), deepseek4's compressed
+/// caches, and the recurrent state of qwen35's DeltaNet and lfm3's short convolution.
+///
+/// - MoE (`vulkan_moe_binder`'s automatic tier): the experts stay resident only when the room
+///   covers the dense weights, the KV cache, the activation reserve,
+///   [`placement_room::with_preload_weight_overhead`] on the weights, [`MOE_UPLOAD_STAGING`] and
+///   [`placement_room::POST_KV_DEVICE_RESERVE`] on top of every expert (`moe_expert_budget`).
+/// - Dense (`dense_placement_fits`): the weights, the KV cache and the activation reserve, plus
+///   [`DENSE_RESIDENT_ALLOWANCE`].
+///
+/// Both price the reserve at the run's prefill chunk (`dense_act_reserve_at`), bounded here at a
+/// chunk of the whole run.
+fn resident_run_need(path: &std::path::Path, ctx: usize) -> u64 {
+    let g = infr_gguf::Gguf::open(path).expect("open gguf");
+    let cfg = infr_llama::Config::from_gguf(&g).expect("model config");
+    assert!(
+        !cfg.deepseek2
+            && !cfg.deepseek32
+            && !cfg.deepseek4
+            && cfg.kv_lora_rank == 0
+            && !cfg.qwen35
+            && !cfg.lfm3,
+        "the KV bound and the restated activation reserve cover GQA/MHA attention models only"
+    );
+    let weights = model_file_bytes(path);
+    let kv = kv_bound(&cfg, ctx);
+    let shape = placement_room::PlainShape {
+        n_ff: cfg.n_ff,
+        n_embd: cfg.n_embd,
+        n_head: cfg.n_head,
+        head_dim: cfg.head_dim,
+        head_dim_swa: cfg.head_dim_swa,
+        swa_window: cfg.swa_window,
+        experts: cfg.moe.map(|m| (m.n_used, m.n_ff_exp)),
+    };
+    let act = placement_room::dense_act_reserve_at(&shape, ctx, ctx);
+    if cfg.moe.is_some() {
+        // Mirrors `moe_expert_budget` + `moe_resident_load_held` (seam/mod.rs): they charge the
+        // 2% pre-load weight/driver overhead, upload staging and `POST_KV_DEVICE_RESERVE` beside
+        // the weights and the cache, so a change to what they charge means revisiting this.
+        return placement_room::with_preload_weight_overhead(weights)
+            + kv
+            + act
+            + MOE_UPLOAD_STAGING
+            + placement_room::POST_KV_DEVICE_RESERVE;
+    }
+    weights + kv + act + DENSE_RESIDENT_ALLOWANCE
+}
+
+/// What the allocation guard on the device these tests load on would still admit to a run's own
+/// backend ([`hostroom::opened_room`]), read once memory freed before this point has landed, and
+/// the device's name.
+struct VramRoom {
+    room: u64,
+    device: String,
+}
+
+/// `f` on a backend opened as a run's would be, beside the reader that stays open through the run
+/// ([`vram_settle::on_fresh_backend`]), or `None` when either does not open: a device that does
+/// not open decides nothing, and the load reports that failure itself.
+fn on_run_backend<T>(f: impl FnOnce(&infr_vulkan::VulkanBackend) -> T) -> Option<T> {
+    vram_settle::on_fresh_backend(
+        vram_reader(None)?,
+        || infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(env_cfg())).ok(),
+        f,
+    )
+}
+
+impl VramRoom {
+    /// The reading now ([`on_run_backend`]), or `None` when no backend opens on the device.
+    fn now() -> Option<Self> {
+        let r = on_run_backend(hostroom::opened_room)?;
+        Some(Self {
+            room: r.room,
+            device: r.device,
+        })
+    }
+
+    /// [`hostroom::device_verdict`] for a run taking up to `need` bytes, with the reason naming
+    /// the device.
+    fn admits(&self, need: u64) -> Result<(), String> {
+        hostroom::device_verdict(need, self.room)
+            .map_err(|why| format!("{why}, on {}", self.device))
+    }
+}
+
+/// [`VramRoom::admits`] on a reading taken now; `Ok` when no reading can be taken.
+fn vram_room(need: u64) -> Result<(), String> {
+    VramRoom::now().map_or(Ok(()), |r| r.admits(need))
+}
+
+/// The device-memory verdict ([`VramRoom::admits`] on [`paged_run_need`]) of each of a test's
+/// explicit cache legs, given as `(leg, cache)`, so a test runs the legs that fit and skips the
+/// rest. `None`, with a `skip:` line naming every leg's reason, when none fits: the test then
+/// skips whole. Every leg is admitted when no reading can be taken.
+fn cache_legs_room(
+    path: &std::path::Path,
+    what: &str,
+    legs: &[(&str, u64)],
+) -> Option<Vec<Result<(), String>>> {
+    let Some(room) = VramRoom::now() else {
+        return Some(vec![Ok(()); legs.len()]);
+    };
+    let verdicts: Vec<_> = legs
+        .iter()
+        .map(|&(_, cache)| room.admits(paged_run_need(path, cache)))
+        .collect();
+    if verdicts.iter().all(Result::is_err) {
+        let why: Vec<String> = legs
+            .iter()
+            .zip(&verdicts)
+            .filter_map(|((leg, _), v)| v.as_ref().err().map(|e| format!("{leg}: {e}")))
+            .collect();
+        eprintln!(
+            "skip: {what}: no explicit cache leg fits ({})",
+            why.join("; ")
+        );
+        return None;
+    }
+    Some(verdicts)
+}
+
+/// Self-skip a test whose run needs up to `$need` bytes of device memory when [`vram_room`] says
+/// the device cannot allocate them, printing the reason as a `skip:` line.
+macro_rules! need_vram_room {
+    ($need:expr, $what:expr) => {
+        if let Err(why) = vram_room($need) {
+            eprintln!("skip: {} {why}", $what);
+            return;
+        }
+    };
+}
+
+/// [`hostroom::resident_device_verdict`] for the model at `path` on a reading taken now
+/// ([`on_run_backend`]), with the reason naming the device; `Ok` when no reading can be taken.
+fn resident_vram_room(path: &std::path::Path) -> Result<(), String> {
+    let bytes = model_file_bytes(path);
+    on_run_backend(|vk| {
+        hostroom::resident_device_verdict(vk, bytes).map_err(|why| {
+            format!(
+                "{why}, on {}",
+                infr_core::backend::Backend::capabilities(vk).name
+            )
+        })
+    })
+    .unwrap_or(Ok(()))
+}
+
+/// Self-skip a test with a resident run of the model at `$path` when [`resident_vram_room`] says
+/// the device cannot hold even its floor, printing the reason as a `skip:` line.
+macro_rules! need_resident_vram {
+    ($path:expr, $what:expr) => {
+        if let Err(why) = resident_vram_room(&$path) {
             eprintln!("skip: {} {why}", $what);
             return;
         }
@@ -182,16 +458,18 @@ fn model_cfg(
 /// (`INFR_DEV`), so a box with more than one (a dGPU beside an iGPU) can test either (unset keeps
 /// the first-discrete default); `INFR_FORCE_WAVE64`, so the wave64 path AMD GCN takes can be
 /// scored on an RDNA card; `INFR_CPU_OP_HASH`, so a CPU golden that differs between two
-/// systems can be diffed op by op (`debug.cpu_op_hash`); and `INFR_CPU_MAX_TIER`, so the goldens
-/// can be run with the kernels and math slices capped at each SIMD tier (`kernels.cpu.max_tier`).
+/// systems can be diffed op by op (`debug.cpu_op_hash`); `INFR_CPU_MAX_TIER`, so the goldens
+/// can be run with the kernels and math slices capped at each SIMD tier (`kernels.cpu.max_tier`);
+/// and `INFR_CPU_PREFILL_ROWS` / `_TOKENS` / `_SPAN`, so they can be run under a forced prefill
+/// cache blocking (`kernels.cpu.prefill_*`), which must not move them.
 fn env_cfg() -> infr_llama::EngineConfig {
-    let mut cfg = infr_llama::EngineConfig::default();
-    cfg.device.dev = std::env::var("INFR_DEV").ok();
-    cfg.debug.cpu_op_hash = std::env::var_os("INFR_CPU_OP_HASH").map(PathBuf::from);
-    cfg.kernels.cpu.max_tier = std::env::var("INFR_CPU_MAX_TIER")
-        .ok()
-        .map(|t| infr_core::simd::SimdTier::parse(&t).expect("INFR_CPU_MAX_TIER: a tier name"));
-    infr_testkit::honour_env(&mut cfg);
+    let env = infr_testkit::env_config();
+    let mut cfg = infr_testkit::env_device_config();
+    cfg.debug.cpu_op_hash = env.debug.cpu_op_hash;
+    cfg.kernels.cpu.max_tier = env.kernels.cpu.max_tier;
+    cfg.kernels.cpu.prefill_rows = env.kernels.cpu.prefill_rows;
+    cfg.kernels.cpu.prefill_tokens = env.kernels.cpu.prefill_tokens;
+    cfg.kernels.cpu.prefill_span = env.kernels.cpu.prefill_span;
     cfg
 }
 
@@ -209,26 +487,76 @@ fn kv_types(cfg: &mut infr_llama::EngineConfig, k: &str, v: &str) {
     cfg.kv.type_v_specified = true;
 }
 
+/// The device-memory rule decides without a GPU: a run fits exactly at the room the guard admits,
+/// skips a byte past it, and the reason names both figures.
+#[test]
+fn device_verdict_skips_only_past_the_room() {
+    let room: u64 = 15 << 30;
+    assert!(hostroom::device_verdict(room, room).is_ok());
+    assert!(hostroom::device_verdict(0, 0).is_ok());
+    assert!(
+        hostroom::device_verdict(room + 1, room).is_err(),
+        "a byte past must skip"
+    );
+    // A need far enough past the room that the two print differently.
+    let why = hostroom::device_verdict(20 << 30, room).expect_err("a need past the room");
+    assert!(
+        why.contains("needs up to 21.47 GB"),
+        "reason names the need: {why}"
+    );
+    assert!(
+        why.contains("can still allocate 16.11 GB"),
+        "reason names the room: {why}"
+    );
+}
+
 /// The residency rule decides without a GPU: discrete always runs, unified runs only with room for
-/// the load and the margin, and an unknown amount of free memory never counts as room.
+/// the load and the margin, the margin is the smaller of its cap and the host's share, and an
+/// unknown amount of free memory never counts as room.
 #[test]
 fn resident_verdict_skips_only_what_starves_a_unified_host() {
+    use hostroom::{
+        resident_verdict, unified_host_margin, UNIFIED_HOST_FRACTION, UNIFIED_HOST_MARGIN,
+        UNIFIED_RESIDENT_FACTOR,
+    };
+    const GIB: u64 = 1 << 30;
+
+    // The margin: capped on a big host, the host's share on a small one, the cap when unknown.
+    let big = Some(256 * GIB);
+    let small = Some(15 * GIB);
+    assert_eq!(unified_host_margin(big), UNIFIED_HOST_MARGIN);
+    assert_eq!(unified_host_margin(small), 15 * GIB / UNIFIED_HOST_FRACTION);
+    assert!(unified_host_margin(small) < UNIFIED_HOST_MARGIN);
+    assert_eq!(unified_host_margin(None), UNIFIED_HOST_MARGIN);
+
     let model: u64 = 16 << 30;
     let need = model * UNIFIED_RESIDENT_FACTOR + UNIFIED_HOST_MARGIN;
 
     // A discrete device runs whatever the host has, even nothing or an unknown amount.
-    assert!(resident_verdict(false, Some(0), model).is_ok());
-    assert!(resident_verdict(false, None, model).is_ok());
-    // A unified device runs exactly at the boundary and skips a byte short of it.
-    assert!(resident_verdict(true, Some(need), model).is_ok());
-    let why = resident_verdict(true, Some(need - 1), model).expect_err("a byte short must skip");
+    assert!(resident_verdict(false, Some(0), big, model).is_ok());
+    assert!(resident_verdict(false, None, None, model).is_ok());
+    // A unified device on a big host runs exactly at the boundary and skips a byte short of it.
+    assert!(resident_verdict(true, Some(need), big, model).is_ok());
+    let why =
+        resident_verdict(true, Some(need - 1), big, model).expect_err("a byte short must skip");
     assert!(why.contains("available"), "reason names the memory: {why}");
+    assert!(why.contains("margin"), "reason names the margin: {why}");
+    // An unknown total holds the load to the full margin, at the same boundary.
+    assert!(resident_verdict(true, Some(need), None, model).is_ok());
+    assert!(resident_verdict(true, Some(need - 1), None, model).is_err());
     // Room for the model alone, without the margin, is not room.
-    assert!(resident_verdict(true, Some(model * UNIFIED_RESIDENT_FACTOR), model).is_err());
+    assert!(resident_verdict(true, Some(model * UNIFIED_RESIDENT_FACTOR), big, model).is_err());
     // A model a quarter the size runs on what was a byte short for the larger one.
-    assert!(resident_verdict(true, Some(need - 1), model / 4).is_ok());
+    assert!(resident_verdict(true, Some(need - 1), big, model / 4).is_ok());
+    // On a small host the margin is its share: a small model runs with less free than the cap,
+    // exactly at its boundary, and skips a byte short of it.
+    let tiny: u64 = 1 << 30;
+    let small_need = tiny * UNIFIED_RESIDENT_FACTOR + unified_host_margin(small);
+    assert!(small_need < UNIFIED_HOST_MARGIN);
+    assert!(resident_verdict(true, Some(small_need), small, tiny).is_ok());
+    assert!(resident_verdict(true, Some(small_need - 1), small, tiny).is_err());
     // No probe on a unified device is a skip, not a pass.
-    assert!(resident_verdict(true, None, model / 4).is_err());
+    assert!(resident_verdict(true, None, big, model / 4).is_err());
 }
 
 // ─── CPU-only correctness (no GPU) ───────────────────────────────────────────────
@@ -535,37 +863,35 @@ fn kv_reference(path: &std::path::Path) -> &'static KvReference {
     })
 }
 
-/// Every `(K, V)` cache format must (a) actually reach the cache — its logits differ from both the
-/// f16 cache's and the f32 cache's, so neither default nor a silent fall-back to f32 passes — and
-/// (b) rank the f32 cache's greedy token in its top [`KV_TOP_K`] on at least
+/// The `(K, V)` cache format `k`, `v` must (a) actually reach the cache — its logits differ from
+/// both the f16 cache's and the f32 cache's, so neither default nor a silent fall-back to f32
+/// passes — and (b) rank the f32 cache's greedy token in its top [`KV_TOP_K`] on at least
 /// [`KV_ROW_AGREEMENT_MIN`] of [`kv_check_prompt`]'s rows, every one of which writes the cache and
 /// then attends over it.
-fn assert_kv_formats_track_the_f32_cache(path: &std::path::Path, formats: &[(&str, &str)]) {
+fn assert_kv_format_tracks_the_f32_cache(path: &std::path::Path, k: &str, v: &str) {
     let reference = kv_reference(path);
     let rows = reference.ids.len();
-    for &(k, v) in formats {
-        let got = kv_rows(path, k, v, &reference.ids);
-        let digest = logits_digest(&got);
-        assert!(
-            digest != reference.f16,
-            "K={k} V={v} produced the f16 cache's logits bit for bit — the dtype never reached the cache"
-        );
-        assert!(
-            digest != reference.f32,
-            "K={k} V={v} produced the f32 cache's logits bit for bit — the dtype fell back to f32"
-        );
-        let tops = kv_tops(&got, rows);
-        let agree = tops
-            .iter()
-            .zip(&reference.picks)
-            .filter(|(top, pick)| pick.is_some_and(|p| top.contains(&p)))
-            .count();
-        eprintln!("KV K={k} V={v}: {agree} of {rows} rows agree with the f32 cache");
-        assert!(
-            agree as f64 >= KV_ROW_AGREEMENT_MIN * rows as f64,
-            "K={k} V={v} agrees with the f32 cache on {agree} of {rows} rows (floor {KV_ROW_AGREEMENT_MIN})"
-        );
-    }
+    let got = kv_rows(path, k, v, &reference.ids);
+    let digest = logits_digest(&got);
+    assert!(
+        digest != reference.f16,
+        "K={k} V={v} produced the f16 cache's logits bit for bit — the dtype never reached the cache"
+    );
+    assert!(
+        digest != reference.f32,
+        "K={k} V={v} produced the f32 cache's logits bit for bit — the dtype fell back to f32"
+    );
+    let tops = kv_tops(&got, rows);
+    let agree = tops
+        .iter()
+        .zip(&reference.picks)
+        .filter(|(top, pick)| pick.is_some_and(|p| top.contains(&p)))
+        .count();
+    eprintln!("KV K={k} V={v}: {agree} of {rows} rows agree with the f32 cache");
+    assert!(
+        agree as f64 >= KV_ROW_AGREEMENT_MIN * rows as f64,
+        "K={k} V={v} agrees with the f32 cache on {agree} of {rows} rows (floor {KV_ROW_AGREEMENT_MIN})"
+    );
 }
 
 /// How many prefixes of [`kv_check_prompt`] the Vulkan KV-format check scores. The Vulkan seam
@@ -623,7 +949,7 @@ struct VulkanKvReference {
 
 /// The Vulkan seam's last-row logits for each prefix, on a `(K, V)` cache.
 ///
-/// The prefill GEMMs are pinned to f16 activations (`kernels.vulkan.i8cm_kq = false`): these
+/// The prefill GEMMs are pinned to f16 activations (`gemm_i8cm_kq.enabled = false`): these
 /// checks score the cache format, and the int8 coopmat GEMM's activation rounding would be a
 /// second error source under the same floors. `gpu_seam_int8_prefill_tracks_cpu` scores the
 /// shipped default instead.
@@ -635,7 +961,7 @@ fn kv_vulkan_rows(
 ) -> Vec<Vec<f32>> {
     let model = model_cfg(path, |c| {
         kv_types(c, k, v);
-        c.kernels.vulkan.i8cm_kq = false;
+        c.kernels.vulkan.tune.pin("gemm_i8cm_kq.enabled", "false");
     });
     r.prefixes
         .iter()
@@ -714,7 +1040,7 @@ fn assert_vulkan_kv_rows_track_the_cpu(
     );
 }
 
-/// The Vulkan twin of [`assert_kv_formats_track_the_f32_cache`]: every `(K, V)` cache format must
+/// The Vulkan twin of [`assert_kv_format_tracks_the_f32_cache`]: every `(K, V)` cache format must
 /// (a) actually reach the cache — its logits differ from the Vulkan f16 cache's — and (b) track the
 /// CPU reference running the same format (see [`assert_vulkan_kv_rows_track_the_cpu`]).
 ///
@@ -768,83 +1094,72 @@ fn cpu_no_garbage_on_repeated_forward() {
     assert_eq!(g1, g2, "repeated CPU forward diverged");
 }
 
-/// KV-cache Q8_0 quantization (CPU reference): the KV cache stores Q8_0 blocks (34 B / 32 elems)
-/// INDEPENDENTLY for K and V (`INFR_KV_TYPE_K` / `INFR_KV_TYPE_V` ∈ {f16, q8_0}). Q8 KV shifts the
-/// numerics, so it won't match the f16 golden hash — but a correct per-block quantize/dequant must
-/// still yield coherent (non-degenerate) greedy output on a long prompt whose decode reads a deep
-/// cache. Exercises all three quantized combos (q8/q8, q8/f16, f16/q8) to prove K and V decouple.
-#[test]
-fn cpu_kv_q8_coherent() {
+/// One `(K, V)` cache format on the CPU reference (one test each, from `kv_format_tests!`):
+/// greedy output on a long prompt whose decode reads a deep cache stays coherent
+/// (non-degenerate), and the format tracks the f32 cache
+/// ([`assert_kv_format_tracks_the_f32_cache`]) unless it is the f32 cache itself.
+fn cpu_kv_coherent(k: &str, v: &str) {
     let path = need_model!(qwen3_06b(), "Qwen3-0.6B");
     let mut _tlk = test_serial_lock();
-    let prompt = repeat_prompt();
-    // Each K/V quant mix on its own model: the KV dtype is read at graph build, off the config the
-    // model was loaded with.
-    let formats = [("q8_0", "q8_0"), ("q8_0", "f16"), ("f16", "q8_0")];
-    for (k, v) in formats {
-        let model = model_cfg(&path, |c| kv_types(c, k, v));
-        let out = cpu_gen(&model, &prompt, 24);
-        assert!(
-            !is_degenerate(&out),
-            "KV K={k} V={v} degenerate: {:?}",
-            out.chars().take(48).collect::<String>()
-        );
-    }
-    assert_kv_formats_track_the_f32_cache(&path, &formats);
-}
-
-/// TurboQuant KV cache (CPU reference): WHT-rotated 2/3/4-bit PolarQuant, 128-elem blocks. The
-/// per-vector error (turbo2 ~30%, turbo3 ~20%, turbo4 ~12%) is what V tolerates but K does not
-/// (llama.cpp: "keep K at higher precision than V"), so the coherent config is K=f16 with V=turbo*.
-/// Exercises the full quantize (WriteKv) + dequant-with-inverse-WHT (Attention) path for every width;
-/// a broken WHT / centroid table / packing / norm-correction would garble even the V-only cache.
-#[test]
-fn cpu_kv_turbo_coherent() {
-    let path = need_model!(qwen3_06b(), "Qwen3-0.6B");
-    let mut _tlk = test_serial_lock();
-    let widths = ["turbo2", "turbo3", "turbo4"];
-    for v in widths {
-        let model = model_cfg(&path, |c| kv_types(c, "f16", v));
-        let out = cpu_gen(&model, &repeat_prompt(), 24);
-        assert!(
-            !is_degenerate(&out),
-            "K=f16 V={v} degenerate: {:?}",
-            out.chars().take(48).collect::<String>()
-        );
-    }
-    let formats = widths.map(|v| ("f16", v));
-    assert_kv_formats_track_the_f32_cache(&path, &formats);
-}
-
-/// Mainline llama.cpp KV cache types (CPU reference): f32/bf16 (dense) + the low-bit round quants
-/// q4_0/q4_1/q5_0/q5_1 and the non-linear iq4_nl, quantized on the fly per 32-elem block on write and
-/// dequantized via the shared GGUF path on read. f32/bf16 run coupled; the low-bit quants run on V
-/// (K=f16) since K needs higher precision. Every config must stay coherent.
-#[test]
-fn cpu_kv_mainline_quants_coherent() {
-    let path = need_model!(qwen3_06b(), "Qwen3-0.6B");
-    let mut _tlk = test_serial_lock();
-    let prompt = repeat_prompt();
-    let formats = [
-        ("f32", "f32"),
-        ("bf16", "bf16"),
-        ("f16", "q4_0"),
-        ("f16", "q4_1"),
-        ("f16", "q5_0"),
-        ("f16", "q5_1"),
-        ("f16", "iq4_nl"),
-    ];
-    for (k, v) in formats {
-        let model = model_cfg(&path, |c| kv_types(c, k, v));
-        let out = cpu_gen(&model, &prompt, 24);
-        assert!(
-            !is_degenerate(&out),
-            "KV K={k} V={v} degenerate: {:?}",
-            out.chars().take(48).collect::<String>()
-        );
-    }
+    // The format on its own model: the KV dtype is read at graph build, off the config the model
+    // was loaded with.
+    let model = model_cfg(&path, |c| kv_types(c, k, v));
+    let out = cpu_gen(&model, &repeat_prompt(), 24);
+    assert!(
+        !is_degenerate(&out),
+        "KV K={k} V={v} degenerate: {:?}",
+        out.chars().take(48).collect::<String>()
+    );
     // The f32 cache is the reference itself.
-    assert_kv_formats_track_the_f32_cache(&path, &formats[1..]);
+    if (k, v) != ("f32", "f32") {
+        assert_kv_format_tracks_the_f32_cache(&path, k, v);
+    }
+}
+
+/// One test per KV cache format, so the formats run in parallel. The invocation below is the
+/// only list of the formats checked.
+macro_rules! kv_format_tests {
+    ($($test:ident => ($k:literal, $v:literal),)*) => {
+        $(
+            #[doc = concat!("[`cpu_kv_coherent`] with K=`", $k, "` and V=`", $v, "`.")]
+            #[test]
+            fn $test() {
+                cpu_kv_coherent($k, $v);
+            }
+        )*
+    };
+}
+
+kv_format_tests! {
+    // KV-cache Q8_0 quantization: the KV cache stores Q8_0 blocks (34 B / 32 elems)
+    // INDEPENDENTLY for K and V (`INFR_KV_TYPE_K` / `INFR_KV_TYPE_V` ∈ {f16, q8_0}). Q8 KV shifts
+    // the numerics, so it won't match the f16 golden hash — but a correct per-block
+    // quantize/dequant must still yield coherent (non-degenerate) greedy output on a long prompt
+    // whose decode reads a deep cache. All three quantized combos (q8/q8, q8/f16, f16/q8) prove K
+    // and V decouple.
+    cpu_kv_q8_q8_coherent => ("q8_0", "q8_0"),
+    cpu_kv_q8_f16_coherent => ("q8_0", "f16"),
+    cpu_kv_f16_q8_coherent => ("f16", "q8_0"),
+    // TurboQuant KV cache: WHT-rotated 2/3/4-bit PolarQuant, 128-elem blocks. The per-vector
+    // error (turbo2 ~30%, turbo3 ~20%, turbo4 ~12%) is what V tolerates but K does not
+    // (llama.cpp: "keep K at higher precision than V"), so the coherent config is K=f16 with
+    // V=turbo*. Exercises the full quantize (WriteKv) + dequant-with-inverse-WHT (Attention) path
+    // for every width; a broken WHT / centroid table / packing / norm-correction would garble
+    // even the V-only cache.
+    cpu_kv_turbo2_coherent => ("f16", "turbo2"),
+    cpu_kv_turbo3_coherent => ("f16", "turbo3"),
+    cpu_kv_turbo4_coherent => ("f16", "turbo4"),
+    // Mainline llama.cpp KV cache types: f32/bf16 (dense) + the low-bit round quants
+    // q4_0/q4_1/q5_0/q5_1 and the non-linear iq4_nl, quantized on the fly per 32-elem block on
+    // write and dequantized via the shared GGUF path on read. f32/bf16 run coupled; the low-bit
+    // quants run on V (K=f16) since K needs higher precision. Every config must stay coherent.
+    cpu_kv_f32_coherent => ("f32", "f32"),
+    cpu_kv_bf16_coherent => ("bf16", "bf16"),
+    cpu_kv_q4_0_coherent => ("f16", "q4_0"),
+    cpu_kv_q4_1_coherent => ("f16", "q4_1"),
+    cpu_kv_q5_0_coherent => ("f16", "q5_0"),
+    cpu_kv_q5_1_coherent => ("f16", "q5_1"),
+    cpu_kv_iq4_nl_coherent => ("f16", "iq4_nl"),
 }
 
 /// IQ4_XS (non-linear 4-bit codebook quant: 4-bit codes index KV_IQ4NL → signed int8, per-32 scale)
@@ -958,6 +1273,7 @@ fn seam_vulkan_matches_cpu_cfg(
 fn gpu_seam_kv_reuse_matches_fresh() {
     let path = need_model!(qwen3_06b(), "Qwen3-0.6B");
     let mut _tlk = test_serial_lock();
+    need_resident_vram!(path, "Qwen3-0.6B");
     let model = model_default(&path);
     let mut sess = model.vulkan_session(512).expect("session");
 
@@ -973,6 +1289,10 @@ fn gpu_seam_kv_reuse_matches_fresh() {
     let s2 = model
         .generate_vulkan_session(&mut sess, &p2, 8, None, |p| t2.push_str(p))
         .expect("turn 2");
+    // The fresh run is compared on its text alone, so the session's backend is freed before the
+    // fresh one opens: on a small card the two do not fit side by side.
+    drop(sess);
+    settle_freed_vram(None);
 
     // (a) same output as a fresh full prefill of the identical prompt
     let fresh = model.generate_dense_vulkan(&p2, 8).expect("fresh gen");
@@ -992,16 +1312,15 @@ fn gpu_seam_kv_reuse_matches_fresh() {
 
 /// Q8_0 KV cache on the Vulkan seam, scored numerically by
 /// [`assert_vulkan_kv_formats_track_the_cpu`]. COUPLED K==V==q8 decode rides the record-once replay
-/// (store_q8_dyn planar write + attn_partial_dynac_q8 / attention_kv_dyn_q8 planar read), the
+/// (store_q8_dyn planar write + attn_partial_dynac_q8 / attn_kv_dyn_q8 planar read), the
 /// prefill the static store_q8 + flash dequant; each DECOUPLED side forces per-execute static
 /// decode (per-side attn_partial_{k,v}q8 kernels reading one Q8 side and one f16 side). Every
 /// scored prefix ends in a decode step, so each of those kernels reads the cache the prefill wrote.
 /// A broken quantize/dequant, a mis-gated kernel or a wrong planar scales base (`cap`) moves the
 /// logits off the CPU's.
 ///
-/// The session path (`kv.force_q8`, the `INFR_KV_Q8` alias, through `generate_vulkan_session`)
-/// keeps a text check: q8 tracks the CPU closely enough that a collapsed generation there is a
-/// bug, not a near-tie.
+/// The session path (a q8_0 pair through `generate_vulkan_session`) keeps a text check: q8 tracks
+/// the CPU closely enough that a collapsed generation there is a bug, not a near-tie.
 #[test]
 #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
 fn gpu_seam_kv_q8_tracks_cpu() {
@@ -1012,7 +1331,7 @@ fn gpu_seam_kv_q8_tracks_cpu() {
         &[("q8_0", "q8_0"), ("q8_0", "f16"), ("f16", "q8_0")],
     );
 
-    let model = model_cfg(&path, |c| c.kv.force_q8 = true);
+    let model = model_cfg(&path, |c| kv_types(c, "q8_0", "q8_0"));
     let mut sess = model.vulkan_session(512).expect("q8 session");
     let mut out = String::new();
     model
@@ -1117,6 +1436,7 @@ fn gpu_seam_int8_prefill_tracks_cpu() {
 fn gpu_seam_multi_slot_prefix_sharing() {
     let path = need_model!(qwen3_06b(), "Qwen3-0.6B");
     let mut _tlk = test_serial_lock();
+    need_resident_vram!(path, "Qwen3-0.6B");
     let model = model_default(&path);
     let mut sess = model.vulkan_session(512).expect("session");
 
@@ -1137,12 +1457,6 @@ fn gpu_seam_multi_slot_prefix_sharing() {
     let sb = model
         .generate_vulkan_session(&mut sess, &pb, 8, None, |p| tb.push_str(p))
         .expect("conv B");
-    let fresh_b = model.generate_dense_vulkan(&pb, 8).expect("fresh B");
-    assert_eq!(
-        tb.trim(),
-        fresh_b.trim(),
-        "seeded-slot generation diverged from a fresh full prefill"
-    );
     // The shared prefix must NOT have been re-prefilled (only B's short suffix).
     assert!(
         sb.n_prompt < sa.n_prompt / 2,
@@ -1157,6 +1471,19 @@ fn gpu_seam_multi_slot_prefix_sharing() {
     let sa2 = model
         .generate_vulkan_session(&mut sess, &pa2, 8, None, |p| ta2.push_str(p))
         .expect("conv A turn 2");
+    // The fresh runs are compared on their text alone and touch no slot of the session, so the
+    // session's backend is freed before they open theirs: on a small card the two do not fit side
+    // by side.
+    drop(sess);
+    settle_freed_vram(None);
+
+    let fresh_b = model.generate_dense_vulkan(&pb, 8).expect("fresh B");
+    assert_eq!(
+        tb.trim(),
+        fresh_b.trim(),
+        "seeded-slot generation diverged from a fresh full prefill"
+    );
+    settle_freed_vram(None);
     let fresh_a2 = model.generate_dense_vulkan(&pa2, 8).expect("fresh A2");
     assert_eq!(
         ta2.trim(),
@@ -1648,37 +1975,71 @@ const QWEN3_QUANT_GOLDEN: &[(&str, usize, u64, bool)] = &[
     ("BF16", 32, 0xb68f96c3aa8d22fe, false),
 ];
 
-#[test]
-fn cpu_golden_qwen3_quants() {
+/// The [`QWEN3_QUANT_GOLDEN`] row for `quant`: the prompt through that quantization of
+/// Qwen3-0.6B on the CPU gives the row's golden hash.
+fn cpu_golden_qwen3_quant(quant: &str) {
     let mut _tlk = test_serial_lock();
+    let &(_, n, want, required) = QWEN3_QUANT_GOLDEN
+        .iter()
+        .find(|r| r.0 == quant)
+        .unwrap_or_else(|| panic!("no golden row {quant}"));
     let bless = std::env::var("INFR_BLESS").is_ok();
     let require = std::env::var_os("INFR_TEST_REQUIRE_MODELS").is_some();
     let prompt = "The capital of France is";
     // A row whose file is not cached is skipped, not failed, unless it is required and
-    // `INFR_TEST_REQUIRE_MODELS` is set. The ran/skipped line below shows only with
-    // `--nocapture` (a passing test's output is hidden), so it is for a person running the
-    // test by hand; the required row is what CI enforces.
-    let (mut ran, mut skipped) = (Vec::new(), Vec::new());
-    for (quant, n, want, required) in QWEN3_QUANT_GOLDEN {
-        let Some(path) = qwen3_quant(quant) else {
-            assert!(
-                !(require && *required),
-                "Qwen3-0.6B {quant} is not in the HF cache, and INFR_TEST_REQUIRE_MODELS requires it"
-            );
-            skipped.push(*quant);
-            continue;
-        };
-        let model = model_default(&path);
-        let out = cpu_gen(&model, prompt, *n);
-        let h = fnv1a(&out);
-        if bless {
-            println!("    ({quant:?}, {n}, 0x{h:016x}, {required}),  // {out:?}");
-        } else {
-            assert_eq!(h, *want, "quant {quant} golden changed\n  out: {out:?}");
-        }
-        ran.push(*quant);
+    // `INFR_TEST_REQUIRE_MODELS` is set. The skip line below shows only with `--nocapture` (a
+    // passing test's output is hidden), so it is for a person running the test by hand; the
+    // required row is what CI enforces.
+    let Some(path) = qwen3_quant(quant) else {
+        assert!(
+            !(require && required),
+            "Qwen3-0.6B {quant} is not in the HF cache, and INFR_TEST_REQUIRE_MODELS requires it"
+        );
+        eprintln!("qwen3 quant golden {quant}: skipped (not in the HF cache)");
+        return;
+    };
+    let model = model_default(&path);
+    let out = cpu_gen(&model, prompt, n);
+    let h = fnv1a(&out);
+    if bless {
+        println!("    ({quant:?}, {n}, 0x{h:016x}, {required}),  // {out:?}");
+    } else {
+        assert_eq!(h, want, "quant {quant} golden changed\n  out: {out:?}");
     }
-    eprintln!("qwen3 quant goldens: ran {ran:?}, skipped (not in the HF cache) {skipped:?}");
+}
+
+/// One test per [`QWEN3_QUANT_GOLDEN`] row, so the quants run in parallel;
+/// `QWEN3_QUANT_TESTS` lists the rows they cover.
+macro_rules! qwen3_quant_tests {
+    ($($test:ident => $quant:literal,)*) => {
+        $(
+            #[doc = concat!("[`cpu_golden_qwen3_quant`] on the ", $quant, " row.")]
+            #[test]
+            fn $test() {
+                cpu_golden_qwen3_quant($quant);
+            }
+        )*
+        const QWEN3_QUANT_TESTS: &[&str] = &[$($quant),*];
+    };
+}
+
+qwen3_quant_tests! {
+    cpu_golden_qwen3_quant_iq4_xs => "IQ4_XS",
+    cpu_golden_qwen3_quant_q2_k => "Q2_K",
+    cpu_golden_qwen3_quant_q4_0 => "Q4_0",
+    cpu_golden_qwen3_quant_q4_k_m => "Q4_K_M",
+    cpu_golden_qwen3_quant_q5_k_m => "Q5_K_M",
+    cpu_golden_qwen3_quant_q6_k => "Q6_K",
+    cpu_golden_qwen3_quant_q8_0 => "Q8_0",
+    cpu_golden_qwen3_quant_bf16 => "BF16",
+}
+
+/// Every [`QWEN3_QUANT_GOLDEN`] row has exactly one test above, so a row added to the table
+/// cannot go unchecked.
+#[test]
+fn every_qwen3_quant_golden_has_one_test() {
+    let rows: Vec<&str> = QWEN3_QUANT_GOLDEN.iter().map(|r| r.0).collect();
+    assert_eq!(QWEN3_QUANT_TESTS, rows);
 }
 
 // ─── Gemma 3 (dense) ────────────────────────────────────────────────────────────
@@ -2091,6 +2452,24 @@ fn gpu_seam_paged_ernie4_5_moe_matches_resident() {
     let path = need_model!(ernie4_5_21b_a3b(), "ERNIE-4.5-21B-A3B-PT");
     need_resident_room!(path, "ERNIE-4.5-21B-A3B-PT");
     let mut _tlk = test_serial_lock();
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let budgets = [
+        ("4 GiB VRAM / 12 GiB DRAM", 4 * GIB, 12 * GIB),
+        ("256 MiB VRAM / 512 MiB DRAM", 256 * MIB, 512 * MIB),
+    ];
+    let legs: Vec<_> = budgets
+        .iter()
+        .map(|&(what, cache, _)| (what, cache))
+        .collect();
+    // Every leg is compared with the all-resident run, which the placement must keep resident.
+    need_vram_room!(
+        resident_run_need(&path, RESIDENT_CTX),
+        "ERNIE-4.5-21B-A3B-PT (its all-resident run)"
+    );
+    let Some(room) = cache_legs_room(&path, "ERNIE-4.5-21B-A3B-PT", &legs) else {
+        return;
+    };
     let n = 16usize;
     let pin_ubatch = |c: &mut infr_llama::EngineConfig| {
         c.device.ubatch = Some(1);
@@ -2111,12 +2490,14 @@ fn gpu_seam_paged_ernie4_5_moe_matches_resident() {
         model.decode(&resident_ids).expect("decode")
     );
 
-    const GIB: u64 = 1 << 30;
-    const MIB: u64 = 1 << 20;
-    for (what, cache, dram) in [
-        ("4 GiB VRAM / 12 GiB DRAM", 4 * GIB, 12 * GIB),
-        ("256 MiB VRAM / 512 MiB DRAM", 256 * MIB, 512 * MIB),
-    ] {
+    for ((what, cache, dram), room) in budgets.into_iter().zip(room) {
+        if let Err(why) = room {
+            eprintln!("skip: the {what} leg, ERNIE-4.5-21B-A3B-PT {why}");
+            continue;
+        }
+        // The run before this one (the resident copy, then the first budget) has dropped its
+        // backend; on a 16 GB card its memory still counting would refuse this run's arena.
+        settle_freed_vram(None);
         let paged = model_cfg(&path, |c| {
             pin_ubatch(c);
             c.paging.cache = Some(infr_core::SizeSpec::Bytes(cache));
@@ -2176,6 +2557,30 @@ fn gpu_seam_paged_moe_fills_until_wholly_resident() {
     const STALL_ROUNDS: usize = 8;
     const MAX_ROUNDS: usize = 1024;
     const GIB: u64 = 1 << 30;
+    // The cache that holds every expert, then two that cannot hold the model (see below).
+    const AMPLE: u64 = 20 * GIB;
+    let tight_budgets = [
+        ("4 GiB VRAM / 12 GiB DRAM", 4 * GIB, Some(12 * GIB), 2),
+        ("10 GiB VRAM", 10 * GIB, None, 4),
+    ];
+    // Each leg compares with the resident run alone, so any of them can be skipped on its own.
+    const AMPLE_LEG: &str = "20 GiB VRAM (every expert)";
+    let legs: Vec<_> = [(AMPLE_LEG, AMPLE)]
+        .into_iter()
+        .chain(
+            tight_budgets
+                .iter()
+                .map(|&(what, cache, _, _)| (what, cache)),
+        )
+        .collect();
+    // Every leg is compared with the all-resident run, which the placement must keep resident.
+    need_vram_room!(
+        resident_run_need(&path, RESIDENT_CTX),
+        "ERNIE-4.5-21B-A3B-PT (its all-resident run)"
+    );
+    let Some(room) = cache_legs_room(&path, "ERNIE-4.5-21B-A3B-PT", &legs) else {
+        return;
+    };
     let prompt = "Count from one to twenty in words.";
     let other = "Name three rivers in Europe and the seas they flow into.";
     // One row per prefill chunk, so every run takes the same small-m expert kernels and a
@@ -2196,59 +2601,68 @@ fn gpu_seam_paged_moe_fills_until_wholly_resident() {
     };
     eprintln!("resident: {want:?} / {want_other:?}");
 
-    let ample = model_cfg(&path, |c| {
-        pin_ubatch(c);
-        c.paging.cache = Some(infr_core::SizeSpec::Bytes(20 * GIB));
-    });
-    let mut sess = ample.vulkan_session(512).expect("paged session");
-    let (mut rounds, mut stalled, mut filled) = (0, 0, 0);
-    loop {
-        let (out, drains) = paged_generation(&ample, &mut sess, prompt, N);
-        rounds += 1;
-        let (stats, fills) = sess.moe_pager_totals().expect("the ample run paged");
-        if fills > filled {
-            (filled, stalled) = (fills, 0);
-        } else {
-            stalled += 1;
+    if let Err(why) = &room[0] {
+        eprintln!("skip: the {AMPLE_LEG} leg, ERNIE-4.5-21B-A3B-PT {why}");
+    } else {
+        // The ample cache holds every expert, so beside a resident copy still counting it does not
+        // fit a 16 GB card.
+        settle_freed_vram(None);
+        let ample = model_cfg(&path, |c| {
+            pin_ubatch(c);
+            c.paging.cache = Some(infr_core::SizeSpec::Bytes(AMPLE));
+        });
+        let mut sess = ample.vulkan_session(512).expect("paged session");
+        let (mut rounds, mut stalled, mut filled) = (0, 0, 0);
+        loop {
+            let (out, drains) = paged_generation(&ample, &mut sess, prompt, N);
+            rounds += 1;
+            let (stats, fills) = sess.moe_pager_totals().expect("the ample run paged");
+            if fills > filled {
+                (filled, stalled) = (fills, 0);
+            } else {
+                stalled += 1;
+            }
+            eprintln!("round {rounds}: {drains} readbacks, {fills} fills, {stats:?}");
+            assert_eq!(
+                out, want,
+                "round {rounds} diverged from the all-resident run"
+            );
+            assert_eq!(stats.evictions, 0, "a cache that holds the model evicted");
+            if drains == 0 {
+                assert!(fills > 0, "no readbacks without a single fill");
+                break;
+            }
+            assert!(
+                stalled < STALL_ROUNDS && rounds < MAX_ROUNDS,
+                "still {drains} readbacks after {rounds} generations of {N} tokens ({fills} fills, \
+                 none in the last {stalled})"
+            );
         }
-        eprintln!("round {rounds}: {drains} readbacks, {fills} fills, {stats:?}");
+        let (out, drains) = paged_generation(&ample, &mut sess, other, N);
         assert_eq!(
-            out, want,
-            "round {rounds} diverged from the all-resident run"
+            out, want_other,
+            "the second prompt diverged once the cache was full"
         );
-        assert_eq!(stats.evictions, 0, "a cache that holds the model evicted");
-        if drains == 0 {
-            assert!(fills > 0, "no readbacks without a single fill");
-            break;
-        }
-        assert!(
-            stalled < STALL_ROUNDS && rounds < MAX_ROUNDS,
-            "still {drains} readbacks after {rounds} generations of {N} tokens ({fills} fills, \
-             none in the last {stalled})"
+        assert_eq!(
+            drains, 0,
+            "the second prompt read router ids back from a full cache"
         );
-    }
-    let (out, drains) = paged_generation(&ample, &mut sess, other, N);
-    assert_eq!(
-        out, want_other,
-        "the second prompt diverged once the cache was full"
-    );
-    assert_eq!(
-        drains, 0,
-        "the second prompt read router ids back from a full cache"
-    );
 
-    drop(sess);
-    drop(ample);
+        drop(sess);
+        drop(ample);
+    }
 
     // Two budgets that cannot hold the model: one that evicts every generation (with a DRAM
     // tier), and one that holds this prompt's routed experts, so that its later generations
     // miss nothing and the demand-first gate in `request_fills` would let fills through. Neither
     // may fill: its pools cannot hold every expert, so a fill could take a slot a routed expert
     // later has to evict for.
-    for (what, cache, dram, rounds) in [
-        ("4 GiB VRAM / 12 GiB DRAM", 4 * GIB, Some(12 * GIB), 2),
-        ("10 GiB VRAM", 10 * GIB, None, 4),
-    ] {
+    for ((what, cache, dram, rounds), room) in tight_budgets.into_iter().zip(&room[1..]) {
+        if let Err(why) = room {
+            eprintln!("skip: the {what} leg, ERNIE-4.5-21B-A3B-PT {why}");
+            continue;
+        }
+        settle_freed_vram(None);
         let tight = model_cfg(&path, |c| {
             pin_ubatch(c);
             c.paging.cache = Some(infr_core::SizeSpec::Bytes(cache));
@@ -2407,6 +2821,7 @@ fn cpu_golden_qwen35() {
 fn unified_qwen35_session_no_rewind() {
     let path = need_model!(qwen35_08b(), "Qwen3.5-0.8B");
     let mut _tlk = test_serial_lock();
+    need_resident_vram!(path, "Qwen3.5-0.8B");
     // fixed-length turns, no early EOS stop
     let model = model_cfg(&path, |c| c.sampling.ignore_eos = true);
     let mut sess = model.vulkan_session(512).expect("session");
@@ -2424,12 +2839,6 @@ fn unified_qwen35_session_no_rewind() {
     let s2 = model
         .generate_vulkan_session(&mut sess, &p2, 8, None, |p| t2.push_str(p))
         .expect("turn 2 (extend)");
-    let fresh2 = model.generate_dense_vulkan(&p2, 8).expect("fresh turn 2");
-    assert_eq!(
-        t2.trim(),
-        fresh2.trim(),
-        "extend-session output diverged from a fresh full prefill"
-    );
     assert!(
         s2.n_prompt < s1.n_prompt,
         "turn 2 prefilled {} tokens — session reuse (extend) didn't kick in",
@@ -2444,6 +2853,18 @@ fn unified_qwen35_session_no_rewind() {
     let s3 = model
         .generate_vulkan_session(&mut sess, p3, 8, None, |p| t3.push_str(p))
         .expect("turn 3 (divergent)");
+    // The fresh runs are compared on their text and prompt counts alone, so the session's backend
+    // is freed before they open theirs: on a small card the two do not fit side by side.
+    drop(sess);
+    settle_freed_vram(None);
+
+    let fresh2 = model.generate_dense_vulkan(&p2, 8).expect("fresh turn 2");
+    assert_eq!(
+        t2.trim(),
+        fresh2.trim(),
+        "extend-session output diverged from a fresh full prefill"
+    );
+    settle_freed_vram(None);
     let mut fresh_sess = model.vulkan_session(512).expect("fresh session");
     let mut tf3 = String::new();
     let sf3 = model
@@ -3100,6 +3521,7 @@ fn cpu_golden_lfm3() {
 fn gpu_seam_lfm3_decode_replays_from_one_recording() {
     let path = need_model!(lfm3_17b(), "LFM3-1.7B");
     let mut _tlk = test_serial_lock();
+    need_resident_vram!(path, "LFM3-1.7B");
     let (recordings, n_gen) = vulkan_decode_recordings(&path);
     assert!(n_gen > 1, "too few tokens decoded to tell the paths apart");
     assert_eq!(
@@ -3291,6 +3713,7 @@ fn gpu_seam_paged_moe_matches_resident_and_cpu() {
             model
                 .generate_vulkan_ids(&prompt_ids, n, |id| ids.push(id))
                 .expect("resident gpu gen");
+            settle_freed_vram(None);
             Some(ids)
         }
         Err(why) => {
@@ -3336,6 +3759,116 @@ fn gpu_seam_paged_moe_matches_resident_and_cpu() {
     );
 }
 
+/// Plan 14 Q end to end: a session whose experts the automatic placement had to page — forced by a
+/// test-owned ballast allocation, not by `paging.cache`, which disarms promotion — promotes a layer
+/// at the safe point once the ballast is dropped and the driver reports the memory released, and
+/// the promoted run decodes the same ids as the all-resident run.
+///
+/// The ballast is a live `Activations` buffer on a second backend, so it counts in the driver's
+/// usage exactly as another process's memory would (and never in this session's activation peak).
+/// `INFR_UBATCH=1` pins both legs to the same expert kernels, as in
+/// `gpu_seam_paged_moe_matches_resident_and_cpu`: without it the resident run takes the batched
+/// int8 prefill path the paged run cannot, and a near-tie divergence would be ambiguous.
+#[test]
+#[ignore = "requires a Vulkan GPU and Qwen3-30B-A3B: run with --include-ignored on a GPU box"]
+fn gpu_moe_promotes_a_layer_after_the_ballast_frees() {
+    use infr_core::backend::{Backend as _, BufferUsage};
+
+    let path = need_model!(qwen3moe_30b(), "Qwen3-30B-A3B");
+    need_resident_room!(path, "Qwen3-30B-A3B");
+    let mut _tlk = test_serial_lock();
+    let n = 8usize;
+
+    let pin_ubatch = |c: &mut infr_llama::EngineConfig| {
+        c.device.ubatch = Some(1);
+        c.device.ubatch_specified = true;
+    };
+    let model = model_cfg(&path, pin_ubatch);
+    let rendered = model
+        .render_chat("What is 2+2? Answer briefly.")
+        .expect("render chat");
+    let prompt_ids = model.encode(&rendered).expect("encode");
+
+    // The reference: no ballast, so the automatic placement keeps every expert bank resident.
+    let mut resident_ids = Vec::new();
+    model
+        .generate_vulkan_ids(&prompt_ids, n, |id| resident_ids.push(id))
+        .expect("resident gpu gen");
+    settle_freed_vram(None);
+
+    // Ballast most of the card so the placement has to page every expert layer, leaving only what
+    // the resident dense part, the KV cache and the pager's arena floor need.
+    const LEAVE: u64 = 8 << 30;
+    let mut ballast_cfg = env_cfg();
+    ballast_cfg.kernels.vulkan.pipeline_cache_disk = false;
+    let ballast_be = infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(ballast_cfg))
+        .expect("ballast backend");
+    let caps = ballast_be.capabilities();
+    if caps.unified_memory {
+        eprintln!("skip: promotion has no separate VRAM on a unified-memory device");
+        return;
+    }
+    let reading = ballast_be.vram();
+    if !reading.live {
+        eprintln!("skip: no live VRAM budget (VK_EXT_memory_budget absent), so no room to measure");
+        return;
+    }
+    let ballast_bytes = reading.alloc_room().saturating_sub(LEAVE);
+    assert!(
+        ballast_bytes > 1 << 30,
+        "only {} GiB allocatable: a ballast this test can tell apart needs more than 1 GiB",
+        reading.alloc_room() >> 30
+    );
+    // One buffer may not span `maxStorageBufferRange` (4 GiB on the cards this runs on), so the
+    // ballast is a set of chunks. The last one takes the remainder, so the free figure lands where
+    // `LEAVE` says it does.
+    const BALLAST_CHUNK: u64 = 1 << 30;
+    let mut ballast = Vec::new();
+    let mut left = ballast_bytes;
+    while left > 0 {
+        let want = left.min(BALLAST_CHUNK);
+        ballast.push(
+            ballast_be
+                .alloc_uninit(want as usize, BufferUsage::Activations)
+                .unwrap_or_else(|e| panic!("ballast allocation of {want} bytes: {e}")),
+        );
+        left -= want;
+    }
+
+    let mut session = model.vulkan_session(4096).expect("session");
+    let first = model
+        .generate_vulkan_session_ids(&mut session, &prompt_ids, n, |_| {})
+        .expect("paged gpu gen");
+    let paged_before = session.paged_expert_layers();
+    assert!(
+        paged_before > 0,
+        "the ballast did not force the experts through the pager"
+    );
+
+    // Free the ballast, wait for the driver's figure to land, and generate once more: the safe
+    // point at the end of that call promotes the first layer the room freed since load holds.
+    drop(ballast);
+    drop(ballast_be);
+    settle_freed_vram(None);
+    let second = model
+        .generate_vulkan_session_ids(&mut session, &prompt_ids, n, |_| {})
+        .expect("promoting gpu gen");
+    let paged_after = session.paged_expert_layers();
+    assert!(
+        paged_after < paged_before,
+        "no layer was promoted: {paged_before} expert layers paged before, {paged_after} after"
+    );
+
+    assert_eq!(
+        first, resident_ids,
+        "the paged run diverged from the all-resident run"
+    );
+    assert_eq!(
+        second, resident_ids,
+        "the promoted run diverged from the all-resident run"
+    );
+}
+
 /// The paged MoE cache with its THIRD tier engaged (`paging.dram`): a routed expert that misses the
 /// VRAM arena is read from the host arena, and from the model file when that misses too — one block
 /// per expert, at its own file offset inside the bank, instead of the whole bank being faulted in
@@ -3369,6 +3902,7 @@ fn gpu_seam_paged_moe_host_tier_matches_resident() {
         .generate_vulkan_ids(&prompt_ids, n, |id| resident_ids.push(id))
         .expect("resident gpu gen");
 
+    settle_freed_vram(None);
     let tiered = model_cfg(&path, |c| {
         pin_ubatch(c);
         c.paging.cache = Some(infr_core::SizeSpec::Bytes(50 * 1024 * 1024));
@@ -3422,6 +3956,7 @@ fn gpu_seam_paged_moe_host_tier_matches_resident() {
 fn gpu_seam_dense_stream_matches_resident_and_cpu() {
     let path = need_model!(qwen3_17b(), "Qwen3-1.7B");
     let mut _tlk = test_serial_lock();
+    need_resident_vram!(path, "Qwen3-1.7B");
     let n = 8usize;
 
     let model = model_default(&path);
@@ -3485,6 +4020,7 @@ fn gpu_seam_dense_stream_matches_resident_and_cpu() {
 fn gpu_seam_dense_stream_host_tier_matches_resident() {
     let path = need_model!(qwen3_17b(), "Qwen3-1.7B");
     let mut _tlk = test_serial_lock();
+    need_resident_vram!(path, "Qwen3-1.7B");
     let n = 8usize;
 
     let model = model_default(&path);
@@ -3615,12 +4151,17 @@ fn gpu_seam_dense_stream_holding_every_block_replays() {
         ("ERNIE-4.5-0.3B F16", ernie4_5_03b_f16(), GIB),
     ];
     let n = 16usize;
-    let mut ran = 0;
+    let (mut ran, mut short) = (0, 0);
     for (name, path, cache) in models {
         let Some(path) = path else {
             eprintln!("skip {name}: not in the HF cache");
             continue;
         };
+        if let Err(why) = resident_vram_room(&path) {
+            eprintln!("skip: {name} {why}");
+            short += 1;
+            continue;
+        }
         let rendered = model_default(&path)
             .render_chat("What is 2+2? Answer briefly.")
             .expect("render chat");
@@ -3661,6 +4202,9 @@ fn gpu_seam_dense_stream_holding_every_block_replays() {
         }
         ran += 1;
     }
+    if ran == 0 && short > 0 {
+        return;
+    }
     assert!(ran > 0, "neither model is in the HF cache");
 }
 
@@ -3684,6 +4228,8 @@ fn gpu_seam_dense_stream_matches_resident_qwen3_14b() {
     // test needs the room a resident load does.
     need_resident_room!(path, "Qwen3-14B-Q8_0");
     let mut _tlk = test_serial_lock();
+    const STREAM_CACHE: u64 = 8 * 1024 * 1024 * 1024;
+    need_vram_room!(paged_run_need(&path, STREAM_CACHE), "Qwen3-14B-Q8_0");
     let n = 8usize;
 
     let model = model_default(&path);
@@ -3691,6 +4237,12 @@ fn gpu_seam_dense_stream_matches_resident_qwen3_14b() {
         .render_chat("What is 2+2? Answer briefly.")
         .expect("render chat");
     let prompt_ids = model.encode(&rendered).expect("encode");
+    // The streamed run is compared with a resident one, which the placement must keep resident;
+    // `generate_vulkan_ids` runs at the prompt, the new tokens and one more.
+    need_vram_room!(
+        resident_run_need(&path, prompt_ids.len() + n + 1),
+        "Qwen3-14B-Q8_0 (its all-resident run)"
+    );
 
     let mut cpu_ids = Vec::new();
     model
@@ -3702,8 +4254,9 @@ fn gpu_seam_dense_stream_matches_resident_qwen3_14b() {
         .generate_vulkan_ids(&prompt_ids, n, |id| resident_ids.push(id))
         .expect("resident gpu gen");
 
+    settle_freed_vram(None);
     let streamed = model_cfg(&path, |c| {
-        c.paging.cache = Some(infr_core::SizeSpec::Bytes(8 * 1024 * 1024 * 1024));
+        c.paging.cache = Some(infr_core::SizeSpec::Bytes(STREAM_CACHE));
         c.paging.stats = true; // see `gpu_seam_paged_moe_matches_resident_and_cpu`
     });
     let mut streamed_ids = Vec::new();
@@ -3736,6 +4289,7 @@ fn gpu_seam_dense_stream_matches_resident_qwen3_14b() {
 fn gpu_seam_dense_stream_prefill_matches_resident() {
     let path = need_model!(qwen3_17b(), "Qwen3-1.7B");
     let mut _tlk = test_serial_lock();
+    need_resident_vram!(path, "Qwen3-1.7B");
     let n = 8usize;
 
     let model = model_default(&path);
@@ -3796,6 +4350,7 @@ fn gpu_seam_dense_stream_prefill_matches_resident() {
 fn gpu_seam_dense_stream_prefill_layer_major_matches_chunk_major() {
     let path = need_model!(qwen3_17b(), "Qwen3-1.7B");
     let mut _tlk = test_serial_lock();
+    need_resident_vram!(path, "Qwen3-1.7B");
     let n = 8usize;
     let chunk = 64usize;
 
@@ -4662,6 +5217,15 @@ fn diffusion_gemma_decode_matches_oracle() {
     );
 }
 
+/// The Vulkan devices the environment lists (GPUs only: CPU devices take no `VulkanN` index), for
+/// the multi-device tests below. `None`, saying so, when the listing fails.
+fn vulkan_gpus() -> Option<Vec<infr_vulkan::DeviceInfo>> {
+    infr_testkit::gpu_devices_or_skip_noted(
+        infr_vulkan::VulkanBackend::enumerate_devices_from_env(),
+        |d| d.is_default_pick,
+    )
+}
+
 // ─── Multi-GPU Slice 1: data-parallel two-models-two-devices ──────────────────────
 //
 // The end-to-end proof that the model-level device pool works: two independent Qwen3-0.6B seam
@@ -4681,9 +5245,9 @@ fn diffusion_gemma_decode_matches_oracle() {
 #[ignore = "requires TWO Vulkan GPUs: run with --include-ignored on a multi-GPU box"]
 fn two_models_two_devices_concurrent() {
     let path = need_model!(qwen3_06b(), "Qwen3-0.6B");
-    let devices =
-        infr_vulkan::VulkanBackend::enumerate_devices(&infr_llama::EngineConfig::default())
-            .expect("enumerate devices");
+    let Some(devices) = vulkan_gpus() else {
+        return;
+    };
     if devices.len() < 2 {
         eprintln!(
             "skip: two_models_two_devices needs >=2 Vulkan devices (found {})",
@@ -4738,8 +5302,8 @@ fn two_models_two_devices_concurrent() {
         })
     };
 
-    let h0 = run_on(0);
-    let h1 = run_on(1);
+    let h0 = run_on(devices[0].index);
+    let h1 = run_on(devices[1].index);
     let out0 = h0.join().expect("device 0 thread");
     let out1 = h1.join().expect("device 1 thread");
 
@@ -4758,11 +5322,13 @@ fn two_models_two_devices_concurrent() {
     // Each session bound exactly the device it was pinned to.
     assert_eq!(
         out0.name, devices[0].name,
-        "Vulkan0 session bound the wrong device"
+        "Vulkan{} session bound the wrong device",
+        out0.dev
     );
     assert_eq!(
         out1.name, devices[1].name,
-        "Vulkan1 session bound the wrong device"
+        "Vulkan{} session bound the wrong device",
+        out1.dev
     );
     assert_ne!(
         out0.name, out1.name,
@@ -4772,12 +5338,14 @@ fn two_models_two_devices_concurrent() {
     // Both produce coherent greedy output, concurrently.
     assert!(
         out0.text.contains("Paris"),
-        "Vulkan0 output not coherent: {:?}",
+        "Vulkan{} output not coherent: {:?}",
+        out0.dev,
         out0.text
     );
     assert!(
         out1.text.contains("Paris"),
-        "Vulkan1 output not coherent: {:?}",
+        "Vulkan{} output not coherent: {:?}",
+        out1.dev,
         out1.text
     );
 
@@ -4787,7 +5355,8 @@ fn two_models_two_devices_concurrent() {
     if out1.live {
         assert!(
             out1.avail_after < out1.avail_before,
-            "Vulkan1 available VRAM did not drop ({} -> {}) — weights/KV did not land on device 1",
+            "Vulkan{} available VRAM did not drop ({} -> {}) — weights/KV did not land on it",
+            out1.dev,
             out1.avail_before,
             out1.avail_after
         );
@@ -4816,8 +5385,9 @@ fn two_models_two_devices_concurrent() {
 #[ignore = "requires TWO Vulkan GPUs: run with --include-ignored on a multi-GPU box"]
 fn pipeline_matches_single_device() {
     let path = need_model!(qwen3_06b(), "Qwen3-0.6B");
-    let devs = infr_vulkan::VulkanBackend::enumerate_devices(&infr_llama::EngineConfig::default())
-        .expect("enumerate devices");
+    let Some(devs) = vulkan_gpus() else {
+        return;
+    };
     if devs.len() < 2 {
         eprintln!(
             "skip: pipeline_matches_single_device needs >=2 Vulkan devices (found {})",
@@ -4898,8 +5468,9 @@ fn pipeline_matches_single_device() {
 #[ignore = "requires TWO Vulkan GPUs: run with --include-ignored on a multi-GPU box"]
 fn tensor_parallel_matches_single_device() {
     let path = need_model!(qwen3_06b(), "Qwen3-0.6B");
-    let devs = infr_vulkan::VulkanBackend::enumerate_devices(&infr_llama::EngineConfig::default())
-        .expect("enumerate devices");
+    let Some(devs) = vulkan_gpus() else {
+        return;
+    };
     if devs.len() < 2 {
         eprintln!(
             "skip: tensor_parallel_matches_single_device needs >=2 Vulkan devices (found {})",
@@ -4966,7 +5537,7 @@ fn tensor_parallel_matches_single_device() {
 // computes only its band, and all-reduces the partial MoE outputs per layer. Ideally token-identical;
 // the cross-rank sum reassociates the per-expert weighted accumulate vs a single-device accumulate, so
 // a mismatch (if any) must stay at reduction-order tolerance — asserted as token-identity, which
-// greedy decode holds in practice. `kernels.vulkan.moe_small_m = 64` forces the id-indexed small-m
+// greedy decode holds in practice. `moe.small_m = 64` forces the id-indexed small-m
 // expert path for both the short prefill and decode so the run is deterministic and light. Run:
 //   INFR_TEMP=0 cargo test --release -p infr-llama --test cpu_backend \
 //     expert_parallel_matches_single_device -- --include-ignored --nocapture
@@ -4974,8 +5545,9 @@ fn tensor_parallel_matches_single_device() {
 #[ignore = "requires TWO Vulkan GPUs + the Qwen3-30B-A3B MoE model: run with --include-ignored on a multi-GPU box"]
 fn expert_parallel_matches_single_device() {
     let path = need_model!(qwen3moe_30b(), "Qwen3-30B-A3B");
-    let devs = infr_vulkan::VulkanBackend::enumerate_devices(&infr_llama::EngineConfig::default())
-        .expect("enumerate devices");
+    let Some(devs) = vulkan_gpus() else {
+        return;
+    };
     if devs.len() < 2 {
         eprintln!(
             "skip: expert_parallel_matches_single_device needs >=2 Vulkan devices (found {})",
@@ -4996,11 +5568,11 @@ fn expert_parallel_matches_single_device() {
     // Force the id-indexed small-m expert path for both prefill and decode (light + deterministic),
     // and drop the <think> span so the answer settles within `n` tokens.
     // A VALUE on this model's own `Config`: the EP backends are opened by `SeamModel` through
-    // `VulkanBackend::new_on_with`, so `kernels.vulkan.moe_small_m` reaches `tier::EnvRows::clamped`
+    // `VulkanBackend::new_on_with`, so the `moe.small_m` tuning entry reaches the EP backends
     // without an env write (closing the recorded R7 exception); `sampling.no_think` joined it
     // later, when `infr-chat`'s renderer stopped reading `INFR_NO_THINK` from the environment.
     let model = model_cfg(&path, |c| {
-        c.kernels.vulkan.moe_small_m = 64;
+        c.kernels.vulkan.tune.pin("moe.small_m", "64");
         c.sampling.no_think = true;
     });
     let prompt = model
@@ -5016,6 +5588,8 @@ fn expert_parallel_matches_single_device() {
     let ref_ids = model
         .generate_ep_ids(&[d0], &enc, n, |_| {})
         .expect("single-rank ep gen");
+    // The reference held the whole model on `d0`, where the split puts half of it again.
+    settle_freed_vram(Some(d0));
 
     // Split the experts across BOTH devices, all-reduce the partial MoE output per layer.
     eprintln!("[ep] 2-way expert split: [Vulkan{d0}, Vulkan{d1}]");

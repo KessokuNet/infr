@@ -55,10 +55,6 @@ ubatch_parallel = 256
 # not a fallback.
 # gpu_wait_timeout_ms = 120000
 
-# Subgroup-size preference — exactly 16 or 32; anything else is a HARD error.
-# Default: unset = vendor-derived.
-# subgroup_pref = 32
-
 # ── sampling ─────────────────────────────────────────────────────────────────
 #
 # CAUTION: temp / top_k / top_p / max_new are PROVENANCE-sensitive. `infr run`
@@ -106,9 +102,6 @@ no_think = false
 # policy, which naming EITHER of these suppresses).
 # type_k = "q8_0"
 # type_v = "q8_0"
-
-# Legacy both-sides-q8 alias for the pair above.
-force_q8 = false
 
 # Prefix-cache slots (`infr serve` reuses a matching prefix across requests).
 slots = 4
@@ -210,14 +203,12 @@ f16 = true
 i8_dot = true
 coopmat_8x8 = false # Intel Arc XMX 8x8x16 opt-in
 i8_coopmat = false
-bf16_coopmat = false
 force_wave64 = false # testing only: run the wave64 (AMD GCN) path on a wave32 device
 
 # GEMM / GEMV tiers.
 gemm_warp = true
 mmv = true
 mrow = true
-moe_small_m = 8 # alias of the moe.small_m tuning parameter; clamped to 0..=64
 # K-quant/Q4_0 FMA tier for older Vulkan GPUs (GCN4/Polaris and other pre-coopmat
 # parts without fast int8 dot). Unset = auto (on when int8 dot is emulated).
 # kq_fma_tier = true
@@ -231,23 +222,19 @@ wave64_native = true
 
 # Attention.
 flash_warp = true
-flash_min_rows = 24
-# flash_splits = 2   # default: unset = the engine's split heuristic
-# pv_splits = 2      # default: unset
 
 # Misc.
 push_desc = true
 pipeline_cache_disk = true
-# Submit on the universal (graphics) queue family instead of a compute-only one.
-# Alias of `"queue.family" = "graphics"` under [kernels.vulkan.tune] below.
-gfx_queue = false
 gpu_pos = true
 fuse_add = true
 no_replay = false # sanctioned negative: true DISABLES the decode replay tape
 
 # Per-device tuning parameters: `infr tune list` names every one, `infr tune show`
-# says where each value on a device comes from. A value here beats the built-in
-# table's rows; INFR_TUNE and --set kernels.vulkan.tune.<key>=<value> beat it.
+# says where each value on a device comes from, and `infr tune audit` checks the
+# built-in table offline for redundant rows and default-promotion candidates. A
+# value here beats the built-in table's rows; INFR_TUNE and
+# --set kernels.vulkan.tune.<key>=<value> beat it.
 # [kernels.vulkan.tune]
 # Which queue family inference submits on: auto (a compute-only family when the
 # device has a usable one, so a long forward does not stall the desktop),
@@ -255,13 +242,143 @@ no_replay = false # sanctioned negative: true DISABLES the decode replay tape
 # universal family; a little faster on some devices, see docs/config.md).
 # "queue.family" = "auto"
 # "gemv_sg.rows" = 4
-# "mmv_mw.warps@q4_k" = 1
+# 1-warp (32-lane), zero-barrier fp32 Q4_K/Q6_K decode GEMV
+# (native_gemv_kq_warp + bit-identical MTP verify twin native_gemv_kq_warp_mrow).
+# Default: false (enabled on NVIDIA MX550 via nvidia-mx550-gemv-kq-warp and on
+# integrated Intel Xe1 under Mesa ANV via intel-xe-lp-anv-integrated-gemv-kq-warp).
+# "gemv.kq_warp" = false
+# Output rows per workgroup for native_gemv_kq_warp and its verify twin (2 or 4).
+# Default: 2.
+# "gemv.kq_warp_rows" = 2
+# Opt-in native bfloat16 dot-product BF16 decode/mrow GEMV (native_bf16_dot*;
+# requires caps.f16 && caps.bf16 && caps.bf16_dot; beats gemv.subgroup_rotate).
+# Default: false.
+# "gemv.bf16_dot" = false
+# Opt-in subgroupRotate butterfly reduction for the BF16 decode/mrow GEMV
+# (native_bf16_sgrot*; requires caps.subgroup_rotate).
+# Default: false.
+# "gemv.subgroup_rotate" = false
+# Opt-in VK_NV_cooperative_vector F16 decode (m=1) GEMV (native_f16_coopvec{,_res},
+# M=16/K=32; requires caps.f16 && caps.coopvec, in_f % 32 == 0 && out_f % 16 == 0,
+# and 64-byte BDA alignment). Default: false.
+# "gemv.coopvec" = false
+# Opt-in native bfloat16 cooperative-matrix prefill GEMM (requires caps.bf16_coopmat).
+# Default: false.
+# "gemm_bf16cm.enabled" = false
+# Opt-in experimental FP8 (E4M3) cooperative-matrix Q8_0 prefill GEMM
+# (requires caps.f8_coopmat). Default: false.
+# "gemm_f8cm.enabled" = false
+# Opt-in VK_NV_cooperative_matrix2 in-fragment descale epilogue for the FP8
+# cooperative-matrix Q8_0 prefill GEMM (native_gemm_f8cm_cm2_q8_0{,_n128};
+# requires caps.f8_coopmat && caps.coopmat2 && gemm_f8cm.enabled). Default: false.
+# "gemm_f8cm.coopmat2" = false
+# Wide, register-cached non-coopmat dp4a prefill MMQ GEMM tile
+# (native_gemm_mmq_wide: Q4_K, Q6_K, Q5_0, Q8_0, Q2_0, plain and -DACT_LO):
+# off, 128x64, or 128x128. Default: off (128x64 on NVIDIA MX550 via
+# nvidia-mx550-gemm-mmq-wide, on integrated Intel Xe1 under Mesa ANV via
+# intel-xe-lp-anv-integrated-gemm-mmq-wide, and on integrated AMD RDNA2 under
+# AMD_PROPRIETARY via amd-proprietary-rdna2-integrated-mmq-wide).
+# "gemm.mmq_wide" = "off"
+# Fewest rows m that take gemm.mmq_wide (smaller batches stay on 64x64 mmq).
+# Default: 65.
+# "gemm.mmq_wide_min_m" = 65
+# Fewest query rows * KV heads tiles that take coopmat flash attention below 64
+# rows (also the ceiling below which attn_mrows widens to 8 rows at hd=128).
+# Default: 64.
+# "attn_flash.min_head_rows" = 64
+# Fewest cached keys for the deep-kv small-m flash tier (coopmat flash, GQA
+# fold, and non-coopmat flash); 64+ query rows take flash at any depth.
+# Default: 8192 (lowered to 1024 on integrated Intel Xe1 under Mesa ANV).
+# "attn_flash.min_kv_deep" = 8192
+# Whether the cooperative-matrix flash prefill keeps O in loop-carried
+# accumulators (attn_flash_own: bit-identical output, 37632 B of shared at 64
+# rows instead of 62208; 18816 B vs 31104 at 32 rows). Default: false (on for
+# discrete RDNA3 via built-in table rows).
+# "attn_flash.row_own" = false
+# Whether the hd=128 bound-f16 coopmat flash prefill takes attn_flash_sg (each
+# of 4 subgroups owns 16 query rows, O in accumulators, 16 KB shared, no
+# workgroup barrier in the key loop; bit-identical output, takes precedence over
+# attn_flash.row_own). Default: false (on for AMD RDNA4 under RADV via
+# radv-rdna4-flash-sg-rows and discrete AMD RDNA3 under AMD Windows via
+# amd-proprietary-rdna3-flash-sg-rows).
+# "attn_flash.sg_rows" = false
+# Whether a flash-admitted small-m GQA prefill (`rows * nkv >= 64`, `rows < 64`)
+# folds the query-head group of a KV head into the tile's rows
+# (attn_flash_own_fold, taking precedence over attn_flash.sg_rows and
+# attn_flash.row_own while keeping unfolded prefill on them) and raises the
+# split count up to 32 to refill the grid (output bits move). Default: false
+# (on for discrete AMD RDNA3 under AMD Windows via
+# amd-proprietary-rdna3-flash-gqa-fold).
+# "attn_flash.gqa_fold" = false
+# Query heads of one KV group a non-coopmat flash prefill (attn_nc_fa) workgroup
+# takes (1, 2 or 4; bit-identical to 1). Default: 2.
+# "attn_nc_fa.gqa_heads" = 2
+# Rows-batched split-K attention tier (attn_partial_mrows_c256) for small-m
+# deep-kv prefills. Defaults: enabled = true, min_rows = 12 (2..=64; 4 on
+# integrated Intel Xe1 under Mesa ANV, 2 on NVIDIA MX550), min_kv = 8192 (2048
+# on Xe1, 1024 on MX550).
+# "attn_mrows.enabled" = true
+# "attn_mrows.min_rows" = 12
+# "attn_mrows.min_kv" = 8192
+# Whether a one-row Linear of a weight format takes the int8 decode GEMV; false
+# keeps it on the float GEMV. Unqualified ("mmv_mw.decode_int8") sets every format.
+# "mmv_mw.decode_int8@q4_k" = false
+# Fewest weight elements (in_f * out_f) that take the one-row int8 decode GEMV
+# (0 = no floor). Default: 2097152 (2M; lowered to 0 on integrated Intel Xe1
+# under Mesa ANV and on the NVIDIA MX550 via built-in table rows).
+# "mmv_mw.min_elems" = 2097152
+# 1-warp (32-lane) int8 dp4a Q2_0 decode GEMV (`native_mmv_q2_warp`) and its
+# bit-identical multi-row MTP-verify twin (`native_mmv_q2_warp_mrow`):
+# "off" (default, keeps `native_mmv_mrow`), "nr2", "k16_nr1", or "k16_nr2"
+# (built-in rows set "nr2" on integrated Intel Xe1 under Mesa ANV and "k16_nr1"
+# on the NVIDIA MX550).
+# "mmv_mw.q2_warp" = "off"
+# Multi-row GEMV row limits and output-width ceilings: `narrow_max_m` (1..=16,
+# default 4) ignores both ceilings; `max_m` (2..=16, default 16; 8 disables the
+# 9..=16 two-slice int8 band) caps admitted rows; `wide_out_f_max` and
+# `m16_wide_out_f_max` cap `out_f <= N` above `narrow_max_m` (int8 still checks
+# `mmv_mrow.max_out_f`). Defaults: 65536 (`nvidia-mx550-mrow-wide-out-f` opts
+# out `m16_wide_out_f_max` to 8192 on NVIDIA MX550).
+# "mmv_mrow.narrow_max_m" = 4
+# "mmv_mrow.max_m" = 16
+# "mmv_mrow.wide_out_f_max" = 65536
+# "mmv_mrow.m16_wide_out_f_max" = 65536
+# Non-coopmat dp4a K-quant prefill GEMM row floor (`m > dp4a_kq_min_rows`, 1..=4096).
+# "gemm.dp4a_kq_min_rows" = 64
+# Coopmat warp-GEMM tile selection (bm32/bm16 row cutoffs, BN=256 grid floor,
+# A_GLOBAL wide tile and direct-A f32 staging opt-ins).
+# "gemm_warp.bm32_max_m" = 24
+# "gemm_warp.bm16_max_m" = 16
+# "gemm_warp.wide_min_grid" = 128
+# "gemm_warp.wide_tile" = false
+# "gemm_warp.direct_a" = false
+# Coopmat prefill split-K input-width floor (`128..=65536`) and max splits (`1..=32`).
+# "split_k.min_k" = 1024
+# "split_k.max_splits" = 8
+# Batched MoE expert MMQ tile selection (`BM=32` avg-rows cutoff, `BM=64` BN=128
+# max-K cutoff, and `BM=32` BN=128 eligibility).
+# "moe_mmq.bm32_max_avg_rows" = 24
+# "moe_mmq.wide_bn_max_k" = 1024
+# "moe_mmq.wide_bn_small_tile" = true
+# The GPU's last-level cache in bytes (0 = not known, and no measurement).
+# Default: the card's published figure from a table row, else a bandwidth sweep
+# run the first time the figure is read (`infr tune show` reads it, and so does
+# the first decode forward when `attn_split.decode_gqa_heads` is `auto` or a
+# ladder, before it records), kept beside the pipeline cache (pipeline_cache_disk
+# = false turns that file off too).
+# "device.llc_bytes" = 100663296
 # "submit.budget_ms" = 250   # estimated GPU time, in ms, past which work is cut:
 #                            # a heavier prefill GEMM is recorded as ranges,
 #                            # each its own submit, and a submit closes at the
 #                            # next op once it holds this much. 0 = off.
 #                            # Default: 250 integrated or slow-class, else 500
 # "submit.prior_gflops" = 16 # throughput assumed before a kernel is measured
+# Default prefill chunk height (rows per forward, 16..=4096) when
+# `device.ubatch` / `INFR_UBATCH` / `--ubatch` is unset; adaptive VRAM placement
+# may still clamp lower. Default: 1024 discrete, integrated_ubatch_rows(cu)
+# integrated (128 at <=2 CU or unknown; 256 on integrated Intel Xe1 under Mesa
+# ANV via intel-xe-lp-anv-integrated-submit-ubatch-rows).
+# "submit.ubatch_rows" = 1024
 #
 # [kernels.vulkan.tuning]
 # rows = true            # false: generic defaults only, no table rows. On AMD's
@@ -278,6 +395,13 @@ spinpool = true
 repack_mb = 4096 # repack-cache budget, MiB
 reference = false # bit-reference kernels (no env twin)
 core_spread = true # pool threads off each other's SMT siblings (Windows; no env twin)
+# Prefill Linear cache blocking; unset = sized from this CPU's caches per thread.
+# prefill_rows = 64     # weight rows a task holds (INFR_CPU_PREFILL_ROWS)
+# prefill_tokens = 32   # tokens per block over them (INFR_CPU_PREFILL_TOKENS)
+# prefill_span = 512    # tokens per pass over the whole weight (INFR_CPU_PREFILL_SPAN)
+moe_blocking = false      # MoE expert GEMMs take the sizes above too (no env twin)
+moe_largest_first = false # MoE expert GEMM tasks largest bucket first (no env twin)
+# packed_tile = 8 # tokens a pass of the packed VNNI GEMM: 4, 6 or 8 (no env twin)
 # max_tier = "scalar" # SIMD ceiling for the kernels and math slices (scalar; x86-64: avx2/
 #                     # avx512/avx512vnni; aarch64: dotprod; another arch's tier = no ceiling);
 #                     # debug only, same bits at every tier; process-wide: the last CPU

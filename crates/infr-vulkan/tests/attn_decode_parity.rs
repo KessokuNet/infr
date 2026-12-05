@@ -18,9 +18,9 @@
 //! smaller than / larger than / unaligned to the chunk, ragged last chunks and single-key chunks.
 //!
 //! Both production call paths are covered, because they select the kernel independently:
-//!  * `attention_kv_split_at` — the STATIC push-constant path (`INFR_SEAM_NO_REPLAY=1`, and
+//!  * `attn_kv_split_at` — the STATIC push-constant path (`INFR_SEAM_NO_REPLAY=1`, and
 //!    small-m callers at rows==1).
-//!  * `attn_live_prologue` + `attention_kv_split_dynac_at` — the record-once REPLAY path, which is
+//!  * `attn_live_prologue` + `attn_kv_split_dynac_at` — the record-once REPLAY path, which is
 //!    what real decode runs. A variant wired only into the static path is a measured no-op.
 //!
 //! The two legs are run on two backends differing ONLY in `kernels.vulkan.attn_decode`
@@ -30,9 +30,13 @@
 //! falling back would otherwise hide behind another shape that took the fast path), and the
 //! reference leg must be the exact mirror.
 //!
+//! The `attn_split.decode_gqa_heads` builds (`-DGQA_G=2|4`, one workgroup per GQA_G query heads
+//! of a kv head) are held to the same standard against the one-head build:
+//! [`attn_decode_gqa_heads_are_bit_identical`] runs every hd-128 causal shape with 2 and 4 heads
+//! per workgroup and asserts on raw bits, through both call paths, that each grouped build ran.
+//!
 //! Run: `cargo test --release -p infr-vulkan --test attn_decode_parity`
 use infr_core::backend::{Backend, Buffer, BufferUsage};
-use infr_core::config::Config;
 use infr_vulkan::VulkanBackend;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -126,6 +130,20 @@ const SHAPES: &[Shape] = &[
         cap_elems: false,
         label: "hd128 gqa8 kv513 c512 single-key chunk",
     },
+    // Two query heads per kv head (Qwen3-1.7B's 16 over 8): `attn_split.decode_gqa_heads = 4`
+    // narrows to 2 here. Ragged (3000 = 11*256 + 184).
+    Shape {
+        kv_len: 3000,
+        nh: 16,
+        nkv: 8,
+        hd: 128,
+        chunk: 256,
+        scale: 0.0,
+        window: 0,
+        ring_rows: 0,
+        cap_elems: false,
+        label: "hd128 gqa2 kv3000 c256 ragged",
+    },
     // MHA (g == 1, nh == nkv) — the other end of the workgroup → (head, chunk) decomposition.
     Shape {
         kv_len: 1024,
@@ -205,6 +223,22 @@ const SHAPES: &[Shape] = &[
         ring_rows: 0,
         cap_elems: false,
         label: "hd128 gqa8 kv32768 c512 (benched)",
+    },
+    // Past the 16k (16384 + 32 = 16416) SELF_CHUNK boundary with GQA_G=2: guards against
+    // `attn_decode.comp`'s `sc[GQA_G * 512]` OOB write when `span / 32 = 513 > SC_MAX`
+    // (B-MX550-GEMMA3-16K-LOST). `chunk = 64` keeps `n_chunks = 257 <= ATTN_MAX_CHUNKS` on the
+    // static path while replay's `SELF_CHUNK` clamps `16416 / 32 = 513` to `512`.
+    Shape {
+        kv_len: 16416,
+        nh: 4,
+        nkv: 2,
+        hd: 128,
+        chunk: 64,
+        scale: 0.0,
+        window: 0,
+        ring_rows: 0,
+        cap_elems: false,
+        label: "hd128 gqa2 kv16416 c64 past-16k",
     },
     // ── hd 128, sliding window (slice 3b, `-DSWA -DRING`) ────────────────────────────────────
     // THE ring case: a 1024-row ring four wraps deep. Every attended position j in
@@ -327,6 +361,20 @@ const SHAPES: &[Shape] = &[
         cap_elems: false,
         label: "hd256 swa513 kv1500 ring1024 single-key chunk",
     },
+    // Exact `gemma-3-1b-it` shape at the exact 16k (16384 + 32 = 16416) OOB boundary
+    // (B-MX550-GEMMA3-16K-LOST): `span / 32 = 513` must clamp to `SC_MAX = 512` in replay.
+    Shape {
+        kv_len: 16416,
+        nh: 4,
+        nkv: 1,
+        hd: 256,
+        chunk: 64,
+        scale: 0.0,
+        window: 0,
+        ring_rows: 0,
+        cap_elems: false,
+        label: "hd256 gqa4 kv16416 c64 past-16k",
+    },
     // ── hd 512 (`-DDHD4=128`) — gemma4 / qwen3.5 layers ──────────────────────────────────────
     Shape {
         kv_len: 1024,
@@ -428,7 +476,7 @@ struct Legs {
     replay: Vec<u32>,
 }
 
-fn run_shape(be: &VulkanBackend, s: &Shape, decode: bool) -> Legs {
+fn run_shape(be: &VulkanBackend, s: &Shape) -> Legs {
     let (kv_len, nh, nkv, hd, chunk) = (s.kv_len, s.nh, s.nkv, s.hd, s.chunk);
     let pos = kv_len - 1; // rows == 1: the decode query is position kv_len-1
     let cache_elems = s.rows_alloc() * nkv * hd;
@@ -469,7 +517,7 @@ fn run_shape(be: &VulkanBackend, s: &Shape, decode: bool) -> Legs {
     // ── static path ──────────────────────────────────────────────────────────────────────────
     let o_stat = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
     let rec = be.recorder().unwrap();
-    rec.attention_kv_split_at(
+    rec.attn_kv_split_at(
         qb.as_ref(),
         kb.as_ref(),
         vb.as_ref(),
@@ -495,105 +543,12 @@ fn run_shape(be: &VulkanBackend, s: &Shape, decode: bool) -> Legs {
         cap,
         false, // batched
         None,  // kv_ml
-        None,  // pages
     );
     rec.finish().unwrap();
     let stat = bits(o_stat.as_ref());
 
-    // ── paged leg ────────────────────────────────────────────────────────────────────────────
-    // The same KV, physically shuffled at page granularity and read back through a page table. The
-    // table must be transparent: one compare per key, same bits. Only a linear cache carries the
-    // mapping (the `-DRING` builds keep `j % rcap` and never read the words), AND only the
-    // `attn_decode` pass-1 declares the paging words — the bound-SSBO reference kernel is a 15-word
-    // push, so it must not be exercised here.
-    if decode && s.cap() == 0 {
-        let page_rows = 512usize.max(chunk.next_power_of_two());
-        let rows = s.rows_alloc();
-        let full = rows / page_rows;
-        if full > 1 {
-            let row_bytes = nkv * hd * 2;
-            let mut kbuf = vec![0u8; cache_elems * 2];
-            let mut vbuf = vec![0u8; cache_elems * 2];
-            be.download(kb.as_ref(), &mut kbuf).unwrap();
-            be.download(vb.as_ref(), &mut vbuf).unwrap();
-            // The partial tail page keeps its own slot, so every permuted page is exactly
-            // `page_rows` long. Three legs: the identity proves the plumbing (push words, BDA base,
-            // lookahead entry), the reversal proves the mapping, and the zero-table leg proves the
-            // words are LIVE — a contiguous buffer with a table that says "every page is page 0"
-            // must not reproduce the contiguous result.
-            let identity: Vec<usize> = (0..=full).collect();
-            let mut reversed: Vec<usize> = (0..full).rev().collect();
-            reversed.push(full);
-            let legs = [
-                ("identity", identity.clone(), identity.clone(), false),
-                ("reversed", reversed.clone(), reversed.clone(), false),
-                ("zero-table", identity, vec![0usize; full + 1], true),
-            ];
-            for (tag, perm, table_seed, expect_differs) in legs {
-                let mut kp = vec![0u8; cache_elems * 2];
-                let mut vp = vec![0u8; cache_elems * 2];
-                for (p, &q) in perm.iter().enumerate() {
-                    let n = page_rows.min(rows - p * page_rows) * row_bytes;
-                    let src = p * page_rows * row_bytes;
-                    let dst = q * page_rows * row_bytes;
-                    kp[dst..dst + n].copy_from_slice(&kbuf[src..src + n]);
-                    vp[dst..dst + n].copy_from_slice(&vbuf[src..src + n]);
-                }
-                let kpb = be.alloc(cache_elems * 2, BufferUsage::KvCache).unwrap();
-                let vpb = be.alloc(cache_elems * 2, BufferUsage::KvCache).unwrap();
-                be.upload(kpb.as_ref(), &kp).unwrap();
-                be.upload(vpb.as_ref(), &vp).unwrap();
-                let mut table: Vec<u32> = table_seed.iter().map(|&p| p as u32).collect();
-                let last = *table.last().unwrap();
-                table.push(last);
-                let tb = be.alloc(table.len() * 4, BufferUsage::KvCache).unwrap();
-                be.upload(tb.as_ref(), bytemuck::cast_slice(&table))
-                    .unwrap();
-                let ta = tb.device_addr().expect("page table device address");
-                let o_page = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
-                let rec = be.recorder().unwrap();
-                rec.attention_kv_split_at(
-                    qb.as_ref(),
-                    kpb.as_ref(),
-                    vpb.as_ref(),
-                    kpb.device_addr().unwrap(),
-                    vpb.device_addr().unwrap(),
-                    o_page.as_ref(),
-                    pm.as_ref(),
-                    pl.as_ref(),
-                    pacc.as_ref(),
-                    1, // rows
-                    pos,
-                    kv_len,
-                    nh,
-                    nkv,
-                    hd,
-                    chunk,
-                    n_chunks,
-                    s.scale,
-                    s.window,
-                    None,  // canvas_lo
-                    false, // k f16
-                    false, // v f16
-                    cap,
-                    false, // batched
-                    None,  // kv_ml
-                    Some((ta, page_rows as u32)),
-                );
-                rec.finish().unwrap();
-                let same = stat == bits(o_page.as_ref());
-                assert_eq!(
-                    same, !expect_differs,
-                    "{}: the {tag} page table leg disagrees (same = {same})",
-                    s.label
-                );
-            }
-        }
-    }
-
     // ── record-once replay path ──────────────────────────────────────────────────────────────
-    // `[pos, kv_len, table_lo, table_hi]` — words 2-3 are the paged K/V table address (0 = linear).
-    let params = be.alloc(16, BufferUsage::Activations).unwrap();
+    let params = be.alloc(8, BufferUsage::Activations).unwrap();
     be.upload(
         params.as_ref(),
         bytemuck::cast_slice(&[pos as u32, kv_len as u32]),
@@ -602,8 +557,11 @@ fn run_shape(be: &VulkanBackend, s: &Shape, decode: bool) -> Legs {
     let args = be.alloc(16, BufferUsage::Activations).unwrap();
     let o_rep = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
     let rec = be.recorder().unwrap();
-    rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh, chunk, s.window);
-    rec.attention_kv_split_dynac_at(
+    // The prologue's grid is one workgroup per chunk and per GQA_G query heads, as the adapter
+    // records it.
+    let gqa = rec.attn_split_replay_gqa_heads(kv_len, nh, nkv, hd, chunk, s.window, false, true);
+    rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh / gqa, chunk, s.window);
+    rec.attn_kv_split_dynac_at(
         qb.as_ref(),
         kb.as_ref(),
         vb.as_ref(),
@@ -615,6 +573,7 @@ fn run_shape(be: &VulkanBackend, s: &Shape, decode: bool) -> Legs {
         pacc.as_ref(),
         params.as_ref(),
         args.as_ref(),
+        kv_len,
         nh,
         nkv,
         hd,
@@ -624,7 +583,6 @@ fn run_shape(be: &VulkanBackend, s: &Shape, decode: bool) -> Legs {
         s.window,
         false, // q8
         cap,
-        0, // page_rows: linear cache
     );
     rec.finish().unwrap();
     let replay = bits(o_rep.as_ref());
@@ -633,33 +591,54 @@ fn run_shape(be: &VulkanBackend, s: &Shape, decode: bool) -> Legs {
 
 /// A backend whose config differs from the default in nothing but the fast-path knob, so the two
 /// legs go through the production selector rather than a test-only entry point. The device is
-/// still the one `INFR_DEV` names.
+/// still the one `INFR_DEV` names. One head per workgroup is pinned, so the fast leg runs the
+/// one-head family on a device whose table row groups heads; the grouped builds have their own
+/// test against it.
 fn backend(attn_decode: bool) -> Option<VulkanBackend> {
-    backend_with(attn_decode, Some(false))
-}
-
-fn backend_with(attn_decode: bool, gqa: Option<bool>) -> Option<VulkanBackend> {
-    let mut cfg = Config::default();
-    let env = infr_core::config::ConfigLayer::env().expect("test environment config");
-    cfg.device.dev = Config::load_from_layers(&[env]).device.dev;
+    let mut cfg = infr_testkit::env_device_config();
     cfg.kernels.vulkan.attn_decode = attn_decode;
-    cfg.kernels.vulkan.attn_decode_gqa = gqa;
-    infr_testkit::honour_env(&mut cfg);
+    cfg.kernels
+        .vulkan
+        .tune
+        .pin("attn_split.decode_gqa_heads", "1");
     infr_testkit::gpu_or_skip(VulkanBackend::new_with(Arc::new(cfg)))
 }
 
 fn run_all(attn_decode: bool) -> Option<(Vec<Legs>, Vec<&'static str>)> {
     let be = backend(attn_decode)?;
-    let out = SHAPES
-        .iter()
-        .map(|s| run_shape(&be, s, attn_decode))
-        .collect();
+    let out = SHAPES.iter().map(|s| run_shape(&be, s)).collect();
     Some((out, be.built_kernel_names()))
 }
 
-fn run_all_gqa(gqa: bool) -> Option<(Vec<Legs>, Vec<&'static str>)> {
-    let be = backend_with(true, Some(gqa))?;
-    let out = SHAPES.iter().map(|s| run_shape(&be, s, true)).collect();
+/// The shapes the `-DGQA_G` builds serve: hd 128, no window, at least two query heads per kv head.
+fn gqa_shapes() -> Vec<&'static Shape> {
+    SHAPES
+        .iter()
+        .filter(|s| s.hd == 128 && s.window == 0 && (s.nh / s.nkv).is_multiple_of(2))
+        .collect()
+}
+
+/// The heads per workgroup a shape takes when `attn_split.decode_gqa_heads` asks for `want`: the
+/// largest of 4, 2 and 1 at most `want` dividing the heads per kv head.
+fn narrowed(want: usize, s: &Shape) -> usize {
+    [4, 2]
+        .into_iter()
+        .find(|&g| g <= want && (s.nh / s.nkv).is_multiple_of(g))
+        .unwrap_or(1)
+}
+
+/// [`gqa_shapes`] on the default `attn_decode` path with `attn_split.decode_gqa_heads` = `want`.
+fn run_gqa(want: usize) -> Option<(Vec<Legs>, Vec<&'static str>)> {
+    let mut cfg = infr_testkit::env_device_config();
+    cfg.kernels
+        .vulkan
+        .tune
+        .pin("attn_split.decode_gqa_heads", &want.to_string());
+    let be = infr_testkit::gpu_or_skip(VulkanBackend::new_with(Arc::new(cfg)))?;
+    let out = gqa_shapes()
+        .into_iter()
+        .map(|s| run_shape(&be, s))
+        .collect();
     Some((out, be.built_kernel_names()))
 }
 
@@ -679,6 +658,10 @@ fn assert_real_signal(bits: &[u32], what: &str) {
 }
 
 fn compare(want: &[u32], got: &[u32], hd: usize, what: &str) {
+    compare_kernels(want, got, hd, what, "attn_partial", "attn_decode");
+}
+
+fn compare_kernels(want: &[u32], got: &[u32], hd: usize, what: &str, wname: &str, gname: &str) {
     assert_eq!(want.len(), got.len(), "{what}: length mismatch");
     let mut ndiff = 0usize;
     let mut first = None;
@@ -690,8 +673,8 @@ fn compare(want: &[u32], got: &[u32], hd: usize, what: &str) {
     }
     if let Some((i, w, g)) = first {
         panic!(
-            "{what}: {ndiff}/{} outputs differ; first at head {} dim {} — attn_partial {:#010x} \
-             ({}) vs attn_decode {:#010x} ({}). This kernel family is required to be BIT-identical; \
+            "{what}: {ndiff}/{} outputs differ; first at head {} dim {} — {wname} {:#010x} \
+             ({}) vs {gname} {:#010x} ({}). This kernel family is required to be BIT-identical; \
              a tolerance is not the fix.",
             want.len(),
             i / hd,
@@ -816,49 +799,69 @@ fn attn_decode_is_bit_identical_to_attn_partial() {
     );
 }
 
-/// The GQA-batched pass 1 (`attn_decode_gqa.comp`) is not bit-identical to `attn_decode` (it sums
-/// in a different order), so it is held to an absolute tolerance on outputs bounded by 1.
 #[test]
-#[ignore = "requires a wave64 Vulkan GPU"]
-fn attn_decode_gqa_matches_attn_decode() {
-    let Some((want, ref_kernels)) = run_all_gqa(false) else {
+#[ignore = "requires a Vulkan GPU"]
+fn attn_decode_gqa_heads_are_bit_identical() {
+    let Some((want, one_kernels)) = run_gqa(1) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    let (got, gqa_kernels) = run_all_gqa(true).expect("second backend");
-    if !gqa_kernels.iter().any(|k| k.starts_with("attn_decode_gqa")) {
-        eprintln!("skip: device cannot run the GQA kernel (needs a pinnable 64-wide subgroup)");
-        return;
-    }
+    let shapes = gqa_shapes();
     assert!(
-        !ref_kernels.iter().any(|k| k.starts_with("attn_decode_gqa")),
-        "attn_decode_gqa=false still built a GQA kernel: {ref_kernels:?}"
+        shapes.iter().any(|s| narrowed(4, s) == 4) && shapes.iter().any(|s| narrowed(4, s) == 2),
+        "the shape table must hold a shape each grouped build serves"
     );
-    let mut covered = 0usize;
-    for (i, s) in SHAPES.iter().enumerate() {
-        let g = s.nh / s.nkv;
-        let batched = s.nh % s.nkv == 0 && (g == 4 || g == 8);
-        for (leg, w, o) in [
-            ("static", &want[i].stat, &got[i].stat),
-            ("replay", &want[i].replay, &got[i].replay),
-        ] {
-            assert_real_signal(w, s.label);
-            let mut worst = 0f32;
-            for (a, b) in w.iter().zip(o) {
-                let (a, b) = (f32::from_bits(*a), f32::from_bits(*b));
-                worst = worst.max((a - b).abs());
-            }
+    assert!(
+        one_kernels.contains(&"attn_decode") && one_kernels.contains(&"attn_decode_dynac"),
+        "the one-head reference never ran attn_decode (built: {one_kernels:?})"
+    );
+    for g in [2usize, 4] {
+        let (got, kernels) = run_gqa(g).expect("second backend");
+        // Every shape here has an even number of heads per kv head, so each takes a grouped build:
+        // a one-head name in this leg means some shape fell back and is compared with itself.
+        for k in ["attn_decode", "attn_decode_dynac"] {
             assert!(
-                worst <= 1e-4,
-                "{} [{leg}]: GQA vs attn_decode max abs diff {worst}",
-                s.label
+                !kernels.contains(&k),
+                "decode_gqa_heads={g}: a shape fell back to {k} (built: {kernels:?})"
             );
-            if !batched {
-                assert!(worst == 0.0, "{} [{leg}]: unbatched shape changed", s.label);
+        }
+        for s in &shapes {
+            let n = narrowed(g, s);
+            for k in [
+                format!("attn_decode_g{n}"),
+                format!("attn_decode_g{n}_dynac"),
+            ] {
+                assert!(
+                    kernels.contains(&k.as_str()),
+                    "decode_gqa_heads={g}: {} never dispatched {k} (built: {kernels:?})",
+                    s.label
+                );
             }
         }
-        covered += batched as usize;
+        for (i, s) in shapes.iter().enumerate() {
+            assert_real_signal(&want[i].stat, s.label);
+            assert_real_signal(&want[i].replay, s.label);
+            let gname = format!("attn_decode_g{}", narrowed(g, s));
+            compare_kernels(
+                &want[i].stat,
+                &got[i].stat,
+                s.hd,
+                &format!("{} [static, decode_gqa_heads={g}]", s.label),
+                "attn_decode",
+                &gname,
+            );
+            compare_kernels(
+                &want[i].replay,
+                &got[i].replay,
+                s.hd,
+                &format!("{} [replay, decode_gqa_heads={g}]", s.label),
+                "attn_decode",
+                &gname,
+            );
+        }
     }
-    assert!(covered > 0, "no shape reached the GQA kernel");
-    eprintln!("attn_decode_gqa within 1e-4 of attn_decode on {covered} batched shapes");
+    eprintln!(
+        "attn_decode_g2/_g4 == attn_decode bit-for-bit across {} shapes x 2 call paths",
+        shapes.len()
+    );
 }

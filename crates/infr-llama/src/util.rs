@@ -93,12 +93,73 @@ pub(crate) fn build_per_layer_embd(
     };
     // Bytes per token row = total bytes / vocab (te shape is GGUF [npl*n_layer, vocab]).
     let te_vocab = *te.shape.last().unwrap();
+    // Every id the model accepts is gathered from this table, on the host and on the GPU alike,
+    // so a table shorter than `token_embd.weight` would be read past its end. llama.cpp's gemma4
+    // loader requires `n_vocab` rows, so such a file is malformed.
+    if te_vocab < cfg.vocab {
+        anyhow::bail!(
+            "per_layer_token_embd.weight has {te_vocab} rows, fewer than the {} of \
+             token_embd.weight",
+            cfg.vocab
+        );
+    }
     Ok(Some(PerLayerEmbd {
         npl: cfg.n_embd_per_layer,
         n_layer: cfg.n_layer,
         tok_embd_dtype: te.dtype,
         tok_embd_row_bytes: te.nbytes / te_vocab,
     }))
+}
+
+/// A GGUF holding only an f32 `per_layer_token_embd.weight` of `rows` rows, `width` wide, each
+/// row filled with its own index, for the tests of the per-layer table's loader and gather.
+#[cfg(test)]
+pub(crate) fn per_layer_table_gguf(width: usize, rows: usize) -> infr_testkit::gguf::TempGguf {
+    use infr_testkit::gguf::{Fill, SyntheticModel, TempGguf, TensorSpec};
+    let values = (0..rows).flat_map(|r| vec![r as f32; width]).collect();
+    TempGguf::write(
+        "per-layer-table",
+        &SyntheticModel {
+            meta: vec![],
+            tensors: vec![TensorSpec::new(
+                "per_layer_token_embd.weight",
+                vec![width, rows],
+                Fill::Exact(values),
+            )],
+        },
+    )
+}
+
+#[cfg(test)]
+mod per_layer_embd_tests {
+    use super::*;
+
+    /// A per-layer table one row short of `token_embd.weight` is refused at load, naming both
+    /// counts; one as long loads.
+    #[test]
+    fn a_short_per_layer_table_is_refused() {
+        let (npl, n_layer, vocab) = (4, 2, 16);
+        let cfg = Config {
+            n_embd_per_layer: npl,
+            n_layer,
+            vocab,
+            ..Config::default()
+        };
+        let full = per_layer_table_gguf(npl * n_layer, vocab);
+        let g = Gguf::open(full.path()).expect("open GGUF fixture");
+        let ple = build_per_layer_embd(&g, &cfg)
+            .expect("a full table loads")
+            .expect("gemma4 E2B has a per-layer table");
+        assert_eq!(ple.tok_embd_row_bytes, npl * n_layer * 4);
+
+        let short = per_layer_table_gguf(npl * n_layer, vocab - 1);
+        let g = Gguf::open(short.path()).expect("open GGUF fixture");
+        let Err(e) = build_per_layer_embd(&g, &cfg) else {
+            panic!("a short per-layer table loaded");
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("15 rows") && msg.contains("16"), "{msg}");
+    }
 }
 
 /// Where a streaming decode stands in its accumulator: the HF `TextStreamer` / vLLM
@@ -242,18 +303,34 @@ pub(crate) fn test_qwen3_06b() -> Option<std::path::PathBuf> {
 
 /// `file` from `repo` in the HF Hub cache, resolved exactly as `infr` itself finds the cache
 /// (`HF_HUB_CACHE`, `HF_HOME`, `XDG_CACHE_HOME`, the home directory on every platform), or `None`
-/// when it is not downloaded, which the tests treat as a skip. With `INFR_TEST_REQUIRE_MODELS`
-/// set (the CI golden jobs set it) a missing file panics instead, naming it.
+/// when it is not downloaded.
+#[cfg(test)]
+fn hub_cache_file(repo: &str, file: &str) -> Option<std::path::PathBuf> {
+    infr_hub::Store::discover()
+        .ok()
+        .and_then(|s| s.snapshot_file(repo, file))
+}
+
+/// [`hub_cache_file`] for a model the CI golden jobs download: `None` means the test skips, but
+/// with `INFR_TEST_REQUIRE_MODELS` set (the CI golden jobs set it) a missing file panics instead,
+/// naming it — so a wrong cache path or a failed download cannot report green.
 #[cfg(test)]
 pub(crate) fn test_hub_gguf(repo: &str, file: &str) -> Option<std::path::PathBuf> {
-    let found = infr_hub::Store::discover()
-        .ok()
-        .and_then(|s| s.snapshot_file(repo, file));
+    let found = hub_cache_file(repo, file);
     assert!(
         found.is_some() || std::env::var_os("INFR_TEST_REQUIRE_MODELS").is_none(),
         "{repo}/{file} is not in the HF cache, and INFR_TEST_REQUIRE_MODELS requires it"
     );
     found
+}
+
+/// [`hub_cache_file`] for a model deliberately OUTSIDE the CI golden set — one too big for the job
+/// to download (the 17 GiB MoE): `None` means the test self-skips, even with
+/// `INFR_TEST_REQUIRE_MODELS` set. A model that is absent from every runner by design must skip
+/// rather than fail every run, so the flag's panic stays on [`test_hub_gguf`]'s CI-set models.
+#[cfg(test)]
+pub(crate) fn test_hub_gguf_optional(repo: &str, file: &str) -> Option<std::path::PathBuf> {
+    hub_cache_file(repo, file)
 }
 
 /// The token texts llama.cpp treats as end-of-generation wherever a vocabulary has them

@@ -10,8 +10,18 @@ pub use infr_llama::tolerance::gate::{
     argmax, kv_types, try_score, vulkan_float, vulkan_float_nocoopmat, GpuConfig, Reference,
     Scored, GPU_CONFIGS, N_DECODE, SMALL_UBATCH,
 };
+use infr_llama::tolerance::oracle::{Mode, RefCache};
 use infr_llama::tolerance::{PathClass, RunScore};
 
+/// The residency rule that keeps a model off an integrated device without the host memory for it,
+/// and the device-memory rule that keeps it off a discrete one without the room for it.
+#[path = "hostroom.rs"]
+mod hostroom;
+/// The resident run's floor the gate's device-memory rule prices; shared with `cpu_backend.rs`,
+/// which uses more of it.
+#[allow(dead_code)]
+#[path = "placement_room.rs"]
+mod placement_room;
 /// The routed-expert (MoE) half: the synthetic model, the routing comparison, its self-check.
 #[path = "routed.rs"]
 mod routed;
@@ -25,13 +35,6 @@ pub use routed::{route_line, self_check_on_a_synthetic_moe, synthetic_moe, SYNTH
 pub mod greedy {
     use infr_llama::tolerance::greedy as check;
     use infr_llama::tolerance::PathClass;
-
-    /// Whether the test device packs several decode steps into one submit
-    /// ([`check::device_chains`] on the test environment's configuration).
-    pub fn device_chains() -> bool {
-        check::device_chains(&std::sync::Arc::new(super::env_cfg()))
-            .unwrap_or_else(|e| panic!("{e:#}"))
-    }
 
     /// The library's greedy check ([`check::greedy`]) on a test case: its report lines printed,
     /// its failures returned, a run that could not be made a panic.
@@ -217,6 +220,7 @@ pub fn open_file(file: TempGguf, synthetic: bool, batched_prefill: bool) -> Case
             model,
             batched_prefill,
             chains: false,
+            tail: None,
         }
     } else {
         gate::Case {
@@ -257,13 +261,11 @@ pub fn find_model(key: &str) -> Option<std::path::PathBuf> {
     infr_hub::Store::discover().ok()?.snapshot_file(repo, file)
 }
 
-/// The shipped defaults plus the test environment's GPU knobs (`INFR_DEV`, and through
-/// [`infr_testkit::honour_env`] the forced wave64 path and the tuning table's rows).
+/// The shipped defaults plus the test environment's GPU knobs: `INFR_DEV`, read through the
+/// config's environment layer as the CLI reads it, and [`infr_testkit::honour_env`]'s (the forced
+/// wave64 path, the tuning settings and the capability masks).
 pub fn env_cfg() -> EngineConfig {
-    let mut cfg = EngineConfig::default();
-    cfg.device.dev = std::env::var("INFR_DEV").ok();
-    infr_testkit::honour_env(&mut cfg);
-    cfg
+    infr_testkit::env_device_config()
 }
 
 pub fn load(path: &std::path::Path) -> SeamModel {
@@ -380,13 +382,18 @@ pub fn line(tag: &str, s: &Scored) -> String {
 }
 
 /// Configurations for diagnosis, run by [`measure`] only when `INFR_TOL_ONLY` names them and
-/// scored by no gate.
+/// scored by no gate. Each splits the int8 kernels, so each sets the packed int8 dot on
+/// ([`int8_on`]), so that a `device.i8_dot` override in the environment or a user's tuning
+/// cannot leave nothing int8 to split.
 pub const DIAGNOSIS_CONFIGS: &[GpuConfig] = &[
-    // The shipped configuration without the dp4a K-quant prefill GEMM (`kernels.vulkan.dp4a_kq`):
-    // its weights then take the `mmq` GEMM, still on int8 activations.
+    // The shipped configuration without the dp4a K-quant prefill GEMM (`gemm.dp4a_kq`): its
+    // weights then take the `mmq` GEMM, still on int8 activations.
     GpuConfig {
         name: "gpu-no-dp4a-kq",
-        edit: |c| c.kernels.vulkan.dp4a_kq = false,
+        edit: |c| {
+            int8_on(c);
+            tune_off(c, "gemm.dp4a_kq");
+        },
         reference_kv: None,
     },
     // Where the int8 error a routed-expert model's routers see comes from
@@ -394,20 +401,24 @@ pub const DIAGNOSIS_CONFIGS: &[GpuConfig] = &[
     // float in every configuration (no router dispatch of the Vulkan adapter reaches an int8
     // tier, whatever the router's dtype), so these split the int8 kernels upstream of it, at `SMALL_UBATCH` so every prefill chunk fits the small-batch MoE path. With
     // `moe.small_m` at the chunk height the routed experts take the per-row float GEMVs at every
-    // row (decode already does) and every dense `Linear` keeps its int8 kernels.
+    // row (decode already does) and every dense `Linear` keeps its int8 kernels, the decode rows'
+    // too (`mmv_mw.moe_float` off).
     GpuConfig {
         name: "gpu-ub32-moe-float",
         edit: |c| {
+            int8_on(c);
             c.device.ubatch = Some(SMALL_UBATCH);
-            c.kernels.vulkan.moe_small_m = SMALL_UBATCH;
+            tune(c, "moe.small_m", &SMALL_UBATCH.to_string());
+            tune_off(c, "mmv_mw.moe_float");
         },
         reference_kv: None,
     },
     // The other half: the dense `Linear`s (attention, shared expert, dense FFN) off the int8
     // kernels their own switches name, the routed experts' batched prefill GEMM on int8 (it is
-    // gated on `i8_dot` alone). A device without cooperative matrices keeps its dense prefill
-    // GEMM on int8 here too: `nc_gemm_choice` picks the int8 `mmq` tile on `i8_dot` and ignores
-    // `kernels.vulkan.mmq`; only `mmq_fallback` off takes that GEMM away (the last entry).
+    // gated on `i8_dot` alone) with the plain quantizer (`quant_q8.experts_hi` off). A device
+    // without cooperative matrices keeps its dense prefill GEMM on int8 here too:
+    // `nc_gemm_choice` picks the int8 `mmq` tile on `i8_dot` and ignores `kernels.vulkan.mmq`;
+    // only `mmq_fallback` off takes that GEMM away (the last entry).
     GpuConfig {
         name: "gpu-ub32-dense-float",
         edit: dense_float_ub32,
@@ -431,19 +442,94 @@ pub const DIAGNOSIS_CONFIGS: &[GpuConfig] = &[
         },
         reference_kv: None,
     },
+    // The routed experts' batched GEMMs back on the plain int8 quantizer (the tuning parameter
+    // `quant_q8.experts_hi` off, `docs/gpu-tolerance.md`), everything else as shipped: at the
+    // shipped chunk height and at `SMALL_UBATCH`, beside `gpu` and `gpu-ub32`.
+    GpuConfig {
+        name: "gpu-no-experts-hi",
+        edit: no_experts_hi,
+        reference_kv: None,
+    },
+    GpuConfig {
+        name: "gpu-ub32-no-experts-hi",
+        edit: |c| {
+            no_experts_hi(c);
+            c.device.ubatch = Some(SMALL_UBATCH);
+        },
+        reference_kv: None,
+    },
+    // The dense decode GEMVs on float activations, everything else as shipped: the tuning
+    // parameter `mmv_mw.decode_int8` pinned off empties the int8 decode set, so
+    // a decode row's dense `Linear`s take the dequantizing GEMVs; a prefill chunk keeps its int8
+    // multi-row GEMVs and GEMMs, and the routed experts their int8 batched GEMM. A model with
+    // routed experts already runs this way as shipped (`mmv_mw.moe_float`).
+    GpuConfig {
+        name: "gpu-dense-decode-float",
+        edit: |c| {
+            int8_on(c);
+            tune_off(c, "mmv_mw.decode_int8");
+        },
+        reference_kv: None,
+    },
+    // A routed-expert model's one-row `Linear`s back on the int8 decode GEMVs (the tuning
+    // parameter `mmv_mw.moe_float` off), everything else as shipped; a dense model runs exactly
+    // what `gpu` runs (`gpu_seam_tolerance_moe_decode_float_reaches_moe_models_only`).
+    GpuConfig {
+        name: "gpu-moe-decode-int8",
+        edit: |c| {
+            int8_on(c);
+            tune_off(c, "mmv_mw.moe_float");
+        },
+        reference_kv: None,
+    },
+    // Both MoE switches off: the routed-expert configuration shipped before they went on.
+    GpuConfig {
+        name: "gpu-moe-switches-off",
+        edit: |c| {
+            no_experts_hi(c);
+            tune_off(c, "mmv_mw.moe_float");
+        },
+        reference_kv: None,
+    },
 ];
+
+/// `gpu-no-experts-hi`'s edit: the tuning parameter `quant_q8.experts_hi` off, the packed int8
+/// dot on.
+fn no_experts_hi(c: &mut EngineConfig) {
+    int8_on(c);
+    tune_off(c, "quant_q8.experts_hi");
+}
+
+/// The packed int8 dot on (`device.i8_dot`), over any lower layer that turns it off.
+/// `kernels.vulkan.i8_dot` keeps its own setting: either one off still turns the dot off.
+pub fn int8_on(c: &mut EngineConfig) {
+    tune(c, "device.i8_dot", "true");
+}
+
+/// The boolean tuning parameter `key` off.
+fn tune_off(c: &mut EngineConfig, key: &str) {
+    tune(c, key, "false");
+}
+
+/// The tuning parameter `key` pinned to `value` in code, above every config layer, so neither a
+/// table row nor another layer of the test environment overrides it.
+fn tune(c: &mut EngineConfig, key: &str, value: &str) {
+    c.kernels.vulkan.tune.pin(key, value);
+}
 
 /// `gpu-ub32-both-float`'s edit: [`dense_float_ub32`] with every row on the small-batch MoE path.
 fn both_float_ub32(c: &mut EngineConfig) {
     dense_float_ub32(c);
-    c.kernels.vulkan.moe_small_m = SMALL_UBATCH;
+    tune(c, "moe.small_m", &SMALL_UBATCH.to_string());
 }
 
-/// `gpu-ub32-dense-float`'s edit: [`vulkan_float`] with `i8_dot` left on, at [`SMALL_UBATCH`].
+/// `gpu-ub32-dense-float`'s edit: [`vulkan_float`] with `i8_dot` left on, at [`SMALL_UBATCH`], the
+/// routed experts' batched GEMM on the plain quantizer.
 fn dense_float_ub32(c: &mut EngineConfig) {
     vulkan_float(c);
     c.kernels.vulkan.i8_dot = true;
     c.device.ubatch = Some(SMALL_UBATCH);
+    no_experts_hi(c);
 }
 
 /// The three-way measurement on one model: CPU production against the CPU reference, then each
@@ -459,19 +545,40 @@ fn dense_float_ub32(c: &mut EngineConfig) {
 /// leaves the CPU production and Vulkan runs on their own routers' selections instead (what a user
 /// gets), the comparison a router near tie throws off (`docs/gpu-tolerance.md`), for telling a
 /// routing difference from an arithmetic one. The `{name}-cpuprod` lines then compare two runs that
-/// each followed their own routers, not one routing.
+/// each followed their own routers, not one routing. `INFR_TOL_DEPTH` (a token count) scores the
+/// deep case at that depth instead ([`open_deep_case`]): its tail and decode rows, against the
+/// reference alone (no CPU production run), once the host has the memory for it
+/// ([`deep_host_verdict`]).
 pub fn measure(key: &str) {
-    let Some(case) = open_case(key) else {
+    let env_usize = |k: &str| std::env::var(k).ok().map(|v| v.parse::<usize>().expect(k));
+    let depth = env_usize("INFR_TOL_DEPTH");
+    let opened = match depth {
+        Some(d) => open_deep_case(key, d),
+        None => open_case(key),
+    };
+    let Some(case) = opened else {
         eprintln!("skip: {key} not in the HF cache");
         return;
     };
+    if depth.is_some() {
+        let dev = test_device().map(|(integrated, _, _)| integrated);
+        let host = deep_host_verdict(
+            &case,
+            dev.unwrap_or(true),
+            infr_core::hostmem::available_bytes(),
+            infr_plat::mem::total(),
+        );
+        if let Err(why) = host {
+            eprintln!("skip: {key} {why}");
+            return;
+        }
+    }
     let only: Option<Vec<String>> = std::env::var("INFR_TOL_ONLY")
         .ok()
         .map(|v| v.split(',').map(str::to_string).collect());
     let no_replay = std::env::var_os("INFR_TOL_NO_REPLAY").is_some();
     // Diagnosis knobs: the submit-splitter cap, the prefill chunk height, which prefill rows get
     // the harness's head, and which prompts run.
-    let env_usize = |k: &str| std::env::var(k).ok().map(|v| v.parse::<usize>().expect(k));
     let submit = env_usize("INFR_TOL_SUBMIT");
     let ubatch = env_usize("INFR_TOL_UBATCH");
     let head = match std::env::var("INFR_TOL_HEAD").as_deref() {
@@ -492,8 +599,29 @@ pub fn measure(key: &str) {
         if prompts.as_ref().is_some_and(|p| !p.contains(&pi)) {
             continue;
         }
+        // A deep prompt scores its tail, whatever INFR_TOL_HEAD says: every row of it would be
+        // gigabytes of logits.
+        let head = if depth.is_some() {
+            case.head(ids)
+        } else {
+            head
+        };
         let t0 = std::time::Instant::now();
-        let mut r = forced_reference(model, ids, N_DECODE);
+        let mut r = if depth.is_some() {
+            model
+                .forced_logits(
+                    ForcedOn::CpuReference,
+                    |_| {},
+                    ids,
+                    N_DECODE,
+                    head,
+                    None,
+                    |_, row| argmax(row),
+                )
+                .expect("cpu reference run of the deep prompt")
+        } else {
+            forced_reference(model, ids, N_DECODE)
+        };
         if let Some(p) = split {
             // The same sequence with the prompt ending at `p`: on the CPU reference the rows are
             // the greedy run's (`forced_run_reproduces_the_cpu_reference_on_every_path`); only
@@ -514,22 +642,27 @@ pub fn measure(key: &str) {
         }
         let t_ref = t0.elapsed();
         let t0 = std::time::Instant::now();
-        let prod = forced_along(
-            model,
-            ForcedOn::Cpu,
-            |_| {},
-            PrefillHead::All,
-            &r,
-            r.routing.as_ref().filter(|_| !own_routing),
-        );
+        // At depth the CPU production run costs minutes and sets no row, so it is left out.
+        let prod = depth.is_none().then(|| {
+            forced_along(
+                model,
+                ForcedOn::Cpu,
+                |_| {},
+                PrefillHead::All,
+                &r,
+                r.routing.as_ref().filter(|_| !own_routing),
+            )
+        });
         let t_prod = t0.elapsed();
         let tag = |what: &str| format!("model={key} prompt={pi} len={} {what}", ids.len());
-        println!(
-            "{}",
-            line(&tag("pair=cpuprod-ref"), &score(&r, &prod, 0.0, 0.0))
-        );
-        if let Some(l) = route_line(&tag("pair=cpuprod-ref"), &r, &prod) {
-            println!("{l}");
+        if let Some(prod) = &prod {
+            println!(
+                "{}",
+                line(&tag("pair=cpuprod-ref"), &score(&r, prod, 0.0, 0.0))
+            );
+            if let Some(l) = route_line(&tag("pair=cpuprod-ref"), &r, prod) {
+                println!("{l}");
+            }
         }
         let named = |name: &str| only.as_ref().is_some_and(|o| o.iter().any(|n| n == name));
         let diagnosis = DIAGNOSIS_CONFIGS.iter().filter(|c| named(c.name));
@@ -544,7 +677,17 @@ pub fn measure(key: &str) {
         {
             let reference = match kv {
                 None => r.clone(),
-                Some((k, v)) => forced(model, ForcedOn::CpuReference, |c| kv_types(c, k, v), &r),
+                Some((k, v)) => forced_with(
+                    model,
+                    ForcedOn::CpuReference,
+                    |c| kv_types(c, k, v),
+                    if depth.is_some() {
+                        head
+                    } else {
+                        PrefillHead::All
+                    },
+                    &r,
+                ),
             };
             let t0 = std::time::Instant::now();
             let g = forced_along(
@@ -572,13 +715,15 @@ pub fn measure(key: &str) {
                     &score(&reference, &g, 0.0, 0.0)
                 )
             );
-            println!(
-                "{}",
-                line(
-                    &tag(&format!("pair={name}-cpuprod")),
-                    &score(&prod, &g, 0.0, 0.0)
-                )
-            );
+            if let Some(prod) = &prod {
+                println!(
+                    "{}",
+                    line(
+                        &tag(&format!("pair={name}-cpuprod")),
+                        &score(prod, &g, 0.0, 0.0)
+                    )
+                );
+            }
             if let Some(l) = route_line(&tag(&format!("pair={name}-ref")), &r, &g) {
                 println!("{l}");
             }
@@ -648,16 +793,10 @@ pub fn gpu_config_edit(name: &str) -> fn(&mut EngineConfig) {
         .edit
 }
 
-/// Host bytes a model resident on a unified-memory device takes per byte of its file, and the
-/// headroom left for everything else on the machine: `cpu_backend`'s `UNIFIED_RESIDENT_FACTOR` and
-/// `UNIFIED_HOST_MARGIN`, the measured figures for a resident load. A run that cannot have both
-/// is skipped rather than left to starve the host.
-const UNIFIED_RESIDENT_FACTOR: u64 = 2;
-const UNIFIED_HOST_MARGIN: u64 = 12 << 30;
-
-/// The device the tests load on, if a Vulkan backend opens: `(integrated, name)`.
-fn test_device() -> Option<(bool, String)> {
-    infr_testkit::gpu_or_skip(infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(
+/// The device the tests load on, if a Vulkan backend opens: `(integrated, name, backend)`, the
+/// backend being the one opened here, which nothing has allocated on yet.
+fn test_device() -> Option<(bool, String, infr_vulkan::VulkanBackend)> {
+    let vk = infr_testkit::gpu_or_skip(infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(
         env_cfg(),
     )))?;
     let dev = infr_vulkan::VulkanBackend::enumerate_devices(&env_cfg())
@@ -667,6 +806,7 @@ fn test_device() -> Option<(bool, String)> {
     Some((
         dev.integrated,
         format!("Vulkan{} ({})", dev.index, dev.name),
+        vk,
     ))
 }
 
@@ -688,25 +828,34 @@ pub fn open_or_skip(key: &str) -> Option<Case> {
 /// `skip:` line, without a Vulkan device or on an integrated device without the host memory for
 /// them.
 pub fn device_for(key: &str, bytes: u64) -> Option<String> {
-    let Some((integrated, device)) = test_device() else {
+    checked_device(key, bytes, false)
+}
+
+/// [`device_for`] for one model of `bytes` that runs resident, one backend at a time, as the
+/// gate's runs do: also `None`, with a printed `skip:` line, on a discrete device without the room
+/// for a resident run of it (`placement_room::resident_floor`).
+fn resident_device_for(key: &str, bytes: u64) -> Option<String> {
+    checked_device(key, bytes, true)
+}
+
+/// [`device_for`] on `bytes`, and when `resident` on a discrete device the resident run's floor
+/// (`hostroom::resident_device_verdict`, read on the backend [`test_device`] opens).
+fn checked_device(key: &str, bytes: u64, resident: bool) -> Option<String> {
+    let Some((integrated, device, vk)) = test_device() else {
         eprintln!("skip: no Vulkan device");
         return None;
     };
-    if integrated {
-        let need = bytes * UNIFIED_RESIDENT_FACTOR + UNIFIED_HOST_MARGIN;
-        match infr_core::hostmem::available_bytes() {
-            Some(avail) if avail >= need => {}
-            avail => {
-                eprintln!(
-                    "skip: {key} on {device}, a unified-memory device, needs {:.1} GB of free host \
-                     memory ({UNIFIED_RESIDENT_FACTOR} x the model + a {:.1} GB margin); {} free",
-                    need as f64 / 1e9,
-                    UNIFIED_HOST_MARGIN as f64 / 1e9,
-                    avail.map_or("unknown".to_string(), |a| format!("{:.1} GB", a as f64 / 1e9)),
-                );
-                return None;
-            }
+    let verdict = hostroom::host_room(integrated, bytes).and_then(|()| {
+        if resident && !integrated {
+            hostroom::resident_device_verdict(&vk, bytes)
+        } else {
+            Ok(())
         }
+    });
+    drop(vk);
+    if let Err(why) = verdict {
+        eprintln!("skip: {key} {why}, on {device}");
+        return None;
     }
     Some(device)
 }
@@ -714,22 +863,27 @@ pub fn device_for(key: &str, bytes: u64) -> Option<String> {
 /// The gate ([`gate::check`], with the runs the table's rows give the `key` model,
 /// [`gate::runs_for`]): each run within the model's rows of the CPU reference on every prompt,
 /// then the greedy check. Skips, with a printed line, without the model (failing instead under
-/// `INFR_TEST_REQUIRE_MODELS`), without a Vulkan device, and on an integrated device without the
-/// host memory for the model. Fails a run that outlives [`GATE_TIMEOUT`]. Prints every measured
+/// `INFR_TEST_REQUIRE_MODELS`), without a Vulkan device, on an integrated device without the host
+/// memory for the model, and on a discrete one without the room for a resident run of it
+/// ([`resident_device_for`]). Fails a run that outlives [`GATE_TIMEOUT`]. Prints every measured
 /// value, so a new device's numbers can be read off the log.
 pub fn gate(key: &str) {
     let _guard = watchdog(&format!("the {key} tolerance case"), GATE_TIMEOUT);
     let Some(case) = open_or_skip(key) else {
         return;
     };
-    let Some(device) = device_for(key, case.bytes) else {
+    let Some(device) = resident_device_for(key, case.bytes) else {
         return;
     };
+    let reference = reference_case(&case);
+    let cache = ref_cache();
     let t_case = std::time::Instant::now();
     let table = table_name(key);
     let runs = gate::runs_for(table).unwrap_or_else(|| panic!("no tolerance row for {table}"));
-    let verdict = gate::check(key, table, &case, &case, &runs, &mut |e| println!("{e}"))
-        .unwrap_or_else(|e| panic!("{e:#}"));
+    let verdict = gate::check_cached(key, table, &reference, &case, &runs, cache, &mut |e| {
+        println!("{e}")
+    })
+    .unwrap_or_else(|e| panic!("{e:#}"));
     for n in verdict.not_exercised() {
         eprintln!("{n}");
     }
@@ -743,6 +897,305 @@ pub fn gate(key: &str) {
         "{key} is outside the GPU tolerance of the CPU reference:\n  {}",
         failures.join("\n  ")
     );
+}
+
+/// The text of the deep case's prompt: a frozen concatenation of files of this repository, its
+/// first line naming them and the commit they were taken at. Real text, not a repetition: a
+/// prompt that repeats itself turns attention into copying, whose confident rows hide errors.
+pub const DEEP_TEXT: &str = include_str!("../fixtures/deep_context.txt");
+
+/// The deep case's prompt for `model`: the first [`gate::deep_prompt_len`]`(depth)` tokens of
+/// [`DEEP_TEXT`].
+///
+/// # Panics
+///
+/// When the text is shorter than that in `model`'s tokens, naming both lengths.
+pub fn deep_prompt(model: &SeamModel, depth: usize) -> Vec<u32> {
+    let mut ids = model.encode(DEEP_TEXT).expect("encode the deep text");
+    let want = gate::deep_prompt_len(depth);
+    assert!(
+        ids.len() >= want,
+        "the deep text is {} tokens of this model, short of the {want} a depth of {depth} needs",
+        ids.len()
+    );
+    ids.truncate(want);
+    ids
+}
+
+/// The deep case of a [`MODELS`] key ([`open_case`] with its prompts replaced by
+/// [`deep_prompt`] at `depth`, scored on its tail of [`gate::DEEP_TAIL`] rows), or `None` when
+/// the model is not downloaded.
+pub fn open_deep_case(key: &str, depth: usize) -> Option<Case> {
+    let mut case = open_case(key)?;
+    make_deep(&mut case, depth);
+    Some(case)
+}
+
+/// Turn `case` into its deep case at `depth`: [`deep_prompt`] its one prompt, scored on its tail
+/// of [`gate::DEEP_TAIL`] rows, with no chat prompt.
+pub fn make_deep(case: &mut Case, depth: usize) {
+    case.prompts = vec![deep_prompt(&case.model, depth)];
+    case.chat_prompt = None;
+    case.tail = Some(gate::DEEP_TAIL);
+}
+
+/// An upper bound on the KV cache `case`'s longest prompt and its decode steps take, in bytes:
+/// every layer at full attention with f32 rows of the wider head, so that no format, sliding
+/// window or recurrent layer makes the bound short.
+pub fn kv_upper_bytes(case: &Case) -> u64 {
+    let c = case.model.config();
+    let ctx = case.prompts.iter().map(Vec::len).max().unwrap_or(0) + N_DECODE;
+    let row = c.n_layer * 2 * c.n_kv.max(c.n_kv_swa) * c.head_dim.max(c.head_dim_swa) * 4;
+    (ctx * row) as u64
+}
+
+/// Whether the host has the memory for a deep case of `case` on a device that is `integrated`
+/// or not, with `available` and `total` the host's memory: the CPU reference holds the model
+/// ([`hostroom::UNIFIED_RESIDENT_FACTOR`] per file byte) and its KV cache at depth
+/// ([`kv_upper_bytes`]) and so does a run on an integrated device, whose memory is the host's;
+/// both hold their logit rows; and [`hostroom::unified_host_margin`] stays free for the other
+/// sessions on the machine. Unlike the short prompts' rule this holds on a discrete device too,
+/// for the reference's sake. `Err` says why not.
+pub fn deep_host_verdict(
+    case: &Case,
+    integrated: bool,
+    available: Option<u64>,
+    total: Option<u64>,
+) -> Result<(), String> {
+    let one = deep_reference_bytes(case);
+    let rows = (gate::DEEP_TAIL + N_DECODE) * case.model.config().vocab * 4;
+    let need =
+        one * (1 + u64::from(integrated)) + 2 * rows as u64 + hostroom::unified_host_margin(total);
+    let gb = |b: u64| b as f64 / 1e9;
+    match available {
+        None => Err("no figure for free host memory, so nothing shows the deep case fits".into()),
+        Some(a) if a < need => {
+            Err(format!(
+            "the deep case needs {:.1} GB of host memory (the reference{}: model and KV at depth, \
+             the logit rows, the margin); {:.1} GB available",
+            gb(need),
+            if integrated { " and the device run" } else { "" },
+            gb(a)
+        ))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// The device a deep case of the `key` model runs on, named; `None`, with a printed `skip:`
+/// line, without a Vulkan device, without the host memory for `refs` CPU references of `case` at
+/// depth beside the run ([`deep_host_verdict`] per reference), or without the device room for a
+/// resident run ([`resident_device_for`]). Checked before anything runs.
+pub fn deep_device_for(key: &str, case: &Case, refs: u64) -> Option<String> {
+    let Some((integrated, device, vk)) = test_device() else {
+        eprintln!("skip: no Vulkan device");
+        return None;
+    };
+    drop(vk);
+    let host = deep_host_verdict(
+        case,
+        integrated,
+        infr_core::hostmem::available_bytes()
+            .map(|a| a.saturating_sub((refs - 1) * deep_reference_bytes(case))),
+        infr_plat::mem::total(),
+    );
+    if let Err(why) = host {
+        eprintln!("skip: {key} {why}, on {device}");
+        return None;
+    }
+    resident_device_for(key, case.bytes)
+}
+
+/// What one CPU reference of `case` at depth holds in host memory, as [`deep_host_verdict`]
+/// prices it: the model ([`hostroom::UNIFIED_RESIDENT_FACTOR`] per file byte) and its KV cache
+/// ([`kv_upper_bytes`]).
+pub fn deep_reference_bytes(case: &Case) -> u64 {
+    case.bytes * hostroom::UNIFIED_RESIDENT_FACTOR + kv_upper_bytes(case)
+}
+
+/// The longest one [`gate_deep`] call may run: a prefill thousands of tokens deep per run, on
+/// the integrated GPU most of all, where a run is minutes long.
+pub const DEEP_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90 * 60);
+
+/// The deep-context gate (`docs/gpu-tolerance.md`, "At depth"): the `key` model's prompt
+/// [`gate::DEEP_DEPTH`] tokens deep, each run of [`gate::deep_runs_for`] held to the model's
+/// [`DEEP_TABLE`](infr_llama::tolerance::DEEP_TABLE) rows on the prompt's tail and the decode
+/// after it. Skips as [`gate`] does; when the host lacks the memory for the reference and run at
+/// depth ([`deep_host_verdict`]), checked before anything runs; and when the device grants a run
+/// less KV context than the depth asks for (`gate::capacity_verdict`, each run's session sized
+/// on the device), checked before the reference is computed.
+pub fn gate_deep(key: &str) {
+    let _guard = watchdog(&format!("the {key} deep tolerance case"), DEEP_GATE_TIMEOUT);
+    if open_or_skip(key).is_none() {
+        return;
+    }
+    let case = open_deep_case(key, gate::DEEP_DEPTH).expect("the model just opened");
+    let Some(device) = deep_device_for(key, &case, 1) else {
+        return;
+    };
+    let table = table_name(key);
+    let runs = gate::deep_runs_for(table).unwrap_or_else(|| panic!("no deep row for {table}"));
+    let reference = reference_case(&case);
+    // Each run's context on this device, with the reference's model loaded as it will be during
+    // the runs, but before the reference is computed: a card whose placement cannot hold the
+    // depth would otherwise compute the reference and then overflow in the run.
+    let longest = case.prompts.iter().map(Vec::len).max().unwrap_or(0);
+    let need = infr_llama::seam::forced_want_ctx(longest, N_DECODE);
+    let first = case.prompts[0][0];
+    for (run, _) in &runs {
+        let edit = gate::gpu_config(run)
+            .unwrap_or_else(|e| panic!("{e:#}"))
+            .edit;
+        let granted = case
+            .model
+            .forced_ctx_vulkan(edit, first, need)
+            .unwrap_or_else(|e| panic!("{key} {run}: reading its KV context: {e:#}"));
+        if let Err(why) = gate::capacity_verdict(run, granted, need) {
+            eprintln!("skip: {key} {why}, on {device}");
+            return;
+        }
+    }
+    let t_case = std::time::Instant::now();
+    let verdict = gate::check_cached(
+        key,
+        table,
+        &reference,
+        &case,
+        &runs,
+        ref_cache(),
+        &mut |e| println!("{e}"),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for n in verdict.not_exercised() {
+        eprintln!("{n}");
+    }
+    let failures = verdict.failures();
+    eprintln!(
+        "time {key} deep: {:.1}s on {device}",
+        t_case.elapsed().as_secs_f64()
+    );
+    assert!(
+        failures.is_empty(),
+        "{key} at depth is outside the GPU tolerance of the CPU reference:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+/// The case the gate's CPU reference runs on: `case`'s model file loaded again under the shipped
+/// defaults, with `case`'s prompts. Nothing of the test environment's GPU configuration reaches
+/// it, so one reference serves every device and mode, and its cache key does not split by them;
+/// `infr tune check` loads its reference the same way.
+pub fn reference_case(case: &Case) -> gate::Case {
+    let path = case.model.gguf().shard_handles()[0].path.to_path_buf();
+    let model = SeamModel::load_with(&path, None, std::sync::Arc::new(EngineConfig::default()))
+        .expect("reference model load");
+    gate::Case {
+        model,
+        prompts: case.prompts.clone(),
+        chat_prompt: case.chat_prompt.clone(),
+        batched_prefill: case.batched_prefill,
+        chains: case.chains,
+        tail: case.tail,
+    }
+}
+
+/// What the gate does with the reference cache, decided from `CI` and `INFR_TOL_REFCACHE` alone
+/// ([`cache_choice`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheChoice {
+    /// Run without it, for the reason given.
+    Off(&'static str),
+    /// Remove everything it owns, then run without it.
+    Clear,
+    /// Open it in `mode`; `asked` when `INFR_TOL_REFCACHE` named the mode rather than defaulting.
+    Open { mode: Mode, asked: bool },
+}
+
+/// [`CacheChoice`] for `CI` being set (`ci`) and `INFR_TOL_REFCACHE`'s value (`setting`): off
+/// whenever `CI` is set, `on` when unset, else the named mode; an error naming the value for one
+/// it does not know.
+pub fn cache_choice(ci: bool, setting: Option<&str>) -> Result<CacheChoice, String> {
+    if ci {
+        return Ok(CacheChoice::Off("CI is set"));
+    }
+    let open = |mode| CacheChoice::Open { mode, asked: true };
+    Ok(match setting {
+        None => CacheChoice::Open {
+            mode: Mode::On,
+            asked: false,
+        },
+        Some("on") => open(Mode::On),
+        Some("verify") => open(Mode::Verify),
+        Some("refresh") => open(Mode::Refresh),
+        Some("off") => CacheChoice::Off("INFR_TOL_REFCACHE=off"),
+        Some("clear") => CacheChoice::Clear,
+        Some(other) => {
+            return Err(format!(
+                "INFR_TOL_REFCACHE={other:?}: expected off, on, verify, refresh or clear"
+            ))
+        }
+    })
+}
+
+/// Whether a cache that did not open fails the run (`true`) or lets it run without the cache: it
+/// fails only for a build with no code fingerprint when the mode was asked for by name. Anything
+/// else (a read-only or full cache directory, a lock that cannot be made, no fingerprint under
+/// the default) is the machine's, not the gate's, and runs without the cache.
+pub fn refuse_without_cache(asked: bool, has_fingerprint: bool) -> bool {
+    asked && !has_fingerprint
+}
+
+/// The reference cache the gate reads, as [`cache_choice`] decides from the environment. Opened
+/// once per process, which is when its cleanup runs; its lines go to stderr. A cache that cannot
+/// be opened is reported in one line and the gate runs without it, unless
+/// [`refuse_without_cache`] says otherwise. See `docs/gpu-tolerance.md`, "The reference cache".
+pub fn ref_cache() -> Option<&'static RefCache> {
+    static CACHE: std::sync::OnceLock<Option<RefCache>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let setting = std::env::var("INFR_TOL_REFCACHE").ok();
+            let choice = cache_choice(std::env::var_os("CI").is_some(), setting.as_deref())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let root = RefCache::default_root();
+            let (mode, asked) = match choice {
+                CacheChoice::Off(why) => {
+                    eprintln!("refcache: off, {why}");
+                    return None;
+                }
+                CacheChoice::Clear => {
+                    if let Some(root) = &root {
+                        let removed = RefCache::clear(root);
+                        eprintln!("refcache: cleared {removed} files under {}", root.display());
+                    }
+                    eprintln!("refcache: off after the clear");
+                    return None;
+                }
+                CacheChoice::Open { mode, asked } => (mode, asked),
+            };
+            let has_fingerprint = infr_llama::tolerance::oracle::fingerprint().is_some();
+            let Some(root) = root else {
+                eprintln!("refcache: OFF, no home directory to keep it under");
+                return None;
+            };
+            match RefCache::open(&root, mode, |l| eprintln!("{l}")) {
+                Ok(cache) => {
+                    eprintln!("refcache: {mode:?} at {}", root.display());
+                    Some(cache)
+                }
+                Err(e) if refuse_without_cache(asked, has_fingerprint) => {
+                    panic!("{e:#} (INFR_TOL_REFCACHE=off runs the gate without the cache)")
+                }
+                Err(e) => {
+                    eprintln!(
+                        "refcache: OFF, the cache at {} could not be opened, so every reference \
+                         is computed: {e:#}",
+                        root.display()
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// Score each run of `test` (driven on `on`) against the CPU reference's run of `reference` along
@@ -961,4 +1414,78 @@ pub fn self_check_on_a_synthetic_llama() {
         s.phases().iter().any(|(_, p)| p.kl.worst.value > 0.0),
         "production CPU matched the reference bit for bit"
     );
+}
+
+/// A tail head (`PrefillHead::From`) scores exactly the rows it names: on the CPU reference, whose
+/// rows do not depend on how they are batched, its prefill rows are the positions from its start
+/// to the frontier, and each is the every-row run's row at that position bit for bit, whether the
+/// start falls on a chunk boundary, inside a chunk or in the first chunk; the decode rows follow.
+/// A forced run with a tail head is held to a reference with the same tail, and refused against
+/// an every-row one.
+pub fn self_check_tail_head() {
+    let tmp = TempGguf::write(
+        "forced-run-tail",
+        &synthetic_llama(Fill::Quant(infr_core::DType::Q8_0)),
+    );
+    let model = SeamModel::load_with(
+        tmp.path(),
+        None,
+        std::sync::Arc::new(EngineConfig::default()),
+    )
+    .expect("synthetic model load");
+    let prompt: Vec<u32> = (0..24).map(|i| (i * 5 + 1) % 64).collect();
+    let n = 6;
+    let all = forced_reference(&model, &prompt, n);
+    let v = all.vocab;
+    // (chunk height, tail start): on a boundary, inside a chunk, inside the first chunk, the
+    // frontier row alone, and the whole prompt in one chunk.
+    for (ub, from) in [(5, 10), (5, 12), (5, 3), (5, 22), (64, 9)] {
+        let tail = model
+            .forced_logits(
+                ForcedOn::CpuReference,
+                |c| c.device.ubatch = Some(ub),
+                &prompt,
+                n,
+                PrefillHead::From(from),
+                None,
+                |s, _| all.seq[prompt.len() + s],
+            )
+            .unwrap_or_else(|e| panic!("ubatch {ub}, from {from}: {e:#}"));
+        let want: Vec<usize> = (from..prompt.len() - 1 + n).collect();
+        assert_eq!(tail.positions, want, "ubatch {ub}, from {from}");
+        assert_eq!(tail.prefill_rows, prompt.len() - 1 - from);
+        assert_same_bits(
+            &tail.logits,
+            &all.logits[from * v..],
+            v,
+            &format!("the tail from {from} at chunks of {ub}"),
+        );
+    }
+    // A forced run with a tail head is held to a reference with the same tail, which it
+    // reproduces; against an every-row reference its positions are not the reference's, and
+    // the forced run says so rather than scoring a subset.
+    let from = PrefillHead::From(12);
+    let tail = model
+        .forced_logits(
+            ForcedOn::CpuReference,
+            |_| {},
+            &prompt,
+            n,
+            from,
+            None,
+            |_, row| argmax(row),
+        )
+        .expect("tail reference");
+    assert_eq!(tail.seq, all.seq);
+    let small = |c: &mut EngineConfig| c.device.ubatch = Some(5);
+    let along = forced_with(&model, ForcedOn::CpuReference, small, from, &tail);
+    assert_same_bits(
+        &along.logits,
+        &tail.logits,
+        v,
+        "forced along the tail reference",
+    );
+    let e = gate::forced_along(&model, ForcedOn::CpuReference, small, from, &all, None)
+        .expect_err("a tail run passed against an every-row reference");
+    assert!(format!("{e:#}").contains("other positions"), "{e:#}");
 }

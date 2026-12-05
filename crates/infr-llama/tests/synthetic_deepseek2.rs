@@ -484,13 +484,7 @@ fn gpu_serial_lock() -> std::sync::MutexGuard<'static, ()> {
 /// The shipped defaults plus the GPU knobs of the environment: which GPU the Vulkan cases run on
 /// (`INFR_DEV`; unset keeps the backend's default) and [`infr_testkit::honour_env`]'s.
 fn env_cfg() -> infr_llama::EngineConfig {
-    let env = infr_llama::EngineConfig::load_from_layers(&[
-        infr_core::config::ConfigLayer::env().expect("test environment config")
-    ]);
-    let mut cfg = infr_llama::EngineConfig::default();
-    cfg.device.dev = env.device.dev;
-    infr_testkit::honour_env(&mut cfg);
-    cfg
+    infr_testkit::env_device_config()
 }
 
 fn load_with(tmp: &TempGguf, cfg: infr_llama::EngineConfig) -> infr_llama::SeamModel {

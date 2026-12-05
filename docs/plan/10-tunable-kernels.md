@@ -11,9 +11,10 @@ throwaway `glslc`/`spirv-opt` experiments (shaderc 2026.3). Tags: **[R]** read
 or run, **[I]** inferred, **[U]** unknown until measured.
 
 **S1 is done (2026-11-17):** the table, the resolver, `infr tune show/list`, the
-aliases and the fixtures exist (`crates/infr-vulkan/src/tuning/`), and every
-existing runtime value reads through them; §0 below describes the tree as it was
-scoped, and S1's section in §5 says what it found that differs.
+aliases (removed again in S13b) and the fixtures exist
+(`crates/infr-vulkan/src/tuning/`), and every existing runtime value reads
+through them; §0 below describes the tree as it was scoped, and S1's section in
+§5 says what it found that differs.
 
 ## 0. Where things stand
 
@@ -116,7 +117,7 @@ without including `wave64.glsl`.
   kernels where local size is the only, arbitrary, knob; (b) shared-memory tree
   or tiled kernels whose workgroup or tile is a real knob independent of width
   (the `native_gemm_mmq_*` family, `native_gemm_dp4a_kq`, `native_gemm_fma`,
-  the tree GEMVs, `linear_*`, `attention_kv`, `lightning_indexer`
+  the tree GEMVs, `linear_*`, `attn_kv`, `lightning_indexer`
   and others).
 
 **Where GCN loses time today [I]:** workgroups of 64 or more already fill each
@@ -243,7 +244,7 @@ id = "amd-rdna3-amdwin"
 match = { vendor = "amd", arch = "AmdRdna3", driver = "AMD_PROPRIETARY" }
 verified = "maintainer"            # or "contributor"
 source = { by = "…", device = "…", driver = "…", date = "…", command = "…", evidence = "…" }
-params = { "gemv_sg.nr" = 2, "mmv_mw.warps@q4_k" = 1 }
+params = { "gemv_sg.nr" = 2, "mmv_mw.decode_int8@q4_k" = false }
 ```
 
 Tests: schema; every parameter exists and is in range; every row names a vendor
@@ -254,6 +255,42 @@ for fixture devices (the two local GPUs under each driver, a GCN card, Intel,
 NVIDIA, unknown) against checked-in files. A PR adding a row may only change the
 snapshots of fixtures its key matches: "a row cannot change defaults for
 hardware it does not name", made mechanical.
+
+### 3.7 Ladder values
+
+Some parameters are not one number: the best value moves as the work grows.
+`attn_split.decode_gqa_heads` is the first — one query head a workgroup while a
+layer's K/V fits the GPU's last-level cache, more past it. Such a parameter
+resolves to a **ladder** (`crates/infr-vulkan/src/tuning/ladder.rs`): steps from
+a threshold to a value, written `value@threshold;value@threshold;…`, e.g.
+`1@0;2@1;4@4`. A threshold is a multiple of the parameter's unit and may be a
+decimal to three places; the first is 0 and they ascend. `auto` selects the
+parameter's built-in ladder, and a fixed number sets every step alike. Steps are
+separated by `;` because the tuning lists (`INFR_TUNE`, the `--set` list) split
+their entries on `,`.
+
+The typed value is `ladder::Schedule` (`Auto | Fixed | Ladder`). A consumer
+evaluates it with the live measurement and the unit:
+`Schedule::eval(&builtin, measure, unit)` returns the step in force.
+`attn_decode_gqa_heads` passes the layer's K and V bytes together and
+`device.llc_bytes` as the unit; a later adopter can pass a depth in tokens
+(unit 1) or a model size. The value is a string parameter (`Ty::Schedule`), so a
+row, the tuning file, config, `INFR_TUNE` and `--set` all carry it, it parses to
+one canonical spelling, and the tuning hash covers that spelling. A fixed value
+or a ladder at a user level overrides a row. For `attn_split.decode_gqa_heads`,
+the generic default was later promoted to `2` (cross-tier win), while `auto`
+remains selectable via `INFR_TUNE`, config, `--set`, or a table row.
+
+Tests: the parser round-trips every spelling it writes and refuses a malformed
+ladder; the evaluator's bands and unit scaling; the consumer's clamping to the
+builds that exist; and the resolved default/override/row order in
+`tuning::tests`.
+
+**Next adopters.** `attn_nc_fa.gqa_heads` (prefill; the recorder knows the
+prefix length and layer dims, and a prefill forward is recorded per execute, so
+no replay tape to re-record), then the decode chunk
+(`attn_split.decode_min_chunk`), the prefill flash tile and the GEMM split-K
+picks.
 
 ## 4. Verification
 
@@ -292,7 +329,7 @@ Each is green on Linux and Windows CI and needs no macOS verification.
 | S7  | Class 2 batch B: norms, softmax, quantization (`quant_q8`'s blocks per workgroup as the one-source group-count exemplar)                                                                                             | as S6                                                                                                                       |
 | S8  | Class 2 batch C: the small-workgroup DeltaNet kernels                                                                                                                                                                | Qwen3.5-0.8B; GCN gated                                                                                                     |
 | S9  | Rows for the two local GPUs from sweeps of everything converted so far, native 32 against native 64 against unpinned included                                                                                        | the protocol below                                                                                                          |
-| S10 | Split today's tuned values from the generic defaults (the only slice that changes behaviour, and only for hardware no row matches)                                                                                   | snapshots for the two local GPUs byte-unchanged; `infr tune show --json` and kernel-name lists identical on both            |
+| S10 | **Moved to plan 20.** Split today's tuned values from the generic defaults (the only slice that changes behaviour, and only for hardware no row matches)                                                             | snapshots for the two local GPUs byte-unchanged; `infr tune show --json` and kernel-name lists identical on both            |
 | S11 | Class 3: the attention split family (chunk policy as push constants read by `attn_live`, `SC_MAX`, workgroup size, the per-key reduction width)                                                                      | parity; the deep-context shapes of B15                                                                                      |
 | S12 | Class 5b in batches, as Intel or NVIDIA numbers ask for it                                                                                                                                                           | parity; perf guard                                                                                                          |
 
@@ -302,15 +339,15 @@ them becomes a variant parameter in the table (S1, S10).
 **What S1 found.** Values migrated (`tuning::families`, `infr tune list`):
 `device.sg_pref` (the capability rule; alias `INFR_SG`); `gemv.variant`,
 `gemv_rm.*`, `gemv_sg.*`, `gemv_id_sg.enabled` (the `[kernels.vulkan.gemv]`
-group); `mmv_mw.warps@dtype` (per-format default, alias `mmv_mw_warps`);
-`mmv_mrow.o4_max_in_f` / `o4_all_widths` (the four-outputs GEMV rule: below 2048
-wide, or every width on an integrated GPU — not in the plan's list);
-`attn_flash.*` and `attn_pv.*` (the fixed count, `flash_min_rows`, `flash_bm32`
-and the split policy's five constants, one policy for the two flash sites and
-the PV site, which compute the same function); `attn_canvas.chunks`;
-`moe.small_m`; `split_k.fixed_grid` / `fill_per_cu` / `scale_by_cu`;
-`gemm_i8cm_kq.enabled` and `l_fill_per_cu` (the large-tile fill, not in the
-plan's list); `rmsnorm.wide` / `wide_min_dim`. Reported as `fixed`:
+group); `mmv_mw.warps@dtype` (per-format default, alias `mmv_mw_warps`; both
+deleted since, S13b and S13d); `mmv_mrow.o4_max_in_f` / `o4_all_widths` (the
+four-outputs GEMV rule: below 2048 wide, or every width on an integrated GPU —
+not in the plan's list); `attn_flash.*` and `attn_pv.*` (the fixed count,
+`flash_min_rows`, `flash_bm32` and the split policy's five constants, one policy
+for the two flash sites and the PV site, which compute the same function);
+`attn_canvas.chunks`; `moe.small_m`; `split_k.fixed_grid` / `fill_per_cu` /
+`scale_by_cu`; `gemm_i8cm_kq.enabled` and `l_fill_per_cu` (the large-tile fill,
+not in the plan's list); `rmsnorm.wide` / `wide_min_dim`. Reported as `fixed`:
 `attn_split.*` (`ATTN_SPLIT`, which `attn_live.comp` computes too),
 `mla.sg_width`, `quant_q8.blocks_per_wg`. The two rules measured on one driver
 (the split-K CU scaling and the int8 coopmat K-quant GEMM, both
@@ -320,21 +357,61 @@ change because the rows match exactly the devices the old driver check did.
 Everything else is a derive function, because it follows from a capability
 (`sg_pref`, the integrated-GPU `o4` rule) or is a plain constant.
 
-Differences from the plan as written: `mmv_mw.warps` reaches no dispatch today
-(`adapter::unified_mmv_row1` is always true, so the decode takes
+Differences from the plan as written: `mmv_mw.warps` reached no dispatch (S13d
+deleted it; `adapter::unified_mmv_row1` was always true, so the decode takes
 `native_mmv_mrow` at rows=1 and `native_mmv_mw` is never dispatched; the plan
 and the old docs said WARPS still affected Intel). The device facts S1 gathers
 omit the required-subgroup-size stages, the compute workgroup limits,
 `maxComputeWorkgroupSubgroups` and the cooperative-matrix shapes: no S1 rule
 reads them, and S3's validation is where they are needed. Feature switches that
 pick a tier on or off for A/B (`gemm_warp`, `mmv_o4`, `mrow`, `mla_sg`, …) stay
-config switches, not parameters. Inline thresholds S1 did NOT migrate, because
-no device rule chooses them today and each is a measurement away from mattering:
+config switches, not parameters (superseded by S13: the owner asked on
+2026-11-29 for every kernel and perf switch to be a tuning parameter, and for no
+aliases to be kept before 1.0). Inline thresholds S1 did NOT migrate, because no
+device rule chooses them today and each is a measurement away from mattering:
 `MMV_MIN_ELEMS`, the `2 << 20` mmv_mw floor, `WIDE_GRID_MIN` (an occupancy
 number like split-K's window), the `DENSE_SMALL_TILE_*` bands,
 `DP4A_KQ_MIN_ROWS`, the split-K clamp of 8, and the integrated ubatch rows and
 submit splitter (not kernel parameters); the flash tile's shared-memory pick is
 a limit, not a choice. `docs/backlog.md` B-HWDET-NO-ARCH-BUCKET lists them.
+
+**S13: every kernel and perf switch through `INFR_TUNE`, with no aliases.** An
+audit of every `INFR_*` read on 2026-11-29 found the kernel switches split three
+ways: tuning parameters, aliases of them (22 config paths in `TUNE_ALIASES`),
+and plain `kernels.vulkan.*` config keys that `infr tune show` and the tuning
+hash never see. The tolerance harness saw only part of the environment:
+`carry_gpu_knobs` in `crates/infr-testkit/src/gpu_env.rs` copied `force_wave64`,
+the rows switch, the coopmat and int8-dot masks, the aliases and the `INFR_TUNE`
+entries, and test helpers read `INFR_DEV` raw. Since S13a it also carries the
+tuning file, the disabled rows and the f16 mask, the rows switch only when the
+environment sets it, and the helpers read `INFR_DEV` (and the CPU goldens'
+`INFR_CPU_OP_HASH` and `INFR_CPU_MAX_TIER`) through the config's environment
+layer; the plain `kernels.vulkan.*` keys still do not reach it. Pre-1.0 there is
+no backward compatibility (`AGENTS.md`), so each slice deletes the old key, env
+variable and manifest row outright, adds the parameter, regenerates the
+snapshots, adds a default-and-override test over the fixtures plus a test that
+the removed variable is not read, a GPU bit-identity test for an A/B switch (or
+tolerance rows where it changes accuracy), and the docs, with a `Breaking` entry
+for anything v0.3.0 shipped. In order:
+
+| #    | Slice                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S13a | **Done.** `honour_env` carries `INFR_TUNE_FILE`, `INFR_TUNE_DISABLE` and `INFR_NO_F16`; test helpers read `INFR_DEV` through the env layer                                                                                                                                                                                                                                                                                                                                                                    |
+| S13b | **Done.** The 22 aliases and the alias machinery are removed; the dead `mmv_mw.warps@dtype` parameter moves to S13d                                                                                                                                                                                                                                                                                                                                                                                           |
+| S13c | `nc_fa` → `attn_nc_fa.enabled`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| S13d | The gate's int8 set: `gemm.mmq`, `mmv_mrow.enabled`, `mmv_mw.decode_int8@dtype` (today's per-format vendor policy as its default), and delete the dead `mmv_mw.warps@dtype` in the same slice. **Partly done:** `mmv_mw.decode_int8@dtype` replaces `kernels.vulkan.mmv_mw` / `INFR_MMV_MW` (the old unset set as its default, the gate's Float class pins it off), and `mmv_mw.warps@dtype` is deleted with the dead `linear_mmv_mw` arms and `unified_mmv_row1`. `gemm.mmq` and `mmv_mrow.enabled` are open |
+| S13e | Delete `mmv_o4` (the `o4_*` parameters already express it); the mrow sub-switches `mmv_mrow.m4`, `.m16`, `.int8`, `.decode`, `.fuse_quant`                                                                                                                                                                                                                                                                                                                                                                    |
+| S13f | GEMM tiles: a `gemm_tile` family (`warp`, `wide`, `small_bm`, `bm16`, `direct_a`, `mmq_fallback`)                                                                                                                                                                                                                                                                                                                                                                                                             |
+| S13g | Attention: `attn_flash.warp`/`stage`/`dequant`/`kv_bda`, `attn_pv.qk_warp`/`warp`, `attn_split.mrows` with its thresholds, `decode_spec`, `hd_spec`, `kv_inline`, `mla.sg` (tolerance, not bit-identical)                                                                                                                                                                                                                                                                                                     |
+| S13h | DeltaNet: `deltanet.chunked`, `.split_prep`, `.seq_scan` (and `dn_chunk_scan`'s documented polarity checked against the code)                                                                                                                                                                                                                                                                                                                                                                                 |
+| S13i | Fold `device.submit_dispatches` into `submit.initial_dispatches`, once a `0` kill switch is shown to be expressible                                                                                                                                                                                                                                                                                                                                                                                           |
+| S13j | The f32 GEMV switches and the default-off coopmat opt-ins                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+
+Stay config, not tuning: the device masks applied before tuning resolves
+(`coopmat`, `f16`, `i8_dot`, `force_wave64`, `push_desc`), graph switches read
+across backends (`no_replay`, `gpu_pos`, `fuse_add`, `qkv_fuse`,
+`gated_rmsnorm`, `spec.*`), the Metal and CPU switches (no tuning layer there),
+and paths, budgets, profiling, debug and serving.
 
 **S9 protocol.** Quiet machine: run the baseline five times interleaved first
 and abort if its spread exceeds 3%. Warm pipeline cache; discard the first
@@ -353,6 +430,11 @@ rejected for existing devices.
 
 S1 migrates everything verbatim; S10 is where generic defaults move, after the
 rows for the hardware they were tuned on hold the old values.
+
+**Superseded by [plan 20](20-reference-kernels.md)** (2026-11-29): the generic
+default of every kernel choice becomes the most accurate kernel, not a
+correctness-neutral one, after today's tuned values become rows. The table below
+is kept as the record of what S1 found.
 
 | Value today                                          | Tuned on                   | Generic default proposed                                              |
 | ---------------------------------------------------- | -------------------------- | --------------------------------------------------------------------- |

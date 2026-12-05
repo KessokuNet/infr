@@ -98,6 +98,11 @@ e.g. `infr run unsloth/Qwen3-14B-GGUF:Q4_K_M`). Models share the standard
 **HuggingFace Hub cache** (`~/.cache/huggingface/hub`) with llama.cpp and
 `huggingface_hub` — one download, used by both.
 
+**Pre-1.0: no backward compatibility.** Until 1.0, any release may rename or
+remove a config key, `INFR_*` variable, CLI flag, tuning parameter, API or file
+format without keeping the old one working: there are no aliases or deprecation
+periods. Each such change is listed under `Breaking` in `CHANGELOG.md`.
+
 ## Supported models
 
 All run on the Vulkan GPU backend unless noted. The chat template (turn markers,
@@ -203,17 +208,18 @@ ctx = "32k"
 type_k = "q8_0"
 
 [kernels.vulkan]
-flash_splits = 2
 gemm_warp = false     # the file speaks the POSITIVE field names
 ```
 
-**Every documented `INFR_*` variable still works** — nothing was renamed; the
-variables now feed the same resolved value the file and the flags do. Knobs
-without a dedicated flag are reachable with `--set <config.path>=<value>`, which
-takes the same paths as the file:
+**The `INFR_*` variables feed the same resolved value the file and the flags
+do.** The Vulkan kernel numbers (split counts, thresholds, rows per workgroup,
+subgroup pins) are tuning parameters, set through `INFR_TUNE` or
+`[kernels.vulkan.tune]`; see [`docs/config.md`](docs/config.md). Knobs without a
+dedicated flag are reachable with `--set <config.path>=<value>`, which takes the
+same paths as the file:
 
 ```bash
-infr bench "$M" -p 512 -n 0 --set kernels.vulkan.flash_splits=2
+infr bench "$M" -p 512 -n 0 --set kernels.vulkan.tune.attn_flash.splits=2
 ```
 
 Where a bespoke flag and a `--set` name the same field, the flag wins and says
@@ -266,32 +272,90 @@ a per-request OpenAI `temperature`/`top_p` still overrides them. See
 [Configuration](#configuration).
 
 Per-request sampling fields: `temperature`, `top_p`, `top_k`, `min_p`, `seed`,
-`presence_penalty`, `frequency_penalty`, `repeat_penalty`, `logit_bias`, `stop`,
-`max_tokens` / `max_completion_tokens`, and `logprobs` / `top_logprobs`. `n` above 1
-is not supported and answers `400`. The thinking switches are `reasoning_effort`
+`presence_penalty`, `frequency_penalty`, `repeat_penalty`, `logit_bias`, `stop`
+and `max_tokens` / `max_completion_tokens`. `n` above 1 is not supported and
+answers `400`.
+
+The thinking switches are `reasoning_effort`
 (`none` / `minimal` / `low` / `medium` / `high`) and `think`, and above `none` each
 level is a token budget the engine enforces: it counts the think block's tokens and
 forces the template's own close when they run out, so `low` really is shorter than
-`high`. `think_max_tokens` overrides the number for one request. Log probabilities are returned by the dense seam
-(Vulkan, CPU, reference Metal) on `/v1/chat/completions` and `/v1/completions`, in
-the OpenAI shapes, streaming and non-streaming; `top_logprobs` defaults to 20 when
-`logprobs` is true, as in llama.cpp. A backend with its own decode loop (diffusion,
-speculative Metal) answers `400` for `logprobs` instead of omitting the data.
+`high`. `think_max_tokens` overrides the number for one request.
+`logprobs` and `top_logprobs` work on both `/v1/chat/completions` and
+`/v1/completions`. `logprobs: true` returns each returned token's log
+probability and, up to `top_logprobs` (20 when absent, none at `0`), its most
+likely alternatives, in the chat shape (`choices[].logprobs.content[]` with
+`token`, `bytes`, `logprob`, `top_logprobs` and an `id`) on both routes: on
+`/v1/completions` as well, rather than the legacy `tokens`/`token_logprobs`
+arrays. `/v1/completions` also accepts that route's original spelling, an
+integer `"logprobs": 5`, as the count; `"logprobs": 0` returns the entries with
+no alternatives. The numbers are the log-softmax of the model's logits row after
+`logit_bias` and the penalties, before temperature and the truncating samplers
+(`top_k`, `top_p`, `min_p`), so they do not move with `temperature`. llama.cpp's
+server reports from the raw logits instead, without bias or penalties, so the
+two differ on a request that carries either. A value with no finite logarithm is
+reported as the lowest finite float, as llama.cpp does, not as `null`.
+
+The entries cover exactly the returned text. On the chat route that is
+`content`: reasoning, the `<think>` markers and a parsed tool call get no
+entries, while prose before, between and after calls keeps its tokens' entries.
+A stop sequence's tokens get none, while a token a stop sequence cut in the
+middle keeps its entry, which names the whole sampled token. A special token the
+reply leaves out gets none. With `echo`, the echoed prompt has no entries: they
+start at the generated text (OpenAI's legacy API also scores the prompt's
+tokens; this server does not). Streamed, each chunk carries the entries of the
+tokens whose text it carries.
+
+A request that asks for them reads the full logits row back on the host every
+token, which turns off GPU sampling and the MTP draft loop for that request. It
+is slower; greedy output is the same, and a sampled request draws from the same
+distribution, but on a backend that samples on the GPU or runs MTP it may not
+reproduce the tokens a seed gives without `logprobs`. A backend that cannot
+report them (the Metal backends served on macOS, and diffusion models) answers
+`400` naming `logprobs`, and so does a grammar-constrained request
+(`tool_choice` or `response_format`), whose constrained decode has no tap.
+
+`POST /v1/completions` serves the same models through the legacy text-completion
+shape: a raw prompt continued as text, with no chat template, which is what FIM
+(`<|fim_prefix|>…`) and autocompletion clients speak. It takes `prompt` as a
+string or a one-element array, plus `stream`, `stop`, `echo`,
+`stream_options.include_usage` and the sampling fields above, `logit_bias`
+included; `-1` for `max_tokens` or `seed` means unset, as on the chat route, and
+`user` is accepted and ignored. A prompt that comes to no tokens at all (empty
+text on a model that adds no BOS), or one longer than the model's context,
+answers `400` naming `prompt`. `suffix`, token-array prompts, `n` above 1 and
+`best_of` above 1 answer `400`; `logprobs` is served as described above. The
+route is always registered: no configuration key turns it off, and it sits
+behind the same API key, `Host` check and body limit as the chat route.
 
 ## Performance
 
-Measured against llama.cpp on an **AMD Radeon RX 7900 XTX** (RDNA3, Vulkan /
-RADV), every validated model × quant, both engines on matched flags. Headline:
+Measured against llama.cpp on an **AMD Radeon RX 7900 XTX** (RDNA3, 24 GB) on
+both **Linux (Mesa RADV)** and **Windows (AMD proprietary driver)** across
+shallow (`pp512`, `tg128`, `d4096`) and long-context (`16k` / `32k` loads,
+replies, short turns and whole turns) workloads, both engines on matched flags:
 
-- **`pp4@d4096`** (multi-turn ingest, the shape a coding agent actually runs) is
-  the strongest column: **34 of 35** rows. `pp512` also wins **34 of 35**.
-- **Decode** is the narrower win: **31 of 35** rows at `tg128` and **26 of 35**
-  at `tg64@d4096`, the softest column.
+- **RX 7900 XTX / Mesa RADV 26.3.1** (2026-12-02 sweep vs llama.cpp `89a6a470`):
+  dense models ahead on prefill (`pp512` +7% to +48%) and short-turn ingest
+  (`pp4@d4096` +29% to +42%), decode roughly level (`tg128` -8% to +3%), and
+  `Qwen3-30B-A3B` MoE behind shallow (-11% to -6%).
+- **RX 7900 XTX / AMD Windows driver 2.0.353** (2026-12-05 sweep vs llama.cpp
+  `5676dfbe0`): **88 wins, 1 tie, 7 losses across all 96 rows** (zero clamped
+  rows) — dense models ahead on prefill (`pp512` +6% to +30%), decode (`tg128`
+  +3% to +13%, `tg256@16k`/`@32k` +28% to +86%), context loads
+  (`load@16k`/`@32k` +33% to +60%) and whole turns (+34% to +76%);
+  `Qwen3-30B-A3B` MoE wins or ties every 16k and 32k depth cell (`load@32k`
+  +26%, `tg256@32k` +255%, whole turns +11% to +137%).
 
-**The full table, the per-row footnotes, and an honest account of where infr
-loses are in [`docs/perf/results.md`](docs/perf/results.md)** (the 2026-08-03
-snapshot). One caveat lives there and matters: ratios move with _both_ engines,
-so snapshots taken against different `llama-bench` builds are not comparable.
+**The full per-device tables, raw `t/s` columns, provenance, and where infr
+loses live under [`docs/perf/devices/`](docs/perf/devices/)**
+([`rx7900xtx-radv.md`](docs/perf/devices/rx7900xtx-radv.md),
+[`rx7900xtx-amdwin.md`](docs/perf/devices/rx7900xtx-amdwin.md);
+[`docs/perf/results.md`](docs/perf/results.md) is the index). Never compare
+percentages across snapshots taken against different `llama-bench` builds or
+drivers — both engines move, so compare infr-vs-infr A/B on one tree.
+`infr bench`'s default workload matches `llama-bench` (random token ids);
+`infr bench --workload text` measures on real text instead.
 
 To reproduce or extend the numbers — `infr bench` / `infr compare --sweep`
 flag-for-flag against `llama-bench`, plus per-op GPU profiling — see
@@ -307,12 +371,14 @@ is indexed at [`docs/perf/`](docs/perf/README.md).
 ## Scope
 
 - **Format:** GGUF
-- **Models:** Llama, Qwen2/2.5, Qwen3 (dense + MoE), Gemma 3, Gemma 4 (dense +
-  E2B + 26B-A4B MoE), Qwen3.5/3.6 (dense + MoE) — all on GPU **and** the CPU
-  reference; DiffusionGemma (block text-diffusion, CPU + GPU); Llama 4 (Scout —
-  GPU by default via the paged expert cache, 37 GB Q2_K on a 24 GB card; pure
-  CPU under `--dev cpu`); BitNet b1.58 (`bitnet` and Microsoft's `bitnet-b1.58`,
-  ternary weights, CPU + GPU)
+- **Models:** Llama, Llama 4 (Scout — GPU by default via the paged expert cache,
+  37 GB Q2_K on a 24 GB card; pure CPU under `--dev cpu`), SmolLM3, ERNIE 4.5
+  (dense + MoE), Qwen2/2.5, Qwen3 (dense + MoE), Gemma 3, Gemma 4 (dense + E2B +
+  26B-A4B MoE), Qwen3.5/3.6 (dense + MoE), LFM3, DiffusionGemma (block
+  text-diffusion, CPU + GPU), BitNet b1.58 (`bitnet` and Microsoft's
+  `bitnet-b1.58`, ternary weights, CPU + GPU), and DeepSeek V1–V4 (see
+  [`docs/deepseek.md`](docs/deepseek.md)) — all through the unified runner with
+  a CPU reference.
 - **GPU:** AMD / NVIDIA / Intel via Vulkan (cooperative-matrix matmul; older
   wave64-only AMD GCN cards such as Polaris and Vega run the same kernels on
   64-lane waves, without coopmat — verified here only by forcing that path on
@@ -379,6 +445,15 @@ Deeper design docs, backend architecture, and performance material live in
 optimization playbook, kernel coverage), [`docs/config.md`](docs/config.md) (the
 configuration reference), [`docs/metal.md`](docs/metal.md) and
 [`docs/igpu.md`](docs/igpu.md) (backends).
+
+## Acknowledgments
+
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT) — inspiration and
+  reference implementation for the GGUF format, model architectures,
+  quantization layouts, and the `llama-bench` performance oracle.
+- **[Prism ML / Bonsai](https://github.com/PrismML-Eng/llama.cpp)** (MIT) —
+  reference implementation for ternary/1-bit quantization (`Q2_0`) and the
+  Bonsai model family.
 
 ## License
 

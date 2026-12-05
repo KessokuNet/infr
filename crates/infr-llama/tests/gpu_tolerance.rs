@@ -17,6 +17,10 @@
 #[path = "support/forced.rs"]
 mod forced;
 
+/// The reference cache's tests on synthetic models (`infr_llama::tolerance::oracle`).
+#[path = "support/oracle.rs"]
+mod oracle;
+
 /// The planted-bug demonstrations, built only with the `mutations` feature.
 #[cfg(feature = "mutations")]
 #[path = "planted/mod.rs"]
@@ -31,6 +35,62 @@ fn forced_run_reproduces_the_cpu_reference_on_every_path() {
 fn forced_run_reads_back_and_takes_a_routing_on_the_cpu() {
     forced::self_check_on_a_synthetic_moe();
 }
+
+#[test]
+fn forced_run_scores_exactly_the_tail_it_names() {
+    forced::self_check_tail_head();
+}
+
+/// The deep case's host-memory check refuses a host without the room and admits one with it, on
+/// a discrete device and more so on an integrated one, whose run holds a second copy.
+#[test]
+fn the_deep_host_check_refuses_a_host_without_the_room() {
+    let mut case = forced::open_case("synthetic-f32").expect("synthetic model");
+    case.prompts = vec![(0..4096).map(|i| (i % 64) as u32).collect()];
+    let total = Some(64 << 30);
+    // The least free memory the check admits, by bisection.
+    let need = |integrated| {
+        let ok = |a| forced::deep_host_verdict(&case, integrated, Some(a), total).is_ok();
+        let (mut lo, mut hi) = (0u64, u64::MAX);
+        // A check that admitted no memory at all, or refused all of it, could not go either way.
+        assert!(
+            ok(hi) && !ok(lo),
+            "the check does not depend on the memory free"
+        );
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if ok(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    };
+    let (discrete, integrated) = (need(false), need(true));
+    assert!(forced::deep_host_verdict(&case, false, None, total).is_err());
+    assert!(
+        integrated > discrete,
+        "an integrated device needs no more: {integrated} against {discrete}"
+    );
+}
+
+/// The deep case's text is the frozen one: a byte changed, or a checkout that turned its line
+/// ends into CRLF, makes it another prompt than the one its rows were measured on.
+#[test]
+fn the_deep_text_is_the_frozen_one() {
+    use sha2::{Digest, Sha256};
+    let text = forced::DEEP_TEXT;
+    assert!(!text.contains('\r'), "the deep text has CR line ends");
+    let digest: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(digest, DEEP_TEXT_SHA256, "the deep text changed");
+}
+
+/// SHA-256 of `tests/fixtures/deep_context.txt` as committed.
+const DEEP_TEXT_SHA256: &str = "65254c1eaae79ce8b9a2fc929fc78d35c21c6eccf1aaa50897da9b70ab790763";
 
 /// A measurement, not a gate: CPU production and every Vulkan configuration against the CPU
 /// reference on the models named in `INFR_TOL_MODELS` (keys of [`forced::MODELS`]), printed as one
@@ -184,7 +244,8 @@ fn gpu_seam_tolerance_goes_red_on_a_scaled_weight() {
 
 /// The prefill head the harness adds is a vocabulary-wide GEMM production never runs; it must not
 /// change anything else: the decode rows, which read the KV the prefill wrote, are bit-identical
-/// with the head on every row, on each chunk's last row (`INFR_TOL_HEAD=last`) and off.
+/// with the head on every row, on each chunk's last row (`INFR_TOL_HEAD=last`), on a tail that
+/// starts inside a chunk (the deep case's) and off.
 /// The chunk height is forced to [`forced::SMALL_UBATCH`] so the prompt spans several chunks and
 /// the first decode row follows a multi-chunk prefill.
 #[test]
@@ -209,8 +270,26 @@ fn gpu_seam_tolerance_prefill_head_leaves_decode_unchanged() {
     );
     let small_chunks =
         |c: &mut infr_llama::EngineConfig| c.device.ubatch = Some(forced::SMALL_UBATCH);
+    // A tail head is held to a reference with the same tail (a forced run scores exactly the
+    // reference's positions); the CPU reference's rows, and so its greedy tokens, are the same
+    // whichever rows its head ran over.
+    let tail = PrefillHead::From(ids.len() - 2 - forced::SMALL_UBATCH - forced::SMALL_UBATCH / 2);
+    let r_tail = case
+        .model
+        .forced_logits(
+            ForcedOn::CpuReference,
+            |_| {},
+            ids,
+            forced::N_DECODE,
+            tail,
+            None,
+            |_, row| forced::argmax(row),
+        )
+        .expect("the reference's tail run");
+    assert_eq!(r_tail.seq, r.seq, "the tail reference fed other tokens");
     let decode = |head| {
-        let g = forced::forced_with(&case.model, ForcedOn::Vulkan, small_chunks, head, &r);
+        let reference = if head == tail { &r_tail } else { &r };
+        let g = forced::forced_with(&case.model, ForcedOn::Vulkan, small_chunks, head, reference);
         let v = g.vocab;
         g.logits[g.prefill_rows * v..]
             .iter()
@@ -233,7 +312,7 @@ fn gpu_seam_tolerance_prefill_head_leaves_decode_unchanged() {
         "two runs WITHOUT the prefill head differ (first at decode row, token {again:?}): the \
          GPU decode is not deterministic here"
     );
-    for head in [PrefillHead::All, PrefillHead::LastOfChunk] {
+    for head in [PrefillHead::All, PrefillHead::LastOfChunk, tail] {
         let d = first_diff(&decode(head));
         assert!(
             d.is_none(),
@@ -251,9 +330,12 @@ fn gpu_seam_tolerance_prefill_head_leaves_decode_unchanged() {
 const INT8_KERNEL_MARKERS: &[&str] = &["mmq", "i8", "dp4a", "quant_q8", "native_mmv"];
 
 /// The Float class is int8-free: a Float run of a quantized model builds no int8-activation
-/// kernel, while the shipped configuration on the same model does (so the check can fail).
-/// Kernels are built lazily, when first recorded, so the built set is a superset of what ran and
-/// the negative check is the conservative one.
+/// kernel, while the shipped configuration on the same model does (so the check can fail), taken
+/// with the packed int8 dot set on over a table row that turns it off (`forced::int8_on`). On a
+/// device whose shipped run builds no int8 kernel either (the fp32 K-quant GEMV and GEMM on, no
+/// coopmat), the check above could not fail; there the Float switches must change nothing, so the
+/// two runs build the same kernels. Kernels are built lazily, when first recorded, so the built
+/// set is a superset of what ran and the negative check is the conservative one.
 #[test]
 #[ignore = "needs Qwen3-0.6B Q4_K_M and a Vulkan GPU"]
 fn gpu_seam_tolerance_float_runs_build_no_int8_kernel() {
@@ -273,16 +355,146 @@ fn gpu_seam_tolerance_float_runs_build_no_int8_kernel() {
     }
     let r = forced::forced_reference(&case.model, &case.prompts[1], 4);
     let int8 = |k: &str| INT8_KERNEL_MARKERS.iter().any(|m| k.contains(m));
-    let shipped = forced::forced(&case.model, ForcedOn::Vulkan, |_| {}, &r).kernels;
+    let shipped = forced::forced(&case.model, ForcedOn::Vulkan, forced::int8_on, &r).kernels;
     let float = forced::forced(&case.model, ForcedOn::Vulkan, forced::vulkan_float, &r).kernels;
     eprintln!("shipped: {shipped:?}\nfloat: {float:?}");
-    assert!(
-        shipped.iter().any(|k| int8(k)),
-        "the shipped run built no int8 kernel, so this check cannot fail: {shipped:?}"
-    );
     let bad: Vec<_> = float.iter().filter(|k| int8(k)).collect();
     assert!(bad.is_empty(), "the Float run built int8 kernels: {bad:?}");
+    if !shipped.iter().any(|k| int8(k)) {
+        eprintln!(
+            "this device's shipped run builds no int8 kernel: the two classes run the same \
+             kernels here, and the check above could not have failed"
+        );
+        assert_eq!(
+            shipped, float,
+            "the Float switches changed kernels on a device whose shipped run is int8-free"
+        );
+    }
 }
+
+/// The tuning parameter `mmv_mw.moe_float`, on as shipped, changes a routed-expert model's one-row
+/// `Linear`s and nothing else: on ERNIE-4.5-21B-A3B the shipped run builds exactly the kernels
+/// `gpu-dense-decode-float` (`mmv_mw.decode_int8` pinned off) builds and gives the same logits
+/// bits; on Qwen3-0.6B (dense) it builds the kernels of `gpu-moe-decode-int8` (the parameter off)
+/// and gives its bits. Whether this device runs int8 decode GEMVs at all is read off the dense
+/// model's shipped run, which neither switch reaches: where it builds one, each model's
+/// `gpu-moe-decode-int8` run must build one too and `gpu-dense-decode-float` must build other
+/// kernels, so neither comparison passes by an edit doing nothing; where it builds none
+/// (`gemv.kq_fma` on), the switches have nothing to turn off and the test asserts that they change
+/// no kernel instead. Without either model, or with either unable to run on the device, the whole
+/// test is skipped, saying so.
+#[test]
+#[ignore = "needs Qwen3-0.6B and ERNIE-4.5-21B-A3B Q4_K_M and a Vulkan GPU"]
+fn gpu_seam_tolerance_moe_decode_float_reaches_moe_models_only() {
+    use infr_llama::seam::{ForcedOn, PrefillHead};
+    let _guard = forced::watchdog("the MoE decode switch check", forced::GATE_TIMEOUT);
+    let edit = |name: &str| {
+        forced::DIAGNOSIS_CONFIGS
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no configuration {name}"))
+            .edit
+    };
+    // Both models or neither: a run with one of them checks only half of the claim. A missing
+    // model fails the test under `INFR_TEST_REQUIRE_MODELS` (`forced::open_or_skip`).
+    let mut cases = Vec::new();
+    // The dense model first: its shipped run says whether this device has int8 decode GEMVs.
+    for (key, moe) in [("qwen3-0.6b", false), ("ernie-21b-moe", true)] {
+        let Some(case) = forced::open_or_skip(key) else {
+            eprintln!("SKIPPED, the whole test: {key} is needed for its half of the check");
+            return;
+        };
+        if forced::device_for(key, case.bytes).is_none() {
+            eprintln!("SKIPPED, the whole test: {key} cannot run on this device");
+            return;
+        }
+        cases.push((key, moe, case));
+    }
+    let int8_gemv = |kernels: &[&str]| {
+        kernels
+            .iter()
+            .any(|k| k.starts_with(INT8_DENSE_DECODE_GEMV))
+    };
+    let mut int8_decode = None;
+    for (key, moe, case) in &cases {
+        let (key, moe) = (*key, *moe);
+        // The prompt, then its own first tokens forced: every run feeds the same sequence, and
+        // a routed-expert model follows its own routers.
+        let ids = &case.prompts[1];
+        let run = |name: Option<&str>| {
+            let g = case
+                .model
+                .forced_logits(
+                    ForcedOn::Vulkan,
+                    |c| match name {
+                        Some(n) => edit(n)(c),
+                        // The diagnosis configurations set the packed int8 dot on over a table
+                        // row that turns it off (`forced::int8_on`); the shipped run compared
+                        // with them does too.
+                        None => forced::int8_on(c),
+                    },
+                    ids,
+                    forced::N_DECODE,
+                    PrefillHead::All,
+                    None,
+                    |s, _| ids[s % ids.len()],
+                )
+                .unwrap_or_else(|e| panic!("{key}: {e:#}"));
+            let bits: Vec<u32> = g.logits.iter().map(|v| v.to_bits()).collect();
+            (bits, g.kernels)
+        };
+        let shipped = run(None);
+        let dense_float = run(Some("gpu-dense-decode-float"));
+        let moe_int8 = run(Some("gpu-moe-decode-int8"));
+        eprintln!(
+            "{key}: shipped {:?}\n  dense decode float {:?}\n  MoE decode int8 {:?}",
+            shipped.1, dense_float.1, moe_int8.1
+        );
+        if !moe {
+            int8_decode = Some(int8_gemv(&shipped.1));
+        }
+        let int8_decode = int8_decode.expect("the dense model runs first");
+        if int8_decode {
+            assert!(
+                int8_gemv(&moe_int8.1),
+                "{key}: the parameter-off run built no int8 decode GEMV where the dense model's \
+                 shipped run does: the off edit did not take effect"
+            );
+            assert_ne!(
+                dense_float.1, moe_int8.1,
+                "{key}: mmv_mw.decode_int8 = false changed no kernel, so this check cannot fail"
+            );
+        } else {
+            // The fp32 decode GEMVs (`gemv.kq_fma`) already serve every one-row Linear here.
+            eprintln!(
+                "{key}: the dense model's shipped run builds no int8 decode GEMV on this device: \
+                 `mmv_mw.decode_int8 = false` has nothing to turn off here, so it must change \
+                 no kernel"
+            );
+            assert_eq!(
+                dense_float.1, moe_int8.1,
+                "{key}: mmv_mw.decode_int8 = false changed kernels on a run with no int8 dense \
+                 decode GEMV"
+            );
+        }
+        let want = if moe { &dense_float } else { &moe_int8 };
+        assert_eq!(
+            shipped.1, want.1,
+            "{key}: mmv_mw.moe_float (shipped on) built other kernels"
+        );
+        assert!(
+            shipped.0 == want.0,
+            "{key}: mmv_mw.moe_float (shipped on) changed the logits bits"
+        );
+    }
+}
+
+/// The prefix every int8 GEMV build's name starts with (`native_mmv*`): the multi-warp
+/// (`native_mmv_mw_*`) and multi-row (`native_mmv_mrow_*`, which RADV runs at one row) builds that
+/// `mmv_mw.decode_int8 = false` moves off, and also the expert (`native_mmv_id_*`) and plain
+/// `native_mmv*` builds, which it does not. A run with none of them has no int8 decode GEMV for the
+/// switch to move. The same text is one of [`INT8_KERNEL_MARKERS`].
+const INT8_DENSE_DECODE_GEMV: &str = "native_mmv";
 
 /// What makes a kernel a cooperative-matrix prefill GEMM, by its name. Typed by hand, like
 /// [`INT8_KERNEL_MARKERS`] and with the same gap: one named otherwise would pass unseen (B207).
@@ -330,6 +542,255 @@ fn gpu_seam_tolerance_nocoopmat_runs_build_no_coopmat_gemm() {
             float, without,
             "the tier's switch changed kernels it does not name"
         );
+    }
+}
+
+// ─── the op-math report (`docs/gpu-tolerance.md`, "The op-math report") ──────────────
+
+/// One forced run of `case` per prompt in `prompts`, on its own argmax for [`OP_MATH_STEPS`]
+/// decode steps, scoring the prefill rows the gate scores: the op-math report merged over the
+/// prompts, and every kernel the runs built.
+fn op_math_runs(
+    case: &forced::Case,
+    edit: impl Fn(&mut infr_llama::EngineConfig),
+    prompts: &[usize],
+) -> (infr_core::op_math::OpMathReport, Vec<&'static str>) {
+    use infr_llama::seam::ForcedOn;
+    let mut report = infr_core::op_math::OpMathReport::default();
+    let mut kernels = Vec::new();
+    for &pi in prompts {
+        let ids = &case.prompts[pi];
+        let g = case
+            .model
+            .forced_logits(
+                ForcedOn::Vulkan,
+                &edit,
+                ids,
+                OP_MATH_STEPS,
+                case.head(ids),
+                None,
+                |_, row| infr_llama::tolerance::gate::argmax(row),
+            )
+            .unwrap_or_else(|e| panic!("prompt {pi}: {e:#}"));
+        report.merge(
+            g.op_math
+                .as_ref()
+                .expect("a Vulkan run reports its op math"),
+        );
+        for k in g.kernels {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+    }
+    (report, kernels)
+}
+
+/// Decode steps of each [`op_math_runs`] run: the report is a set, which the first steps fill.
+const OP_MATH_STEPS: usize = 4;
+
+/// The short prompt (its prefill takes the multi-row GEMVs) and the long one (the tiled GEMMs).
+const OP_MATH_PROMPTS: &[usize] = &[0, 2];
+
+/// `phase` ran a dispatch computing in int8.
+fn int8_math(phase: &infr_core::op_math::PhaseMath) -> bool {
+    use infr_core::op_math::MathClass;
+    phase
+        .linear
+        .iter()
+        .chain(&phase.attention)
+        .any(|m| m.class() == MathClass::Int8)
+}
+
+/// Every dispatch of `report`'s Linear and attention ops was either tagged with a data type or
+/// marked as doing no arithmetic, every such op had a tagged dispatch, and both phases ran
+/// Linears and attention: a report with a phase missing says nothing of it.
+fn assert_op_math_complete(what: &str, report: &infr_core::op_math::OpMathReport) {
+    let untagged: Vec<_> = report.untagged().collect();
+    assert!(
+        untagged.is_empty(),
+        "{what}: ops ran a kernel that carried no data type: {untagged:?}"
+    );
+    for (phase, p) in [("prefill", &report.prefill), ("decode", &report.decode)] {
+        assert!(
+            !p.linear.is_empty() && !p.attention.is_empty(),
+            "{what}: the {phase} phase reports no Linear or no attention: {p}"
+        );
+    }
+}
+
+/// The op-math report says what a run computed in, and holds against the kernels it built: on
+/// Qwen3-0.6B a Float run computes in no int8 data type in either phase, the shipped run does
+/// wherever it built an int8-activation kernel and does not where it built none, and no Linear or
+/// attention op of either goes untagged. Taken with the packed int8 dot set on over a table row
+/// that turns it off (`forced::int8_on`), as the int8-free kernel check is.
+#[test]
+#[ignore = "needs Qwen3-0.6B Q4_K_M and a Vulkan GPU"]
+fn gpu_seam_tolerance_op_math_float_runs_compute_in_no_int8() {
+    let _guard = forced::watchdog("the op-math float check", forced::GATE_TIMEOUT);
+    let Some(case) = forced::open_or_skip("qwen3-0.6b") else {
+        return;
+    };
+    let Some(device) = forced::device_for("qwen3-0.6b", case.bytes) else {
+        return;
+    };
+    let int8_kernel = |k: &&str| INT8_KERNEL_MARKERS.iter().any(|m| k.contains(m));
+    let (shipped, shipped_k) = op_math_runs(&case, forced::int8_on, OP_MATH_PROMPTS);
+    let (float, float_k) = op_math_runs(
+        &case,
+        |c| {
+            forced::int8_on(c);
+            forced::gpu_config_edit("gpu-float")(c);
+        },
+        OP_MATH_PROMPTS,
+    );
+    eprintln!("{device}\nshipped:\n{shipped}\nfloat:\n{float}");
+    assert_op_math_complete("shipped", &shipped);
+    assert_op_math_complete("float", &float);
+    for (phase, p) in [("prefill", &float.prefill), ("decode", &float.decode)] {
+        assert!(
+            !int8_math(p),
+            "the Float run's {phase} computed in int8: {p}"
+        );
+    }
+    let built = shipped_k.iter().any(int8_kernel);
+    let reported = int8_math(&shipped.prefill) || int8_math(&shipped.decode);
+    assert_eq!(
+        reported,
+        built,
+        "the shipped run {} an int8-activation kernel and its report {} int8: the tags and the \
+         kernels disagree",
+        if built { "built" } else { "built no" },
+        if reported { "has" } else { "has no" },
+    );
+    assert!(
+        !float_k.iter().any(int8_kernel),
+        "the Float run built int8 kernels"
+    );
+    if !built {
+        eprintln!(
+            "this device's shipped run builds no int8 kernel: the shipped report could not show \
+             int8 here"
+        );
+    }
+}
+
+/// The F16-operand tag follows the cooperative-matrix tier: on gemma-3-1b the FloatNoCoopmat run
+/// reports no F16-operand dispatch in either phase, while the Float run does on a device with the
+/// tier (its prefill GEMMs), so the check can fail there; on a device without it the two report
+/// the same data types, which is printed and is all that can be said.
+#[test]
+#[ignore = "needs gemma-3-1b-it Q4_K_M and a Vulkan GPU"]
+fn gpu_seam_tolerance_op_math_nocoopmat_reports_no_f16_operand() {
+    use infr_core::op_math::{MathClass, PhaseMath};
+    let _guard = forced::watchdog("the op-math coopmat check", forced::GATE_TIMEOUT);
+    let Some(case) = forced::open_or_skip("gemma3-1b") else {
+        return;
+    };
+    let Some(device) = forced::device_for("gemma3-1b", case.bytes) else {
+        return;
+    };
+    let f16 = |p: &PhaseMath| {
+        p.linear
+            .iter()
+            .chain(&p.attention)
+            .any(|m| m.class() == MathClass::F16Operand)
+    };
+    let edit = |name: &'static str| {
+        move |c: &mut infr_llama::EngineConfig| forced::gpu_config_edit(name)(c)
+    };
+    let (float, _) = op_math_runs(&case, edit("gpu-float"), OP_MATH_PROMPTS);
+    let (without, _) = op_math_runs(&case, edit("gpu-float-nocoopmat"), OP_MATH_PROMPTS);
+    eprintln!("{device}\nfloat:\n{float}\nwithout the tier:\n{without}");
+    assert_op_math_complete("float", &float);
+    assert_op_math_complete("without the tier", &without);
+    for (phase, p) in [("prefill", &without.prefill), ("decode", &without.decode)] {
+        assert!(
+            !f16(p),
+            "the run with the cooperative-matrix tier off computed in f16 operands in its \
+             {phase}: {p}"
+        );
+    }
+    if f16(&float.prefill) || f16(&float.decode) {
+        assert_ne!(float, without, "the tier's switch changed no data type");
+    } else {
+        eprintln!(
+            "this device's Float run reports no F16-operand dispatch: the check above could not \
+             have failed here"
+        );
+        assert_eq!(
+            (&float.prefill.linear, &float.decode.linear),
+            (&without.prefill.linear, &without.decode.linear),
+            "the tier's switch changed the Linears' data types on a device without the tier"
+        );
+    }
+}
+
+/// A configuration known to mix data types in a phase reports it: gemma-3-1b with the fp32
+/// K-quant decode GEMV forced on (`gemv.kq_fma`, `docs/backlog.md` B-OPMATH-MIXED) runs its
+/// K-quant decode Linears on the fp32 GEMVs while its Q5_0 Linears, whose rows are not whole
+/// K-quant superblocks, keep the int8 GEMV, so its decode is mixed, with both classes among the
+/// decode Linears' data types. Skipped with a printed line on a device whose decode runs no
+/// int8 kernel at all.
+#[test]
+#[ignore = "needs gemma-3-1b-it Q4_K_M and a Vulkan GPU"]
+fn gpu_seam_tolerance_op_math_reports_a_mixed_decode() {
+    use infr_core::op_math::MathClass;
+    let _guard = forced::watchdog("the op-math mixed check", forced::GATE_TIMEOUT);
+    let Some(case) = forced::open_or_skip("gemma3-1b") else {
+        return;
+    };
+    let Some(device) = forced::device_for("gemma3-1b", case.bytes) else {
+        return;
+    };
+    let (r, _) = op_math_runs(
+        &case,
+        |c| {
+            forced::int8_on(c);
+            c.kernels.vulkan.tune.pin("gemv.kq_fma", "true");
+        },
+        &[1],
+    );
+    eprintln!("{device}, gemv.kq_fma forced on:\n{r}");
+    assert_op_math_complete("gemv.kq_fma", &r);
+    if !int8_math(&r.decode) {
+        eprintln!("skip: this device's decode runs no int8 kernel, so nothing mixes with f32");
+        return;
+    }
+    let classes: Vec<MathClass> = r.decode.linear.iter().map(|m| m.class()).collect();
+    assert!(
+        classes.contains(&MathClass::F32) && classes.contains(&MathClass::Int8),
+        "the decode Linears are not int8 and f32: {}",
+        r.decode
+    );
+    assert!(r.decode.mixed(), "a mixed decode is not reported mixed");
+    assert!(r.mixed());
+}
+
+/// A measurement, not a gate: the op-math report of every configuration the gate runs
+/// ([`infr_llama::tolerance::gate::runs_for`]) on the models named in `INFR_OPMATH_MODELS`
+/// (keys of [`forced::MODELS`]), over all three prompts, one block per configuration.
+#[test]
+#[ignore = "measurement: needs cached models and a Vulkan GPU"]
+fn measure_op_math() {
+    let Ok(keys) = std::env::var("INFR_OPMATH_MODELS") else {
+        eprintln!("skip: INFR_OPMATH_MODELS unset");
+        return;
+    };
+    for key in keys.split(',') {
+        let Some(case) = forced::open_or_skip(key) else {
+            continue;
+        };
+        let Some(device) = forced::device_for(key, case.bytes) else {
+            continue;
+        };
+        let table = forced::table_name(key);
+        let runs = infr_llama::tolerance::gate::runs_for(table)
+            .unwrap_or_else(|| panic!("{table} has no row"));
+        for (name, class) in runs {
+            let (r, _) = op_math_runs(&case, forced::gpu_config_edit(name), &[0, 1, 2]);
+            eprintln!("OPMATH {key} on {device}: {name} ({class:?})\n{r}");
+        }
     }
 }
 
@@ -414,6 +875,150 @@ fn gpu_seam_tolerance_own_routing_is_the_selection_it_runs() {
     }
 }
 
+/// Paging moves expert weights; it does not change the arithmetic. On every run of the synthetic
+/// MoE's rows, a production greedy generation with every expert layer paged (`paging.cache` set,
+/// which pages the experts whatever room the device has) samples the resident generation's tokens
+/// and leaves the same KV behind: the step after it gives the same logits bit for bit, as the
+/// greedy check demands of a generation against the per-token path. The control: a paged model is
+/// never replayed, so the paged generation made no decode recording and the resident one made its
+/// one, and a generation that silently stayed resident cannot pass for a paged one. A run whose
+/// own configuration turns the replay off (`kernels.vulkan.no_replay`) leaves the control nothing
+/// to tell the two apart by, so it is left out; the static decode is held to the replayed one by
+/// `gpu_seam_tolerance_static_decode_is_the_replayed_bits`.
+/// A card short of room pages a model on its own, so while the two paths differed a model's
+/// output moved with the device's headroom.
+#[test]
+#[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+fn gpu_seam_tolerance_paged_experts_are_the_resident_bits() {
+    let _guard = forced::watchdog("the paged-experts check", forced::GATE_TIMEOUT);
+    let case = forced::open_case(forced::SYNTHETIC_MOE).expect("synthetic model");
+    if infr_testkit::gpu_or_skip(infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(
+        forced::env_cfg(),
+    )))
+    .is_none()
+    {
+        eprintln!("skip: no Vulkan device");
+        return;
+    }
+    let prompt = &case.prompts[2];
+    let runs = infr_llama::tolerance::gate::runs_for(forced::SYNTHETIC_MOE).expect("its row");
+    for (name, _) in runs {
+        let edit = forced::gpu_config_edit(name);
+        let mut probe = (**case.model.engine_config()).clone();
+        edit(&mut probe);
+        if probe.kernels.vulkan.no_replay {
+            continue;
+        }
+        let generate = |paged: bool| {
+            case.model
+                .greedy_tail_vulkan(
+                    |c: &mut infr_llama::EngineConfig| {
+                        edit(c);
+                        if paged {
+                            c.paging.cache = Some(infr_core::SizeSpec::Bytes(PAGED_CACHE));
+                        }
+                    },
+                    prompt,
+                    forced::N_DECODE,
+                )
+                .unwrap_or_else(|e| panic!("{name}, paged {paged}: {e:#}"))
+        };
+        let resident = generate(false);
+        if resident.recordings == 0 {
+            // No recording without paging.cache: the device paged the model on its own (a card
+            // whose MoE expert budget leaves the experts no room), so there is no resident run
+            // here to hold the paged one to. A resident decode that stopped replaying for another
+            // reason fails the gate's greedy check, which counts recordings, on every other device.
+            eprintln!(
+                "skip: {name}: the resident generation made no decode recording; this device \
+                 pages the synthetic MoE without paging.cache"
+            );
+            continue;
+        }
+        let paged = generate(true);
+        assert_eq!(
+            (resident.recordings, paged.recordings),
+            (1, 0),
+            "{name}: the resident generation must replay one recording and the paged one none"
+        );
+        assert_eq!(
+            paged.ids, resident.ids,
+            "{name}: paging changed the sampled tokens"
+        );
+        let differ = paged
+            .row
+            .iter()
+            .zip(&resident.row)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert!(
+            differ == 0,
+            "{name}: after a paged generation the next step's logits differ from the resident \
+             one's at {differ} of {} tokens",
+            paged.row.len()
+        );
+    }
+}
+
+/// The decode's bits do not depend on which path ran it. On the synthetic MoE and the synthetic
+/// dense model, a forced run on the static per-token decode (`kernels.vulkan.no_replay`) gives the
+/// replayed decode's logits bit for bit at every position: a decode the replay could serve takes
+/// the replay's own lowering when it runs statically. The control: the replayed run built the
+/// replay's position advance (`params_advance`) and the static run did not, so each ran its own
+/// path.
+#[test]
+#[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+fn gpu_seam_tolerance_static_decode_is_the_replayed_bits() {
+    use infr_llama::seam::{ForcedOn, PrefillHead};
+    let _guard = forced::watchdog("the static-decode check", forced::GATE_TIMEOUT);
+    if infr_testkit::gpu_or_skip(infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(
+        forced::env_cfg(),
+    )))
+    .is_none()
+    {
+        eprintln!("skip: no Vulkan device");
+        return;
+    }
+    for key in [forced::SYNTHETIC_MOE, "synthetic-f32"] {
+        let case = forced::open_case(key).expect("synthetic model");
+        let r = forced::forced_reference(&case.model, &case.prompts[2], forced::N_DECODE);
+        let run = |no_replay: bool| {
+            forced::forced_along(
+                &case.model,
+                ForcedOn::Vulkan,
+                |c: &mut infr_llama::EngineConfig| {
+                    forced::gpu_config_edit("gpu")(c);
+                    c.kernels.vulkan.no_replay = no_replay;
+                },
+                PrefillHead::All,
+                &r,
+                r.routing.as_ref(),
+            )
+        };
+        let (replayed, stat) = (run(false), run(true));
+        let advance = |g: &infr_llama::seam::ForcedLogits| g.kernels.contains(&"params_advance");
+        assert!(
+            advance(&replayed) && !advance(&stat),
+            "{key}: the replayed run must advance its params on the device and the static run not"
+        );
+        let differ = replayed
+            .logits
+            .iter()
+            .zip(&stat.logits)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert!(
+            differ == 0,
+            "{key}: the static decode changed {differ} of {} logits from the replayed one",
+            replayed.logits.len()
+        );
+    }
+}
+
+/// The paged-experts check's pager budget: far more than the synthetic MoE's experts, so the
+/// pager holds them all and the check compares arithmetic, not eviction.
+const PAGED_CACHE: u64 = 64 << 20;
+
 #[test]
 #[ignore = "needs Qwen3-0.6B Q4_K_M and a Vulkan GPU"]
 fn gpu_seam_tolerance_qwen3() {
@@ -444,4 +1049,27 @@ fn gpu_seam_tolerance_lfm3() {
 fn gpu_seam_tolerance_ernie() {
     forced::gate("ernie-0.3b-q4");
     forced::gate("ernie-0.3b-f16");
+}
+
+// ─── at depth (`docs/gpu-tolerance.md`, "At depth") ─────────────────────────────
+// Opt-in, not in the GPU gate's filter: each runs a prefill `gate::DEEP_DEPTH` tokens deep per
+// configuration. A change to the attention kernels, the KV formats or paths, or the chunked
+// prefill runs them on the devices it reaches: `-E 'test(gpu_deep_tolerance)'`.
+
+#[test]
+#[ignore = "deep: needs Qwen3-0.6B Q4_K_M and a Vulkan GPU"]
+fn gpu_deep_tolerance_qwen3() {
+    forced::gate_deep("qwen3-0.6b");
+}
+
+#[test]
+#[ignore = "deep: needs gemma-3-1b-it Q4_K_M and a Vulkan GPU"]
+fn gpu_deep_tolerance_gemma3() {
+    forced::gate_deep("gemma3-1b");
+}
+
+#[test]
+#[ignore = "deep: needs Qwen3.5-0.8B Q4_K_M and a Vulkan GPU"]
+fn gpu_deep_tolerance_qwen35() {
+    forced::gate_deep("qwen35-0.8b");
 }

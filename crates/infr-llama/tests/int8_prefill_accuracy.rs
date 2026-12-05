@@ -211,9 +211,7 @@ impl Score {
 }
 
 fn model(path: &Path, f: impl FnOnce(&mut infr_llama::EngineConfig)) -> infr_llama::SeamModel {
-    let mut cfg = infr_llama::EngineConfig::default();
-    cfg.device.dev = std::env::var("INFR_DEV").ok();
-    infr_testkit::honour_env(&mut cfg);
+    let mut cfg = infr_testkit::env_device_config();
     f(&mut cfg);
     infr_llama::SeamModel::load_with(path, None, std::sync::Arc::new(cfg)).expect("model load")
 }
@@ -245,7 +243,9 @@ fn int8_prefill_accuracy_against_the_cpu_reference() {
         );
     }
     let reference = model(gguf, |c| c.kernels.cpu.reference = true);
-    let int8_off = model(gguf, |c| c.kernels.vulkan.i8cm_kq = false);
+    let int8_off = model(gguf, |c| {
+        c.kernels.vulkan.tune.pin("gemm_i8cm_kq.enabled", "false")
+    });
     let int8_on = model(gguf, |_| {});
 
     let first = base.n_ctx / 2;

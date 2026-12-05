@@ -116,6 +116,26 @@ fn validate_token_ids(ids: &[u32], vocab: usize) -> AResult<()> {
     Ok(())
 }
 
+/// Refuse a decode feed (`RequestCtx::with_decode_feed`) the decode loop could not honour, before
+/// any prefill is paid: one under a grammar constraint (which forces the tokens it emits), one
+/// shorter than the `max_new - 1` ids a `max_new`-token decode feeds (its last sampled token is
+/// never fed), or one holding an id outside the vocabulary.
+fn check_decode_feed(feed: &[u32], constrained: bool, max_new: usize, vocab: usize) -> AResult<()> {
+    if constrained {
+        return Err(anyhow!(
+            "a decode feed cannot run under a grammar constraint"
+        ));
+    }
+    let need = max_new.saturating_sub(1);
+    if feed.len() < need {
+        return Err(anyhow!(
+            "the decode feed holds {} ids, fewer than the {need} a {max_new}-token decode feeds",
+            feed.len()
+        ));
+    }
+    validate_token_ids(feed, vocab)
+}
+
 /// Which prompt/generated tokens' KV rows are materialized (resident) after a generation turn —
 /// the token list recorded in `SeamKv::cached` for the next turn's prefix diff.
 ///
@@ -428,6 +448,45 @@ pub(super) struct DecodeHandles {
     weights: Vec<TensorId>, // flat, in declaration == upload order
 }
 
+/// The longest context whose every RoPE angle stays within [`infr_core::math::ROPE_ANGLE_MAX`].
+/// The largest angle is the last position, `ctx - 1`, times pair 0's frequency (`theta^0`,
+/// exactly 1), over the smallest frequency divisor, or over 1 on a layer that divides by none,
+/// hence `min(1, d)`. A divisor that is not a positive number leaves no context at all.
+fn rope_ctx_limit(divisors: impl IntoIterator<Item = f32>) -> usize {
+    let mut d = 1.0f32;
+    for v in divisors {
+        if v.is_nan() || v <= 0.0 {
+            return 0;
+        }
+        d = d.min(v);
+    }
+    // Exact: `d` is a binary32 and the limit a power of two.
+    (infr_core::math::ROPE_ANGLE_MAX as f64 * d as f64).floor() as usize + 1
+}
+
+/// Refuse a `ctx`-token window whose RoPE angles would pass
+/// [`infr_core::math::ROPE_ANGLE_MAX`] (see [`rope_ctx_limit`]), given every divisor the session
+/// binds: `rope_freqs.weight` and the YaRN ramp alike. Past it a binary32 position is no longer
+/// an exact integer, so the CPU reference's angle stops naming the position, and the Vulkan
+/// rotary shaders' `rope_sincos` (rope_angle.glsl) is outside its domain.
+fn refuse_rope_past_angle_limit(
+    ctx: usize,
+    divisors: impl IntoIterator<Item = f32>,
+) -> AResult<()> {
+    let limit = rope_ctx_limit(divisors);
+    if ctx > limit {
+        return Err(anyhow!(
+            "context of {ctx} tokens refused: this model's RoPE addresses at most {limit}. \
+             Past that its largest rotation angle (the last position over the smallest rope \
+             divisor) passes {}, where a binary32 position is no longer exact and the rotation \
+             is not computed faithfully on any backend. Set a smaller context (--ctx or \
+             INFR_CTX) of at most {limit} tokens.",
+            infr_core::math::ROPE_ANGLE_MAX
+        ));
+    }
+    Ok(())
+}
+
 /// Upload each of `h.step_i32`'s values into a buffer of its own, in the same order, for
 /// [`bind_layer_io`] to bind. Empty, and free, for every graph without such inputs.
 fn upload_step_i32(be: &dyn Backend, h: &DecodeHandles) -> AResult<Vec<Box<dyn Buffer>>> {
@@ -551,12 +610,40 @@ pub(crate) fn generate_dense_backend(
 /// `generate_dense_backend_bound`'s `prefill_logits`), and what it got back.
 #[derive(Default)]
 pub(crate) struct PrefillTap {
-    /// Run the head over each chunk's last row only, rather than over every row.
-    pub(crate) last_only: bool,
+    /// Which of each chunk's rows the head runs over.
+    pub(crate) rows: TapRows,
     /// `[positions.len() * vocab]` logits.
     pub(crate) logits: Vec<f32>,
     /// The position each row of `logits` is the next-token distribution after.
     pub(crate) positions: Vec<usize>,
+    /// The first position of each batched-prefill chunk, in order, whether or not the head ran
+    /// over any of its rows.
+    pub(crate) chunk_starts: Vec<usize>,
+}
+
+/// Which rows of a batched-prefill chunk [`PrefillTap`]'s head runs over: always a run of the
+/// chunk's trailing rows, which is what the graph's head takes (`logits_rows`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TapRows {
+    /// Every row.
+    #[default]
+    All,
+    /// The last row.
+    LastOfChunk,
+    /// The rows at this prompt position and after; none in a chunk that ends before it.
+    From(usize),
+}
+
+impl TapRows {
+    /// How many trailing rows of the `m`-row chunk starting at position `start` the head runs
+    /// over.
+    pub(crate) fn head_rows(self, start: usize, m: usize) -> usize {
+        match self {
+            TapRows::All => m,
+            TapRows::LastOfChunk => 1,
+            TapRows::From(p) => (start + m).saturating_sub(p).min(m),
+        }
+    }
 }
 
 /// The dense forward. `prebound`, when given, is what an earlier call on this same `be` bound (see
@@ -616,16 +703,18 @@ pub(crate) fn generate_dense_backend_bound(
     // a `thread_local!`, which was only sound while one generation owned one thread; N concurrent
     // sequences make that wrong by construction — see `crate::sampling::RequestCtx`.
     //
-    // `None` on every non-serve path (run / bench / every test / both goldens / MTP): sampling then
+    // `None` on every non-serve path (run / both goldens / MTP / most tests): sampling then
     // resolves purely from the env, no abort latch is polled, and no gate is taken — byte-for-byte
-    // the pre-existing behavior.
+    // the pre-existing behavior. `infr bench`'s llama-bench workload passes one for its decode
+    // feed alone: neutral sampling and no gate, its abort latch polled but never set.
     req: Option<&crate::sampling::RequestCtx>,
     // Teacher-forced scoring (`crate::tolerance`): when `Some`, every ORDINARY batched-prefill
-    // chunk also runs the LM head over all of its rows, or over its last row only
-    // (`PrefillTap::last_only`), and appends their logits and positions to the tap, in position
-    // order. The layer ops are the production prefill's unchanged; only the head is added. Left
-    // empty when the prompt takes no batched prefill (a suffix of two tokens or fewer, or a model
-    // without one). `None` everywhere but that harness: no head, no buffer, no download.
+    // chunk also runs the LM head over the trailing rows `PrefillTap::rows` names (all of them,
+    // the last, or those from a position on), and appends their logits and positions to the
+    // tap, in position order. The layer ops are the production prefill's unchanged; only the
+    // head is added. Left empty when the prompt takes no batched prefill (a suffix of two tokens
+    // or fewer, or a model without one). `None` everywhere but that harness: no head, no
+    // buffer, no download.
     mut prefill_logits: Option<&mut PrefillTap>,
     // Teacher-forced scoring of a routed-expert model: when `Some`, every graph the ordinary
     // prefill and the per-token decode build also reads back each router-selected layer's own
@@ -656,6 +745,16 @@ pub(crate) fn generate_dense_backend_bound(
     // Backend capabilities are a per-backend invariant; query ONCE (each call clones an owned
     // struct with a heap `String name`) and read fields off the cached copy below.
     let caps = be.capabilities();
+    // Every prefill chunk height this call reads (`crate::seam::ubatch_rows`) comes from the
+    // current placement pins, which must have been made for this backend's class.
+    crate::seam::debug_assert_pins_for(be);
+    // A Vulkan run of a model whose expert widths need it takes the capped prefill chunk
+    // (`crate::seam::moe_small_m_chunk_cap`), whichever entry point made the scope: before
+    // anything below sizes a cache or a chunk. The multi-device wrappers, named otherwise, get it
+    // from their chunk scope (`run_dense_oneshot`).
+    if be.name() == "vulkan" {
+        crate::seam::pin_model_chunk_cap(c, &caps);
+    }
     let (ne, nh) = (c.n_embd, c.n_head);
     // gemma4: per-layer SWA/full dims differ; size shared scratch + KV by the max over layers.
     let max_hd = c.max_head_dim();
@@ -763,87 +862,12 @@ pub(crate) fn generate_dense_backend_bound(
     let media = crate::media::current_override();
 
     // KV cache dtype, chosen PER-SIDE (K and V independent, like llama's --cache-type-k /
-    // --cache-type-v). Q8_0 stores 34 bytes / 32 elems — half the f16 footprint and bandwidth.
-    //   INFR_KV_TYPE_K / INFR_KV_TYPE_V ∈ {f16, q8_0}  (per-side override)
-    //   INFR_KV_Q8=1                                    legacy alias: any side not otherwise set → q8_0
-    // Per-side KV dtype, chosen from INFR_KV_TYPE_K/V (llama's --cache-type-k/-v). The graph decl
-    // carries the dtype and the env is stable for the process, so a warm session and its rebuilt
-    // graphs always agree. Gates: Q8_0 needs each layer's KV row (n_kv*head_dim) 32-block-aligned and
-    // a backend with the Q8 read/write (cpu/vulkan/metal). TurboQuant (turbo2/3/4) is WHT-rotated,
-    // 128-elem blocks = head_dim slices, so it needs head_dim%128; it runs on cpu/vulkan/metal —
-    // natively on CPU, through a dequant→f16 prepass on both GPUs. The mainline low-bit quants
-    // (q4_0/q4_1/q5_0/q5_1/iq4_nl) + f32/bf16 run on those same three backends; the block quants
-    // need 32-alignment. All of these are footprint knobs, not speed knobs — a prepass format
-    // re-expands the whole prefix every token.
-    // The 32-block layout gate. The placement estimator's own pin gate (`kv_q8_layout_ok`) is this
-    // AND `!deepseek2`, so a pinned q8 can never be gated back to f16 here against an estimate that
-    // priced it at q8; the MLA exclusion it adds is a kernel-dtype fact, applied below per backend
-    // (`crate::seam::mla_kv_fmt`) rather than here, because the CPU's MLA arm reads every KV dtype.
-    let kv_align_ok = crate::seam::kv_row_align_ok(c);
-    let kv_q8_backend = matches!(be.name(), "metal" | "cpu" | "vulkan");
-    // TurboQuant (turbo2/3/4): CPU + Vulkan + Metal (both GPUs use a dequant→f16 prepass); needs
-    // whole 128-element WHT groups in every cache row (`crate::seam::kv_turbo_align_ok`).
-    let kv_turbo_ok =
-        matches!(be.name(), "cpu" | "vulkan" | "metal") && crate::seam::kv_turbo_align_ok(c);
-    // Mainline low-bit block quants (q4_0/…/iq4_nl): CPU + Vulkan + Metal; need 32-block alignment.
-    let blk_ok = matches!(be.name(), "cpu" | "vulkan" | "metal") && kv_align_ok;
-    // Dense f32/bf16 KV: CPU + Vulkan + Metal. Metal reads f32 natively (see the mixed-format clamp
-    // below). Vulkan reads both through a prepass into an f16 scratch for its f16 attention (f32
-    // via the `store_f16` cast, bf16 via `dequant_kv_f16`), so there an f32 cache yields the f16
-    // cache's numerics.
-    let dense_ok = matches!(be.name(), "cpu" | "vulkan" | "metal");
-    // The requested format's NAME is parsed by the shared grammar (`infr_core::budget`, the same
-    // table the placement estimator prices with); only the per-format CAPABILITY gates below are
-    // the runner's, since they turn on this backend and this model's layout. A request that fails
-    // its gate — or a name nothing recognizes — falls through to the default ladder exactly as
-    // the old inline match did.
-    // `want` is the config's already-parsed dtype (`budget::parse_kv_dtype`, applied once in the
-    // env/file/CLI layer). A name nothing recognizes yields `None` here AND leaves `*_specified`
-    // true, which is exactly today's split: it falls through to the ladder below
-    // while still having suppressed auto-q8 up in the placement.
-    let parse_kv_fmt = |want: Option<DType>| -> DType {
-        match want {
-            Some(dt @ (DType::Turbo2 | DType::Turbo3 | DType::Turbo4)) if kv_turbo_ok => dt,
-            Some(DType::Q8_0) if kv_align_ok && kv_q8_backend => DType::Q8_0,
-            Some(dt @ (DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Iq4Nl))
-                if blk_ok =>
-            {
-                dt
-            }
-            Some(dt @ (DType::Bf16 | DType::F32)) if dense_ok => dt,
-            Some(DType::F16) => DType::F16,
-            // unset/unknown/gated-out → legacy `kv.force_q8` alias (both sides q8) or f16.
-            _ if ec.kv.force_q8 && kv_align_ok && kv_q8_backend => DType::Q8_0,
-            // Placement-pinned auto-q8 (see `crate::seam::PlacementPins`): the Vulkan placement
-            // chose a q8 cache to stay resident / keep the default ctx. Vulkan-gated — the pin
-            // is a Vulkan placement decision and must not leak into a CPU/Metal session (e.g.
-            // the CPU oracle of a parity test) running in the same process. The pin is only ever
-            // set when `kv_env_unset()` and `kv_q8_layout_ok` held, so the alignment/backend
-            // gates here re-check what already passed; the env being unset means no earlier arm
-            // can shadow this one.
-            _ if crate::seam::kv_auto_q8() && be.name() == "vulkan" && kv_align_ok => DType::Q8_0,
-            _ => DType::F16,
-        }
-    };
-    let mut k_fmt = parse_kv_fmt(ec.kv.type_k);
-    // deepseek4 has no V cache, so its V format follows K before anything below reads it (the
-    // ring gate, Metal's clamp, the allocation): `crate::seam::kv_v_follows_k`.
-    let mut v_fmt = crate::seam::kv_v_fmt(c, k_fmt, parse_kv_fmt(ec.kv.type_v));
-    // Metal's Q8 and F32 KV use native-read attention that reads BOTH sides as one dtype, so a
-    // mixed request with q8/f32 on one side would misread the other — clamp those to coupled f16.
-    // The prepass formats (block quants / bf16 / turbo) expand each side to its own f16 scratch, so
-    // they compose freely with each other and with a native-f16 side (per-side, like Vulkan/CPU).
-    if be.name() == "metal" && k_fmt != v_fmt {
-        let native_read = |dt| matches!(dt, DType::Q8_0 | DType::F32);
-        if native_read(k_fmt) || native_read(v_fmt) {
-            k_fmt = DType::F16;
-            v_fmt = DType::F16;
-        }
-    }
-    // DeepSeek2 (MLA) on a GPU backend: the attention kernel reads the compressed KV row as f16
-    // unconditionally, so the pair is forced to f16 — and a NAMED non-f16 format is refused here
-    // rather than silently downgraded. `crate::seam::mla_kv_fmt` owns the rule and its argument.
-    (k_fmt, v_fmt) = crate::seam::mla_kv_fmt(c, be.name(), ec, k_fmt, v_fmt)?;
+    // --cache-type-v). The graph decl carries the dtype and the config is stable for the process,
+    // so a warm session and its rebuilt graphs always agree. `crate::seam::kv_session_fmts` owns
+    // every gate (backend support, row alignment, Metal's coupled clamp, the MLA rule), and the
+    // placement estimates price through the same ladder, so the cache they reserve is this one.
+    let (mut k_fmt, mut v_fmt) =
+        crate::seam::kv_session_fmts(c, ec, be.name(), crate::seam::kv_auto_q8())?;
 
     // SWA ring KV: window layers allocate `min(want_ctx, window + ubatch)` rows and the backend
     // writes/reads position p at row `p % rows` (see `crate::seam::kv_rows_at` for the sizing and
@@ -1706,6 +1730,18 @@ pub(crate) fn generate_dense_backend_bound(
             want_ctx
         };
         let pool_rows = pool.as_ref().map(|p| p.total_rows());
+        // Every backend's session sizing passes here, before this session's KV cache exists and
+        // before anything rotates (an MTP draft head allocates its own cache earlier): refuse a
+        // window whose RoPE angles would leave the range every backend computes them in.
+        refuse_rope_past_angle_limit(
+            want_ctx,
+            stable
+                .rope_freqs
+                .iter()
+                .chain(&stable.yarn_ff)
+                .flatten()
+                .copied(),
+        )?;
 
         // ── persistent KV cache buffers, sized per-layer (gemma4 SWA layers are narrower) and
         //    per-side (K and V pick their dtype independently) ────────────────────────────────
@@ -1753,7 +1789,6 @@ pub(crate) fn generate_dense_backend_bound(
                     c,
                     ec,
                     budget,
-                    None,
                     &[ubatch],
                     k_fmt,
                     v_fmt,
@@ -1877,6 +1912,7 @@ pub(crate) fn generate_dense_backend_bound(
             sc_ping_write: 0,
             sc_temp_inv_buf: None,
             mtp_delta_ckpt: None,
+            moe_promotion: crate::seam::MoePromotion::load(be, ec),
         });
     }
     let SeamKv {
@@ -1914,6 +1950,9 @@ pub(crate) fn generate_dense_backend_bound(
         // The chunk height this slot's rings were sized with — the one source the cache
         // declarations, the rewind guard and fork/seed all read.
         ubatch: ring_ubatch,
+        // Plan 14 Q's safe-point promotion state: read at the end of the call, beside the
+        // activation-reserve check below.
+        moe_promotion,
     } = state.as_mut().expect("seam state just initialized");
     let ring_ubatch = *ring_ubatch;
     debug_assert_eq!(
@@ -2161,7 +2200,8 @@ pub(crate) fn generate_dense_backend_bound(
     // `batch = 1` is the normal decode path; `batch > 1` is the batched-prefill path.
     // Scratch tensors scale by `batch`; the LM head runs on the last `logits_rows` tokens —
     // 1 everywhere except speculative VERIFY, which needs the distribution after every
-    // candidate (logits output = [logits_rows, vocab], logits_rows ∈ {0, 1, batch}).
+    // candidate, and the teacher-forced harness's prefill head, which may ask for any trailing
+    // run of a chunk's rows (logits output = [logits_rows, vocab], 0 <= logits_rows <= batch).
     // `logits_rows == 0` builds a HEADLESS graph (no logits Output, no LM-head tail at all) —
     // the batched-prefill chunks, whose logits nothing consumes (task #27).
     // `denoise`: build the DiffusionGemma canvas-denoise variant of this layer stack instead of
@@ -2210,6 +2250,13 @@ pub(crate) fn generate_dense_backend_bound(
     let mut think = req
         .and_then(|r| r.sampling().think.as_ref())
         .map(crate::sampling::ThinkBlock::tracker);
+    // `infr bench`'s llama-bench workload: the ids each decode step feeds, in place of the
+    // sampled ones (`RequestCtx::with_decode_feed`). A grammar forces the tokens it emits, which a
+    // feed would override, so the two are never combined.
+    let decode_feed = req.and_then(crate::sampling::RequestCtx::decode_feed);
+    if let Some(feed) = decode_feed {
+        check_decode_feed(feed, constraint.is_some(), max_new, c.vocab)?;
+    }
     // GPU-resident greedy sampling (`Op::Argmax` appended to the decode graph): only the 4-byte
     // token id is read back per step — the [vocab] logits stay in VRAM (downloaded only for the
     // one-time `logits_out` hook). Grammar-constrained decodes need host logits every step
@@ -2381,6 +2428,9 @@ pub(crate) fn generate_dense_backend_bound(
         let hc_carry = c.deepseek4 && (l_first, l_end) != (0, c.n_layer);
         let mut g = Graph::new();
         g.mtp_verify = mtp_verify;
+        // A layer span is a part of the model's forward: it answers `has_routed_experts` for the
+        // model, so a span without an expert layer lowers its Linears as the others do.
+        g.part_of_routed = span.is_some() && (0..c.n_layer).any(|l| c.is_moe_layer(l));
         // DiffusionGemma: force the per-execute STATIC path for every graph of this model (see
         // `Graph::no_decode_replay`). The record-once replay's `_dyn` kernels agree with the
         // static recording only to float-reassociation noise; the entropy-bound denoise loop
@@ -3488,6 +3538,8 @@ pub(crate) fn generate_dense_backend_bound(
             } else {
                 AttnMask::Causal
             };
+            #[cfg(feature = "mutations")]
+            let mask = crate::mutation::attention_mask(c, mask);
             // gemma4: attn scale 1.0 (QK-norm controls magnitude); everyone else 1/√hd.
             let scale = if gemma4 {
                 1.0
@@ -5427,18 +5479,18 @@ pub(crate) fn generate_dense_backend_bound(
                 dim: ne as u32,
                 eps,
             });
-            // For batch > 1 with logits_rows == 1: the LM head runs only on the LAST token's
-            // hidden state — extract it via Op::Copy before the projection so the logits output is
-            // [vocab]. Speculative verify passes logits_rows == batch and runs the head over every
-            // row instead (no Copy).
-            let lm_in = if batch > 1 && logits_rows == 1 {
-                let hn_last = g.internal(f32d(ne));
+            // For logits_rows < batch: the LM head runs only on the LAST `logits_rows` tokens'
+            // hidden states — extract them via Op::Copy before the projection so the logits output
+            // is [logits_rows, vocab] (production decode asks for one row). Speculative verify
+            // passes logits_rows == batch and runs the head over every row instead (no Copy).
+            let lm_in = if logits_rows < batch {
+                let hn_last = g.internal(f32d(ne * logits_rows));
                 g.push(Op::Copy {
                     src: hn,
-                    src_off: ((batch - 1) * ne) as u32,
+                    src_off: ((batch - logits_rows) * ne) as u32,
                     dst: hn_last,
                     dst_off: 0,
-                    n: ne as u32,
+                    n: (ne * logits_rows) as u32,
                 });
                 hn_last
             } else {
@@ -5793,7 +5845,7 @@ pub(crate) fn generate_dense_backend_bound(
                 None
             } else {
                 Some(
-                    be.alloc(cc * c.vocab * 4, BufferUsage::Staging)
+                    be.alloc(cc * c.vocab * 4, BufferUsage::Readback)
                         .map_err(|e| anyhow!("{e}"))?,
                 )
             };
@@ -6016,6 +6068,7 @@ pub(crate) fn generate_dense_backend_bound(
                 ctx_full: false,
                 natural_stop: false,
                 n_chained: 0,
+                decode_chain_allowed: None,
             },
         ));
     }
@@ -6045,6 +6098,7 @@ pub(crate) fn generate_dense_backend_bound(
             .map_err(|e| anyhow!("{e}"))?;
         let vf_logits_buf = be
             .alloc(m * c.head_rows() * 4, BufferUsage::Readback)
+            .alloc(m * c.vocab * 4, BufferUsage::Readback)
             .map_err(|e| anyhow!("{e}"))?;
         be.upload(vf_hidden_buf.as_ref(), bytemuck::cast_slice(&vf_hidden))
             .map_err(|e| anyhow!("{e}"))?;
@@ -6097,7 +6151,7 @@ pub(crate) fn generate_dense_backend_bound(
         let vcompile_secs = t_vcompile0.elapsed().as_secs_f64();
         let vf_h_buf = if want_h {
             Some(
-                be.alloc(m * ne * 4, BufferUsage::Staging)
+                be.alloc(m * ne * 4, BufferUsage::Readback)
                     .map_err(|e| anyhow!("{e}"))?,
             )
         } else {
@@ -6206,6 +6260,7 @@ pub(crate) fn generate_dense_backend_bound(
                 ctx_full: false,
                 natural_stop: false,
                 n_chained: 0,
+                decode_chain_allowed: None,
             },
         ));
     }
@@ -6285,6 +6340,8 @@ pub(crate) fn generate_dense_backend_bound(
     let mut decode_n = 0usize;
     // Of `decode_n`, the tokens that came back from chained submits (`GenStats::n_chained`).
     let mut chained_n = 0usize;
+    // The smallest chain the backend allowed at the clamp (`GenStats::decode_chain_allowed`).
+    let mut chain_allowed: Option<usize> = None;
     // Set where the decode loop ends because the model finished (EOS, or a constrained span
     // completing) rather than on the budget or an abort — see `GenStats::natural_stop`.
     let mut natural_stop = false;
@@ -6340,6 +6397,7 @@ pub(crate) fn generate_dense_backend_bound(
         c.moe.is_none() || moe_batched_ok
     };
     let decode_start = if prompt.len() - start > 2 && batched_prefill_ok {
+        be.op_phase(infr_core::op_math::Phase::Prefill);
         // Batch-prefill the un-cached suffix, all but the last prompt token (positions
         // start..plen-1; rows 0..start are reused from the session cache) — in UBATCH CHUNKS.
         // One giant graph would scale the internal activation/attention scratch with the whole
@@ -6588,15 +6646,15 @@ pub(crate) fn generate_dense_backend_bound(
                     // The teacher-forced harness's head (see `prefill_logits`), on the span that
                     // ends the stack: a partial span has no finished residual to run it on.
                     let head_rows = match &prefill_logits {
-                        Some(tap) if span.end == c.n_layer => {
-                            if tap.last_only {
-                                1
-                            } else {
-                                ch.m
-                            }
-                        }
+                        Some(tap) if span.end == c.n_layer => tap.rows.head_rows(cstart, ch.m),
                         _ => 0,
                     };
+                    if let Some(tap) = prefill_logits
+                        .as_deref_mut()
+                        .filter(|_| span.end == c.n_layer)
+                    {
+                        tap.chunk_starts.push(cstart);
+                    }
                     let (mut pf_g, pf_h) = build(
                         ch.m,
                         cstart,
@@ -6681,6 +6739,7 @@ pub(crate) fn generate_dense_backend_bound(
                         Some(lg) => {
                             let buf = be
                                 .alloc(head_rows * head * 4, BufferUsage::Staging)
+                                .alloc(head_rows * c.vocab * 4, BufferUsage::Readback)
                                 .map_err(|e| anyhow!("{e}"))?;
                             Some((lg, buf))
                         }
@@ -6944,6 +7003,8 @@ pub(crate) fn generate_dense_backend_bound(
         // A reasoning budget has to inspect every id to know when the block has ended, and a
         // chain hands the host no such point.
         && req.is_none_or(|r| r.sampling().think.is_none())
+        // A chain feeds each step the id the device sampled; a decode feed replaces that id.
+        && decode_feed.is_none()
         && ec.kernels.vulkan.gpu_pos;
     // A recurrent model (qwen35, LFM3): a chain runs every one of its steps on the device, so a turn
     // that stops partway leaves the recurrent state past what `cached` will record. Snapshot it
@@ -6979,6 +7040,9 @@ pub(crate) fn generate_dense_backend_bound(
             );
         }
     }
+    // Every forward from here on feeds one position: the decode phase of the op-math report, a
+    // prompt this call did not batch-prefill included.
+    be.op_phase(infr_core::op_math::Phase::Decode);
     let end = prompt.len() + max_new;
     let mut pos = decode_start;
     // Highest absolute position whose KV row was actually WRITTEN by a kept token this call — the
@@ -7022,10 +7086,9 @@ pub(crate) fn generate_dense_backend_bound(
             // backend may return fewer ids than that (see `Backend::execute_chain`); the draws for
             // the steps it did not run are then spent, and later tokens sample further along the
             // stream than a per-token run would.
-            let n = chain_n
-                .min(max_new - out.len())
-                .min(64)
-                .min(be.max_decode_chain());
+            let allowed = be.max_decode_chain();
+            chain_allowed = Some(chain_allowed.map_or(allowed, |a| a.min(allowed)));
+            let n = chain_n.min(max_new - out.len()).min(64).min(allowed);
             if n >= 2 {
                 let step_t0 = std::time::Instant::now();
                 // Seed the shared id slot with the token to feed (the previous chunk's last
@@ -7169,7 +7232,7 @@ pub(crate) fn generate_dense_backend_bound(
         let want_h = h_out.is_some() && is_decode && at_frontier;
         let h_tap_buf = if want_h {
             Some(
-                be.alloc(ne * 4, BufferUsage::Staging)
+                be.alloc(ne * 4, BufferUsage::Readback)
                     .map_err(|e| anyhow!("{e}"))?,
             )
         } else {
@@ -7338,6 +7401,11 @@ pub(crate) fn generate_dense_backend_bound(
                     t.observe(next);
                 }
                 let is_eos = !ignore_eos && (c.eos_ids.contains(&next) || next == c.eos);
+                // A fed decode's length is the feed's, not the model's: its sampled ids are only
+                // read, never fed, so an EOS among them ends nothing.
+                let is_eos = !ignore_eos
+                    && decode_feed.is_none()
+                    && (c.eos_ids.contains(&next) || next == c.eos);
                 out.push(next);
                 decode_t += step_t0.elapsed();
                 decode_n += 1;
@@ -7349,6 +7417,7 @@ pub(crate) fn generate_dense_backend_bound(
                         req.push_logprob(crate::sampling::token_logprob(
                             &logits, sampler, next, top_n,
                         ));
+                        req.push_logprob(crate::sampling::token_logprob(&logits, next, top_n));
                     }
                     on_token(next); // stream the token (EOS is not emitted)
                 }
@@ -7362,7 +7431,12 @@ pub(crate) fn generate_dense_backend_bound(
                 if out.len() >= max_new || crate::sampling::abort_requested(req) {
                     break;
                 }
-                cur.push(next);
+                cur.push(match decode_feed {
+                    // In range: `check_decode_feed` refused a feed shorter than `max_new - 1`,
+                    // and this step is not the decode's last.
+                    Some(feed) => feed[out.len() - 1],
+                    None => next,
+                });
             }
         } else if is_decode {
             // feeding a queued forced token — its KV write is the whole point of this step
@@ -7491,6 +7565,11 @@ pub(crate) fn generate_dense_backend_bound(
             );
         }
     }
+    // Plan 14 Q's safe point: every forward of this call has drained (the replay tape was dropped
+    // under a gate above), so a paged MoE expert layer may be promoted into VRAM before the next
+    // call. The policy itself decides — room freed since load, confirmed by a second reading,
+    // never during a forward — and takes the request's step gate around the promotion.
+    crate::seam::promote_moe_expert_layer(be, moe_promotion, req);
     let stats = GenStats {
         // The tokens actually PREFILLED this call (the un-cached suffix) — the TTFT-honest count.
         n_prompt: prompt.len() - start,
@@ -7502,6 +7581,7 @@ pub(crate) fn generate_dense_backend_bound(
         ctx_full: false,
         natural_stop,
         n_chained: chained_n,
+        decode_chain_allowed: chain_allowed,
     };
     Ok((out, stats))
 }
@@ -8264,8 +8344,10 @@ mod tests {
         );
     }
 
-    /// One Vulkan generation on the synthetic qwen35 (with its attention layer) through `be`:
-    /// `req`, when given, is aborted on the first kept token, so a chained decode stops there.
+    /// One Vulkan generation on the synthetic qwen35 (with its attention layer) through `be`,
+    /// returning the generated ids and the stats: `req`, when given without a decode feed, is
+    /// aborted on the first kept token, so a chained decode stops there; one with a feed runs its
+    /// whole decode.
     type Q35Run<'a> = dyn Fn(
             &dyn infr_core::backend::Backend,
             &[u32],
@@ -8273,7 +8355,7 @@ mod tests {
             &mut Option<SeamKv>,
             Option<&crate::sampling::RequestCtx>,
             Option<&mut Vec<f32>>,
-        ) -> crate::GenStats
+        ) -> (Vec<u32>, crate::GenStats)
         + 'a;
 
     /// Build the Vulkan fixture for the qwen35 chain tests and hand `body` the device and a runner
@@ -8318,11 +8400,27 @@ mod tests {
             );
             return;
         }
+        with_vulkan_run(&vk, tag, model, ec, ctx, check, body);
+    }
+
+    /// [`with_chain_vulkan`] on a device the caller opened, whatever its decode chain.
+    fn with_vulkan_run(
+        vk: &infr_vulkan::VulkanBackend,
+        tag: &str,
+        model: &SyntheticModel,
+        ec: EngineConfig,
+        ctx: usize,
+        check: impl FnOnce(&Config),
+        body: impl FnOnce(&infr_vulkan::VulkanBackend, &Q35Run<'_>),
+    ) {
+        let name = infr_core::backend::Backend::capabilities(vk).name;
         eprintln!("vulkan device: {name}");
         let (g, cfg) = open_synthetic(tag, model);
         check(&cfg);
         let embd = std::sync::OnceLock::new();
         let bind = crate::seam::vulkan_moe_binder(&vk, &g, &cfg, &ec, true, ctx)
+        let _scope = crate::seam::enter_backend_scope(vk);
+        let bind = crate::seam::vulkan_moe_binder(vk, &g, &cfg, &ec, true, ctx)
             .expect("vulkan weight binder");
         let run = |be: &dyn infr_core::backend::Backend,
                    prompt: &[u32],
@@ -8330,7 +8428,7 @@ mod tests {
                    state: &mut Option<SeamKv>,
                    req: Option<&crate::sampling::RequestCtx>,
                    logits: Option<&mut Vec<f32>>| {
-            let (_, stats) = super::generate_dense_backend(
+            super::generate_dense_backend(
                 be,
                 &*bind,
                 &g,
@@ -8341,7 +8439,7 @@ mod tests {
                 prompt,
                 max_new,
                 |_| {
-                    if let Some(r) = req {
+                    if let Some(r) = req.filter(|r| r.decode_feed().is_none()) {
                         r.abort();
                     }
                 },
@@ -8357,10 +8455,9 @@ mod tests {
                 None, // paged_blocks
                 1,    // slot_copies
             )
-            .expect("synthetic generation on Vulkan");
-            stats
+            .expect("synthetic generation on Vulkan")
         };
-        body(&vk, &run);
+        body(vk, &run);
     }
 
     /// The logits for `then` on a fresh slot that first prefilled `first` minus its last token
@@ -8380,6 +8477,104 @@ mod tests {
     }
 
     const Q35_FIRST: [u32; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
+
+    /// The least gap between a reference's top two logits at which
+    /// `a_decode_feed_reaches_the_device_vulkan` compares a step's token: a batched prefill and
+    /// a decode step round differently, and on this model's logits that difference stays far
+    /// below this.
+    const FEED_ARGMAX_MARGIN: f32 = 0.05;
+
+    /// How many of that test's steps must be clear of a near tie, so it cannot pass by
+    /// comparing none.
+    const FEED_MIN_COMPARED: usize = 4;
+
+    /// The gap between the largest and the second largest of `logits`.
+    fn top_two_gap(logits: &[f32]) -> f32 {
+        let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &x in logits {
+            if x > a {
+                (a, b) = (x, a);
+            } else if x > b {
+                b = x;
+            }
+        }
+        a - b
+    }
+
+    /// The Vulkan half of `a_decode_feed_replaces_the_sampled_tokens`: each fed step's sampled
+    /// token is the device's greedy answer to the prompt and the feed before it, so the device
+    /// consumed the fed ids (the slot's record alone is the host's). A chain feeds each step the
+    /// id the device sampled, so a fed decode must not chain. Run on the replayed decode and on the
+    /// static one (`kernels.vulkan.no_replay`), which uploads its own fed id each step.
+    #[test]
+    #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    fn a_decode_feed_reaches_the_device_vulkan() {
+        for no_replay in [false, true] {
+            let mut ec = infr_core::config::Config::load_from_layers(&[
+                infr_core::config::ConfigLayer::env().expect("env layer"),
+            ]);
+            ec.kernels.vulkan.no_replay = no_replay;
+            ec.sampling.ignore_eos = true;
+            let Some(vk) = infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new_with(
+                std::sync::Arc::new(ec.clone()),
+            )) else {
+                return;
+            };
+            eprintln!("no_replay = {no_replay}");
+            with_vulkan_run(
+                &vk,
+                "qwen35-feed",
+                &qwen35_gguf(true),
+                ec,
+                32,
+                |cfg| assert!(cfg.is_qwen35_attn_layer(1)),
+                |vk, run| {
+                    let first = Q35_FIRST;
+                    let n = 6;
+                    let (plain, stats) = run(vk, &first, n, &mut None, None, None);
+                    assert_eq!(plain.len(), n);
+                    let chains = infr_core::backend::Backend::max_decode_chain(vk) >= 2;
+                    if chains && !no_replay {
+                        assert!(stats.n_chained > 0, "the plain decode did not chain");
+                    }
+                    // Differs from what the model samples at every step.
+                    let feed: Vec<u32> =
+                        plain.iter().map(|&t| (t + 7) % Q35_VOCAB as u32).collect();
+                    let req = crate::sampling::RequestCtx::new(Default::default())
+                        .with_decode_feed(feed.clone());
+                    let mut slot = None;
+                    let (out, stats) = run(vk, &first, n, &mut slot, Some(&req), None);
+                    assert_eq!(out.len(), n);
+                    assert_eq!(stats.n_chained, 0, "a fed decode chained");
+                    let kv = slot.as_ref().expect("slot initialized");
+                    assert_eq!(kv.cached, [&first[..], &feed[..n - 1]].concat());
+                    // The reference prefills where the fed decode stepped, so the two may round
+                    // differently: a step is compared only where the reference's top two logits
+                    // are further apart than that rounding could close.
+                    let mut compared = 0;
+                    for i in 0..n {
+                        let seen = [&first[..], &feed[..i]].concat();
+                        let mut logits = Vec::new();
+                        let (fresh, _) = run(vk, &seen, 1, &mut None, None, Some(&mut logits));
+                        let gap = top_two_gap(&logits);
+                        eprintln!("step {i}: reference top-1/top-2 gap {gap}");
+                        if gap <= FEED_ARGMAX_MARGIN {
+                            continue;
+                        }
+                        compared += 1;
+                        assert_eq!(
+                            out[i], fresh[0],
+                            "step {i} did not answer the fed sequence on the device"
+                        );
+                    }
+                    assert!(
+                        compared >= FEED_MIN_COMPARED,
+                        "only {compared} of {n} steps were clear of a near tie"
+                    );
+                },
+            );
+        }
+    }
 
     /// A chained decode runs every step of its chain on the device, so a stop partway through
     /// leaves qwen35's recurrent state past the tokens `cached` records. A next prompt that
@@ -8407,7 +8602,7 @@ mod tests {
             );
 
             let mut after = Vec::new();
-            let stats = run(vk, &second, 1, &mut slot, None, Some(&mut after));
+            let (_, stats) = run(vk, &second, 1, &mut slot, None, Some(&mut after));
             // The first turn's prefill boundary: every prompt token but the last, which the
             // decode loop feeds.
             assert_eq!(
@@ -8439,7 +8634,7 @@ mod tests {
             assert_eq!(kv.written_end, kv.cached.len(), "the turn ended cleanly");
 
             let mut again = Vec::new();
-            let stats = run(vk, &first, 1, &mut slot, None, Some(&mut again));
+            let (_, stats) = run(vk, &first, 1, &mut slot, None, Some(&mut again));
             assert_eq!(
                 stats.n_cached,
                 first.len() - 1,
@@ -8612,7 +8807,7 @@ mod tests {
             assert!(slot.as_ref().expect("slot").delta_snapshot_refused);
 
             let mut after = Vec::new();
-            let stats = run(&be, &second, 1, &mut slot, None, Some(&mut after));
+            let (_, stats) = run(&be, &second, 1, &mut slot, None, Some(&mut after));
             assert_eq!(
                 stats.n_cached, 0,
                 "no snapshot, so the state restarts from zero"
@@ -8668,7 +8863,7 @@ mod tests {
             assert!(msg.contains("test: device copy failed"), "{msg}");
 
             let mut after = Vec::new();
-            let stats = run(&be, &then, 1, &mut slot, None, Some(&mut after));
+            let (_, stats) = run(&be, &then, 1, &mut slot, None, Some(&mut after));
             assert_eq!(
                 stats.n_cached, 0,
                 "the state after a failed resume was reused"
@@ -8757,7 +8952,7 @@ mod tests {
             );
 
             let mut after = Vec::new();
-            let stats = run(vk, &second, 1, &mut slot, None, Some(&mut after));
+            let (_, stats) = run(vk, &second, 1, &mut slot, None, Some(&mut after));
             assert_eq!(
                 stats.n_cached,
                 first.len() - 1,
@@ -8808,7 +9003,7 @@ mod tests {
             run(vk, &then, 1, &mut None, None, Some(&mut fresh));
 
             let mut after = Vec::new();
-            let stats = run(vk, &then, 1, &mut slot, None, Some(&mut after));
+            let (_, stats) = run(vk, &then, 1, &mut slot, None, Some(&mut after));
             assert_eq!(
                 stats.n_cached, 0,
                 "resumed from a snapshot whose window rows the ring had recycled"
@@ -8881,11 +9076,24 @@ mod tests {
         prompt: &[u32],
         sampling: crate::sampling::RequestSampling,
     ) -> Vec<u32> {
+        let req = crate::sampling::RequestCtx::new(sampling);
+        llama_run(g, cfg, prompt, &req, &mut None, true).expect("synthetic generation")
+    }
+
+    /// [`llama_tokens`] under a whole request, on a caller-held slot, stopping at EOS unless
+    /// `ignore_eos`.
+    fn llama_run(
+        g: &Gguf,
+        cfg: &Config,
+        prompt: &[u32],
+        req: &crate::sampling::RequestCtx,
+        state: &mut Option<SeamKv>,
+        ignore_eos: bool,
+    ) -> anyhow::Result<Vec<u32>> {
         let cpu = infr_cpu::CpuBackend::new();
         let embd = std::sync::OnceLock::new();
-        let req = crate::sampling::RequestCtx::new(sampling);
         let mut ec = EngineConfig::default();
-        ec.sampling.ignore_eos = true;
+        ec.sampling.ignore_eos = ignore_eos;
         let (out, _) = super::generate_dense_backend(
             &cpu,
             &crate::seam::cpu_upload_bind(&cpu),
@@ -8897,7 +9105,7 @@ mod tests {
             prompt,
             LLAMA_GEN,
             |_| {},
-            &mut None,
+            state,
             64,
             None,
             None,
@@ -8911,10 +9119,98 @@ mod tests {
         )
         .expect("synthetic generation");
         out
+            Some(req),
+        )?;
+        Ok(out)
     }
 
     /// Tokens [`llama_tokens`] generates.
     const LLAMA_GEN: usize = 8;
+
+    /// **A decode feed is what the decode feeds, whatever the model samples** (`infr bench`'s
+    /// llama-bench workload). The slot records what was fed: the prompt, then the feed, and not
+    /// one sampled token. Each sampled token is the model's greedy answer to the fed sequence
+    /// before it, so the feed reached the forward and did not only overwrite a record. A feed
+    /// shorter than the decode is refused.
+    #[test]
+    fn a_decode_feed_replaces_the_sampled_tokens() {
+        let (g, cfg) = open_synthetic("decode-feed", &llama_gguf("llama", None));
+        let prompt = [3u32, 1, 4, 1, 5];
+        let greedy = || crate::sampling::RequestSampling {
+            temp: Some(0.0),
+            ..Default::default()
+        };
+        let plain = llama_tokens(&g, &cfg, &prompt, greedy());
+        // Differs from what the model samples at every step.
+        let feed: Vec<u32> = plain.iter().map(|&t| (t + 7) % Q35_VOCAB as u32).collect();
+        let req = crate::sampling::RequestCtx::new(greedy()).with_decode_feed(feed.clone());
+        let mut slot = None;
+        let out = llama_run(&g, &cfg, &prompt, &req, &mut slot, true).expect("fed generation");
+        assert_eq!(out.len(), LLAMA_GEN);
+        let kv = slot.as_ref().expect("slot initialized");
+        assert_eq!(
+            kv.cached,
+            [&prompt[..], &feed[..LLAMA_GEN - 1]].concat(),
+            "the decode fed something other than its feed"
+        );
+        for i in 0..LLAMA_GEN {
+            let seen = [&prompt[..], &feed[..i]].concat();
+            assert_eq!(
+                out[i],
+                llama_tokens(&g, &cfg, &seen, greedy())[0],
+                "step {i} did not answer the fed sequence"
+            );
+        }
+        // A decode of LLAMA_GEN tokens feeds LLAMA_GEN - 1 ids: that many run, one fewer is
+        // refused.
+        let exact = crate::sampling::RequestCtx::new(greedy())
+            .with_decode_feed(feed[..LLAMA_GEN - 1].to_vec());
+        let again = llama_run(&g, &cfg, &prompt, &exact, &mut None, true).expect("exact feed");
+        assert_eq!(again, out);
+        let short = crate::sampling::RequestCtx::new(greedy())
+            .with_decode_feed(feed[..LLAMA_GEN - 2].to_vec());
+        let err = llama_run(&g, &cfg, &prompt, &short, &mut None, true).unwrap_err();
+        assert!(err.to_string().contains("decode feed holds 6 ids"), "{err}");
+    }
+
+    /// **A fed decode runs its whole length when the model samples EOS**: its sampled tokens are
+    /// never fed, so an EOS among them ends nothing, even with `ignore_eos` off. `logit_bias`
+    /// makes EOS the greedy token at every step; the same request without a feed stops at once.
+    #[test]
+    fn a_fed_decode_does_not_stop_at_eos() {
+        let (g, cfg) = open_synthetic("decode-feed-eos", &llama_gguf("llama", None));
+        let prompt = [3u32, 1, 4, 1, 5];
+        let eos = cfg.eos;
+        let eos_always = || crate::sampling::RequestSampling {
+            temp: Some(0.0),
+            logit_bias: vec![(eos, 100.0)],
+            ..Default::default()
+        };
+        let plain = crate::sampling::RequestCtx::new(eos_always());
+        let stopped = llama_run(&g, &cfg, &prompt, &plain, &mut None, false).expect("plain");
+        assert_eq!(stopped, [eos], "the unfed decode did not stop at EOS");
+        let feed: Vec<u32> = (0..LLAMA_GEN as u32).collect();
+        let fed = crate::sampling::RequestCtx::new(eos_always()).with_decode_feed(feed);
+        let out = llama_run(&g, &cfg, &prompt, &fed, &mut None, false).expect("fed");
+        assert_eq!(
+            out, [eos; LLAMA_GEN],
+            "the fed decode stopped at a sampled EOS"
+        );
+    }
+
+    /// A feed the decode loop cannot honour is refused up front: under a grammar, short of the
+    /// `max_new - 1` ids it feeds, or out of the vocabulary.
+    #[test]
+    fn a_decode_feed_it_cannot_honour_is_refused() {
+        let feed = [1u32, 2, 3];
+        assert!(super::check_decode_feed(&feed, false, 4, 16).is_ok());
+        assert!(super::check_decode_feed(&feed, false, 0, 16).is_ok());
+        let err = super::check_decode_feed(&feed, true, 4, 16).unwrap_err();
+        assert!(err.to_string().contains("grammar"), "{err}");
+        let err = super::check_decode_feed(&feed, false, 5, 16).unwrap_err();
+        assert!(err.to_string().contains("fewer than the 4"), "{err}");
+        assert!(super::check_decode_feed(&feed, false, 4, 3).is_err());
+    }
 
     /// **`logit_bias` takes the sequence off device sampling.** Greedy decode would otherwise run
     /// `Op::Argmax` and never download the row the bias patches, so the bias would be silently
@@ -9170,9 +9466,7 @@ mod tests {
         cfg: &Config,
         prompt: &[u32],
     ) -> Option<(Vec<f32>, u64, usize)> {
-        let mut ec = EngineConfig::load_from_layers(&[
-            infr_core::config::ConfigLayer::env().expect("environment config")
-        ]);
+        let mut ec = infr_testkit::env_config();
         ec.kernels.vulkan.no_replay = false;
         ec.sampling.ignore_eos = true;
         let Ok(vk) = infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(ec.clone())) else {
@@ -9285,6 +9579,233 @@ mod tests {
                 "nope={nope}: Vulkan logits differ from the CPU's by {diff} (scale {scale})"
             );
         }
+    }
+
+    /// The CPU backend, noting the usage each buffer it hands out was allocated with and whether
+    /// the host has written it, and every download.
+    struct HostReadAudit {
+        cpu: infr_cpu::CpuBackend,
+        /// By buffer address: (usage, written by the host).
+        bufs: std::sync::Mutex<
+            std::collections::HashMap<usize, (infr_core::backend::BufferUsage, bool)>,
+        >,
+        /// The usage of every downloaded buffer, and whether the host had written it.
+        reads: std::sync::Mutex<Vec<(infr_core::backend::BufferUsage, bool)>>,
+    }
+
+    fn buf_key(b: &dyn infr_core::backend::Buffer) -> usize {
+        b as *const dyn infr_core::backend::Buffer as *const () as usize
+    }
+
+    impl HostReadAudit {
+        fn new() -> Self {
+            Self {
+                cpu: infr_cpu::CpuBackend::new(),
+                bufs: Default::default(),
+                reads: Default::default(),
+            }
+        }
+
+        fn note(
+            &self,
+            usage: infr_core::backend::BufferUsage,
+            b: infr_core::error::Result<Box<dyn infr_core::backend::Buffer>>,
+        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Buffer>> {
+            let b = b?;
+            self.bufs
+                .lock()
+                .unwrap()
+                .insert(buf_key(b.as_ref()), (usage, false));
+            Ok(b)
+        }
+    }
+
+    impl infr_core::backend::Backend for HostReadAudit {
+        fn name(&self) -> &str {
+            self.cpu.name()
+        }
+        fn capabilities(&self) -> infr_core::backend::Capabilities {
+            self.cpu.capabilities()
+        }
+        fn alloc(
+            &self,
+            bytes: usize,
+            usage: infr_core::backend::BufferUsage,
+        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Buffer>> {
+            self.note(usage, self.cpu.alloc(bytes, usage))
+        }
+        fn alloc_uninit(
+            &self,
+            bytes: usize,
+            usage: infr_core::backend::BufferUsage,
+        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Buffer>> {
+            self.note(usage, self.cpu.alloc_uninit(bytes, usage))
+        }
+        fn upload(
+            &self,
+            dst: &dyn infr_core::backend::Buffer,
+            src: &[u8],
+        ) -> infr_core::error::Result<()> {
+            if let Some(e) = self.bufs.lock().unwrap().get_mut(&buf_key(dst)) {
+                e.1 = true;
+            }
+            self.cpu.upload(dst, src)
+        }
+        fn download(
+            &self,
+            src: &dyn infr_core::backend::Buffer,
+            dst: &mut [u8],
+        ) -> infr_core::error::Result<()> {
+            if let Some(&e) = self.bufs.lock().unwrap().get(&buf_key(src)) {
+                self.reads.lock().unwrap().push(e);
+            }
+            self.cpu.download(src, dst)
+        }
+        fn copy_buffer(
+            &self,
+            src: &dyn infr_core::backend::Buffer,
+            dst: &dyn infr_core::backend::Buffer,
+            bytes: usize,
+        ) -> infr_core::error::Result<()> {
+            self.cpu.copy_buffer(src, dst, bytes)
+        }
+        fn compile(
+            &self,
+            graph: &infr_core::graph::Graph,
+        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Plan>> {
+            self.cpu.compile(graph)
+        }
+        fn execute(
+            &self,
+            plan: &dyn infr_core::backend::Plan,
+            bindings: &infr_core::backend::Bindings,
+        ) -> infr_core::error::Result<()> {
+            self.cpu.execute(plan, bindings)
+        }
+        fn sync(&self) -> infr_core::error::Result<()> {
+            self.cpu.sync()
+        }
+    }
+
+    /// A buffer the GPU writes and only the host reads is allocated `Readback`, not `Staging`:
+    /// on a discrete card `Staging` is device-local host-visible memory the host reads uncached
+    /// across PCIe, and on an integrated GPU it takes the small device-local host-visible heap.
+    /// A `Staging` buffer the host reads is one it also writes (a decode feed). Covers the
+    /// verify forward's logits and hidden state, the decode's hidden-state tap and the batched
+    /// prefill's logits.
+    #[test]
+    fn buffers_only_the_host_reads_are_readback() {
+        use infr_core::backend::BufferUsage;
+        let (g, cfg) = open_synthetic("llama-host-read", &llama_gguf("llama", None));
+        let prompt: Vec<u32> = (0..12u32).map(|i| (i * 5 + 3) % Q35_VOCAB as u32).collect();
+        let ec = EngineConfig::default();
+        let check = |what: &str, be: HostReadAudit| {
+            let reads = be.reads.into_inner().unwrap();
+            assert!(
+                reads.iter().any(|&(u, _)| u == BufferUsage::Readback),
+                "{what}: read nothing back"
+            );
+            let staged: Vec<_> = reads
+                .iter()
+                .filter(|&&(u, written)| u == BufferUsage::Staging && !written)
+                .collect();
+            assert!(
+                staged.is_empty(),
+                "{what}: {} host read(s) of a Staging buffer the host never wrote",
+                staged.len()
+            );
+        };
+
+        // The verify forward, with its hidden-state output.
+        let be = HostReadAudit::new();
+        let embd = std::sync::OnceLock::new();
+        let (mut logits, mut h) = (Vec::new(), Vec::new());
+        super::generate_dense_backend(
+            &be,
+            &crate::seam::cpu_upload_bind(&be.cpu),
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embd, &g),
+            None,
+            &prompt,
+            0,
+            |_| {},
+            &mut None,
+            prompt.len() + 2,
+            None,
+            Some(&mut logits),
+            None,
+            None,
+            Some(&mut h),
+            None,
+            None,
+        )
+        .expect("verify forward");
+        assert!(!logits.is_empty() && !h.is_empty());
+        check("verify", be);
+
+        // A decode step with the hidden-state tap.
+        let be = HostReadAudit::new();
+        let embd = std::sync::OnceLock::new();
+        let (mut logits, mut h) = (Vec::new(), Vec::new());
+        super::generate_dense_backend(
+            &be,
+            &crate::seam::cpu_upload_bind(&be.cpu),
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embd, &g),
+            None,
+            &prompt,
+            1,
+            |_| {},
+            &mut None,
+            prompt.len() + 2,
+            None,
+            None,
+            None,
+            Some(&mut logits),
+            Some(&mut h),
+            None,
+            None,
+        )
+        .expect("decode with the h tap");
+        assert!(!h.is_empty());
+        check("decode h tap", be);
+
+        // The batched prefill's logits.
+        let be = HostReadAudit::new();
+        let embd = std::sync::OnceLock::new();
+        let mut tap = super::PrefillTap::default();
+        super::generate_dense_backend_bound(
+            None,
+            &be,
+            &crate::seam::cpu_upload_bind(&be.cpu),
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embd, &g),
+            None,
+            &prompt,
+            0,
+            |_| {},
+            &mut None,
+            prompt.len() + 2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut tap),
+            None,
+        )
+        .expect("prefill with logits");
+        assert!(!tap.positions.is_empty());
+        assert_eq!(tap.logits.len(), tap.positions.len() * cfg.vocab);
+        check("prefill logits", be);
     }
 
     /// The CPU backend reporting another device class, counting its executes.
@@ -10162,6 +10683,81 @@ mod tests {
         );
     }
 
+    /// The context refusal's edges: a window whose last position's angle reaches
+    /// `ROPE_ANGLE_MAX` exactly is accepted, one token more is not, with no divisor, with the
+    /// llama3 kind (all at least 1, so the limit is set by the undivided pair), with one below 1
+    /// (which lowers it), and with gemma4's never-rotate 1e30. A divisor that is not positive
+    /// leaves nothing.
+    #[test]
+    fn rope_contexts_past_the_angle_limit_are_refused() {
+        let max = infr_core::math::ROPE_ANGLE_MAX as usize;
+        for (divisors, limit) in [
+            (vec![], max + 1),
+            (llama3_style_rope_freqs(), max + 1),
+            (vec![1.0, 0.5, 4.0], max / 2 + 1),
+            (vec![1.0, 1e30], max + 1),
+        ] {
+            let at = super::refuse_rope_past_angle_limit(limit, divisors.iter().copied());
+            assert!(at.is_ok(), "{divisors:?}: {limit} tokens refused: {at:?}");
+            let err = super::refuse_rope_past_angle_limit(limit + 1, divisors.iter().copied())
+                .expect_err("one token past the limit must be refused");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "context of {} tokens refused: this model's RoPE addresses at most {limit}. \
+                     Past that its largest rotation angle (the last position over the smallest \
+                     rope divisor) passes {max}, where a binary32 position is no longer exact \
+                     and the rotation is not computed faithfully on any backend. Set a smaller \
+                     context (--ctx or INFR_CTX) of at most {limit} tokens.",
+                    limit + 1
+                )
+            );
+        }
+        for bad in [0.0f32, -1.0, f32::NAN] {
+            assert!(super::refuse_rope_past_angle_limit(1, [1.0, bad]).is_err());
+        }
+    }
+
+    /// The refusal sits on the session sizing path every backend takes: a synthetic llama whose
+    /// `rope_freqs.weight` holds a divisor of 1/2, asked for one token past its halved limit, is
+    /// refused before its KV cache is allocated.
+    #[test]
+    fn a_context_past_the_rope_angle_limit_is_refused_at_session_sizing() {
+        let mut ff = vec![1.0f32; Q35_NE / 4];
+        ff[1] = 0.5;
+        let (g, cfg) = open_synthetic("llama-rope-limit", &llama_gguf("llama", Some(ff)));
+        let limit = infr_core::math::ROPE_ANGLE_MAX as usize / 2 + 1;
+        let be = infr_cpu::CpuBackend::new();
+        let embd = std::sync::OnceLock::new();
+        let err = super::generate_dense_backend(
+            &be,
+            &crate::seam::cpu_upload_bind(&be),
+            &g,
+            &cfg,
+            &EngineConfig::default(),
+            TokenEmbd::new(&embd, &g),
+            None,
+            &[1, 2, 3],
+            1,
+            |_| {},
+            &mut None,
+            limit + 1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("a context past the rope angle limit must be refused");
+        assert!(
+            err.to_string()
+                .starts_with(&format!("context of {} tokens refused", limit + 1)),
+            "{err}"
+        );
+    }
+
     /// The Vulkan forms of the llama rope with `rope_freqs.weight` — the f16 q/k write, the fused
     /// K-cache write, and the record-once decode's `rope_f16_dyn_ff` — must score like the CPU
     /// reference, at prompt lengths that put the last token through prefill and decode alike.
@@ -10492,5 +11088,317 @@ mod tests {
             after, fresh,
             "the turn after a cancelled prefill read ring rows that prefill had recycled"
         );
+    }
+
+    /// Delegates to the CPU backend under the backend name `name`, summing the bytes of every
+    /// `KvCache` allocation it is asked for.
+    struct CountKv<'a> {
+        cpu: &'a infr_cpu::CpuBackend,
+        name: &'a str,
+        kv_bytes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountKv<'_> {
+        fn count(&self, bytes: usize, usage: infr_core::backend::BufferUsage) {
+            if usage == infr_core::backend::BufferUsage::KvCache {
+                self.kv_bytes
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl infr_core::backend::Backend for CountKv<'_> {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn deltanet_strided(&self) -> bool {
+            self.cpu.deltanet_strided()
+        }
+        fn capabilities(&self) -> infr_core::backend::Capabilities {
+            self.cpu.capabilities()
+        }
+        fn kv_row_align(&self) -> usize {
+            self.cpu.kv_row_align()
+        }
+        fn kv_alloc_cost(&self) -> infr_core::backend::KvAllocCost {
+            self.cpu.kv_alloc_cost()
+        }
+        fn alloc(
+            &self,
+            bytes: usize,
+            usage: infr_core::backend::BufferUsage,
+        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Buffer>> {
+            self.count(bytes, usage);
+            self.cpu.alloc(bytes, usage)
+        }
+        fn alloc_uninit(
+            &self,
+            bytes: usize,
+            usage: infr_core::backend::BufferUsage,
+        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Buffer>> {
+            self.count(bytes, usage);
+            self.cpu.alloc_uninit(bytes, usage)
+        }
+        fn upload(
+            &self,
+            dst: &dyn infr_core::backend::Buffer,
+            src: &[u8],
+        ) -> infr_core::error::Result<()> {
+            self.cpu.upload(dst, src)
+        }
+        fn download(
+            &self,
+            src: &dyn infr_core::backend::Buffer,
+            dst: &mut [u8],
+        ) -> infr_core::error::Result<()> {
+            self.cpu.download(src, dst)
+        }
+        fn compile(
+            &self,
+            graph: &infr_core::graph::Graph,
+        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Plan>> {
+            self.cpu.compile(graph)
+        }
+        fn execute(
+            &self,
+            plan: &dyn infr_core::backend::Plan,
+            bindings: &infr_core::backend::Bindings,
+        ) -> infr_core::error::Result<()> {
+            self.cpu.execute(plan, bindings)
+        }
+        fn sync(&self) -> infr_core::error::Result<()> {
+            self.cpu.sync()
+        }
+        fn host_streams(
+            &self,
+            weights: &mut dyn Iterator<Item = &dyn infr_core::backend::Buffer>,
+        ) -> bool {
+            self.cpu.host_streams(weights)
+        }
+    }
+
+    /// Runs each synthetic model once on the CPU behind a [`CountKv`] and hands `check` the
+    /// counting backend, the real CPU backend, the slot the run left and the model's config. Covers
+    /// a model with recurrent and attention layers (qwen35), a short convolution beside a window
+    /// layer (LFM3), a plain attention model and a sliding-window cache ringed below its context
+    /// (gemma3).
+    fn for_each_counted_cpu_run(
+        mut check: impl FnMut(&str, &CountKv<'_>, &infr_cpu::CpuBackend, &mut SeamKv, &Config),
+    ) {
+        let ringed = {
+            let mut ec = EngineConfig::default();
+            ec.device.ubatch = Some(8);
+            ec
+        };
+        let cases: [(&str, SyntheticModel, EngineConfig, usize); 4] = [
+            ("qwen35", qwen35_gguf(true), EngineConfig::default(), 32),
+            ("lfm3", lfm3_gguf(), EngineConfig::default(), 32),
+            (
+                "llama",
+                llama_gguf("llama", None),
+                EngineConfig::default(),
+                64,
+            ),
+            ("gemma3", gemma3_gguf(), ringed, 256),
+        ];
+        for (name, model, ec, ctx) in cases {
+            let (g, cfg) = open_synthetic(&format!("kv-count-{name}"), &model);
+            let cpu = infr_cpu::CpuBackend::new();
+            let be = CountKv {
+                cpu: &cpu,
+                name: infr_core::backend::Backend::name(&cpu),
+                kv_bytes: 0.into(),
+            };
+            let embd = std::sync::OnceLock::new();
+            let mut slot = None;
+            super::generate_dense_backend(
+                &be,
+                &crate::seam::cpu_upload_bind(&cpu),
+                &g,
+                &cfg,
+                &ec,
+                TokenEmbd::new(&embd, &g),
+                None,
+                &Q35_FIRST,
+                1,
+                |_| {},
+                &mut slot,
+                ctx,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("synthetic generation");
+            let kv = slot.as_mut().expect("slot initialized");
+            assert_eq!(kv.max_ctx, ctx, "{name}: the slot holds the asked context");
+            // Only gemma3's chunk is short enough for its ring to hold fewer rows than the context.
+            assert_eq!(
+                kv.window_ring_rows(&be, &cfg)
+                    .is_some_and(|rows| rows < ctx),
+                name == "gemma3",
+                "{name}: a ring shorter than the context"
+            );
+            assert_eq!(
+                cfg.has_recurrent_state(),
+                matches!(name, "qwen35" | "lfm3"),
+                "{name}: recurrent layers"
+            );
+            check(name, &be, &cpu, kv, &cfg);
+        }
+    }
+
+    /// The bytes a slot's KV estimate prices, at the slot's own context, ring, chunk and formats,
+    /// rounded as `cpu` (the real CPU backend, not the wrapper) rounds.
+    fn slot_estimate(kv: &SeamKv, cfg: &Config, cpu: &infr_cpu::CpuBackend) -> usize {
+        crate::seam::kv_bytes_estimate_fmt(
+            cfg,
+            kv.max_ctx,
+            kv.kv_ring,
+            kv.ubatch,
+            crate::seam::KvAlign::of(cpu),
+            kv.k_fmt,
+            kv.v_fmt,
+        ) as usize
+    }
+
+    /// A CPU run's cold init asks its backend for exactly the KV estimate less the recurrent-state
+    /// snapshot, which a CPU decode never takes. The CPU backend rounds its cache neither way,
+    /// which is what lets `cpu_committed_bytes` price it with no backend at hand.
+    #[test]
+    fn cpu_kv_alloc_is_the_estimate_without_the_snapshot() {
+        assert_eq!(
+            crate::seam::KvAlign::of(&infr_cpu::CpuBackend::new()),
+            crate::seam::KvAlign::NONE,
+            "the CPU backend pads no row and rounds no buffer"
+        );
+        for_each_counted_cpu_run(|name, be, cpu, kv, cfg| {
+            let snapshot: usize = (0..cfg.n_layer)
+                .filter_map(|l| cfg.recurrent_state_elems(l))
+                .map(|(k, v)| (k + v) * 4)
+                .sum();
+            assert_eq!(
+                be.kv_bytes.load(std::sync::atomic::Ordering::Relaxed) + snapshot,
+                slot_estimate(kv, cfg, cpu),
+                "{name}: the cold init's KV bytes and the snapshot against the estimate"
+            );
+        });
+    }
+
+    /// A run allocates the KV pair the placement estimates price for its backend: the runner
+    /// resolves the pair for its own backend's name and for the auto-q8 pin of the placement
+    /// scope it runs in, as `kv_fit_fmts` (Vulkan) and the CPU arena's `kv_ladder_fmts` on `cpu`
+    /// do. A CPU run under the name `vulkan` stands in for a Vulkan session (the CPU executes the
+    /// q8_0 cache that name's pin selects), so under the pin it must take q8_0 where the CPU's own
+    /// name keeps f16. Checked on the formats the slot holds and on the bytes the run asked for.
+    #[test]
+    fn runner_allocates_the_kv_pair_the_fit_prices() {
+        use infr_core::backend::Backend as _;
+        use infr_core::tensor::DType;
+        let (g, cfg) = open_synthetic("kv-fmt-runner", &llama_gguf("llama", None));
+        let ec = EngineConfig::default();
+        let ctx = 64;
+        let cpu = infr_cpu::CpuBackend::new();
+        for (name, pin, want) in [
+            ("vulkan", false, DType::F16),
+            ("vulkan", true, DType::Q8_0),
+            ("cpu", true, DType::F16),
+        ] {
+            let _scope = crate::seam::PlacementScope::enter(std::sync::Arc::new(
+                crate::seam::PlacementPins::for_caps(&cpu.capabilities()),
+            ));
+            if pin {
+                crate::seam::pin_kv_auto_q8();
+            }
+            let priced = if name == "vulkan" {
+                crate::seam::kv_fit_fmts(&cfg, &ec, crate::seam::kv_auto_q8())
+            } else {
+                crate::seam::kv_ladder_fmts(&cfg, &ec, "cpu", false)
+            };
+            assert_eq!(priced, (want, want), "{name} pin={pin}: the priced pair");
+            let be = CountKv {
+                cpu: &cpu,
+                name,
+                kv_bytes: 0.into(),
+            };
+            let embd = std::sync::OnceLock::new();
+            let mut slot = None;
+            super::generate_dense_backend(
+                &be,
+                &crate::seam::cpu_upload_bind(&cpu),
+                &g,
+                &cfg,
+                &ec,
+                TokenEmbd::new(&embd, &g),
+                None,
+                &Q35_FIRST,
+                1,
+                |_| {},
+                &mut slot,
+                ctx,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("synthetic generation");
+            let kv = slot.as_ref().expect("slot initialized");
+            assert_eq!(
+                (kv.k_fmt, kv.v_fmt),
+                priced,
+                "{name} pin={pin}: the pair the runner allocated"
+            );
+            assert_eq!(
+                be.kv_bytes.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                crate::seam::kv_bytes_estimate_fmt(
+                    &cfg,
+                    kv.max_ctx,
+                    kv.kv_ring,
+                    kv.ubatch,
+                    crate::seam::KvAlign::NONE,
+                    priced.0,
+                    priced.1,
+                ),
+                "{name} pin={pin}: the bytes the runner allocated against the priced pair"
+            );
+        }
+    }
+
+    /// The buffers a slot adds later are the ones the estimate already counts: its recurrent-state
+    /// snapshot (taken here by hand, as MTP rollback and the decode loop's prefill boundary do)
+    /// brings the slot's KV bytes to the estimate, and a fork of the slot, snapshot included,
+    /// allocates the estimate again.
+    #[test]
+    fn kv_snapshot_and_fork_allocate_what_the_estimate_counts() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for_each_counted_cpu_run(|name, be, cpu, kv, cfg| {
+            let estimate = slot_estimate(kv, cfg, cpu);
+            let live = be.kv_bytes.load(Relaxed);
+            assert!(live > 0, "{name}: the run allocated no KV cache");
+            kv.mtp_snapshot_delta(be, cfg).expect("snapshot");
+            assert_eq!(
+                be.kv_bytes.load(Relaxed) > live,
+                cfg.has_recurrent_state(),
+                "{name}: the snapshot's own allocation"
+            );
+            assert_eq!(
+                be.kv_bytes.load(Relaxed),
+                estimate,
+                "{name}: the slot's KV bytes, snapshot included, against the estimate"
+            );
+            let mut fork = kv.fork(be, cfg).expect("fork");
+            fork.mtp_snapshot_delta(be, cfg).expect("fork snapshot");
+            assert_eq!(
+                be.kv_bytes.load(Relaxed),
+                2 * estimate,
+                "{name}: a forked slot allocates the estimate again"
+            );
+        });
     }
 }

@@ -1,24 +1,26 @@
 //! Resolution: most specific wins, per parameter (`docs/plan/10-tunable-kernels.md` §3.2).
 //!
 //! Levels, lowest first: the generic default (derived from the device's facts), class rows,
-//! device rows, the user's tuning file, config, environment, command line. A setting replaces the
+//! device rows, the user's tuning file, config, environment, command line, a pin in code
+//! (`TuneMap::pin`). A setting replaces the
 //! value below it only for the parameter (and qualifier) it names. Within one level:
 //!
 //! - rows apply in order of how many match fields they name, so the more specific row wins; an
-//!   unqualified setting (`mmv_mw.warps`) applies before a qualified one (`mmv_mw.warps@q4_k`);
-//! - at a config level, an alias knob (`flash_splits`) applies before a tuning key
-//!   (`kernels.vulkan.tune`), so the new spelling wins over the old one at the same level, and
-//!   a higher level wins over both.
+//!   unqualified setting (`mmv_mw.decode_int8`) applies before a qualified one
+//!   (`mmv_mw.decode_int8@q4_k`);
+//! - at a config, environment, command-line or code-pin level, tuning keys apply unqualified
+//!   before qualified, as rows do, and otherwise in the order the layers gave them, so the later
+//!   wins.
 //!
 //! A built-in row value that fails validation is dropped with a warning and the parameter falls
 //! through to the level below; a value the USER wrote (tuning file, config, environment, command
 //! line) that fails is a hard error naming where it came from.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use infr_core::config::{Config, TuneLevel};
 
-use super::families::{self, Kind, Param, Qual, Value, ALIASES, PARAMS};
+use super::families::{self, Kind, Param, Qual, Value, PARAMS};
 use super::report::{ParamReport, RowReport, TuningReport};
 use super::table::{self, Row, Verified};
 use super::{DeviceFacts, Tuning};
@@ -46,19 +48,80 @@ struct Setting {
     rank: (usize, bool, usize),
     param: &'static Param,
     qual: Qual,
-    /// `None` resets the parameter to what the levels below config gave it (an alias set to a
-    /// value with no effect, at a level above a tuning key).
-    value: Option<Value>,
+    value: Value,
     label: String,
+}
+
+/// The user's tuning file, read and parsed once by [`read_tuning_file`].
+pub(crate) type TuningFile = (PathBuf, Vec<Row>);
+
+/// Read and parse the tuning file `cfg` names, if any: a listing that resolves several devices
+/// reads it once rather than once per device.
+pub(crate) fn read_tuning_file(cfg: &Config) -> Result<Option<TuningFile>, String> {
+    match &cfg.kernels.vulkan.tuning.file {
+        Some(path) => Ok(Some((path.clone(), read_file(path)?))),
+        None => Ok(None),
+    }
 }
 
 /// Resolve against the built-in table and the tuning file `cfg` names.
 pub(crate) fn resolve(facts: &DeviceFacts, cfg: &Config) -> Result<Resolved, String> {
-    let file = match &cfg.kernels.vulkan.tuning.file {
-        Some(path) => Some((path.as_path(), read_file(path)?)),
-        None => None,
-    };
-    resolve_with(facts, cfg, table::builtin(), file)
+    let file = read_tuning_file(cfg)?;
+    resolve_with_file(facts, cfg, file.as_ref())
+}
+
+/// [`resolve`], over a tuning file [`read_tuning_file`] already returned.
+pub(crate) fn resolve_with_file(
+    facts: &DeviceFacts,
+    cfg: &Config,
+    file: Option<&TuningFile>,
+) -> Result<Resolved, String> {
+    check_file(cfg, file);
+    resolve_with_file_quiet(facts, cfg, file)
+}
+
+/// [`resolve_with_file`] without the tuning file's and the config's own warnings: a listing that
+/// resolves several devices gives those once through [`check_file`].
+pub(crate) fn resolve_with_file_quiet(
+    facts: &DeviceFacts,
+    cfg: &Config,
+    file: Option<&TuningFile>,
+) -> Result<Resolved, String> {
+    resolve_only(
+        facts,
+        cfg,
+        table::builtin(),
+        file.map(|(path, rows)| (path.as_path(), rows.clone())),
+    )
+}
+
+/// The warnings that are a property of the tuning file and the config rather than of one device:
+/// a row conflict in the file, and a `disable` id that names no row. A listing that resolves
+/// several devices runs this once instead of repeating each warning per device.
+pub(crate) fn check_file(cfg: &Config, file: Option<&TuningFile>) {
+    check_scope(
+        cfg,
+        table::builtin(),
+        file.map(|(path, rows)| (path.as_path(), rows.as_slice())),
+    );
+}
+
+fn check_scope(cfg: &Config, builtin: &[Row], file: Option<(&Path, &[Row])>) {
+    if let Some((path, rows)) = file {
+        for c in table::conflicts(rows) {
+            tracing::warn!(
+                "[infr] tuning file {}: {c} — the later row wins",
+                path.display()
+            );
+        }
+    }
+    for id in &cfg.kernels.vulkan.tuning.disable {
+        let known = builtin.iter().any(|r| &r.id == id)
+            || file.is_some_and(|(_, rows)| rows.iter().any(|r| &r.id == id));
+        if !known {
+            tracing::warn!("[infr] tuning: kernels.vulkan.tuning.disable names no row `{id}`");
+        }
+    }
 }
 
 fn read_file(path: &Path) -> Result<Vec<Row>, String> {
@@ -69,6 +132,22 @@ fn read_file(path: &Path) -> Result<Vec<Row>, String> {
 
 /// [`resolve`] over explicit rows, for the tests: `builtin` stands in for the compiled-in table.
 pub(crate) fn resolve_with(
+    facts: &DeviceFacts,
+    cfg: &Config,
+    builtin: &[Row],
+    file: Option<(&Path, Vec<Row>)>,
+) -> Result<Resolved, String> {
+    check_scope(
+        cfg,
+        builtin,
+        file.as_ref().map(|(path, rows)| (*path, rows.as_slice())),
+    );
+    resolve_only(facts, cfg, builtin, file)
+}
+
+/// The resolution itself: what a device's facts and the settings make of the table and the file,
+/// with [`check_scope`]'s warnings left to the caller.
+fn resolve_only(
     facts: &DeviceFacts,
     cfg: &Config,
     builtin: &[Row],
@@ -97,12 +176,6 @@ pub(crate) fn resolve_with(
         note_row(row, &set, &mut rows_report, stage);
     }
     if let Some((path, rows)) = &file {
-        for c in table::conflicts(rows) {
-            tracing::warn!(
-                "[infr] tuning file {}: {c} — the later row wins",
-                path.display()
-            );
-        }
         for (i, row) in rows.iter().enumerate() {
             if disabled(&row.id) || !row.matcher.matches(facts) {
                 continue;
@@ -112,74 +185,22 @@ pub(crate) fn resolve_with(
             note_row(row, &set, &mut rows_report, Stage::File);
         }
     }
-    for id in &tcfg.disable {
-        let known = builtin.iter().any(|r| &r.id == id)
-            || file
-                .as_ref()
-                .is_some_and(|(_, rows)| rows.iter().any(|r| &r.id == id));
-        if !known {
-            tracing::warn!("[infr] tuning: kernels.vulkan.tuning.disable names no row `{id}`");
-        }
-    }
 
     // ── config, environment, command line ────────────────────────────────────
     let tune = &cfg.kernels.vulkan.tune;
-    for (i, alias) in ALIASES.iter().enumerate() {
-        let recorded = tune.alias_level(alias.path);
-        let Some(writes) = (alias.read)(cfg, recorded.is_some()) else {
-            // Set by a layer, but to a value with no effect: that layer's word is "the default",
-            // which must still beat a tuning key from a LOWER layer.
-            if let Some(level) = recorded {
-                let label = format!("{} (unset)", alias_label(level, alias.path));
-                for key in alias.params {
-                    let (param, qual) =
-                        families::lookup(key).expect("alias names a real parameter");
-                    settings.push(Setting {
-                        stage: Stage::User(level),
-                        rank: (0, qual.is_some(), i),
-                        param,
-                        qual,
-                        value: None,
-                        label: label.clone(),
-                    });
-                }
-            }
-            continue;
-        };
-        let level = recorded.unwrap_or_default();
-        let label = alias_label(level, alias.path);
-        for (key, value) in writes {
-            let (param, qual) = families::lookup(key).expect("alias names a real parameter");
-            if param.kind == Kind::Fixed || !param.ty.admits(&value) {
-                return Err(format!(
-                    "{label}: `{key}` {}",
-                    param
-                        .ty
-                        .parse(&value.to_string())
-                        .err()
-                        .unwrap_or_else(|| "is fixed".to_string())
-                ));
-            }
-            settings.push(Setting {
-                stage: Stage::User(level),
-                rank: (0, qual.is_some(), i),
-                param,
-                qual,
-                value: Some(value),
-                label: label.clone(),
-            });
-        }
-    }
     for (i, e) in tune.entries.iter().enumerate() {
         let label = key_label(e.level, &e.key);
         let (param, qual) = families::lookup(&e.key).map_err(|m| format!("{label}: {m}"))?;
         let value = validate(param, &e.value).map_err(|m| format!("{label}: `{}` {m}", e.key))?;
+        // The order `TuneMap::value_for` reads the same entries in (`tuning::tests` holds the two
+        // equal).
+        let (level, qualified, index) = infr_core::config::tune::apply_order(e, i);
         settings.push(Setting {
-            stage: Stage::User(e.level),
-            rank: (1, qual.is_some(), i),
+            stage: Stage::User(level),
+            rank: (0, qualified, index),
             param,
             qual,
-            value: Some(value),
+            value,
             label,
         });
     }
@@ -197,26 +218,12 @@ pub(crate) fn resolve_with(
                 "default"
             }
             .to_string();
-            // What the levels below config give: an alias's "unset" goes back to it.
-            let mut base: Option<(Value, String)> = None;
             for s in settings
                 .iter()
                 .filter(|s| std::ptr::eq(s.param, p) && (s.qual.is_none() || s.qual == slot))
             {
-                if matches!(s.stage, Stage::User(_)) && base.is_none() {
-                    base = Some((value.clone(), source.clone()));
-                }
-                match &s.value {
-                    Some(v) => {
-                        value = v.clone();
-                        source = s.label.clone();
-                    }
-                    None => {
-                        let (v, src) = base.clone().expect("set on entering the user levels");
-                        value = v;
-                        source = format!("{src}; {}", s.label);
-                    }
-                }
+                value = s.value.clone();
+                source = s.label.clone();
             }
             if let Some((used, why)) = families::in_use(p, facts, &value) {
                 tracing::warn!("[infr] tuning: `{}` {why} — using {used}", p.key());
@@ -297,7 +304,7 @@ fn row_settings(
                     rank: (row.matcher.fields(), qual.is_some(), index),
                     param,
                     qual,
-                    value: Some(value),
+                    value,
                     label: label.clone(),
                 });
                 set.push(key.clone());
@@ -324,21 +331,12 @@ fn note_row(row: &Row, set: &[String], out: &mut Vec<RowReport>, stage: Stage) {
     });
 }
 
-/// The source label of an alias knob set at `level`.
-fn alias_label(level: TuneLevel, path: &str) -> String {
-    let env = families::alias_env_names(path);
-    match level {
-        TuneLevel::Config => format!("config alias {path} ({env})"),
-        TuneLevel::Env => format!("env alias {env}"),
-        TuneLevel::Cli => format!("cli alias --set {path}"),
-    }
-}
-
 /// The source label of a tuning key set at `level`.
 fn key_label(level: TuneLevel, key: &str) -> String {
     match level {
         TuneLevel::Config => format!("config kernels.vulkan.tune.{key}"),
         TuneLevel::Env => format!("env INFR_TUNE ({key})"),
         TuneLevel::Cli => format!("cli --set kernels.vulkan.tune.{key}"),
+        TuneLevel::Code => format!("code pin {key}"),
     }
 }

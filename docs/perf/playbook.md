@@ -182,6 +182,17 @@ INFR_PROF_OPS=1    infr bench "$M" -p 512 -n 0 -r 1  # per-op device time, any -
 INFR_PROF_STAGES=1 infr bench ...                    # host-side stage timing
 ```
 
+Decode on Vulkan replays a recording that carries no timestamps, so profile it
+with `INFR_SEAM_NO_REPLAY=1`:
+
+```bash
+INFR_PROF_OPS=1 INFR_SEAM_NO_REPLAY=1 infr bench "$M" -p 0 -n 64 -r 1
+```
+
+An empty exit report means no dispatch was timed, not that profiling broke. A
+run that replayed decode logs one line saying so when the first replay runs, and
+the exit report says how many replayed forwards it is missing.
+
 Every `prof.*` knob is settable three ways — `INFR_PROF_*` in the environment,
 `--set prof.<name>=<value>` on any command, or a `[prof]` section in
 `infr.toml`. There are nine, all prefixed `INFR_PROF_`:
@@ -270,8 +281,10 @@ accident.
   the percentages and per-op relative times; the absolute µs totals can
   overflow.** Decode's record-once replay tape cannot carry per-replay
   timestamps (queries are baked at record time), so the replayed decode path
-  reports nothing — set `INFR_SEAM_NO_REPLAY=1` to force the re-recorded path
-  when profiling decode.
+  reports nothing: set `INFR_SEAM_NO_REPLAY=1` to force the re-recorded path
+  when profiling decode. A run that replays says so: one log line at the first
+  replay, and a line in the exit report counting the replayed forwards it is
+  missing (`== per-op device report: empty. …` when nothing else was timed).
 - **Metal** needs a second knob for DEVICE time, because batching means it is
   never free there: `--set prof.metal_device_time=counters` samples
   stage-boundary timestamps — **the only honest per-op device mode** — and
@@ -284,10 +297,12 @@ accident.
   time, so its rows are `Unit::Device` and compare directly against a GPU's.
 
 - `infr bench` excludes its untimed warmup + depth-warm turns from the profile
-  on **every** backend (they run suppressed and the exit aggregate is reset
-  after warmup), so the report covers exactly the timed reps. A profile whose
-  `Linear` rows include an `m=1` or `m=8` shape you did not ask for is warmup
-  leaking in.
+  on **every** backend (they run suppressed; on Vulkan the exit aggregate is
+  also reset after the discarded warm rep), so the report covers only timed
+  reps. One invocation times one test: the `--pg` turn when set, else decode
+  when `-n` is above 0 (`-p` is then ignored), else prefill of `-p` tokens. A
+  profile whose `Linear` rows include an `m=1` or `m=8` shape you did not ask
+  for is warmup leaking in.
 - Sum GEMM-ish labels vs elementwise labels vs attention. Then look at **op
   counts**: 50k dispatches per chunk is a finding in itself, regardless of what
   any one op costs.
@@ -380,9 +395,10 @@ above), but stays **runtime**-gated, not build-gated: the instrumentation costs
 nothing when off, and toggling profiling without a rebuild is worth keeping. The
 two compose: run an `INFR_PROFILE=1` build with `INFR_PROF_OPS=1` and the exit
 report prints the host function table AND the per-op device aggregate in one
-output (`INFR_PROF_OUT` JSON carries both as `"sites"` + `"gpu"`) — the host
-section tells you _that_ the GPU path waits in `replay_n`; the device section
-tells you which ops it spent that time on.
+output (`INFR_PROF_OUT` JSON carries both as `"sites"` + `"gpu"`, beside
+`"untimed_replays"`, the replayed forwards the device section is missing) — the
+host section tells you _that_ the GPU path waits in `replay_n`; the device
+section tells you which ops it spent that time on.
 
 **And do not add another per-op profiler.** A new backend gets the whole thing —
 knob, label grammar, table, exit aggregate, warmup suppression — by calling
@@ -570,19 +586,20 @@ ceiling vs llama's ~45-50 on wide shapes (class-6, dense pp tails); and Metal
 parity for everything above (most fast paths are Vulkan-only; Metal states its
 own capabilities, so it degrades gracefully but slowly).
 
-## Coopmat operand tiers (fp8 / int8 / bf16) — a measured dead end vs f16
+## Coopmat operand tiers (fp8 / int8 / bf16) — measured, none clearly beats the default
 
 The Vulkan backend enumerates which cooperative-matrix component types the
 device accepts and reports them in the startup banner
 (`f16cm / bf16cm / f8cm / i8cm`). On RDNA4 (RX 9060 XT / Navi 44, Mesa 26.1.4)
 all four are present; on RDNA3 (7900 XTX) only f16 + int8. It's tempting to
 route quantized-weight GEMMs through the "faster" 8-bit units. **We built and
-measured all of them on real hardware — none beat the f16 coopmat GEMM. Do not
-re-open without a native-low-bit model.**
+measured all of them on real hardware — none clearly beat the default path. Do
+not re-open without a native-low-bit model.** The closest is the int8 tier on
+RDNA4, whose +0.65% (below) is within a clock difference.
 
 - **fp8 (E4M3) coopmat GEMM** — full path built + validated on RDNA4 (per-row
   activation range-scaling into E4M3's ±448, warp-tiled to match
-  `native_gemm_warp`, per-row descale). Gated opt-in `INFR_F8_COOPMAT=1` (+
+  `native_gemm_warp`, per-row descale). Gated opt-in `gemm_f8cm.enabled=true` (+
   `INFR_F8_PREPACK=1` for the Q8_0→E4M3 prepack path), default-off. Result:
   - fp8-with-in-shader-dequant = **0.73×** f16 (pays the SAME Q8_0 dequant f16
     pays, then adds an activation-scale pass + a descale epilogue).
@@ -597,7 +614,14 @@ re-open without a native-low-bit model.**
   rescale epilogue, still loses. Coopmat v1 has no in-flight per-element scale,
   so block-quant integer matmul pays a rescale tax f16-dequant doesn't. **The
   principled integer path is dp4a `mmq`** (each thread owns its accumulator →
-  scale-after for free), which is what infr's Q4_K mmq + llama.cpp both use.
+  scale-after for free), which is what infr's Q4_K mmq + llama.cpp both use. The
+  kernels since read their accumulator elements in-fragment, through the layout
+  the init-time probe finds (`caps::I8cmLayout`): RDNA4 lays the fragment out
+  differently from RDNA3 and runs the `_gfx12` builds. Timed on the RX 9060 XT
+  under Mesa RADV 25.3.5 (Qwen3-1.7B Q4_K_M, pp2048 `-r 10`, A B B A A B B A),
+  the tier forced on read +0.65% over the default, which is within the 2–3%
+  higher sclk its runs ended at, so it stays off (B-RDNA4-I8CM-LAYOUT in
+  `docs/backlog.md`).
 - **coopmat2 (`VK_NV_cooperative_matrix2`) per-element — tested, doesn't rescue
   int8.** Coopmat2's `coopMatPerElementNV` gives (row,col)-indexed in-fragment
   element access → apply the per-block rank-1 descale with NO store-to-shared
@@ -615,14 +639,14 @@ re-open without a native-low-bit model.**
   experimental/driconf-gated). Run:
   `radv_cooperative_matrix2_nv=true cargo run --release -p infr-vulkan --example coopmat2_test`.
 - **bf16 coopmat GEMM** — `native_gemm_warp.comp` `-DBF16CM` variant
-  (`INFR_BF16_COOPMAT=1`, default-off): the PRODUCTION warptile with
+  (`gemm_bf16cm.enabled=true`, default-off): the PRODUCTION warptile with
   `bfloat16_t` operands instead of `float16_t` (a `CMTYPE` macro; default build
-  byte-identical, verified via .spv md5), reading bf16 weights exactly (no f16
-  clamp). Its value is **precision faithfulness** — preserves bf16's exponent
-  range instead of clamping to f16 (max 65504). **But it is ~12-27% SLOWER than
-  the f16-clamp path, and that gap is the bf16 WMMA itself, not a missing
-  optimization.** Per-op profiling (RDNA4 Qwen3-0.6B-BF16, pp512, SAME shape +
-  SAME non-A_GLOBAL variant): `native_gemm_warp_bf16` (f16) 769.9µs vs
+  byte-identical, verified via .spv md5), reading bf16 weights exactly (never
+  narrowed to f16). Its value is **precision faithfulness** — preserves bf16's
+  exponent range instead of narrowing to f16 (max 65504). **But it is ~12-27%
+  SLOWER than the f16-operand path, and that gap is the bf16 WMMA itself, not a
+  missing optimization.** Per-op profiling (RDNA4 Qwen3-0.6B-BF16, pp512, SAME
+  shape + SAME non-A_GLOBAL variant): `native_gemm_warp_bf16` (f16) 769.9µs vs
   `native_gemm_warp_bf16cm` (bf16) 865.1µs @ 1024×6144 (+12%; +27% on narrow).
   Identical kernel/staging/ tiling — only the coopmat operand type differs →
   **RDNA4's `bfloat16_t` coopMatMulAdd runs slower than `float16_t`'s** (likely
@@ -647,3 +671,84 @@ re-open without a native-low-bit model.**
   config). fp8/int8 coopmat stay as gated-off measurement paths; the win, if a
   low-bit-float model ever needs it, is a native weight format, not an
   operand-type swap on a dequant-bound GEMM.
+
+## Measurements moved from the backlog
+
+Each entry names the design, the shape it was measured on, the raw number, and
+the date and device the source gave.
+
+### Attention at decode depth (`backlog.md` B7)
+
+Measured 2026-08-02 on Qwen3-30B-A3B Q4_K_M, RX 7900 XTX; driver not stated in
+the source.
+
+- **GQA head-grouping**, one workgroup per (KV-head, chunk) covering all
+  `g = nh/nkv` query heads: 329 µs against 177 µs, 1.87× slower. At matched
+  parallelism 359 µs, with `attn_combine` 24.5 → 146 µs on the 8× larger `pacc`;
+  chunk 256 on the ungrouped kernel took 314 µs.
+- **The LDS-staged K-tile**: 382 µs against the shipped 184 µs at d32768, 2.7×
+  slower. Time is monotone in LDS budget: 34 KB → 687 µs, 17 KB → 494 µs, 9 KB →
+  382 µs.
+- **`INFR_NO_ATTN_HD=1`** is a diagnostic, not a bitwise A/B: −4.2% at d4096 and
+  −11.7% at d32768.
+
+### The held-K MLA variant (`backlog.md` B-DSHW-MLA-SCALAR-TIER)
+
+Entry dated 2026-08-11, re-measured 2026-08-12. DeepSeek-V2-Lite-Chat Q4_K_M on
+the RX 7900 XTX under RADV; holding the fetched K across the barrier at
+`MLA_SG_KB` = 8, against the shipped re-reading form:
+
+| Metric    | Held-K | Change against shipped |
+| --------- | ------ | ---------------------- |
+| pp512     | 857.2  | −18%                   |
+| pp2048    | 955.3  | +12%                   |
+| tg64      | 130.9  | —                      |
+| tg64@2048 | 13.8   | +17%                   |
+
+The shipped form regresses nothing; the trade was not taken.
+
+### The activation-route ladder (`backlog.md` B-DSV2-ACTIVATION-PRECISION)
+
+Entry dated 2026-08-11, closed 2026-08-12. DeepSeek-V2-Lite-Chat Q4_K_M on
+Vulkan under RADV (driver version not stated in the source), whole-vocab
+CPU-vs-Vulkan logits cosine on llama.cpp's 56-token sky-scattering ids:
+
+| activation route                                                     | cos(cpu, vk) | pp512     | tg64  |
+| -------------------------------------------------------------------- | -----------: | --------- | ----- |
+| int8 `quant_q8` + dp4a mmq (shipping default)                        |       0.9385 | 977.6 t/s | 111.5 |
+| f16 (`INFR_NO_MMQ=1` → coopmat GEMM, f16 A staging)                  |       0.9503 | 968.0 t/s | 111.6 |
+| f32 (`INFR_NO_COOPMAT=1 INFR_NO_MMQ_FALLBACK=1 INFR_MOE_SMALL_M=64`) |       0.9625 | 708.6 t/s | 111.2 |
+
+f16 costs 1.0% of pp512 and f32 costs 27.5%; all three still degenerated end to
+end.
+
+### The dp4a K-quant GEMM tile sweep (`backlog.md` B188)
+
+Entry dated 2026-11-15. RDNA2 iGPU, AMD Windows driver; Qwen3-1.7B pp512, one
+rep each, before the attention change; per-call gate/up and Q6_K `ffn_down`:
+
+| Tile                         | t/s   | gate/up, down (ms) |
+| ---------------------------- | ----- | ------------------ |
+| 64 tokens × 128 rows, 8×8    | 183.1 | 8.0 / 4.9          |
+| 128 × 64, 8×8 (shipped)      | 187.4 | 8.0 / 4.1          |
+| 128 × 128, 8×8, 256 threads  | 184.7 | —                  |
+| 128 × 128, 16×8              | 94.9  | 17.7 / —           |
+| 128 × 64, 8×4, 256 threads   | 155.6 | —                  |
+| 128 × 64, 16×4               | 183.2 | —                  |
+| 64 × 64, four k blocks       | 104.3 | —                  |
+| 128 × 64, one k block        | 173.2 | —                  |
+| required subgroup size of 32 | 187.6 | —                  |
+
+A required subgroup size of 32 measured identical to the shipped tile: the
+driver already picks wave32.
+
+### The per-read file check (`backlog.md`, 2026-11-25)
+
+Linux, warm page cache (each read is a memcpy, so the check's share is at its
+largest), Qwen3-0.6B-Q4_K_M cut into equal blocks, 40 passes with the check on
+and off interleaved in one process, three runs at load average 1.2–1.6:
+
+- `FileStamp::of` alone: 96 ns.
+- 64 KiB blocks: +4.6% to +4.9% (about 100 ns on 2.1–2.2 µs).
+- 256 KiB blocks: +0.65% to +1.24% (about 60–110 ns on 8.6–8.7 µs).
+- 1 MiB blocks: +0.02% to +0.50%.

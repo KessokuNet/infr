@@ -93,9 +93,14 @@ pub trait ChatModel {
         None
     }
 
-    /// Whether this backend's decode loop can report per-token log probabilities. Default false;
-    /// the dense seam (Vulkan/CPU/reference-Metal) overrides it. Diffusion and speculative-Metal
-    /// keep the default and the server answers a `logprobs` request with a 400.
+    /// Whether this backend's decode loop can report per-token log probabilities. Default false,
+    /// and the server answers a `logprobs` request on such a backend with a `400`.
+    ///
+    /// True for `CpuDenseChat` (the CPU backend) and `DenseSeamChat` (the Vulkan seam). No Metal
+    /// backend `infr serve` runs reports them: on macOS it serves `MetalSeamChat` or
+    /// `SpecMetalChat`, which keep the default. `CpuDenseChat::new_metal` answers true, since its
+    /// reference-Metal decode is the same loop, but the CLI builds it only off macOS, where it
+    /// cannot generate at all. The diffusion backend keeps the default.
     fn supports_logprobs(&self) -> bool {
         false
     }
@@ -120,7 +125,6 @@ pub trait ChatModel {
     fn embed_image(&self, _image: &[u8], _dimensions: Option<usize>) -> Result<(Vec<f32>, usize)> {
         anyhow::bail!("this model does not support image embeddings")
     }
-
     /// Drop any persistent KV-session state so the NEXT `generate` re-prefills its prompt from
     /// scratch. The serve-side forced-tool fallback uses this: after a constrained attempt has
     /// advanced the session past the primed `<tool_call>` opener, resetting before the unconstrained
@@ -394,6 +398,13 @@ impl OaiRenderer {
         use infr_core::loader::MetaValue;
         use infr_core::WeightSource;
         let md = self.gguf.metadata();
+        // A GGUF normally states this; without the key the fallback is "on" for SentencePiece
+        // (`llama`) and "off" for everything else, which leaves the prompt alone rather than
+        // prepending a token it may not know. That matches llama.cpp's `llama_vocab::load`
+        // defaults for `llama`, plain `gpt2` BPE (Qwen, SmolLM), `t5` and `rwkv`, but not for:
+        // `gpt2` with the `llama-bpe` pre-tokenizer group (Llama-3, Falcon3, LFM2, ...),
+        // `tekken` or `chameleon`, and `bert`, where llama.cpp adds a BOS and this does not; and
+        // the `gemma4` pre-tokenizer, where llama.cpp adds one even when the key says false.
         let add = match md.get("tokenizer.ggml.add_bos_token") {
             Some(MetaValue::Bool(b)) => *b,
             _ => md.str("tokenizer.ggml.model") == Some("llama"),
@@ -536,6 +547,14 @@ impl OaiRenderer {
     pub fn token_text(&self, id: u32) -> Option<(String, Vec<u8>)> {
         let bytes = self.token_bytes(id)?;
         Some((String::from_utf8_lossy(&bytes).into_owned(), bytes))
+    }
+
+    /// Whether `id` is a special token that streamed text leaves out: the stream decodes with
+    /// special tokens skipped, so such a token adds nothing to a reply. A token that decodes to
+    /// nothing either way (a lone word-boundary marker) is not one.
+    pub fn token_is_hidden(&self, id: u32) -> bool {
+        let text = |skip: bool| self.tokenizer.decode(&[id], skip).ok();
+        text(true).is_some_and(|t| t.is_empty()) && text(false).is_some_and(|t| !t.is_empty())
     }
 
     /// A token's raw bytes: the byte-level alphabet mapped back, `<0xXX>` byte-fallback tokens

@@ -21,6 +21,19 @@ pub fn physical_cores() -> Option<usize> {
     imp::physical_cores()
 }
 
+/// The logical processors this process may run on.
+///
+/// **Windows**: the logical processors inside the process's affinity mask (`std`'s
+/// `available_parallelism` does not read it there). A process whose threads span several
+/// processor groups has no single mask to read, so it counts every processor of every group,
+/// however few of them it may use. Neither default CPU sets nor a job object's CPU limit
+/// narrow the count. **Linux**: `std::thread::available_parallelism`, which reads
+/// `sched_getaffinity` (and a cgroup CPU quota, as if it were a narrower affinity).
+/// **Everywhere else**: `available_parallelism`, the logical count.
+pub fn allowed_logical() -> usize {
+    imp::allowed_logical().unwrap_or_else(crate::cache::available)
+}
+
 /// A soft placement for a compute thread: one logical processor per core it may use (see
 /// [`spread_placement`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +249,13 @@ mod imp {
         })
     }
 
+    pub(super) fn allowed_logical() -> Option<usize> {
+        let lps = logical()?;
+        let proc = process_mask();
+        let n = lps.iter().filter(|lp| within(lp, proc)).count();
+        (n > 0).then_some(n)
+    }
+
     pub(super) fn physical_cores() -> Option<usize> {
         let lps = logical()?;
         let proc = process_mask();
@@ -307,6 +327,10 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::Placement;
+
+    pub(super) fn allowed_logical() -> Option<usize> {
+        None
+    }
 
     pub(super) fn physical_cores() -> Option<usize> {
         None

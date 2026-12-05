@@ -346,15 +346,20 @@ impl Backend for MetalBackend {
             coopmat_f16: None,
             f8: false,
             coopmat_f8: None,
+            f4_coopmat: false,
             i8: true,
             i8_dot: false,
             i8_dot_fast: false,
             coopmat_i8: None,
             bf16: false,
+            bf16_dot: false,
             coopmat_bf16: None,
+            coopmat2: false,
+            coopvec: false,
             subgroup_min: 0,
             subgroup_max: 0,
             sg_pref: 0, // Vulkan-only shader-pick field; Metal exec arms pick their own kernels
+            subgroup_rotate: false,
             // Apple GPUs ARE integrated in the memory sense (`unified_memory` below says so), but
             // `integrated` here means "submits must stay under a GPU watchdog TDR" — the Vulkan/
             // amdgpu `gfx`-ring reset this guards against. Metal has no equivalent for compute and
@@ -362,6 +367,7 @@ impl Backend for MetalBackend {
             // for, so leave it false and keep Metal's chunk exactly as tuned.
             integrated: false,
             compute_units: 0,
+            default_ubatch: None,
             buffer_device_address: false, // Metal backend has no Vulkan buffer-device-address path
             // Metal's per-threadgroup memory limit (MTLDevice.maxThreadgroupMemoryLength) — the
             // analogue of Vulkan's maxComputeSharedMemorySize (typically 32 KB, 64 KB on Apple GPUs).

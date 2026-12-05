@@ -369,20 +369,9 @@ impl PipelineBackend {
             while end < n_ops && op_dev[end] == d {
                 end += 1;
             }
-            // Sub-graph for this segment: the SAME tensor decls (so TensorIds match the bindings),
-            // this segment's ops, and only the outputs it actually writes.
-            let mut sub = graph.clone();
-            sub.ops = graph.ops[start..end].to_vec();
-            let written: std::collections::HashSet<TensorId> =
-                sub.ops.iter().flat_map(|op| op.io().1).collect();
-            sub.outputs = graph
-                .outputs
-                .iter()
-                .copied()
-                .filter(|t| written.contains(t))
-                .collect();
-            // The static per-execute path (no record-once replay) — pipeline forces it via caps.
-            sub.no_decode_replay = true;
+            // Sub-graph for this segment, on the static per-execute path (no record-once replay)
+            // — pipeline forces it via caps.
+            let sub = crate::multi::segment(graph, start..end);
             let plan = self.backends[d].compile(&sub)?;
 
             // ── cut tensors into this segment ────────────────────────────────────────────────
@@ -746,10 +735,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan GPU (two for the multi-device leg)"]
     fn kv_past_the_last_layer_is_refused_across_devices() {
-        let Some(devs) = infr_testkit::gpu_devices_or_skip_noted(
-            VulkanBackend::enumerate_devices_from_env(),
-            |d| d.is_default_pick,
-        ) else {
+        let Some(devs) = crate::test_gpus() else {
             return;
         };
         let n_layer = 2;

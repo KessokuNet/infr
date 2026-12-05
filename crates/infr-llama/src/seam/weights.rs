@@ -445,8 +445,12 @@ pub(crate) struct SeamKv {
     /// concurrently here, so this cannot be a thread-local (see `generate_dense_backend_bound`'s
     /// `req` doc for the last time that assumption was wrong).
     pub(crate) mirror: Option<std::sync::Arc<dyn crate::seam::mirror::Mirror>>,
+    /// Plan 14 Q's safe-point MoE promotion state, `None` when the policy is disarmed (unified
+    /// memory, no live budget, an explicit `paging.cache`) or no expert layer is paged. Built at
+    /// the session's cold init; a fork copies it, because promotion is a property of the shared
+    /// backend the slots run on.
+    pub(super) moe_promotion: Option<super::MoePromotion>,
 }
-
 /// Host memory one slot may spend on [`SeamKv::recurrent_snaps`]. The prefix store keeps its own
 /// copies under its tier sizes; this budget only covers the live slot's resume points.
 pub(super) const RECURRENT_SNAP_CAP_BYTES: usize = 512 << 20;
@@ -1180,7 +1184,9 @@ impl SeamKv {
             // A fork is a different slot, so the parent's extent id is wrong for it; the engine
             // attaches the fork's own mirror when it builds the pool.
             mirror: None,
-        };
+            // Promotion is a property of the shared backend, so a fork carries its source's state.
+            moe_promotion: self.moe_promotion.clone(),
+        });
         if let Some(p) = &child.paged {
             tracing::info!("kv.paged: forked slot with {} shared pages", p.map.len());
         }

@@ -12,6 +12,7 @@
 use crate::{dequant_block, Config, EngineConfig, GenStats, PerLayerEmbd};
 use anyhow::{anyhow, Result as AResult};
 use infr_core::backend::{Backend, Buffer, BufferUsage};
+use infr_core::backend::{Backend, Buffer, BufferUsage, KvAllocCost, PagedMoeLayer};
 use infr_core::tensor::DType;
 use infr_core::WeightSource;
 use infr_cpu::CpuBackend;
@@ -390,6 +391,11 @@ fn cpu_committed_bytes(ec: &EngineConfig, g: &dyn WeightSource, cfg: &Config) ->
     let ctx = crate::chat::cfg_ctx(ec, cfg.n_ctx_train)
         .unwrap_or_else(|| cfg.n_ctx_train.min(CPU_BUDGET_CTX));
     let kv = kv_bytes_estimate(cfg, ctx, false, 1, false);
+/// priced by [`cpu_kv_bytes`].
+fn cpu_committed_bytes(ec: &EngineConfig, g: &Gguf, cfg: &Config) -> u64 {
+    let ctx = crate::chat::cfg_ctx(ec, cfg.n_ctx_train)
+        .unwrap_or_else(|| cfg.n_ctx_train.min(CPU_BUDGET_CTX));
+    let kv = cpu_kv_bytes(cfg, ec, ctx);
     let small: u64 = g
         .tensors()
         .iter()
@@ -399,6 +405,16 @@ fn cpu_committed_bytes(ec: &EngineConfig, g: &dyn WeightSource, cfg: &Config) ->
     kv + small
         + CPU_ACTIVATION_RESERVE
         + cpu_repack_reserve(ec, g.tensors(), infr_cpu::q4k_expert_repack_available())
+}
+
+/// The KV cache a CPU run of `ctx` tokens allocates, as the arena budget holds it back: in the
+/// formats the runner resolves on the CPU backend ([`kv_ladder_fmts`], which never takes the
+/// Vulkan-only auto-q8 pin), without the sliding-window ring, which only shrinks it. No backend
+/// exists when the arena is budgeted; the CPU backend rounds its cache neither way, which
+/// `cpu_kv_alloc_is_the_estimate_without_the_snapshot` checks on `CpuBackend` itself.
+fn cpu_kv_bytes(cfg: &Config, ec: &EngineConfig, ctx: usize) -> u64 {
+    let (k, v) = kv_ladder_fmts(cfg, ec, "cpu", false);
+    kv_bytes_estimate_fmt(cfg, ctx, false, 1, KvAlign::NONE, k, v)
 }
 
 /// What a layer-major prefill over the CPU's host arena holds between layers at most: one
@@ -479,12 +495,18 @@ const CPU_ACTIVATION_RESERVE: u64 = 1 << 30;
 /// merely double-counted, it is strictly worse than making that arena bigger. So auto-sizing
 /// declines on unified memory and says why; an explicit `paging.dram` is still honoured, because a
 /// user asking for it by name may be working around something this does not model.
+///
+/// # The live KV spill comes first
+/// The tier is priced before it is built ([`price_host_tier`]): a KV cache spilled to system RAM
+/// (`kv.overflow`) is mandatory and the arena elastic, so an automatic budget is what the spill
+/// leaves, and the spill is refused beside the arena when the two do not fit together.
 fn vulkan_host_tier(
     ec: &EngineConfig,
     g: &dyn WeightSource,
+    g: &Gguf,
     what: &str,
     classes: &[(usize, usize)],
-    unified: bool,
+    priced: &HostTierPlan,
 ) -> AResult<Vec<Option<std::sync::Arc<infr_core::hostpager::HostPager>>>> {
     let unpaged = || vec![None; classes.len()];
     // `0` is the explicit OFF switch, not "unset" — so it must reach `Requested` unfiltered.
@@ -510,60 +532,95 @@ fn vulkan_host_tier(
                 );
                 tracing::info!(
                     "{what} host tier: streaming DISK -> GPU-accessible RAM with no host cache — \
+    let available = priced.available;
+    let budget = match priced.plan {
+        // Unified memory: the arena above is already GPU-accessible RAM, so there is nothing
+        // to cache down here — but its misses still come from BLOCK reads instead of the
+        // mapping, which is what lets a big model run on these machines at all.
+        infr_core::hostmem::ArenaPlan::StreamOnly => {
+            let io = std::sync::Arc::new(
+                infr_core::blockio::FileBlockIo::from_handles(&g.shard_handles())
+                    .map_err(|e| anyhow!("{e}"))?,
+            );
+            tracing::info!(
+                "{what} host tier: streaming DISK -> GPU-accessible RAM with no host cache — \
                      this device's memory IS host memory, so the {} pool(s) above are already the \
                      only useful cache and a second one would hold bytes the GPU cannot read in \
                      place. Raise INFR_CACHE to cache more; INFR_DRAM_CACHE forces a host arena",
-                    classes.len(),
-                );
-                let mut out = Vec::with_capacity(classes.len());
-                for &(slot_bytes, _) in classes {
-                    let p = infr_core::hostpager::HostPager::stream_only(slot_bytes, io.clone())
-                        .map_err(|e| anyhow!("{e}"))?;
-                    out.push(Some(std::sync::Arc::new(p)));
-                }
-                return Ok(out);
+                classes.len(),
+            );
+            let mut out = Vec::with_capacity(classes.len());
+            for &(slot_bytes, _) in classes {
+                let p = infr_core::hostpager::HostPager::stream_only(slot_bytes, io.clone())
+                    .map_err(|e| anyhow!("{e}"))?;
+                out.push(Some(std::sync::Arc::new(p)));
             }
-            infr_core::hostmem::ArenaPlan::Take(n) => {
-                if explicit == infr_core::hostmem::Requested::Auto {
-                    tracing::info!(
+            return Ok(out);
+        }
+        infr_core::hostmem::ArenaPlan::Take(n) => {
+            if priced.explicit == infr_core::hostmem::Requested::Auto {
+                let after_spill = if priced.kv_spill_host > 0 {
+                    format!(
+                        ", after the {:.2} GB of KV cache spilled to it",
+                        priced.kv_spill_host as f64 / 1e9
+                    )
+                } else {
+                    String::new()
+                };
+                tracing::info!(
                     "{what} host tier: sized automatically to {:.2} GB of {:.2} GB available host \
-                     memory (set INFR_DRAM_CACHE to override)",
+                     memory{after_spill} (set INFR_DRAM_CACHE to override)",
                     n as f64 / 1e9,
                     available.unwrap_or(0) as f64 / 1e9,
                 );
-                }
-                n as usize
             }
-            infr_core::hostmem::ArenaPlan::Skip(why) => {
-                use infr_core::hostmem::Skip;
-                match why {
-                    Skip::NoProbe => tracing::warn!(
+            n
+        }
+        infr_core::hostmem::ArenaPlan::Skip(why) => {
+            use infr_core::hostmem::Skip;
+            match why {
+                Skip::NoProbe => tracing::warn!(
                     "{what} host tier: this model must stream, but there is no host-memory probe \
                      on this platform, so the arena cannot be sized automatically — set \
                      INFR_DRAM_CACHE to page weights through DRAM instead of leaving them to the \
                      OS page cache"
                 ),
-                    Skip::TooLittle => tracing::warn!(
+                // The spill comes first, so a spill that leaves too little is not helped by a
+                // named tier: one would only be refused beside it.
+                Skip::TooLittle if priced.kv_spill_host > 0 => {
+                    let free = available.unwrap_or(0);
+                    tracing::warn!(
+                        "{what} host tier: this model must stream, and of the {:.2} GB of host \
+                         memory available the {:.2} GB of KV cache spilled to it leaves {:.2} GB \
+                         for this run — too little to seat a useful arena, so the weights stream \
+                         from the OS page cache. For a host tier, ask for a smaller window \
+                         (--ctx N / INFR_CTX=N) or quantize the cache (INFR_KV_TYPE_K=q8_0 \
+                         INFR_KV_TYPE_V=q8_0)",
+                        free as f64 / 1e9,
+                        priced.kv_spill_host as f64 / 1e9,
+                        infr_core::hostmem::spare_bytes(free, priced.kv_spill_host) as f64 / 1e9,
+                    )
+                }
+                Skip::TooLittle => tracing::warn!(
                     "{what} host tier: this model must stream, but only {:.2} GB of host memory \
                      is available — too little to seat a useful arena, so the weights stay on the \
                      OS page cache. Free memory, or set INFR_DRAM_CACHE explicitly",
                     available.unwrap_or(0) as f64 / 1e9,
                 ),
-                    // Off by name: say so once, because a user who set it and then wonders why
-                    // streaming is slow should find the reason in the log.
-                    Skip::Disabled => tracing::info!(
-                        "{what} host tier: disabled by paging.dram=0 — weights stream from the OS \
+                // Off by name: say so once, because a user who set it and then wonders why
+                // streaming is slow should find the reason in the log.
+                Skip::Disabled => tracing::info!(
+                    "{what} host tier: disabled by paging.dram=0 — weights stream from the OS \
                      page cache instead of an arena"
-                    ),
-                    // Unreachable here by construction: `streaming_arena_plan` is for callers already
-                    // past the fit decision, so it never answers `Fits`.
-                    Skip::Fits => tracing::warn!("{what} host tier: not built (weights fit)"),
-                }
-                return Ok(unpaged());
+                ),
+                // Unreachable here by construction: `streaming_arena_plan` is for callers already
+                // past the fit decision, so it never answers `Fits`.
+                Skip::Fits => tracing::warn!("{what} host tier: not built (weights fit)"),
             }
-        };
-    let slots = infr_core::hostpager::plan_slots(budget, classes);
-    if slots.iter().all(|&n| n == 0) {
+            return Ok(unpaged());
+        }
+    };
+    if priced.arena == 0 {
         tracing::warn!(
             "{what} host tier: a {:.2} GB budget seats no block class of this model — keeping \
              the mmap path (raise INFR_DRAM_CACHE past one block's size to page)",
@@ -580,26 +637,110 @@ fn vulkan_host_tier(
         infr_core::blockio::FileBlockIo::from_handles(&gguf.shard_handles())
             .map_err(|e| anyhow!("{e}"))?,
     );
-    let mut arena = 0usize;
+    let mut arena = 0u64;
     let mut out = Vec::with_capacity(classes.len());
-    for (&n_slots, &(slot_bytes, _)) in slots.iter().zip(classes) {
+    for (&n_slots, &(slot_bytes, _)) in priced.slots.iter().zip(classes) {
         if n_slots == 0 {
             out.push(None);
             continue;
         }
         let p = infr_core::hostpager::HostPager::new(n_slots, slot_bytes, io.clone())
             .map_err(|e| anyhow!("{e}"))?;
-        arena += p.arena_bytes();
+        arena += p.arena_bytes() as u64;
         out.push(Some(std::sync::Arc::new(p)));
+    }
+    if arena != priced.arena {
+        return Err(anyhow!(
+            "{what} host tier: built a {arena}-byte arena where {} bytes were priced",
+            priced.arena
+        ));
     }
     tracing::info!(
         "{what} host tier: {} of {} pool(s) paged, {:.2} GB arena of a {:.2} GB budget",
-        slots.iter().filter(|&&n| n > 0).count(),
+        priced.slots.iter().filter(|&&n| n > 0).count(),
         classes.len(),
         arena as f64 / 1e9,
         budget as f64 / 1e9,
     );
     Ok(out)
+}
+
+/// A KV cache placement put wholly or partly in system RAM beside streamed weights: the window,
+/// how it divides ([`kv_spill_split`]) and its formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamedSpill {
+    ctx: usize,
+    split: KvSplit,
+    k_fmt: DType,
+    v_fmt: DType,
+}
+
+/// The weights' host tier as priced before it is built ([`price_host_tier`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostTierPlan {
+    /// What the user asked (`paging.dram`, `paging.dram_bypass`).
+    explicit: infr_core::hostmem::Requested,
+    /// The arena that gives ([`infr_core::hostmem::streaming_arena_plan`]).
+    plan: infr_core::hostmem::ArenaPlan,
+    /// Slots per block class ([`infr_core::hostpager::plan_slots`] of a `Take` budget; all zero
+    /// otherwise).
+    slots: Vec<usize>,
+    /// What those slots take of host memory: the bytes the arena is built with.
+    arena: u64,
+    /// The reading of host memory the tier and the spill were priced against.
+    available: Option<u64>,
+    /// The spill's system-RAM part, priced first.
+    kv_spill_host: u64,
+}
+
+/// Price a streamed session's host memory in order, against one reading of it (`available`): the
+/// spilled KV cache first (`spill`, mandatory), then the weights' host tier over `classes`
+/// (`(slot stride, block count)` per pool) from what it leaves, then the spill checked beside the
+/// arena that tier will be built with ([`refuse_unhostable_kv`]). An explicit `paging.dram` keeps
+/// its size, and a spill that does not fit beside it is refused naming both.
+fn price_host_tier(
+    ec: &EngineConfig,
+    available: Option<u64>,
+    unified: bool,
+    classes: &[(usize, usize)],
+    spill: Option<StreamedSpill>,
+) -> AResult<HostTierPlan> {
+    // `0` is the explicit OFF switch, not "unset" — so it must reach `Requested` unfiltered.
+    let explicit = infr_core::hostmem::Requested::from_config(
+        ec.paging.dram.map(|s| s.resolve(0)),
+        ec.paging.dram_bypass,
+    );
+    let kv_spill_host = spill.map_or(0, |s| s.split.host);
+    let pageable: u64 = classes.iter().map(|&(s, n)| (s * n) as u64).sum();
+    let plan = infr_core::hostmem::streaming_arena_plan(
+        explicit,
+        available,
+        unified,
+        kv_spill_host,
+        pageable,
+    );
+    let slots = match plan {
+        infr_core::hostmem::ArenaPlan::Take(n) => {
+            infr_core::hostpager::plan_slots(usize::try_from(n).unwrap_or(usize::MAX), classes)
+        }
+        _ => vec![0; classes.len()],
+    };
+    let arena = slots
+        .iter()
+        .zip(classes)
+        .map(|(&n, &(stride, _))| (n * stride) as u64)
+        .sum();
+    if let Some(s) = spill {
+        refuse_unhostable_kv(s.ctx, s.split, available, arena, s.k_fmt, s.v_fmt)?;
+    }
+    Ok(HostTierPlan {
+        explicit,
+        plan,
+        slots,
+        arena,
+        available,
+        kv_spill_host,
+    })
 }
 
 fn cpu_upload_bind(be: &CpuBackend) -> Box<BindWeight<'_>> {
@@ -966,6 +1107,12 @@ pub(crate) fn generate_dense_vulkan_session(
     slot_copies: usize,
 ) -> AResult<(Vec<u32>, GenStats)> {
     crate::qwen4_exp::ensure_forward_supported(cfg)?;
+    // A caller-held `state` was sized against the pins of the scope it was made in, so the caller
+    // must hold that scope across calls: a fresh one here would forget a chunk placement pinned.
+    debug_assert_scope_for(vk);
+    // The model's chunk cap, for a caller whose scope was made without it. Before placement,
+    // which prices the chunk.
+    pin_model_chunk_cap(cfg, &vk.capabilities());
     // Placement can allocate + upload (the pager arenas, a weight re-bind), i.e. it RECORDS on the
     // Vulkan command pool — so it takes a turn on the baton like any other GPU region. Scoped: the
     // baton is released before the runner starts stepping. See `StepGate`.
@@ -1110,6 +1257,23 @@ pub(crate) fn dense_act_reserve_at(cfg: &Config, want_ctx: usize, ubatch: usize)
     let per_row =
         (12 * cfg.n_ff + 96 * cfg.n_embd + attn_pv + attn_s + moe + deltanet + shortconv) as u64;
     rows * per_row * ACT_RESERVE_PAD.0 / ACT_RESERVE_PAD.1
+}
+
+/// What a forced layer-major prefill (`paging.layer_major = true`) holds on top of the
+/// activation reserve: [`layer_major_act_bytes`] when the user forced it, else nothing. Unset
+/// means "layer-major iff streaming", and the budgets that add this price a session that does not
+/// stream. Every place that prices a session's reserve adds it, so they agree.
+pub(crate) fn forced_layer_major_bytes(
+    cfg: &Config,
+    ec: &EngineConfig,
+    want_ctx: usize,
+    ubatch: usize,
+) -> u64 {
+    if ec.paging.layer_major == Some(true) {
+        layer_major_act_bytes(cfg, want_ctx, ubatch)
+    } else {
+        0
+    }
 }
 
 /// Activation bytes LAYER-MAJOR prefill holds ON TOP of [`dense_act_reserve_at`]: the residual
@@ -1347,6 +1511,58 @@ pub(crate) fn ubatch_rows(ec: &EngineConfig) -> usize {
     })
 }
 
+/// The prefill chunk cap a model needs on a Vulkan backend reporting `caps`, or `None`: an MoE
+/// model runs every `Op::MoeFfn` through the small-m expert path, at any chunk height, when its
+/// expert widths fail [`infr_core::tensor::moe_expert_gemm_widths_ok`] or when the backend uses no
+/// packed int8 dot (`caps.i8_dot` off: the batched and paged expert GEMMs are dp4a only), so its
+/// chunks are held to [`infr_core::tensor::MOE_SMALL_M_CHUNK_CAP`], the rows that path was
+/// measured at. Gate/up are one GEMM of twice `n_ff_exp` when fused ([`Config::dual_moe`], as the
+/// runner emits them).
+pub(crate) fn moe_small_m_chunk_cap(
+    cfg: &Config,
+    caps: &infr_core::backend::Capabilities,
+) -> Option<usize> {
+    let mc = cfg.moe.as_ref()?;
+    let gate_up_width = if cfg.dual_moe() {
+        2 * mc.n_ff_exp
+    } else {
+        mc.n_ff_exp
+    };
+    (!caps.i8_dot || !infr_core::tensor::moe_expert_gemm_widths_ok(gate_up_width, cfg.n_embd))
+        .then_some(infr_core::tensor::MOE_SMALL_M_CHUNK_CAP)
+}
+
+/// Pin [`moe_small_m_chunk_cap`] of `cfg` on a backend reporting `caps` on the current scope's
+/// pins: for a Vulkan run of `cfg` whose scope was made without it. A scope serves one model; the
+/// cap only ever lowers. Outside any scope it does nothing: the process-wide [`FALLBACK_PINS`]
+/// serve the CPU and Metal, which this cap is not for, and every Vulkan entry point runs in a scope
+/// of its own.
+pub(crate) fn pin_model_chunk_cap(cfg: &Config, caps: &infr_core::backend::Capabilities) {
+    CURRENT_PINS.with(|c| {
+        if let Some(p) = c.borrow().as_ref() {
+            pin_moe_chunk_cap(p, cfg, caps);
+        }
+    });
+}
+
+/// Pin on `pins` the [`moe_small_m_chunk_cap`] of `cfg` on a backend reporting `caps` (a no-op for a
+/// model that needs none).
+fn pin_moe_chunk_cap(pins: &PlacementPins, cfg: &Config, caps: &infr_core::backend::Capabilities) {
+    if let Some(cap) = moe_small_m_chunk_cap(cfg, caps) {
+        lower_moe_chunk_cap(pins, cap);
+    }
+}
+
+/// Cap `pins`' prefill chunk at `cap` rows. The cap only ever lowers: pins that already hold one
+/// keep the smaller.
+fn lower_moe_chunk_cap(pins: &PlacementPins, cap: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // The closure always returns `Some`, so the update cannot fail.
+    let _ = pins.moe_chunk_cap.try_update(Relaxed, Relaxed, |cur| {
+        Some(if cur == 0 { cap } else { cur.min(cap) })
+    });
+}
+
 /// Did the user PIN a prefill chunk height? The PRESENCE half of `INFR_UBATCH` — the dense
 /// placement sweeps skip themselves when it is true, because the user's height is authoritative.
 /// True even for a value this reader cannot use (`0`, garbage): see [`ubatch_rows`].
@@ -1456,6 +1672,22 @@ pub(crate) fn refuse_unhostable_forks(
 fn default_ubatch_rows_for(integrated: bool, compute_units: u32) -> usize {
     if integrated {
         infr_core::integrated_ubatch_rows(compute_units)
+/// The prefill chunk a backend of `caps`'s class takes when neither `device.ubatch` /
+/// `INFR_UBATCH` nor the placement sweep pinned one: `caps.default_ubatch` when the backend
+/// supplies a tuned default (e.g. Vulkan's `submit.ubatch_rows`), else 1024 rows — EXCEPT on an
+/// integrated GPU, where a chunk that big is a single multi-second command buffer and trips the
+/// ~10 s GPU watchdog (`ring gfx_0.0.0 timeout` -> `VK_ERROR_DEVICE_LOST`). See
+/// [`infr_core::integrated_ubatch_rows`] for the measurements behind the smaller fallback.
+///
+/// A DISCRETE device, and the CPU and Metal backends (neither reports `integrated` or
+/// `default_ubatch`), take the 1024 branch, so no tuned dGPU shape moves.
+/// [`PlacementPins::for_caps`] reads it once per session.
+fn default_ubatch_rows(caps: &infr_core::backend::Capabilities) -> usize {
+    if let Some(rows) = caps.default_ubatch.filter(|&r| r > 0) {
+        return rows;
+    }
+    if caps.integrated {
+        infr_core::integrated_ubatch_rows(caps.compute_units)
     } else {
         1024
     }
@@ -1509,7 +1741,7 @@ pub(crate) fn ubatch_rows_parallel(ec: &EngineConfig) -> usize {
 ///   - `kv_q8`: auto-q8 KV, chosen to keep a session RESIDENT (dense try-resident tier) or to avoid
 ///     shrinking a DEFAULT context (`SeamModel::clamp_default_ctx`) — the "q8 KV" rung of the VRAM
 ///     ladder. Read by the runner's per-side KV-format selection (and every KV-footprint estimate)
-///     ONLY when the user set none of INFR_KV_TYPE_K / INFR_KV_TYPE_V / INFR_KV_Q8 — an explicit
+///     ONLY when the user set neither INFR_KV_TYPE_K nor INFR_KV_TYPE_V — an explicit
 ///     setting always wins, both directions. Policy: BOTH sides go q8_0 (coupled Q8 keeps
 ///     record-once decode replay and satisfies K>=V symmetrically); never below q8_0.
 ///
@@ -1534,6 +1766,63 @@ pub(crate) struct PlacementPins {
     /// the peak is a high-water mark and the reserve is fixed — so without a latch a server would
     /// repeat the same line on every request for as long as it runs.
     act_over_reserve_reported: std::sync::atomic::AtomicBool,
+    /// Host memory the session's weight-streaming host tier was sized to take (its arenas'
+    /// bytes, `0` with none), set by placement each time it runs for a cold init. The tier's
+    /// arenas are zero-filled on first touch, so the live host probe does not see them yet when
+    /// the post-load re-clamp prices a spilled cache's system-RAM part against what the host has
+    /// free ([`refuse_unhostable_kv`]); this is what it counts for them.
+    ///
+    /// Counted once there, not twice: a session cold-inits only its first slot (later ones are
+    /// forks, `SlotPool::pick` and `ParallelSeam::init_slots`), and a cold init that failed and
+    /// is retried runs placement again, which replaces the tier (`init_dense_pager`, dropping the
+    /// old arenas) and re-pins this to the new one before any weight is read through it — the
+    /// weights a streamed session uploads are resident ones, so nothing touches the tier between
+    /// placement and the re-clamp. The fork check after a first generation
+    /// ([`refuse_unhostable_forks`]) is different: by then the generation has touched part of the
+    /// arenas, which the probe sees and this still counts, so it over-counts the tier there — the
+    /// conservative side (traced in code 2026-11-25, not run).
+    host_tier_bytes: std::sync::atomic::AtomicU64,
+    /// The system-RAM part of the KV cache placement checked beside that tier against its own
+    /// reading of host memory (`0` when placement priced no spill), set with it. The re-clamp
+    /// does not check that part again on its later reading ([`refuse_unpriced_kv`]): the tier was
+    /// sized to leave exactly it, so a reading lower by a few MB would refuse a load placement
+    /// already admitted, after the weights were uploaded.
+    kv_spill_priced: std::sync::atomic::AtomicU64,
+}
+
+impl PlacementPins {
+    /// Fresh pins (nothing pinned) for a session on a backend reporting `caps`: its default prefill
+    /// chunk is that backend class's ([`default_ubatch_rows`]).
+    pub(crate) fn for_caps(caps: &infr_core::backend::Capabilities) -> Self {
+        Self {
+            ubatch: Default::default(),
+            moe_chunk_cap: Default::default(),
+            default_ubatch: default_ubatch_rows(caps),
+            kv_q8: Default::default(),
+            act_over_reserve_reported: Default::default(),
+            host_tier_bytes: Default::default(),
+            kv_spill_priced: Default::default(),
+        }
+    }
+
+    /// [`for_caps`](Self::for_caps) for a Vulkan session of the model `cfg`: its prefill chunk is
+    /// capped as that model needs ([`moe_small_m_chunk_cap`]).
+    pub(crate) fn for_model(caps: &infr_core::backend::Capabilities, cfg: &Config) -> Self {
+        let pins = Self::for_caps(caps);
+        pin_moe_chunk_cap(&pins, cfg, caps);
+        pins
+    }
+}
+
+/// Tests' pins: those of a backend reporting default capabilities, which is the class the CPU
+/// backend reports (discrete, so the 1024-row chunk). A test that runs a GPU backend makes its
+/// pins with [`PlacementPins::for_caps`] or [`enter_backend_scope`] instead; the runner's check
+/// ([`debug_assert_pins_for`]) fails one that does not on an integrated GPU.
+#[cfg(test)]
+impl Default for PlacementPins {
+    fn default() -> Self {
+        Self::for_caps(&infr_core::backend::Capabilities::default())
+    }
 }
 
 thread_local! {
@@ -1560,6 +1849,67 @@ fn with_placement_pins<R>(f: impl FnOnce(&PlacementPins) -> R) -> R {
     })
 }
 
+/// Whether this thread is inside a [`PlacementScope`].
+fn in_placement_scope() -> bool {
+    CURRENT_PINS.with(|c| c.borrow().is_some())
+}
+
+/// Debug check that the pins the current thread reads its default prefill chunk from were made for
+/// a backend of `be`'s class: the scope's, or the fallback's when `be` is of the CPU's class. A
+/// Vulkan entry point that forgot its scope runs an integrated GPU at the discrete chunk, which can
+/// trip the GPU watchdog; this turns that into a failure in debug builds. Asks `be` for its
+/// capabilities only in debug builds, so a release build pays nothing.
+pub(crate) fn debug_assert_pins_for(be: &dyn Backend) {
+    if cfg!(debug_assertions) {
+        let (have, want) = (
+            with_placement_pins(|p| p.default_ubatch),
+            default_ubatch_rows(&be.capabilities()),
+        );
+        assert_eq!(
+            have,
+            want,
+            "the placement pins in force were made for another backend class than `{}`'s: enter \
+             a scope made for it (`seam::enter_backend_scope`, or a session's own pins)",
+            be.name()
+        );
+    }
+}
+
+/// [`debug_assert_pins_for`], and that a [`PlacementScope`] is active at all: the check for the
+/// Vulkan-only paths (placement, a session's generation), which never run on the fallback pins.
+pub(crate) fn debug_assert_scope_for(be: &dyn Backend) {
+    debug_assert!(
+        in_placement_scope(),
+        "a `{}` placement or session call ran outside any placement scope",
+        be.name()
+    );
+    debug_assert_pins_for(be);
+}
+
+/// The placement scope a one-shot entry point on `be` runs in: the caller's when one is active (a
+/// session's, or a test that pinned a chunk), checked to be for `be`'s class, else a fresh one
+/// made for `be` ([`PlacementPins::for_caps`]), held for the whole call so every runner step and
+/// the placement before it read the same pins.
+pub(crate) fn enter_backend_scope(be: &dyn Backend) -> Option<PlacementScope> {
+    if in_placement_scope() {
+        debug_assert_pins_for(be);
+        None
+    } else {
+        Some(PlacementScope::enter(std::sync::Arc::new(
+            PlacementPins::for_caps(&be.capabilities()),
+        )))
+    }
+}
+
+/// [`enter_backend_scope`] for a Vulkan run of the model `cfg`: the scope in force (the caller's,
+/// or a fresh one for `be`) gets that model's prefill chunk cap ([`moe_small_m_chunk_cap`]) before
+/// anything reads a chunk height. A scope serves one model; the cap only ever lowers it.
+pub(crate) fn enter_model_scope(be: &dyn Backend, cfg: &Config) -> Option<PlacementScope> {
+    let scope = enter_backend_scope(be);
+    pin_model_chunk_cap(cfg, &be.capabilities());
+    scope
+}
+
 /// RAII guard binding `pins` as the current thread's placement scope. Every seam entry that runs a
 /// placement decision or a runner step for a session (`DenseVulkanSession::generate*`, the
 /// default-ctx clamp) enters one around its work so the free-function readers
@@ -1584,7 +1934,8 @@ impl Drop for PlacementScope {
 
 /// Pin the placement prefill chunk (rows) for the current session scope, if nothing pinned one
 /// yet — the placement sweeps' spelling, which keeps the first decision (a racing second sweep
-/// must not move a height an earlier one already priced buffers against).
+/// must not move a height an earlier one already priced buffers against). A sweep that must be
+/// able to LOWER a height another decision pinned uses [`repin_ubatch_lower`] instead.
 fn pin_ubatch(rows: usize) {
     with_placement_pins(|p| {
         let _ = p.ubatch.compare_exchange(
@@ -1619,6 +1970,30 @@ pub(crate) fn claim_act_over_reserve_report() -> bool {
     })
 }
 
+/// Record the host memory the current session's weight-streaming host tier takes and the spilled
+/// KV cache placement priced beside it (see [`PlacementPins`]'s `host_tier_bytes` and
+/// `kv_spill_priced`).
+fn pin_host_tier(tier_bytes: u64, kv_spill_priced: u64) {
+    with_placement_pins(|p| {
+        p.host_tier_bytes
+            .store(tier_bytes, std::sync::atomic::Ordering::Relaxed);
+        p.kv_spill_priced
+            .store(kv_spill_priced, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// The system-RAM part of the KV cache placement priced beside the host tier for the current
+/// session (`0` before any placement, or with no priced spill).
+pub(crate) fn kv_spill_priced() -> u64 {
+    with_placement_pins(|p| p.kv_spill_priced.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The host memory the current session's weight-streaming host tier takes, as placement recorded
+/// it (`0` before any placement, or with no tier).
+pub(crate) fn host_tier_bytes() -> u64 {
+    with_placement_pins(|p| p.host_tier_bytes.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Whether the placement ladder pinned auto-q8 KV for the current session scope (see
 /// [`PlacementPins`]).
 pub(crate) fn kv_auto_q8() -> bool {
@@ -1641,7 +2016,7 @@ pub(crate) fn pin_kv_auto_q8() {
 /// halves of that asymmetry are preserved. A model whose V follows K ([`kv_v_follows_k`]) has no V
 /// setting to supply.
 pub(crate) fn kv_unset(cfg: &Config, ec: &EngineConfig) -> bool {
-    !ec.kv.type_k_specified && (kv_v_follows_k(cfg) || !ec.kv.type_v_specified) && !ec.kv.force_q8
+    !ec.kv.type_k_specified && (kv_v_follows_k(cfg) || !ec.kv.type_v_specified)
 }
 
 /// Does this model's V cache format follow its K format, whatever `INFR_KV_TYPE_V` says?
@@ -1941,16 +2316,14 @@ pub(crate) fn mla_kv_fmt(
         return Ok((k_fmt, v_fmt));
     }
     let named = |dt: Option<DType>| matches!(dt, Some(dt) if dt != DType::F16);
-    if named(ec.kv.type_k) || named(ec.kv.type_v) || ec.kv.force_q8 {
+    if named(ec.kv.type_k) || named(ec.kv.type_v) {
         return Err(anyhow!(
             "deepseek2 (MLA) KV cache is f16-only on the {backend} backend: its attention kernel \
              reads the compressed KV row as f16 and would reinterpret any other dtype. Requested \
-             k={:?} (INFR_KV_TYPE_K), v={:?} (INFR_KV_TYPE_V), force_q8={} (INFR_KV_Q8) — unset \
-             them, ask for f16, or run this model on the CPU backend, which dequantizes every KV \
-             dtype.",
+             k={:?} (INFR_KV_TYPE_K), v={:?} (INFR_KV_TYPE_V) — unset them, ask for f16, or \
+             run this model on the CPU backend, which dequantizes every KV dtype.",
             ec.kv.type_k,
-            ec.kv.type_v,
-            ec.kv.force_q8
+            ec.kv.type_v
         ));
     }
     Ok((DType::F16, DType::F16))
@@ -2027,6 +2400,40 @@ pub(crate) fn kv_bytes_estimate(
 }
 
 /// Rows of headroom every KV footprint estimate adds PER LAYER on top of the context's own rows.
+/// How the backend a session runs on sizes its KV cache: every layer's row capacity rounded up to
+/// `rows` (`Backend::kv_row_align`, see [`kv_rows_at`]), and what the device commits for each
+/// buffer, `commit` (`Backend::kv_alloc_cost`). The footprint estimates take both; the allocation
+/// itself asks for the padded rows and leaves the rest to the allocator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KvAlign {
+    pub(crate) rows: usize,
+    pub(crate) commit: KvAllocCost,
+}
+
+impl KvAlign {
+    /// No rounding at all: the CPU backend's, and what a sizing decision without a backend prices.
+    pub(crate) const NONE: KvAlign = KvAlign {
+        rows: 1,
+        commit: KvAllocCost::IDENTITY,
+    };
+
+    /// How `be` sizes a KV cache.
+    pub(crate) fn of(be: &(impl Backend + ?Sized)) -> KvAlign {
+        KvAlign {
+            rows: be.kv_row_align(),
+            commit: be.kv_alloc_cost(),
+        }
+    }
+}
+
+/// Bytes of device memory one session slot's KV cache takes: every buffer of [`kv_slot_allocs`],
+/// each priced at what the device commits for it (`align.commit`), so the figure every fit and
+/// placement decision compares against a budget is the allocation itself and not a model of it.
+/// `align` is the [`KvAlign`] of the backend the session will run on.
+///
+/// The recurrent-state snapshot is in it although a slot allocates that on first use: a context
+/// sized to fill the device has to leave room for it. That is where this differs from the refuse
+/// rung's floor ([`kv_floor_alloc_bytes`]), which lists only what the runner's init allocates.
 ///
 /// The runner allocates exactly `kv_rows_at(..) * kv_row_elems(..)` elements per side (see
 /// `generate_dense_backend`'s KV loop and `SeamKv::fork`) — this is deliberate slop, not a
@@ -2205,6 +2612,27 @@ pub(crate) fn dense_placement_fits(
     };
     dense_resident_need(cfg, ec, weights, want_ctx, ring, ubatch, k_fmt, v_fmt).saturating_add(lm)
         <= net_of_pages(ec, vram.alloc_room())
+    dense_resident_need(cfg, weights, want_ctx, ring, ubatch, align, k_fmt, v_fmt)
+        .saturating_add(forced_layer_major_bytes(cfg, ec, want_ctx, ubatch))
+        <= vram.alloc_room()
+}
+
+/// Dense placement's residency check at one chunk height: [`dense_placement_fits`] at the KV pair
+/// the runner will allocate ([`kv_fit_fmts`]), `q8` being the auto-q8 pin or the candidate a rung
+/// prices. An explicit side is priced as the user set it, so a pinned f32 pair cannot be placed
+/// against an f16-sized cache, nor a pinned q8_0 pair refused a tier it fits.
+pub(crate) fn dense_resident_fits(
+    cfg: &Config,
+    ec: &EngineConfig,
+    weights: u64,
+    vram: &infr_vulkan::VramInfo,
+    want_ctx: usize,
+    ubatch: usize,
+    align: KvAlign,
+    q8: bool,
+) -> bool {
+    let (k, v) = kv_fit_fmts(cfg, ec, q8);
+    dense_placement_fits(cfg, ec, weights, vram, want_ctx, ubatch, align, k, v)
 }
 
 /// The TALLEST [`ubatch_candidates`] rung at which this dense session fits resident, or `None` when
@@ -2225,13 +2653,24 @@ pub(crate) fn dense_resident_rung(
 }
 
 /// Streaming budget: what is left of the allocator's ceiling for the dense weight-streaming arenas
-/// once the always-resident weights, the KV cache and the activation reserve are paid for. Same
-/// ceiling as [`dense_placement_fits`] — every byte this over-states is a slot the arena allocates
-/// and the guard then refuses.
+/// once the always-resident weights, the upload staging, the post-load re-clamp's reserve
+/// ([`POST_KV_DEVICE_RESERVE`]), the KV cache and the activation reserve are paid for, the
+/// layer-major prefill's residual stream is held back, and the pre-load weight/driver overhead
+/// allowance ([`net_of_preload_weight_overhead`]) is netted out of the remaining arena grant. Same
+/// ceiling and the same terms as the streamed fit ([`dense_stream_fit_ctx`] beside
+/// [`dense_stream_load_held`]'s weights) — every byte this over-states is a slot the arena
+/// allocates and the guard then refuses, and every byte it under-states is context the fit admits
+/// and the post-load re-clamp then cuts.
+///
+/// `resident_weights` is the resident half at the ARENA FLOOR plus its pre-load overhead
+/// ([`with_preload_weight_overhead`] of [`weight_arena_floor`]), not its raw footprint: the arena
+/// pads each upload unit to its alignment and its block minimum, and first-fit tails plus driver
+/// overhead sit past that floor.
 pub(crate) fn dense_stream_budget_at(
     cfg: &Config,
     ec: &EngineConfig,
     resident_weights: u64,
+    staging: u64,
     vram: &infr_vulkan::VramInfo,
     want_ctx: usize,
     ubatch: usize,
@@ -2248,6 +2687,9 @@ pub(crate) fn dense_stream_budget_at(
         layer_major_act_bytes(cfg, want_ctx, ubatch)
     };
     net_of_pages(ec, vram.alloc_room())
+    let lm = stream_layer_major_bytes(cfg, ec, want_ctx, ubatch);
+    let raw = vram
+        .alloc_room()
         .saturating_sub(dense_resident_need(
             cfg,
             ec,
@@ -2259,6 +2701,9 @@ pub(crate) fn dense_stream_budget_at(
             v_fmt,
         ))
         .saturating_sub(lm)
+        .saturating_sub(staging)
+        .saturating_sub(POST_KV_DEVICE_RESERVE);
+    net_of_preload_weight_overhead(raw)
 }
 
 /// Headroom the MoE expert budget holds back on top of the dense weights and the KV cache: covers
@@ -2314,9 +2759,92 @@ const CTX_FIT_SEARCH_CAP: usize = 1 << 22;
 /// MoE models keep the plain `total/12` heuristic: their placement budgets pager arenas
 /// separately from this and never walks the dense chunk ladder.
 pub(crate) fn kv_fit_ctx_for(
+/// What a streamed session's layer-major prefill holds beside the arenas. A streamed session
+/// prefills LAYER-MAJOR by default, which holds every chunk's residual stream at once — those
+/// bytes come out of the same VRAM the arenas want, and they are allocated later, so the arena has
+/// to leave room for them (see `layer_major_act_bytes`).
+pub(crate) fn stream_layer_major_bytes(
     cfg: &Config,
     ec: &EngineConfig,
-    weights: u64,
+    want_ctx: usize,
+    ubatch: usize,
+) -> u64 {
+    if ec.paging.layer_major == Some(false) {
+        0
+    } else {
+        layer_major_act_bytes(cfg, want_ctx, ubatch)
+    }
+}
+
+/// The EXACT largest context a session whose dense weights STREAM fits: the bytes the fit holds
+/// back (`held_weights`: what [`dense_stream_load_held`] prices as weights, plus the upload staging
+/// and [`POST_KV_DEVICE_RESERVE`]), the layer-major prefill's residual stream
+/// ([`stream_layer_major_bytes`] — a streamed session prefills layer-major unless
+/// `paging.layer_major = false`, and those buffers are allocated AFTER the arenas out of the same
+/// VRAM), the KV cache ([`kv_bytes_estimate_fmt`]) and the per-chunk activation reserve
+/// ([`dense_act_reserve_at`]) must all fit [`VramInfo::alloc_room`].
+///
+/// The twin of [`kv_fit_ctx_for`] for a streamed dense load, on the same terms placement's
+/// streaming budget ([`dense_stream_budget_at`]) holds back. A context is accepted when it fits at
+/// ANY rung of the prefill-chunk ladder placement sweeps — the same walk that budget and the
+/// post-load re-clamp make — and every term is monotone in the context, so the boundary is exact.
+/// The rung it was admitted at is [`dense_stream_fit_rung`]'s answer, and placement pins it so the
+/// streaming budget prices the same chunk the fit did.
+/// Returns the RAW fit (which may be below [`MIN_SESSION_CTX`] or `0`, the refuse rung's signal);
+/// `None` for a pure recurrent-state arch.
+pub(crate) fn dense_stream_fit_ctx(
+    cfg: &Config,
+    ec: &EngineConfig,
+    held_weights: u64,
+    vram: &infr_vulkan::VramInfo,
+    align: KvAlign,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> Option<usize> {
+    if (0..cfg.n_layer).all(|l| kv_row_elems(cfg, l) == (0, 0)) {
+        return None;
+    }
+    let room = vram.alloc_room().saturating_sub(held_weights);
+    let cands = ubatch_candidates(ec);
+    let fits = |ctx: usize| -> bool {
+        cands
+            .iter()
+            .any(|&ubatch| dense_stream_fits_at(cfg, ec, room, ctx, ubatch, align, k_fmt, v_fmt))
+    };
+    Some(largest_fitting_ctx(fits))
+}
+
+/// Does a streamed dense load that holds `held` serve `ctx` at prefill chunk `ubatch`? The terms
+/// the fit ([`dense_stream_fit_ctx`]) and placement's streaming budget ([`dense_stream_budget_at`])
+/// both price: the KV cache, the chunk's activation reserve and the layer-major prefill's residual
+/// stream, against the allocator's ceiling net of `held`.
+fn dense_stream_fits_at(
+    cfg: &Config,
+    ec: &EngineConfig,
+    room: u64,
+    ctx: usize,
+    ubatch: usize,
+    align: KvAlign,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> bool {
+    let ring = placement_ring(cfg, ec, k_fmt, v_fmt);
+    let kv = kv_bytes_estimate_fmt(cfg, ctx, ring, ubatch, align, k_fmt, v_fmt);
+    let act = dense_act_reserve_at(cfg, ctx, ubatch)
+        .saturating_add(stream_layer_major_bytes(cfg, ec, ctx, ubatch));
+    kv.saturating_add(act) <= room
+}
+
+/// The TALLEST [`ubatch_candidates`] rung at which a streamed dense load holding `held_weights`
+/// serves `ctx` — the rung [`dense_stream_fit_ctx`] admitted it at. [`pin_streamed_fit_rung`]
+/// pins it for the window the session serves: this one when the fit IS the served window, and the
+/// taller one `want` admits when the fit holds a larger window whole. `None` when `ctx` fits at no
+/// rung (the refused fit of `0`).
+pub(crate) fn dense_stream_fit_rung(
+    cfg: &Config,
+    ec: &EngineConfig,
+    held_weights: u64,
+    ctx: usize,
     vram: &infr_vulkan::VramInfo,
     k_fmt: DType,
     v_fmt: DType,
@@ -2816,11 +3344,36 @@ pub(crate) fn kv_fit_ctx_in_budget(
     budget: u64,
     moe_reserve: Option<u64>,
     cands: &[usize],
+    let room = vram.alloc_room().saturating_sub(held_weights);
+    ubatch_candidates(ec)
+        .into_iter()
+        .find(|&ubatch| dense_stream_fits_at(cfg, ec, room, ctx, ubatch, align, k_fmt, v_fmt))
+}
+
+/// Pin the prefill chunk a streamed fit's session runs: the rung [`dense_stream_fit_rung`] answers
+/// for the window the session SERVES, `fit.min(want)` — [`preload_ctx`] serves `want` when the fit
+/// holds it whole, so a fit above `want` must pin the taller rung `want` admits, not the shorter
+/// one the raw fit would (which can land on the 128-row floor and pin away the streaming sweep's
+/// own choice, costing prefill throughput). A shorter window is always admissible where the fit is
+/// — the fit terms are monotone in the context — so `want`'s rung is the fit's rung or taller.
+///
+/// Nothing is pinned when the fit cannot serve at all: the boundary is `preload_ctx`'s own
+/// `want.min(MIN_SESSION_CTX)`, so a model whose trained window is itself below the minimum still
+/// pins the rung it serves. The spill rung repins to its own chunk at placement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pin_streamed_fit_rung(
+    cfg: &Config,
+    ec: &EngineConfig,
+    held_weights: u64,
+    fit: usize,
+    want: usize,
+    vram: &infr_vulkan::VramInfo,
+    align: KvAlign,
     k_fmt: DType,
     v_fmt: DType,
     slot_copies: usize,
 ) -> Option<usize> {
-    if (0..cfg.n_layer).all(|l| kv_row_elems(cfg, l) == (0, 0)) {
+    if fit < want.min(MIN_SESSION_CTX) {
         return None;
     }
     // Retained pages that sit in device memory are carved off before slots divide what is left.
@@ -2864,6 +3417,1136 @@ pub(crate) fn kv_fit_ctx_in_budget(
         }
     }
     Some(lo)
+}
+
+    let rung = dense_stream_fit_rung(
+        cfg,
+        ec,
+        held_weights,
+        fit.min(want),
+        vram,
+        align,
+        k_fmt,
+        v_fmt,
+    )?;
+    pin_ubatch(rung);
+    Some(rung)
+}
+
+/// [`dense_stream_budget_at`] for a session whose KV cache spills whole (`kv.overflow`): the
+/// cache takes none of the room, which holds the weight upload's staging (`staging`, live when
+/// the cache is allocated) and the streamed session's spill reserve ([`kv_spill_reserve`])
+/// instead, with [`net_of_preload_weight_overhead`] netted out of the arena grant so what the
+/// arenas leave is the reserve and the cache's buffers land in system RAM ([`kv_spill_split`] of
+/// a room at the reserve).
+pub(crate) fn dense_stream_spill_budget_at(
+    cfg: &Config,
+    ec: &EngineConfig,
+    resident_weights: u64,
+    staging: u64,
+    vram: &infr_vulkan::VramInfo,
+    want_ctx: usize,
+    ubatch: usize,
+) -> u64 {
+    let raw = vram
+        .alloc_room()
+        .saturating_sub(resident_weights)
+        .saturating_sub(staging)
+        .saturating_sub(kv_spill_reserve(cfg, ec, want_ctx, ubatch, true));
+    net_of_preload_weight_overhead(raw)
+}
+
+/// One streamable dense weight group: the tensors the runner uploads as ONE block (a fused qkv or
+/// gate_up concat included — the shared `fuse_*_decision` helpers keep this enumeration and the
+/// runner's upload order from drifting), their shared dtype, and the mmap bytes the arena prices
+/// them with.
+pub(crate) struct DenseStreamGroup {
+    /// Component tensor names in upload order. `comps[0]` is the name `bind_weight` receives for
+    /// the group, and the plan's key.
+    pub(crate) comps: Vec<String>,
+    pub(crate) dtype: DType,
+    /// Raw bytes of the group's tensors, as they sit in the file.
+    pub(crate) raw: usize,
+}
+
+/// The streamable dense weight groups of a model whose per-layer projections stream, in LAYER
+/// ORDER — the cyclic-sweep schedule key. A group whose tensors are missing (DeltaNet layers,
+/// gemma4 V-less layers), whose tensors disagree on dtype, or whose dtype has no arena-addressed
+/// dispatch ([`infr_vulkan::linear::dense_stream_supported`]) stays resident and is not listed;
+/// so does the q/k pair of a NEOX-permuted model (`cfg.permute_qk_neox`), whose upload bytes are
+/// load-time rewrites of the mmap (v still uploads raw and streams). `combined_gu` is the device's
+/// fused-gate_up capability (`Capabilities::combined_gu`), which decides the ffn grouping; the
+/// fused qkv decision also reads `ec`.
+pub(crate) fn dense_stream_groups(
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    combined_gu: bool,
+) -> Vec<DenseStreamGroup> {
+    let fuse_gu = runner::fuse_gu_decision(combined_gu, g, cfg);
+    let fuse_qkv = runner::fuse_qkv_decision(combined_gu, g, cfg, ec);
+    // Candidate groups in LAYER ORDER. Key = names[0] (what `bind_weight` receives for the group).
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for l in 0..cfg.n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        if !cfg.permute_qk_neox {
+            if fuse_qkv {
+                groups.push(vec![
+                    p("attn_q.weight"),
+                    p("attn_k.weight"),
+                    p("attn_v.weight"),
+                ]);
+            } else {
+                groups.push(vec![p("attn_q.weight")]);
+                groups.push(vec![p("attn_k.weight")]);
+                groups.push(vec![p("attn_v.weight")]);
+            }
+        } else if !fuse_qkv {
+            // Permuted q/k stay resident (their upload bytes are load-time rewrites of the
+            // mmap); v uploads raw and can still stream.
+            groups.push(vec![p("attn_v.weight")]);
+        }
+        groups.push(vec![p("attn_output.weight")]);
+        if fuse_gu {
+            groups.push(vec![p("ffn_gate.weight"), p("ffn_up.weight")]);
+        } else {
+            groups.push(vec![p("ffn_gate.weight")]);
+            groups.push(vec![p("ffn_up.weight")]);
+        }
+        groups.push(vec![p("ffn_down.weight")]);
+    }
+    let tinfo = |n: &str| g.tensors().iter().find(|t| t.name == n);
+    // Eligible groups with their (dtype, raw bytes, numel) — a group whose tensors are missing
+    // or whose dtype has no arena-addressed dispatch simply stays resident.
+    groups
+        .into_iter()
+        .filter_map(|comps| {
+            let infos: Vec<_> = comps.iter().map(|n| tinfo(n)).collect::<Option<_>>()?;
+            let dtype = infos[0].dtype;
+            if !infos.iter().all(|t| t.dtype == dtype)
+                || !infr_vulkan::linear::dense_stream_supported(dtype)
+            {
+                return None;
+            }
+            let raw: usize = infos.iter().map(|t| t.nbytes).sum();
+            Some(DenseStreamGroup { comps, dtype, raw })
+        })
+        .collect()
+}
+
+/// The dense streaming pools `groups` split into, in first-seen order: one per distinct
+/// `(dtype, slot stride)` pair, with the number of blocks it holds. The stride
+/// ([`infr_vulkan::linear::dense_stream_slot_stride`]) pads a group's raw bytes to a whole number
+/// of quant blocks AND to the dtype's slot alignment (u32 words for the native kernels, the
+/// resident arena's placement for the float ones), so every slot base is block-aligned (the
+/// kernels' element-offset weight addressing needs `slot_byte_base` on whole blocks) and the arena
+/// reads as `array<u32>`.
+pub(crate) fn dense_stream_pools(groups: &[DenseStreamGroup]) -> Vec<(DType, usize, usize)> {
+    let mut pools: Vec<(DType, usize, usize)> = Vec::new(); // (dt, stride, n_blocks)
+    for grp in groups {
+        let stride = infr_vulkan::linear::dense_stream_slot_stride(grp.dtype, grp.raw);
+        match pools.iter_mut().find(|p| p.0 == grp.dtype && p.1 == stride) {
+            Some(p) => p.2 += 1,
+            None => pools.push((grp.dtype, stride, 1)),
+        }
+    }
+    pools
+}
+
+/// Every group's `(pool, block_id)`: its slot in `pools` (as [`dense_stream_pools`] assigned over
+/// the same `groups`) and its id within that pool, assigned in layer order per pool.
+pub(crate) fn dense_stream_plan(
+    groups: &[DenseStreamGroup],
+    pools: &[(DType, usize, usize)],
+) -> Vec<(usize, u32)> {
+    let mut next: Vec<u32> = vec![0; pools.len()];
+    groups
+        .iter()
+        .map(|grp| {
+            let stride = infr_vulkan::linear::dense_stream_slot_stride(grp.dtype, grp.raw);
+            let pool = pools
+                .iter()
+                .position(|&(d, s, _)| d == grp.dtype && s == stride)
+                .expect("dense_stream_pools assigned a pool to every group");
+            let block_id = next[pool];
+            next[pool] += 1;
+            (pool, block_id)
+        })
+        .collect()
+}
+
+/// The fewest slots a dense pool runs in: two when it has that many blocks, so the next block's
+/// upload overlaps the previous block's dispatch instead of serializing on one slot, and one
+/// otherwise. The floor `DensePoolSpec::n_slots` is clamped to.
+fn dense_stream_floor_slots(n_blocks: usize) -> usize {
+    2.min(n_blocks).max(1)
+}
+
+/// The least arena a set of dense pools can run in: every pool at its
+/// [`dense_stream_floor_slots`], in bytes.
+pub(crate) fn dense_stream_floor(pools: &[(DType, usize, usize)]) -> u64 {
+    pools
+        .iter()
+        .map(|&(_, stride, nb)| (dense_stream_floor_slots(nb) * stride) as u64)
+        .sum()
+}
+
+/// The largest slot stride among a set of dense pools — what `DensePagerSession::new` floors each
+/// of its ring's two halves at, so the ring a fit and the placement budget price must be
+/// `max(ring_bytes, 2 * max_slot)` ([`pager_ring_bytes`]). The dense analogue of
+/// [`moe_max_slot`]; 0 with no pools.
+pub(crate) fn dense_stream_max_slot(pools: &[(DType, usize, usize)]) -> u64 {
+    pools
+        .iter()
+        .map(|&(_, stride, _)| stride as u64)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Bytes left for the MoE expert banks after the bytes a paged placement holds back beside them:
+/// the resident weights at the arena floor plus pre-load overhead ([`moe_resident_load_held`],
+/// not their raw footprint), the upload staging, the reserve the post-load re-clamp holds for the
+/// driver's own later allocations ([`POST_KV_DEVICE_RESERVE`]), this model's KV cache (`kv`) and
+/// its activation reserve (`act`, [`dense_act_reserve_at`] at the session's context and chunk,
+/// the same reserve the dense placement charges, its expert scratch included), against the
+/// allocator's ceiling like every other budget here, with [`net_of_preload_weight_overhead`]
+/// netted out so the expert banks or pager arenas do not over-commit past the arena-tail and
+/// driver-memory overhead. The pager's upload ring is not charged here: a paged placement takes
+/// it out of this budget before splitting the arenas, and the fit holds it ([`paged_load_held`]),
+/// so a grant spent whole leaves exactly what the fit held back. `None` when those bytes and the
+/// cache do not fit, which is not a paging decision but a hard error (dense layer streaming does
+/// not cover an MoE model's dense part).
+pub(crate) fn moe_expert_budget(
+    vram: &infr_vulkan::VramInfo,
+    resident: u64,
+    staging: u64,
+    kv: u64,
+    act: u64,
+) -> Option<u64> {
+    let room = vram.alloc_room();
+    let base = resident
+        .saturating_add(staging)
+        .saturating_add(POST_KV_DEVICE_RESERVE)
+        .saturating_add(kv);
+    (base <= room)
+        .then(|| net_of_preload_weight_overhead(room.saturating_sub(base.saturating_add(act))))
+}
+
+/// Plan 14 Q's safe-point promotion: the slack a promotion must leave beyond the layer's banks
+/// and the observed activation peak — allocator block tails, driver-side memory and the next
+/// forward's small allocations.
+const MOE_PROMOTE_SLACK: u64 = 64 << 20;
+
+/// How long after a qualifying room reading a second reading must confirm it before a layer is
+/// promoted, so a one-off figure (another process freeing and re-taking memory, a transient
+/// allocator block) cannot promote a layer the next forward then has to do without. Paid only when
+/// a layer actually fits, at a safe point in a generate call's tail — never in a forward.
+const MOE_PROMOTE_CONFIRM: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// How long a refused promotion backs the policy off before it asks the allocator again. Promotion
+/// is an optimization a run may never get; a driver that refuses once is not worth asking on every
+/// safe point.
+const MOE_PROMOTE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The next paged MoE layer a live room of `room` bytes can promote: the first layer whose banks
+/// fit beside the observed activation peak and `slack`, at the exact byte. `layer_banks` is the
+/// resident bytes of each candidate (the backend's still-paged layers, in layer order). `None`
+/// when none fits. Pure, so the boundary is tested on scripted rooms without a GPU.
+pub(crate) fn next_promotable(
+    room: u64,
+    layer_banks: &[u64],
+    act_peak: u64,
+    slack: u64,
+) -> Option<usize> {
+    let hold_back = act_peak.saturating_add(slack);
+    layer_banks
+        .iter()
+        .position(|&banks| banks.saturating_add(hold_back) <= room)
+}
+
+/// Two room readings a [`MOE_PROMOTE_CONFIRM`] apart: the candidate the second reading still
+/// admits, or `None` when either reading does not. `sleep` is injected so the policy's tests run
+/// the interval instantly; production passes [`std::thread::sleep`] at [`MOE_PROMOTE_CONFIRM`].
+fn confirm_promotion(
+    mut read: impl FnMut() -> u64,
+    mut candidate: impl FnMut(u64) -> Option<usize>,
+    mut sleep: impl FnMut(),
+) -> Option<usize> {
+    candidate(read())?;
+    sleep();
+    candidate(read())
+}
+
+/// The session's safe-point promotion state (plan 14 Q), built once at cold init when — and only
+/// when — the policy is allowed to run. `None` is the disarmed case: unified memory, no live VRAM
+/// budget, an explicit `paging.cache` (which pins paging), or no expert layer paged.
+#[derive(Clone)]
+pub(crate) struct MoePromotion {
+    /// `device_alloc_room()` when the load finished. A promotion budgets the DELTA above this, so
+    /// it only spends room freed since the load — never room the placement decision already
+    /// reserved. Recomputing `moe_expert_budget` here instead would double-count the resident
+    /// weights, staging, reserve and KV a live `available` has already had taken out.
+    baseline: u64,
+    /// After a refused allocation, the next instant the policy may ask the allocator again.
+    retry_at: Option<std::time::Instant>,
+}
+
+impl MoePromotion {
+    /// The state a cold init arms, or `None` when the policy must stay off.
+    pub(crate) fn load(be: &dyn Backend, ec: &EngineConfig) -> Option<Self> {
+        Self::new(
+            be.moe_paged_layers().len(),
+            be.capabilities().unified_memory,
+            be.live_budget(),
+            ec.paging.cache.is_some(),
+            be.device_alloc_room(),
+        )
+    }
+
+    /// [`Self::load`] over its inputs, split out so the disarms are tested without a backend.
+    fn new(
+        paged_layers: usize,
+        unified_memory: bool,
+        live: bool,
+        explicit_cache: bool,
+        baseline: Option<u64>,
+    ) -> Option<Self> {
+        if paged_layers == 0 || unified_memory || !live || explicit_cache {
+            return None;
+        }
+        Some(Self {
+            baseline: baseline?,
+            retry_at: None,
+        })
+    }
+
+    /// Whether a refused allocation still backs off at `now`.
+    fn may_ask(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    /// Record a refused allocation: no further attempt before [`MOE_PROMOTE_RETRY`].
+    fn refused(&mut self, now: std::time::Instant) {
+        self.retry_at = Some(now + MOE_PROMOTE_RETRY);
+    }
+}
+
+/// One safe-point evaluation: the layer to promote, when the room freed since load holds its banks
+/// beside the observed peak and a slack, confirmed by a second reading. `room` and `layers` are
+/// read through the backend at call time; `sleep` is the confirmation interval.
+fn plan_promotion(
+    promo: &mut MoePromotion,
+    now: std::time::Instant,
+    mut room: impl FnMut() -> Option<u64>,
+    act_peak: Option<u64>,
+    layers: Vec<PagedMoeLayer>,
+    mut sleep: impl FnMut(),
+) -> Option<PagedMoeLayer> {
+    if layers.is_empty() || !promo.may_ask(now) {
+        return None;
+    }
+    let act_peak = act_peak?;
+    let banks: Vec<u64> = layers.iter().map(|l| l.bytes).collect();
+    let baseline = promo.baseline;
+    let picked = confirm_promotion(
+        || room().unwrap_or(baseline).saturating_sub(baseline),
+        |room| next_promotable(room, &banks, act_peak, MOE_PROMOTE_SLACK),
+        &mut sleep,
+    )?;
+    layers.into_iter().nth(picked)
+}
+
+/// Plan 14 Q at a safe point: promote the next paged MoE expert layer the room freed since load
+/// can hold. Called at the end of a generate call and once between a bench's warm-up and its timed
+/// reps — never inside a forward. The request's step gate is taken around the promotion (the
+/// backend does not serialise executes itself), so a promotion cannot land between another
+/// request's snapshot and its paged-or-resident decision.
+pub(crate) fn promote_moe_expert_layer(
+    be: &dyn Backend,
+    promotion: &mut Option<MoePromotion>,
+    req: Option<&crate::sampling::RequestCtx>,
+) {
+    let Some(promo) = promotion.as_mut() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let Some(layer) = plan_promotion(
+        promo,
+        now,
+        || be.device_alloc_room(),
+        be.activation_peak(),
+        be.moe_paged_layers(),
+        || std::thread::sleep(MOE_PROMOTE_CONFIRM),
+    ) else {
+        return;
+    };
+    let _gp = req.and_then(|r| r.gate_pass());
+    match be.promote_paged_moe_layer(layer.layer, &layer.buf_ids) {
+        Ok(()) => {
+            promo.retry_at = None;
+            tracing::info!(
+                "MoE placement: promoted expert layer {} into VRAM ({:.2} GB); {} expert layer(s) \
+                 still paged",
+                layer.layer,
+                layer.bytes as f64 / 1e9,
+                be.moe_paged_layers().len(),
+            );
+        }
+        Err(e) => {
+            promo.refused(now);
+            tracing::warn!(
+                "MoE placement: could not promote expert layer {} ({e}); leaving it paged",
+                layer.layer
+            );
+        }
+    }
+}
+
+/// How long the first-load MoE placement re-reads the device's free VRAM before deciding to page or
+/// refuse, and the interval between those reads. The reading is `heapBudget - heapUsage`, which
+/// counts a process that has just exited until its driver releases the memory; a run started within
+/// ~150 ms of one can see a stale figure and page every expert layer for its whole life, or be
+/// refused outright on a smaller card (B-PP-SLOW-RUNS). The wait is entered only when the first
+/// reading would page or refuse, so a healthy load never pays it.
+const VRAM_SETTLE_BOUND: std::time::Duration = std::time::Duration::from_millis(1000);
+const VRAM_SETTLE_STEP: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The number of reads [`settle_vram_reading`] may make: the first one plus one per
+/// [`VRAM_SETTLE_STEP`] inside [`VRAM_SETTLE_BOUND`]. Derived from the two so they cannot drift.
+fn vram_settle_reads() -> usize {
+    (VRAM_SETTLE_BOUND.as_millis() / VRAM_SETTLE_STEP.as_millis()) as usize + 1
+}
+
+/// Re-read a short VRAM reading until the placement decision it implies improves, returning the
+/// accepted reading and how many reads it took — or the last reading once [`VRAM_SETTLE_BOUND`]
+/// (or [`vram_settle_reads`]) runs out. `improved` is the decision itself: the caller checks the
+/// budget / rung it is about to decide on, so "improved" means the outcome, not a byte figure.
+/// `sleep` is injected so a test can run the whole bound instantly; production passes
+/// [`std::thread::sleep`] at [`VRAM_SETTLE_STEP`].
+fn settle_vram_reading(
+    mut read: impl FnMut() -> infr_vulkan::VramInfo,
+    mut improved: impl FnMut(&infr_vulkan::VramInfo) -> bool,
+    mut sleep: impl FnMut(),
+) -> (infr_vulkan::VramInfo, usize) {
+    let started = std::time::Instant::now();
+    let mut reads = 0usize;
+    loop {
+        let vram = read();
+        reads += 1;
+        // `reads` bounds a device whose reads take no time (and the tests' no-op sleeper); the
+        // wall clock bounds one whose reads are slow.
+        if improved(&vram) || reads >= vram_settle_reads() || started.elapsed() >= VRAM_SETTLE_BOUND
+        {
+            return (vram, reads);
+        }
+        sleep();
+    }
+}
+
+/// An MoE session's KV cache and activation reserve at a prefill chunk of `ubatch` rows, the two
+/// things [`moe_expert_budget`] charges beside the resident weights: the cache at the ring rows
+/// that chunk gives ([`moe_kv_estimate`]), and [`dense_act_reserve_at`] plus, when the user forced
+/// layer-major prefill, its whole-prompt residual stream, as [`dense_placement_fits`] prices them.
+pub(crate) fn moe_kv_and_act_at(
+    cfg: &Config,
+    ec: &EngineConfig,
+    want_ctx: usize,
+    ubatch: usize,
+    align: KvAlign,
+) -> (u64, u64) {
+    let kv = moe_kv_estimate(cfg, ec, want_ctx, kv_ring_wanted(cfg, ec), ubatch, align);
+    (
+        kv,
+        dense_act_reserve_at(cfg, want_ctx, ubatch)
+            .saturating_add(forced_layer_major_bytes(cfg, ec, want_ctx, ubatch)),
+    )
+}
+
+/// The tallest [`ubatch_candidates`] rung at which an MoE session's `experts` bytes fit beside the
+/// resident weights and staging ([`moe_expert_budget`] at [`moe_kv_and_act_at`] that rung), or
+/// `None` when none does and its experts page. The MoE twin of [`dense_resident_rung`]: a model
+/// whose activation reserve grows with the context (score tiles, at a head dim other than 128 or
+/// with SWA) can keep its experts resident at a shorter chunk where the default chunk would page
+/// them.
+pub(crate) fn moe_resident_rung(
+    cfg: &Config,
+    ec: &EngineConfig,
+    resident: u64,
+    staging: u64,
+    experts: u64,
+    vram: &infr_vulkan::VramInfo,
+    want_ctx: usize,
+    align: KvAlign,
+) -> Option<usize> {
+    ubatch_candidates(ec).into_iter().find(|&ub| {
+        let (kv, act) = moe_kv_and_act_at(cfg, ec, want_ctx, ub, align);
+        moe_expert_budget(vram, resident, staging, kv, act).is_some_and(|b| b >= experts)
+    })
+}
+
+/// The pager budget an explicit `paging.cache` (`INFR_CACHE`) sets: an absolute size as given, and
+/// a percentage of the allocator's ceiling ([`VramInfo::alloc_room`](infr_vulkan::VramInfo::alloc_room)),
+/// the room every other budget here is held to, so `100%` is a budget the guard can admit (plan 13
+/// S3).
+pub(crate) fn paging_cache_budget(spec: infr_core::SizeSpec, vram: &infr_vulkan::VramInfo) -> u64 {
+    spec.resolve(vram.alloc_room())
+}
+
+/// Hard ceiling on [`kv_fit_ctx_for`]'s search. Reached only by a model whose KV bytes AND
+/// activation reserve both PLATEAU with context — every attention layer sliding-window (so the
+/// ring caps its rows) and head_dim 128 with no score tile. There the fit is bounded by nothing
+/// physical, and a number is still needed; 4 Mi tokens is past any trained window in existence.
+const CTX_FIT_SEARCH_CAP: usize = 1 << 22;
+
+/// The EXACT largest context whose KV cache + activation reserve fit `available` bytes alongside
+/// `weights` — the arithmetic half of [`SeamModel::kv_fit_ctx_fmt`], split out so it is testable
+/// without a GPU (`kv_fit_*` in `seam_helper_tests`). `weights` is everything the device holds
+/// beside the cache and the reserve: `SeamModel::preload_held` passes the weights as the arena
+/// commits them, the upload staging and [`POST_KV_DEVICE_RESERVE`].
+///
+/// Two things make it exact where the old estimator was not:
+///
+///  - **KV bytes are the real allocation**, not a bytes-per-token rate divided into a budget:
+///    [`kv_bytes_estimate_fmt`] prices each layer's K and V buffers through the same
+///    `kv_fmt_bytes` sizer the runner hands `Backend::alloc`, including the SWA ring's row cap
+///    and each side's own dtype. A `0.95` fudge factor used to stand in for the block-quant
+///    rounding and the ring split that this now computes directly.
+///  - **The reserve is priced at the chunk height placement will ACTUALLY settle on.** A context
+///    is accepted when it fits at ANY height in [`ubatch_candidates`], because the dense
+///    placement sweep walks that same ladder and will shrink the prefill chunk to keep the
+///    session resident. Pricing only the default 1024-row chunk here made the KV-format decision
+///    against an assumption placement then abandoned — which is exactly how gemma-3-12b talked
+///    itself into an unnecessary q8 cache at ctx 131072.
+///
+/// Returns the RAW fit, which may be below [`MIN_SESSION_CTX`] (or `0`) — that is the signal the
+/// refuse rung reads. `None` for a pure recurrent-state arch: no per-token KV to size.
+///
+/// An MoE model whose experts stay resident is priced here, against the ladder placement's
+/// residency sweep ([`moe_resident_rung`]) walks. One whose banks page is priced by
+/// [`paged_fit_ctx`] instead, at the session's chunk alone: the paged placement never sweeps the
+/// ladder, so pricing every rung here would admit a context the pager's grant cannot host.
+pub(crate) fn kv_fit_ctx_for(
+    cfg: &Config,
+    ec: &EngineConfig,
+    weights: u64,
+    vram: &infr_vulkan::VramInfo,
+    align: KvAlign,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> Option<usize> {
+    // The ALLOCATOR's ceiling, derived by the same function the placement sweeps use, so the two
+    // decide against one budget (see the `budgets_agree_with_the_allocator_ceiling` drift test).
+    kv_fit_ctx_in_budget(
+        cfg,
+        ec,
+        vram.alloc_room().saturating_sub(weights),
+        &ubatch_candidates(ec),
+        align,
+        k_fmt,
+        v_fmt,
+    )
+}
+
+/// The prefill-chunk rungs a default-context fit prices for a model whose expert banks PAGE:
+/// exactly one — the session's chunk ([`ubatch_rows`]). The paged branch of the placement
+/// ([`moe_expert_budget`] at [`moe_kv_and_act_at`]) prices that chunk and never walks the ladder:
+/// it pins a shorter rung only when that rung makes the experts RESIDENT, which the fit's refusal
+/// has ruled out. So a context admitted at a shorter rung would be one the pager's grant cannot
+/// host, and the fit admits it only where placement prices it.
+pub(crate) fn paged_fit_candidates(ec: &EngineConfig) -> Vec<usize> {
+    vec![ubatch_rows(ec)]
+}
+
+/// The default-context fit for a model whose expert banks page: the device holds `held` — the
+/// resident half at its arena floor, the pager's arena floor and upload ring, the upload staging
+/// and the re-clamp's reserve ([`paged_load_held`]) — and the pager's grant is priced at the
+/// session's chunk ([`paged_fit_candidates`]), so the context this admits is one the grant hosts.
+pub(crate) fn paged_fit_ctx(
+    cfg: &Config,
+    ec: &EngineConfig,
+    held: u64,
+    vram: &infr_vulkan::VramInfo,
+    align: KvAlign,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> Option<usize> {
+    kv_fit_ctx_in_budget(
+        cfg,
+        ec,
+        vram.alloc_room().saturating_sub(held),
+        &paged_fit_candidates(ec),
+        align,
+        k_fmt,
+        v_fmt,
+    )
+}
+
+/// The largest context at which `fits` holds, by double-then-bisect: the caller's terms are
+/// monotone in the context, so doubling finds a bound and bisecting the boundary. Reaching
+/// [`CTX_FIT_SEARCH_CAP`] means the terms plateaued, and the cap is the answer.
+fn largest_fitting_ctx(fits: impl Fn(usize) -> bool) -> usize {
+    if !fits(0) {
+        return 0;
+    }
+    let (mut lo, mut hi) = (0usize, 1usize);
+    while hi < CTX_FIT_SEARCH_CAP && fits(hi) {
+        lo = hi;
+        hi = (hi * 2).min(CTX_FIT_SEARCH_CAP);
+    }
+    if fits(hi) {
+        return hi; // plateaued: the cap IS the answer.
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The search half of [`kv_fit_ctx_for`], against a budget that is ALREADY net of the weights:
+/// the largest context whose KV cache plus its activation reserve fit `budget` bytes.
+///
+/// Split out because the two callers know the weight bytes with very different confidence. Before
+/// the load, [`kv_fit_ctx_for`] can only subtract an ESTIMATE of them (`SeamModel::preload_held`:
+/// the arena's commitment at the least ([`weight_arena_floor`]) plus the pre-load allowance for
+/// first-fit tails and driver memory ([`with_preload_weight_overhead`]), the upload staging and
+/// [`POST_KV_DEVICE_RESERVE`]). After the load, the runner asks the device what is left
+/// (`Backend::device_alloc_room`) and passes that here — a budget with the real tails, the
+/// retained staging and the driver's own memory already netted out, because they have been
+/// allocated. Same arithmetic either way; only the confidence in the input differs.
+pub(crate) fn kv_fit_ctx_in_budget(
+    cfg: &Config,
+    ec: &EngineConfig,
+    budget: u64,
+    cands: &[usize],
+    align: KvAlign,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> Option<usize> {
+    if (0..cfg.n_layer).all(|l| kv_row_elems(cfg, l) == (0, 0)) {
+        return None;
+    }
+    // Same gate the runner applies (`generate_dense_backend`'s `kv_ring`) — see `placement_ring`.
+    let ring = placement_ring(cfg, ec, k_fmt, v_fmt);
+    let fits = |ctx: usize| -> bool {
+        cands.iter().any(|&ubatch| {
+            let kv = kv_bytes_estimate_fmt(cfg, ctx, ring, ubatch, align, k_fmt, v_fmt);
+            let reserve = dense_act_reserve_at(cfg, ctx, ubatch)
+                .saturating_add(forced_layer_major_bytes(cfg, ec, ctx, ubatch));
+            kv.saturating_add(reserve) <= budget
+        })
+    };
+    // Monotone in ctx (both terms grow with it), so double-then-bisect finds the exact boundary.
+    Some(largest_fitting_ctx(fits))
+}
+
+/// The units a fully resident weight load uploads, in bytes: each tensor at the bytes the runner
+/// uploads it as ([`crate::weights::tensor_resident_bytes`]), except that a layer's q/k/v
+/// projections, and its gate/up projections, are one unit each wherever the runner uploads them
+/// concatenated ([`runner::fuse_qkv_decision`], [`runner::fuse_gu_decision`]). Not covered: the
+/// tensors the runner widens to f32 by name (B193) count at their file size, and the small
+/// ones-vectors some architectures upload count not at all.
+pub(crate) fn weight_upload_units(
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    combined_gu: bool,
+) -> Vec<u64> {
+    weight_upload_units_of(g, cfg, ec, combined_gu, |_| true)
+}
+
+/// [`weight_upload_units`] of the tensors whose names `keep` accepts: the units a load that
+/// uploads only those makes, such as the weights a streamed session keeps resident.
+pub(crate) fn weight_upload_units_of(
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    combined_gu: bool,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<u64> {
+    let fuse_qkv = runner::fuse_qkv_decision(combined_gu, g, cfg, ec);
+    let fuse_gu = runner::fuse_gu_decision(combined_gu, g, cfg);
+    // The fused unit a tensor belongs to, keyed by its layer and which concatenation it joins.
+    let fused_unit = |name: &str| -> Option<(usize, bool)> {
+        let (layer, tensor) = name.strip_prefix("blk.")?.split_once('.')?;
+        let layer = layer.parse().ok()?;
+        match tensor {
+            "attn_q.weight" | "attn_k.weight" | "attn_v.weight" if fuse_qkv => Some((layer, false)),
+            "ffn_gate.weight" | "ffn_up.weight" if fuse_gu => Some((layer, true)),
+            _ => None,
+        }
+    };
+    let mut units = Vec::new();
+    let mut fused: std::collections::BTreeMap<(usize, bool), u64> = Default::default();
+    for t in g.tensors().iter().filter(|t| keep(&t.name)) {
+        let numel: usize = t.shape.iter().product();
+        let bytes = crate::weights::tensor_resident_bytes(t.dtype, numel, t.nbytes);
+        match fused_unit(&t.name) {
+            Some(key) => *fused.entry(key).or_default() += bytes,
+            None => units.push(bytes),
+        }
+    }
+    units.extend(fused.into_values());
+    units
+}
+
+/// The least device memory the resident-BDA arena can commit for upload units of `units` bytes,
+/// by the placement rule [`infr_vulkan::WeightLoadCost`] documents: every unit rounded up to the
+/// arena's alignment, a unit of at least a block taking a block of exactly its size, and the rest
+/// sharing blocks, of which there are never fewer than their rounded total fills. A LOWER bound
+/// on what the arena commits for the units it is given, whatever order they arrive in: first-fit
+/// can strand a block's tail and open more blocks, never fewer. The units themselves
+/// ([`weight_upload_units`]) can include tensors a run never uploads — `token_embd` when the GPU
+/// embedding gather is off on an untied model, gemma-4 E2B's `per_layer_token_embd` when its
+/// on-device gather is off — which over-counts those, the safe direction for a fit.
+pub(crate) fn weight_arena_floor(units: &[u64], cost: infr_vulkan::WeightLoadCost) -> u64 {
+    let (mut whole, mut shared) = (0u64, 0u64);
+    for &unit in units {
+        let rounded = unit.max(1).next_multiple_of(cost.align);
+        if rounded >= cost.block_min {
+            whole += rounded;
+        } else {
+            shared += rounded;
+        }
+    }
+    whole + shared.div_ceil(cost.block_min) * cost.block_min
+}
+
+/// Denominator of the pre-load weight/driver overhead allowance (`1 / 50` = 2%): covers both
+/// BDA first-fit arena tails past [`weight_arena_floor`] and the Vulkan driver's own memory
+/// overhead during weight/arena allocation (measured at +0.8% / +0.14 GiB of `heapUsage` on a
+/// 17.28 GiB load on RX 7900 XTX). Scaling proportionally keeps small models and models with
+/// ample headroom 100% resident while preventing near-ceiling loads from over-committing resident
+/// weights and forcing [`reclamp_ctx_to_live_room`] to clamp context below what paging could have
+/// served.
+pub(crate) const PRELOAD_WEIGHT_OVERHEAD_DIV: u64 = 50;
+
+/// Pre-load allowance for arena fragmentation tails and Vulkan driver memory overhead on `bytes`
+/// of weight or pager-arena device allocations (`ceil(bytes / 50)`).
+pub(crate) fn preload_weight_overhead(bytes: u64) -> u64 {
+    bytes.div_ceil(PRELOAD_WEIGHT_OVERHEAD_DIV)
+}
+
+/// `bytes` plus its [`preload_weight_overhead`]: the pre-load VRAM cost of committing `bytes` of
+/// weight or pager-arena allocations. Exact inverse of [`net_of_preload_weight_overhead`]:
+/// `net_of_preload_weight_overhead(with_preload_weight_overhead(x)) == x` and
+/// `net_of_preload_weight_overhead(b) >= x` iff `b >= with_preload_weight_overhead(x)` at the
+/// exact byte for every `x, b`.
+pub(crate) fn with_preload_weight_overhead(bytes: u64) -> u64 {
+    bytes.saturating_add(preload_weight_overhead(bytes))
+}
+
+/// The largest allocation `x` whose [`with_preload_weight_overhead`] fits in `budget` bytes: the
+/// exact inverse of [`with_preload_weight_overhead`] for sizing a pager or streaming arena grant
+/// without letting its driver overhead eat into the room reserved for KV and activations.
+pub(crate) fn net_of_preload_weight_overhead(budget: u64) -> u64 {
+    ((budget as u128 * PRELOAD_WEIGHT_OVERHEAD_DIV as u128)
+        / (PRELOAD_WEIGHT_OVERHEAD_DIV as u128 + 1)) as u64
+}
+
+/// What a dense model's resident weight load takes from the device's room besides the KV cache and
+/// what is allocated after it, priced before the load: `(weights, staging)`, the weights as the
+/// resident arena commits them at the least ([`weight_arena_floor`]) plus the pre-load
+/// arena-tail and driver-memory allowance ([`with_preload_weight_overhead`]), and the upload
+/// staging still live when the post-load re-clamp reads the room. The weights half of what the
+/// fit before the load (`SeamModel::preload_held`) and the spill rung of dense placement hold
+/// back.
+pub(crate) fn resident_load_held(
+    vk: &infr_vulkan::VulkanBackend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+) -> (u64, u64) {
+    let cost = vk.weight_load_cost();
+    let units = weight_upload_units(g, cfg, ec, vk.capabilities().combined_gu);
+    (
+        with_preload_weight_overhead(weight_arena_floor(&units, cost)),
+        cost.staging,
+    )
+}
+
+/// The pager pool a stacked expert-bank tensor belongs to (`None` for every other tensor, and for
+/// an `_exps` tensor that is not a weight bank, such as a per-expert `.scale` vector). A FUSED
+/// gate_up bank pages under [`Role::Gate`] with a double-width slot, so the model has no
+/// [`Role::Up`] source at all.
+///
+/// [`Role::Gate`]: infr_vulkan::pager::Role::Gate
+/// [`Role::Up`]: infr_vulkan::pager::Role::Up
+fn moe_role_of(name: &str) -> Option<infr_vulkan::pager::Role> {
+    use infr_vulkan::pager::Role;
+    if name.ends_with("ffn_gate_exps.weight") || name.ends_with("ffn_gate_up_exps.weight") {
+        Some(Role::Gate)
+    } else if name.ends_with("ffn_up_exps.weight") {
+        Some(Role::Up)
+    } else if name.ends_with("ffn_down_exps.weight") {
+        Some(Role::Down)
+    } else {
+        None
+    }
+}
+
+/// The expert pools a pager over the first `n_layers` expert layers holds, keyed as placement keys
+/// them: `(role, per-expert slot bytes, blocks in the pool)` per distinct `(role, slot bytes)`
+/// pair. Empty for a model with no pageable `_exps` weight bank.
+fn moe_pool_blocks(
+    g: &Gguf,
+    cfg: &Config,
+    n_layers: usize,
+) -> Vec<(infr_vulkan::pager::Role, usize, usize)> {
+    let Some(moe) = cfg.moe.as_ref() else {
+        return Vec::new();
+    };
+    let n_expert = moe.n_expert.max(1);
+    let mut pools: Vec<(infr_vulkan::pager::Role, usize, usize)> = Vec::new();
+    for t in g.tensors() {
+        if exps_layer(&t.name).is_none_or(|l| l >= n_layers) {
+            continue; // not a paged layer's `_exps` tensor
+        }
+        let Some(role) = moe_role_of(&t.name) else {
+            continue; // `_exps` but not a weight bank
+        };
+        let sb = (t.nbytes / n_expert).max(4);
+        match pools.iter_mut().find(|(r, s, _)| *r == role && *s == sb) {
+            Some((_, _, n)) => *n += n_expert,
+            None => pools.push((role, sb, n_expert)),
+        }
+    }
+    pools
+}
+
+/// Whether the binder pages `name` instead of uploading it resident: an expert weight bank
+/// ([`moe_role_of`]) in a paged layer. Placement pages every layer of the model
+/// (`n_paged = cfg.n_layer`), so a bank outside that range stays resident — the fits that price
+/// what a load keeps must count it there.
+pub(crate) fn moe_bank_pages(name: &str, cfg: &Config) -> bool {
+    moe_role_of(name).is_some() && exps_layer(name).is_some_and(|l| l < cfg.n_layer)
+}
+
+/// How many layers the model runs through expert weight banks ([`moe_role_of`]) — the `M` of the
+/// bench's `experts paged N/M`. Read from the GGUF instead of `cfg.n_layer`, which counts DENSE
+/// layers too on an interleaved model (a dense lead, a `moe_interleave_step`): the pager places
+/// every expert layer together, so a paged run reads `N == M`. `0` for a dense model.
+pub(crate) fn moe_expert_layers(g: &Gguf, cfg: &Config) -> usize {
+    if cfg.moe.is_none() {
+        return 0;
+    }
+    let mut seen = vec![false; cfg.n_layer];
+    for t in g.tensors() {
+        if let Some(l) = exps_layer(&t.name).filter(|&l| l < cfg.n_layer) {
+            if moe_role_of(&t.name).is_some() {
+                seen[l] = true;
+            }
+        }
+    }
+    seen.iter().filter(|&&is_expert| is_expert).count()
+}
+
+/// The least device memory a MoE pager's expert arenas commit: one full bank of every pool
+/// ([`moe_pool_blocks`]) at its `n_expert.min(blocks)` floor, i.e. the bytes of one full bank of
+/// every pool (a mixed-dtype role splits into one pool per slot size, and each holds a full bank)
+/// — or `None` when no expert bank can page. A paged placement allocates its arenas before the KV
+/// cache, so a fit for a model whose experts page holds this back beside the resident weights.
+pub(crate) fn moe_page_floor(g: &Gguf, cfg: &Config) -> Option<u64> {
+    let n_expert = cfg.moe.as_ref()?.n_expert.max(1) as u64;
+    let pools = moe_pool_blocks(g, cfg, cfg.n_layer);
+    (!pools.is_empty()).then(|| {
+        pools
+            .iter()
+            .map(|&(_, slot_bytes, _)| n_expert * slot_bytes as u64)
+            .sum()
+    })
+}
+
+/// The per-expert bytes of the largest slot among the pools a pager over every expert layer holds
+/// ([`moe_pool_blocks`]): what `MoePagerSession::new` floors each of its ring's two halves at, so
+/// the ring [`pager_ring_over`] prices must be `max(ring_bytes, 2 * max_slot)`.
+pub(crate) fn moe_max_slot(g: &Gguf, cfg: &Config) -> u64 {
+    moe_pool_blocks(g, cfg, cfg.n_layer)
+        .iter()
+        .map(|&(_, sb, _)| sb as u64)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The slot count each MoE expert pool's arena gets from `budget`, the bytes left after the pager's
+/// upload ring: every pool's floor (one whole bank, [`moe_page_floor`]'s per-pool term) is reserved
+/// first, and only the bytes left above the floors are split proportionally to each pool's
+/// remaining capacity. Reserving the floors first is what keeps the arenas inside the budget — a
+/// below-floor pool lifted to its floor cannot overdraw the pools the proportional split left alone,
+/// as it could when every pool took its share first and the floors were clamped on after (a
+/// mixed-dtype role gives pools of different slot sizes and block counts, so most of them fall
+/// below their floors at a grant near the floor total). A budget below the floors leaves every pool
+/// at its floor, the pager's minimum (batched prefill needs a whole bank resident), and the
+/// alloc-time VRAM guard is the backstop.
+fn moe_pool_slots(
+    pools: &[(infr_vulkan::pager::Role, usize, usize)],
+    n_expert: usize,
+    budget: u64,
+) -> Vec<usize> {
+    let floors: Vec<usize> = pools
+        .iter()
+        .map(|&(_, _, nb)| n_expert.min(nb).max(1))
+        .collect();
+    let floor_bytes: u64 = pools
+        .iter()
+        .zip(&floors)
+        .map(|(&(_, sb, _), &floor)| sb as u64 * floor as u64)
+        .sum();
+    let headroom: u64 = pools
+        .iter()
+        .zip(&floors)
+        .map(|(&(_, sb, nb), &floor)| sb as u64 * nb.saturating_sub(floor) as u64)
+        .sum();
+    let excess = budget.saturating_sub(floor_bytes);
+    pools
+        .iter()
+        .zip(&floors)
+        .map(|(&(_, sb, nb), &floor)| {
+            if headroom == 0 {
+                return floor;
+            }
+            let extra_bytes = (excess as u128 * sb as u128 * nb.saturating_sub(floor) as u128
+                / headroom as u128) as u64;
+            (floor + (extra_bytes / sb as u64) as usize).min(nb)
+        })
+        .collect()
+}
+
+/// The resident weights a paged MoE load keeps and its upload staging: every tensor the binder
+/// does not page ([`moe_bank_pages`]) as the arena commits them at the least
+/// ([`weight_arena_floor`]) plus the pre-load arena-tail and driver-memory allowance
+/// ([`with_preload_weight_overhead`]), and the staging ring the uploads copy through
+/// ([`infr_vulkan::VulkanBackend::weight_load_cost`]). Shared by the paged fit
+/// ([`paged_load_held`]) and placement's pager budget ([`moe_expert_budget`]), so the two hold
+/// back one set of bytes.
+fn moe_resident_load_held(
+    vk: &infr_vulkan::VulkanBackend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+) -> (u64, u64) {
+    let cost = vk.weight_load_cost();
+    let units = weight_upload_units_of(g, cfg, ec, vk.capabilities().combined_gu, |name| {
+        !moe_bank_pages(name, cfg)
+    });
+    (
+        with_preload_weight_overhead(weight_arena_floor(&units, cost)),
+        cost.staging,
+    )
+}
+
+/// The upload ring a MoE pager allocates when its grant is `budget` bytes and its largest pool
+/// slot is `max_slot`: [`infr_core::pager::ring_bytes`] of the grant, but never less than two
+/// slots — `MoePagerSession::new` sizes each fence-rotated half to hold one, so a pool whose slot
+/// exceeds half the configured ring widens it.
+pub(crate) fn pager_ring_bytes(
+    budget: u64,
+    ring: Option<infr_core::SizeSpec>,
+    max_slot: u64,
+) -> u64 {
+    let total = infr_core::pager::ring_bytes(budget, ring) as u64;
+    2 * (total / 2).max(max_slot)
+}
+
+/// The upload ring a MoE pager allocates beside its expert arenas when its grant leaves `arena`
+/// bytes for the arenas: [`pager_ring_bytes`] of the grant itself (`arena + ring`), because
+/// placement takes the ring out of the grant before splitting the arena shares. The fixed point of
+/// `ring = pager_ring_bytes(arena + ring)`, so the bytes a paged fit holds back for the ring are
+/// the ones the pager will actually allocate.
+pub(crate) fn pager_ring_over(arena: u64, ring: Option<infr_core::SizeSpec>, max_slot: u64) -> u64 {
+    let mut held = 0u64;
+    loop {
+        let next = pager_ring_bytes(arena.saturating_add(held), ring, max_slot);
+        if next == held {
+            return held;
+        }
+        held = next;
+    }
+}
+
+/// [`resident_load_held`] for a model whose expert banks page instead of staying resident: the
+/// weights that DO stay in device memory (every tensor the binder does not page, at the arena
+/// floor plus pre-load overhead, plus the pager's arena floor [`moe_page_floor`] and upload ring
+/// [`pager_ring_over`] with pre-load overhead) and the upload staging. `None` when no expert bank
+/// can page. The fit that uses this prices the experts as streamed through their host tier, which
+/// is what placement does when the banks do not fit — so a default context too large for the
+/// whole footprint is still servable, where pricing every expert resident refused it.
+pub(crate) fn paged_load_held(
+    vk: &infr_vulkan::VulkanBackend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+) -> Option<(u64, u64)> {
+    let floor = moe_page_floor(g, cfg)?;
+    let (resident, staging) = moe_resident_load_held(vk, g, cfg, ec);
+    let max_slot = moe_max_slot(g, cfg);
+    let pager_min = floor.saturating_add(pager_ring_over(floor, ec.paging.ring, max_slot));
+    Some((
+        resident.saturating_add(with_preload_weight_overhead(pager_min)),
+        staging,
+    ))
+}
+
+/// The resident half of a streamed dense load and its upload staging: every tensor no streamable
+/// group covers ([`dense_stream_groups`]) as the arena commits them at the least
+/// ([`weight_arena_floor`]) plus the pre-load arena-tail and driver-memory allowance
+/// ([`with_preload_weight_overhead`]), and the staging ring the uploads copy through
+/// ([`infr_vulkan::VulkanBackend::weight_load_cost`]). Shared by the streamed fit
+/// ([`dense_stream_load_held`]) and placement's streaming budget, so the two hold back one set of
+/// bytes — the same alignment [`moe_resident_load_held`] gives the paged fit and the pager budget.
+fn dense_stream_resident_held(
+    vk: &infr_vulkan::VulkanBackend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    groups: &[DenseStreamGroup],
+) -> (u64, u64) {
+    let streamed: std::collections::HashSet<&str> = groups
+        .iter()
+        .flat_map(|grp| grp.comps.iter().map(String::as_str))
+        .collect();
+    let cost = vk.weight_load_cost();
+    let units = weight_upload_units_of(g, cfg, ec, vk.capabilities().combined_gu, |name| {
+        !streamed.contains(name)
+    });
+    (
+        with_preload_weight_overhead(weight_arena_floor(&units, cost)),
+        cost.staging,
+    )
+}
+
+/// [`resident_load_held`] for a model whose per-layer dense weights stream instead of staying
+/// resident: the weights that DO stay in device memory (every tensor no streamable group covers,
+/// at the arena floor plus pre-load overhead, plus the streaming arenas' slot floor
+/// [`dense_stream_floor`] and their upload ring [`pager_ring_over`] with pre-load overhead,
+/// widened to the largest slot as `DensePagerSession::new` sizes it) and the upload staging.
+/// `None` when the model has no streamable group. The fit that uses this prices the streamed
+/// layers through their arena, which is what placement does when the resident footprint does not
+/// fit — so a default context too large for it is still servable. The twin of
+/// [`paged_load_held`].
+pub(crate) fn dense_stream_load_held(
+    vk: &infr_vulkan::VulkanBackend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+) -> Option<(u64, u64)> {
+    let groups = dense_stream_groups(g, cfg, ec, vk.capabilities().combined_gu);
+    if groups.is_empty() {
+        return None;
+    }
+    let pools = dense_stream_pools(&groups);
+    let floor = dense_stream_floor(&pools);
+    let (resident, staging) = dense_stream_resident_held(vk, g, cfg, ec, &groups);
+    let stream_min = floor.saturating_add(pager_ring_over(
+        floor,
+        ec.paging.ring,
+        dense_stream_max_slot(&pools),
+    ));
+    Some((
+        resident.saturating_add(with_preload_weight_overhead(stream_min)),
+        staging,
+    ))
+}
+
+/// The (K, V) cache formats a session on `backend` allocates for `ec`'s KV settings, short of the
+/// MLA rule [`kv_session_fmts`] adds. The runner's choice and every footprint estimate
+/// ([`kv_fit_fmts`], [`cpu_kv_bytes`]) go through this one ladder, so a format the runner gates
+/// out is priced as the format it falls back to rather than as the one that was asked for.
+///
+/// Each side takes its requested format when `backend` reads it and the model's rows fit it:
+/// - turbo2/3/4 need whole 128-element WHT groups in every cache row ([`kv_turbo_align_ok`]);
+/// - q8_0 and the low-bit block quants need 32-element blocks ([`kv_row_align_ok`]);
+/// - f32/bf16 need only a backend that reads them (Vulkan converts both to an f16 scratch for its
+///   f16 attention, so there an f32 cache yields the f16 cache's numerics).
+///
+/// Every one of those runs on cpu, vulkan and metal only. A side left unset, named with a word
+/// nothing parses, or gated out falls to the default ladder: `auto_q8` (the placement's q8 pin or
+/// a candidate it is pricing, honoured on Vulkan alone — the pin is a Vulkan placement decision
+/// and must not leak into a CPU oracle in the same process), then f16. The `*_specified` flags
+/// play no part here: an unparsed name still suppresses the auto-q8 pin ([`kv_unset`]), it just
+/// allocates f16.
+///
+/// deepseek4's V side follows K ([`kv_v_fmt`]). Metal's q8 and f32 attention reads BOTH sides as
+/// one dtype, so there a mixed pair with either on one side is coupled to f16; the prepass formats
+/// expand each side to its own f16 scratch and compose freely.
+pub(crate) fn kv_ladder_fmts(
+    cfg: &Config,
+    ec: &EngineConfig,
+    backend: &str,
+    auto_q8: bool,
+) -> (DType, DType) {
+    let backend_ok = matches!(backend, "cpu" | "vulkan" | "metal");
+    let align_ok = kv_row_align_ok(cfg);
+    let blk_ok = backend_ok && align_ok;
+    let turbo_ok = backend_ok && kv_turbo_align_ok(cfg);
+    let side = |want: Option<DType>| match want {
+        Some(dt @ (DType::Turbo2 | DType::Turbo3 | DType::Turbo4)) if turbo_ok => dt,
+        Some(
+            dt @ (DType::Q8_0
+            | DType::Q4_0
+            | DType::Q4_1
+            | DType::Q5_0
+            | DType::Q5_1
+            | DType::Iq4Nl),
+        ) if blk_ok => dt,
+        Some(dt @ (DType::Bf16 | DType::F32)) if backend_ok => dt,
+        Some(DType::F16) => DType::F16,
+        _ if auto_q8 && backend == "vulkan" && align_ok => DType::Q8_0,
+        _ => DType::F16,
+    };
+    let k = side(ec.kv.type_k);
+    let v = kv_v_fmt(cfg, k, side(ec.kv.type_v));
+    let native_read = |dt| matches!(dt, DType::Q8_0 | DType::F32);
+    if backend == "metal" && k != v && (native_read(k) || native_read(v)) {
+        return (DType::F16, DType::F16);
+    }
+    (k, v)
+}
+
+/// The (K, V) cache formats the runner allocates for a session on `backend`: [`kv_ladder_fmts`],
+/// then the MLA rule ([`mla_kv_fmt`]), which forces f16 on a GPU deepseek2 session and refuses a
+/// non-f16 format the user named there rather than downgrading it.
+pub(crate) fn kv_session_fmts(
+    cfg: &Config,
+    ec: &EngineConfig,
+    backend: &str,
+    auto_q8: bool,
+) -> AResult<(DType, DType)> {
+    let (k, v) = kv_ladder_fmts(cfg, ec, backend, auto_q8);
+    mla_kv_fmt(cfg, backend, ec, k, v)
+}
+
+/// The per-side KV dtypes a Vulkan fit/footprint estimate prices: [`kv_session_fmts`] on `vulkan`,
+/// with `auto_q8` the placement's pin or the q8 candidate a rung is pricing, so every session the
+/// runner opens is priced at the formats it opens with.
+///
+/// A request the runner refuses (a non-f16 format named for a GPU deepseek2 session) opens no
+/// session and allocates nothing; the runner reports that refusal itself, before any cache is
+/// allocated, so until then the estimate prices the ladder's pair.
+pub(crate) fn kv_fit_fmts(cfg: &Config, ec: &EngineConfig, auto_q8: bool) -> (DType, DType) {
+    let ladder = kv_ladder_fmts(cfg, ec, "vulkan", auto_q8);
+    kv_session_fmts(cfg, ec, "vulkan", auto_q8).unwrap_or(ladder)
+}
+
+/// The KV bytes the MoE expert-placement budget holds back: [`kv_bytes_estimate_fmt`] at the pair
+/// the runner will allocate ([`kv_fit_fmts`]), in the backend's own rounding. Over-reserving pages
+/// experts for room the cache never takes; under-reserving spends the difference and lands in the
+/// alloc-time VRAM guard mid-load, which is a backstop against over-commit, not a placement
+/// decision.
+pub(crate) fn moe_kv_estimate(
+    cfg: &Config,
+    ec: &EngineConfig,
+    want_ctx: usize,
+    ring: bool,
+    ubatch: usize,
+    align: KvAlign,
+) -> u64 {
+    let (k, v) = kv_fit_fmts(cfg, ec, kv_auto_q8());
+    kv_bytes_estimate_fmt(cfg, want_ctx, ring, ubatch, align, k, v)
 }
 
 /// Device memory a live session commits AFTER its KV cache is allocated, which therefore has to be
@@ -2954,6 +4637,14 @@ pub(crate) fn reclamp_ctx_to_live_room(
         |ub: usize| kv_fit_ctx_in_budget(cfg, ec, budget, None, &[ub], k_fmt, v_fmt, slot_copies);
     let Some(_) = at(cands[0]) else {
         return Ok(want_ctx); // pure recurrent-state arch: no per-token KV to size.
+    ctx: usize,
+    ubatch: usize,
+    streamed: bool,
+) -> KvSpillReserve {
+    let layer_major = if streamed {
+        stream_layer_major_bytes(cfg, ec, ctx, ubatch)
+    } else {
+        forced_layer_major_bytes(cfg, ec, ctx, ubatch)
     };
     // The tallest rung that serves the whole window, else the rung that serves the most of it.
     let (chunk, fit) = cands
@@ -3040,6 +4731,702 @@ pub(crate) fn reclamp_ctx_to_live_room(
 
 /// Bytes layer `l`'s two cache buffers ALLOCATE at `want_ctx` and prefill chunk `ubatch` —
 /// `(K side, V side)`, exactly what the runner hands `Backend::alloc` with `BufferUsage::KvCache`.
+/// A recurrent layer (qwen35 DeltaNet, LFM short convolution) holds its fixed-size f32 state there
+/// instead ([`Config::recurrent_state_elems`], not `want_ctx`-scaled); an attention layer holds
+/// `kv_rows_at` rows of its own per-side width.
+pub(crate) fn kv_layer_alloc_bytes(
+    cfg: &Config,
+    ec: &EngineConfig,
+    ctx: usize,
+    ubatch: usize,
+    streamed: bool,
+) -> u64 {
+    kv_spill_reserve_terms(cfg, ec, ctx, ubatch, streamed).total()
+}
+
+/// The prefill chunk a spilled session runs at: the one the user pinned (`INFR_UBATCH`), else the
+/// shortest [`ubatch_candidates`] allows. A spilled cache already gave up device memory, and a
+/// shorter chunk shrinks the activations it must leave room for, so it takes the cheapest height
+/// prefill can run at rather than the one placement would pick for a resident cache.
+pub(crate) fn spill_ubatch(ec: &EngineConfig) -> usize {
+    if user_pinned_ubatch(ec) {
+        ubatch_rows(ec)
+    } else {
+        ubatch_candidates(ec)
+            .into_iter()
+            .min()
+            .expect("ubatch_candidates is never empty")
+    }
+}
+
+/// How a spilled KV cache divides between device memory and system RAM, in bytes, each buffer at
+/// what the device commits for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KvSplit {
+    pub(crate) vram: u64,
+    pub(crate) host: u64,
+}
+
+/// How `n_slots` caches of `ctx` tokens divide under `kv.overflow` when `room` bytes of device
+/// memory are free before the first buffer, `reserve` ([`kv_spill_reserve`]) must stay free and
+/// `cap` ([`kv_spill_cap`]) bounds what the cache places in device memory:
+/// every buffer of [`kv_slot_allocs`], slot after slot, in the order the runner allocates them,
+/// through the backend's own placement rule ([`infr_vulkan::kv_vram_bytes`]). The one answer to
+/// "how much of this cache goes to VRAM" for the fit before the load, placement and the re-clamp
+/// after it, each passing the room as it knows it; the allocation applies the same rule to the
+/// live budget, buffer by buffer.
+///
+/// The recurrent-state snapshots come last, as in [`kv_slot_allocs`], priced against the room the
+/// init buffers leave. A slot allocates them on first use, during its first generation rather than
+/// at its cold init, when the run's activations may hold part of that room: a snapshot this prices
+/// in device memory can land in system RAM, never the other way (the reserve it must leave is the
+/// same either way).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn kv_spill_split(
+    cfg: &Config,
+    ctx: usize,
+    ring: bool,
+    ubatch: usize,
+    align: KvAlign,
+    k_fmt: DType,
+    v_fmt: DType,
+    n_slots: usize,
+    room: u64,
+    reserve: u64,
+    cap: Option<u64>,
+) -> KvSplit {
+    let buffers = || {
+        (0..n_slots.max(1)).flat_map(move |_| {
+            kv_slot_allocs(cfg, ctx, ring, ubatch, align.rows, k_fmt, v_fmt)
+                .flat_map(|(k, v)| [k, v])
+                .map(move |b| (b as u64, align.commit.committed(b as u64)))
+        })
+    };
+    let vram = infr_vulkan::kv_vram_bytes(buffers(), room, reserve, cap);
+    KvSplit {
+        vram,
+        host: buffers().map(|(_, c)| c).sum::<u64>() - vram,
+    }
+}
+
+/// The diagnostic cap `kv.overflow_vram_mb` puts on a spilled cache's device memory
+/// ([`infr_vulkan::kv_overflow_vram_cap`]), which the allocation applies: every split passes it.
+pub(crate) fn kv_spill_cap(ec: &EngineConfig) -> Option<u64> {
+    infr_vulkan::kv_overflow_vram_cap(ec)
+}
+
+/// The pre-load spill check's split for a load that holds `held_weights` and `held_staging` beside
+/// `n_slots` caches of `ctx` tokens on a device with `alloc_room` allocatable, where `streamed` is
+/// a load whose per-layer weights stream: the reserve then holds the layer-major prefill's residual
+/// stream ([`kv_spill_reserve`] at `streamed`), exactly as the post-load re-clamp prices it
+/// (`Backend::dense_paged`). The split the pre-load `kv.overflow` check
+/// (`SeamModel::refuse_unhostable_ctx`) hands the host check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spill_split_held(
+    cfg: &Config,
+    ec: &EngineConfig,
+    ctx: usize,
+    n_slots: usize,
+    align: KvAlign,
+    k_fmt: DType,
+    v_fmt: DType,
+    alloc_room: u64,
+    held_weights: u64,
+    held_staging: u64,
+    streamed: bool,
+) -> KvSplit {
+    let ubatch = spill_ubatch(ec);
+    kv_spill_split(
+        cfg,
+        ctx,
+        placement_ring(cfg, ec, k_fmt, v_fmt),
+        ubatch,
+        align,
+        k_fmt,
+        v_fmt,
+        n_slots,
+        alloc_room.saturating_sub(held_weights.saturating_add(held_staging)),
+        kv_spill_reserve(cfg, ec, ctx, ubatch, streamed),
+        kv_spill_cap(ec),
+    )
+}
+
+/// Refuse a spilled cache whose system-RAM part does not fit the host: `Err`, naming the sizes,
+/// when `split.host` exceeds what the host can spare a run of `host_free`, the memory it reports
+/// it could commit ([`infr_core::hostmem::available_bytes`]; `None` where it cannot say, which
+/// refuses nothing). The spilled buffers are anonymous memory the OS cannot reclaim, so they take
+/// the headroom the repo's host arenas leave ([`infr_core::hostmem::spare_bytes`]), after
+/// `committed`: what the run already holds there that the probe does not see, the weight-streaming
+/// host tier ([`host_tier_bytes`]).
+pub(crate) fn refuse_unhostable_kv(
+    ctx: usize,
+    split: KvSplit,
+    host_free: Option<u64>,
+    committed: u64,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> AResult<()> {
+    refuse_unpriced_kv(ctx, split, host_free, committed, 0, k_fmt, v_fmt)
+}
+
+/// [`refuse_unhostable_kv`] for a cache of which `priced` bytes of the system-RAM part were already
+/// checked beside the host tier against an earlier reading of host memory (placement's,
+/// [`kv_spill_priced`]): those bytes are not checked again on `host_free`, a later reading that
+/// may have moved, only counted as held; what the cache spills beyond them is checked against it.
+/// The priced bytes are not allocated yet when this runs, so the later reading still holds them.
+pub(crate) fn refuse_unpriced_kv(
+    ctx: usize,
+    split: KvSplit,
+    host_free: Option<u64>,
+    committed: u64,
+    priced: u64,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> AResult<()> {
+    let Some(free) = host_free else {
+        return Ok(());
+    };
+    let credited = split.host.min(priced);
+    let unpriced = split.host - credited;
+    let held = committed.saturating_add(credited);
+    let spare = infr_core::hostmem::spare_bytes(free, held);
+    if unpriced <= spare {
+        return Ok(());
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let beyond = if credited > 0 {
+        format!(
+            " ({:.2} GiB of it was priced beside the host tier before the load; this is the \
+             {:.2} GiB beyond that)",
+            gib(credited),
+            gib(unpriced)
+        )
+    } else {
+        String::new()
+    };
+    let priced_held = if credited > 0 {
+        format!(
+            ", the {:.2} GiB of it priced before the load",
+            gib(credited)
+        )
+    } else {
+        String::new()
+    };
+    Err(anyhow!(
+        "context {ctx} cannot be served even with its KV cache spilled to system RAM \
+         (INFR_KV_OVERFLOW): {:.2} GiB of its {k_fmt:?}/{v_fmt:?} cache does not fit the device \
+         ({:.2} GiB does){beyond}, and of the {:.2} GiB the host reports it could commit, {:.2} \
+         GiB is left for it after the {:.2} GiB the weights' host tier takes{priced_held} and the \
+         {:.2} GiB kept for the rest of the machine. Ask for a smaller window (--ctx N / \
+         INFR_CTX=N), quantize the cache (INFR_KV_TYPE_K=q8_0 INFR_KV_TYPE_V=q8_0), {}or free \
+         host memory.",
+        gib(split.host),
+        gib(split.vram),
+        gib(free),
+        gib(spare),
+        gib(committed),
+        gib(free.saturating_sub(held).saturating_sub(spare)),
+        if committed > 0 {
+            "lower the weights' host tier (INFR_DRAM_CACHE / paging.dram), "
+        } else {
+            ""
+        },
+    ))
+}
+
+/// The host-memory check for the `n_forks` slots an engine forks off `slot` once its cold init has
+/// placed it (`ParallelSeam::init_slots`), taken before the first fork is allocated: under an
+/// armed spill, every fork goes through the backend's placement past the reserve the cold init
+/// left set, so the part of the `n_forks` caches that would spill
+/// ([`kv_spill_split`] against the room the device reports now) must fit what the host can spare
+/// ([`refuse_unhostable_kv`]). Nothing to check on a backend that does not spill or cannot report
+/// a room. The diagnostic cap is counted from the first fork, where the allocation counts what
+/// `slot` already placed against it too, so under the cap this prices the forks' host part low.
+pub(crate) fn refuse_unhostable_forks(
+    be: &dyn Backend,
+    cfg: &Config,
+    ec: &EngineConfig,
+    slot: &SeamKv,
+    n_forks: usize,
+) -> AResult<()> {
+    if n_forks == 0 || !be.kv_spill_armed() {
+        return Ok(());
+    }
+    let Some(room) = be.device_alloc_room() else {
+        return Ok(());
+    };
+    let reserve = kv_spill_reserve(cfg, ec, slot.max_ctx, slot.ubatch, be.dense_paged());
+    let split = kv_spill_split(
+        cfg,
+        slot.max_ctx,
+        slot.kv_ring,
+        slot.ubatch,
+        KvAlign::of(be),
+        slot.k_fmt,
+        slot.v_fmt,
+        n_forks,
+        room,
+        reserve,
+        kv_spill_cap(ec),
+    );
+    refuse_unhostable_kv(
+        slot.max_ctx,
+        split,
+        infr_core::hostmem::available_bytes(),
+        host_tier_bytes(),
+        slot.k_fmt,
+        slot.v_fmt,
+    )
+}
+
+/// What [`reclamp_ctx_to_live_room`] settled on: the window and formats to allocate, and whether
+/// the cache is spilled (the ladder's `Spill` rung), so the runner holds the spill reserve back
+/// from this cache's own buffers only when it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveCtx {
+    pub(crate) ctx: usize,
+    pub(crate) k_fmt: DType,
+    pub(crate) v_fmt: DType,
+    pub(crate) spilled: bool,
+}
+
+/// Re-decide the session's context against what the device says is LEFT, now that the weights are
+/// resident — the runner's cold init calls this between the weight upload and the KV allocation.
+///
+/// **Why this exists at all.** Every pre-load estimate of "will this fit?" has to model the weight
+/// bytes. The fit before the load prices the arena's block rounding as a lower bound
+/// ([`weight_arena_floor`]), a proportional allowance for first-fit tails and driver memory
+/// ([`with_preload_weight_overhead`]), and the upload staging, but the true tails and driver
+/// memory vary by model and driver (the arena's tails alone were measured at **+2.20%** of the
+/// footprint on gemma-4-31B UD-Q5_K_XL (481 MiB), +2.43% on gemma-3-12b and +1.16% on Qwen3-14B
+/// Q4_K_M). At THIS point none of that has to be modelled: the weights, the tails, the staging
+/// and the driver's memory so far are all allocated, so the live budget query prices them
+/// exactly. What remains predicted is the activation reserve ([`dense_act_reserve_at`]) and
+/// [`POST_KV_DEVICE_RESERVE`].
+///
+/// **Only ever shrinks**, only a context the SESSION chose, and never below the minimum
+/// ([`post_load_ctx`] has the rule): a window that would fall below it is served in q8_0 when the
+/// auto-q8 policy allows it, which re-pins the session's KV format before anything is allocated
+/// and is why the formats are returned, else spilled at the minimum under `kv.overflow`, else
+/// refused with the numbers. A user-pinned `--ctx`/`INFR_CTX` is documented as taken verbatim
+/// (never clamped), so it is warned about and honored — [`refuse_unallocatable_kv`] refuses one
+/// whose KV cache alone cannot land, and the alloc-time VRAM guard stays the backstop for the
+/// rest. Returns the window and formats unchanged on a backend with no budget to report
+/// (`Backend::device_alloc_room` → `None`: CPU, Metal today).
+///
+/// May also LOWER the pinned prefill chunk ([`repin_ubatch_lower`]) when a shorter one serves more
+/// context — the same trade the pre-load sweep makes, retaken with the weight bytes known.
+pub(crate) fn reclamp_ctx_to_live_room(
+    be: &dyn Backend,
+    cfg: &Config,
+    ec: &EngineConfig,
+    want_ctx: usize,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> AResult<LiveCtx> {
+    let host_free = infr_core::hostmem::available_bytes();
+    reclamp_ctx_with_host(be, cfg, ec, want_ctx, k_fmt, v_fmt, host_free)
+}
+
+/// [`reclamp_ctx_to_live_room`] against a stated `host_free` (what
+/// [`infr_core::hostmem::available_bytes`] reports) rather than the machine's own reading, so a
+/// test of the spill's host check does not depend on the memory of the machine it runs on.
+fn reclamp_ctx_with_host(
+    be: &dyn Backend,
+    cfg: &Config,
+    ec: &EngineConfig,
+    want_ctx: usize,
+    k_fmt: DType,
+    v_fmt: DType,
+    host_free: Option<u64>,
+) -> AResult<LiveCtx> {
+    let served = |ctx: usize, k_fmt: DType, v_fmt: DType| LiveCtx {
+        ctx,
+        k_fmt,
+        v_fmt,
+        spilled: false,
+    };
+    let Some(room) = be.device_alloc_room() else {
+        return Ok(served(want_ctx, k_fmt, v_fmt));
+    };
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let budget = room.saturating_sub(POST_KV_DEVICE_RESERVE);
+    let align = KvAlign::of(be);
+    // Walk the chunk ladder HERE too, and price each rung on its own: a shorter chunk shrinks both
+    // the activation reserve and the SWA ring, so it buys context, and the rung the pre-load sweep
+    // pinned was chosen against an estimate of the weight bytes. Pricing only the pinned rung
+    // leaves that context on the floor (measured on gemma-4-31B: 10 440 tokens at the pinned
+    // 256-row chunk against 15 440 at 128). Tallest-first, so a rung is only lowered when the
+    // taller one genuinely cannot serve the window.
+    let cands = ubatch_candidates(ec);
+    // MoE: the pager's arenas are already allocated by the binder at this point, so the live room
+    // has them netted out; the dense reserve is what an MoE forward's activations need beside
+    // them.
+    //
+    // The fit prices a session the same whether or not its cache can spill (`kv.overflow` only
+    // decides what happens to a window that does not fit), so arming the spill changes no window
+    // served whole; a spilled one is held to the spill reserve below.
+    let spill = be.kv_spill_armed();
+    let streamed = be.dense_paged();
+    let at =
+        |ub: usize, k: DType, v: DType| kv_fit_ctx_in_budget(cfg, ec, budget, &[ub], align, k, v);
+    // The tallest rung that serves the whole window, else the rung that serves the most of it:
+    // `(chunk, fit)` for one format pair, or `None` for a pure recurrent-state arch, which has no
+    // per-token KV to size.
+    let walk = |k: DType, v: DType| -> Option<(usize, usize)> {
+        at(cands[0], k, v)?;
+        let fits = || cands.iter().map(|&ub| (ub, at(ub, k, v).unwrap_or(0)));
+        Some(fits().find(|&(_, fit)| fit >= want_ctx).unwrap_or_else(|| {
+            fits()
+                .max_by_key(|&(ub, fit)| (fit, ub))
+                .expect("ubatch_candidates is never empty")
+        }))
+    };
+    let Some((chunk, fit)) = walk(k_fmt, v_fmt) else {
+        return Ok(served(want_ctx, k_fmt, v_fmt));
+    };
+    let explicit = ec.device.ctx.is_some();
+    // q8_0 is tried only where the pre-load ladder may pick it on its own (`may_auto_q8`) and the
+    // runner reads a q8_0 pin (`kv_ladder_fmts`'s auto-q8 arm is Vulkan-only).
+    let q8_allowed =
+        be.name() == "vulkan" && (k_fmt, v_fmt) == (DType::F16, DType::F16) && may_auto_q8(cfg, ec);
+    let mut q8_walk = None;
+    let decision = post_load_ctx(want_ctx, explicit, spill, fit, || {
+        q8_walk = q8_allowed.then(|| walk(DType::Q8_0, DType::Q8_0)).flatten();
+        q8_walk.map(|(_, fit)| fit)
+    });
+    // The chunk the chosen cache was priced at. Lowered BEFORE the KV buffers are sized: the ring
+    // is `window + chunk` rows, and the reserve the fit was priced with is that height's.
+    let chunk = match (decision, q8_walk) {
+        (CtxRung::ServeQ8(_), Some((q8_chunk, _))) => q8_chunk,
+        // Nothing fits at any height, so the walk's pick says nothing: a spilled session runs at
+        // its own chunk, and its reserve is priced there.
+        (CtxRung::Spill(_), _) => spill_ubatch(ec),
+        _ => chunk,
+    };
+    if chunk < ubatch_rows(ec) {
+        repin_ubatch_lower(chunk);
+    }
+    let ubatch = ubatch_rows(ec);
+    let ring = placement_ring(cfg, ec, k_fmt, v_fmt);
+    tracing::debug!(
+        room_bytes = room,
+        post_kv_reserve_bytes = POST_KV_DEVICE_RESERVE,
+        act_reserve_bytes =
+            dense_act_reserve_at(cfg, fit, ubatch) + forced_layer_major_bytes(cfg, ec, fit, ubatch),
+        kv_bytes = kv_bytes_estimate_fmt(cfg, fit, ring, ubatch, align, k_fmt, v_fmt),
+        ubatch,
+        want_ctx,
+        fit,
+        ?decision,
+        "ctx fit against the live device room"
+    );
+    match decision {
+        CtxRung::Serve(ctx) if ctx == want_ctx => {
+            if fit < want_ctx {
+                tracing::warn!(
+                    requested_ctx = want_ctx,
+                    fits_ctx = fit,
+                    "ctx: only {fit} tokens fit the {:.2} GiB the device reports free after the \
+                     weights, but the context was set explicitly — honoring it. The allocation \
+                     guard will fail this session if it really does not fit; lower INFR_CTX/--ctx \
+                     to pick a window that does.",
+                    gib(room),
+                );
+            }
+            Ok(served(want_ctx, k_fmt, v_fmt))
+        }
+        CtxRung::Serve(ctx) => {
+            tracing::warn!(
+                requested_ctx = want_ctx,
+                fits_ctx = ctx,
+                "ctx clamp (measured): {want_ctx} -> {ctx} tokens against the {:.2} GiB the device \
+                 reports free after the weights are resident (KV {:.2} GiB + activation reserve \
+                 {:.2} GiB at a {ubatch}-row chunk, minus {:.2} GiB held for the driver's own \
+                 later allocations) — the pre-load estimate prices the weights' arena and staging \
+                 but not the driver's own memory; set INFR_CTX to override",
+                gib(room),
+                gib(kv_bytes_estimate_fmt(cfg, ctx, ring, ubatch, align, k_fmt, v_fmt)),
+                gib(dense_act_reserve_at(cfg, ctx, ubatch)
+                    + forced_layer_major_bytes(cfg, ec, ctx, ubatch)),
+                gib(POST_KV_DEVICE_RESERVE),
+            );
+            Ok(served(ctx, k_fmt, v_fmt))
+        }
+        CtxRung::ServeQ8(ctx) => {
+            // Under the session's placement scope, so every later call of this session reads q8_0
+            // too (`kv_ladder_fmts`); nothing is allocated in either format yet.
+            pin_kv_auto_q8();
+            tracing::warn!(
+                requested_ctx = want_ctx,
+                f16_fit_ctx = fit,
+                q8_fit_ctx = ctx,
+                kv_dtype = "q8_0",
+                "kv auto-quant (measured): q8_0 KV cache — after the weights an f16 cache leaves \
+                 only {fit} tokens of context, below the usable minimum; serving {ctx} tokens in \
+                 q8_0 (decode is ~10-16% slower on q8). Set INFR_KV_TYPE_K/V=f16 to force f16."
+            );
+            Ok(served(ctx, DType::Q8_0, DType::Q8_0))
+        }
+        CtxRung::Spill(ctx) => {
+            let terms = kv_spill_reserve_terms(cfg, ec, ctx, ubatch, streamed);
+            let reserve = terms.total();
+            let split = kv_spill_split(
+                cfg,
+                ctx,
+                ring,
+                ubatch,
+                align,
+                k_fmt,
+                v_fmt,
+                1,
+                room,
+                reserve,
+                kv_spill_cap(ec),
+            );
+            // The room measured, not estimated: a spilled cache can give the run nothing, so the
+            // weights (and on a streamed session the arenas) must have left the reserve itself.
+            // Placement admitted the session against a lower bound on the weights' arena, so it
+            // can land short; refuse it here, before a KV buffer is allocated, rather than have
+            // an activation refused mid-forward.
+            if room < reserve {
+                return Err(anyhow!(
+                    "context {ctx} cannot be served on this device even with its KV cache in \
+                     system RAM (INFR_KV_OVERFLOW): after its weights are resident the device \
+                     reports {:.2} GiB allocatable, and the run needs {:.2} GiB of it after the \
+                     cache ({:.2} GiB of activations at a {ubatch}-row chunk, {:.2} GiB of \
+                     layer-major prefill, {:.2} GiB held for the driver's own later allocations, \
+                     {:.2} GiB of kv.overflow_reserve_mb), {:.2} GiB more than is left. Free \
+                     device memory held by other applications, or use a smaller quant of the \
+                     model.",
+                    gib(room),
+                    gib(reserve),
+                    gib(terms.activations),
+                    gib(terms.layer_major),
+                    gib(terms.driver),
+                    gib(terms.margin),
+                    gib(reserve - room),
+                ));
+            }
+            refuse_unpriced_kv(
+                ctx,
+                split,
+                host_free,
+                host_tier_bytes(),
+                kv_spill_priced(),
+                k_fmt,
+                v_fmt,
+            )?;
+            tracing::warn!(
+                requested_ctx = want_ctx,
+                fits_ctx = fit,
+                kv_vram_bytes = split.vram,
+                kv_host_bytes = split.host,
+                kv_snapshot_bytes = (0..cfg.n_layer)
+                    .filter_map(|l| kv_recurrent_alloc_bytes(cfg, l))
+                    .map(|(k, v)| (k + v) as u64)
+                    .sum::<u64>(),
+                "ctx overflow (measured): only {fit} tokens fit the {:.2} GiB the device reports \
+                 free after the weights; keeping a {ctx}-token context with {:.2} GiB of its KV \
+                 cache in VRAM and {:.2} GiB in system RAM (INFR_KV_OVERFLOW), read over PCIe, \
+                 leaving {:.2} GiB free for the activations and the driver's own later \
+                 allocations (a recurrent-state snapshot is priced last and placed when first \
+                 taken, which can move it to system RAM)",
+                gib(room),
+                gib(split.vram),
+                gib(split.host),
+                gib(reserve),
+            );
+            Ok(LiveCtx {
+                ctx,
+                k_fmt,
+                v_fmt,
+                spilled: true,
+            })
+        }
+        CtxRung::Refuse => {
+            let floor = want_ctx.min(MIN_SESSION_CTX);
+            let kv = kv_bytes_estimate_fmt(cfg, floor, ring, ubatch, align, k_fmt, v_fmt);
+            let act = dense_act_reserve_at(cfg, floor, ubatch);
+            let need = kv + act + POST_KV_DEVICE_RESERVE;
+            Err(anyhow!(
+                "this model does not fit the device's free memory: after its weights are resident \
+                 the device reports {:.2} GiB allocatable, and the smallest usable context, \
+                 {floor} tokens, needs {:.2} GiB ({:.2} GiB of {k_fmt:?}/{v_fmt:?} KV cache, \
+                 {:.2} GiB of activations at a {ubatch}-row chunk, and {:.2} GiB held for the \
+                 driver's own later allocations), {:.2} GiB more than is left. What fits: {fit} \
+                 tokens in {k_fmt:?}/{v_fmt:?}{}. Free device memory held by other applications, \
+                 ask for a smaller window (--ctx N / INFR_CTX=N), {}use INFR_KV_OVERFLOW=1 to \
+                 place the cache in system RAM, cap the expert cache (INFR_CACHE / \
+                 paging.cache), or use a smaller quant of the model.",
+                gib(room),
+                gib(need),
+                gib(kv),
+                gib(act),
+                gib(POST_KV_DEVICE_RESERVE),
+                gib(need.saturating_sub(room)),
+                match q8_walk {
+                    Some((_, q8)) => format!(", {q8} in q8_0"),
+                    None => String::new(),
+                },
+                if q8_walk.is_none() && (k_fmt, v_fmt) != (DType::Q8_0, DType::Q8_0) {
+                    "try a q8_0 cache (INFR_KV_TYPE_K=q8_0 INFR_KV_TYPE_V=q8_0), "
+                } else {
+                    ""
+                },
+            ))
+        }
+    }
+}
+
+/// What a session's window becomes against the room it is fitted to, from the fits alone: the
+/// answer of the fit before the load ([`preload_ctx`]) and of the post-load re-clamp
+/// ([`post_load_ctx`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CtxRung {
+    /// Serve this many tokens in the session's formats: the window asked for when it fits or was
+    /// set explicitly, else the largest that fits.
+    Serve(usize),
+    /// Serve this many tokens with a q8_0 cache, where the session's own formats cannot hold the
+    /// window and q8_0 can, or leave less than the minimum and q8_0 does not.
+    ServeQ8(usize),
+    /// Keep this many tokens with the part of the cache that does not fit placed in system RAM
+    /// (`kv.overflow`): the window a user set, or the minimum of one the session chose.
+    Spill(usize),
+    /// Nothing at or above the minimum fits.
+    Refuse,
+}
+
+/// The rule the fit before the load applies to a session's window, given `fit`, the largest window
+/// the session's formats hold per cache, and `q8_fit`, asked only when `fit` falls short: the q8_0
+/// cache's fit where the auto-q8 policy allows q8_0 for this session, else `None`; `overflow` is
+/// whether the cache can spill (`Backend::kv_spill_armed`). It is the ladder plan 13 decided for
+/// B62, in order:
+///
+/// 1. A window that fits is served as asked.
+/// 2. One a q8_0 cache holds whole is served as asked, in q8_0.
+/// 3. One the user set (`explicit`) is never cut: under `kv.overflow` it is kept with the cache
+///    spilled, else served as asked, where `refuse_unallocatable_kv` refuses one whose cache cannot
+///    land at all.
+/// 4. One the session chose is cut to the fit, never below the minimum; below it a q8_0 cache that
+///    holds the minimum is served at what it holds, then `kv.overflow` keeps the minimum with the
+///    cache spilled, then it is refused ([`post_load_ctx`]'s own rule, shared with it).
+///
+/// So turning `kv.overflow` on spills a session-chosen window only when nothing usable fits VRAM:
+/// the clamp comes first. Whatever this serves, [`post_load_ctx`] keeps for the same room.
+pub(crate) fn preload_ctx(
+    want: usize,
+    explicit: bool,
+    overflow: bool,
+    fit: usize,
+    q8_fit: impl FnOnce() -> Option<usize>,
+) -> CtxRung {
+    if fit >= want {
+        return CtxRung::Serve(want);
+    }
+    let q8 = q8_fit();
+    if q8.is_some_and(|q8| q8 >= want) {
+        return CtxRung::ServeQ8(want);
+    }
+    match (explicit, overflow) {
+        (true, true) => CtxRung::Spill(want),
+        (true, false) => CtxRung::Serve(want),
+        (false, _) => clamp_rung(want, overflow, fit, || q8),
+    }
+}
+
+/// The rule [`reclamp_ctx_to_live_room`] applies once the weights are resident, given `fit`, the
+/// largest window the session's formats hold now, and `q8_fit`, asked only when needed: the q8_0
+/// cache's fit where the auto-q8 policy allows q8_0 for this session, else `None`. `overflow` is
+/// whether the cache can spill (`Backend::kv_spill_armed`).
+///
+/// A window that fits is served as asked; one that the user set (`explicit`, taken verbatim) and
+/// does not fit is kept with its cache spilled under `overflow`, else served as asked. Else it is
+/// cut to the fit, but never below the minimum: `MIN_SESSION_CTX`, or the window itself when it
+/// asked for less. Below that, a q8_0 cache that holds the minimum is served at what it holds, up
+/// to the window, as the pre-load clamp's rung does; then `overflow` keeps the minimum with the
+/// cache spilled (B62); then it is refused.
+pub(crate) fn post_load_ctx(
+    want: usize,
+    explicit: bool,
+    overflow: bool,
+    fit: usize,
+    q8_fit: impl FnOnce() -> Option<usize>,
+) -> CtxRung {
+    if fit >= want {
+        return CtxRung::Serve(want);
+    }
+    if explicit {
+        return if overflow {
+            CtxRung::Spill(want)
+        } else {
+            CtxRung::Serve(want)
+        };
+    }
+    clamp_rung(want, overflow, fit, q8_fit)
+}
+
+/// The clamp both sides apply to a session-chosen window that `fit` does not hold whole: cut to the
+/// fit, never below the minimum (`MIN_SESSION_CTX`, or the window when it asked for less); below
+/// it the q8_0 cache that holds the minimum, then the spill at the minimum, then the refusal.
+fn clamp_rung(
+    want: usize,
+    overflow: bool,
+    fit: usize,
+    q8_fit: impl FnOnce() -> Option<usize>,
+) -> CtxRung {
+    let floor = want.min(MIN_SESSION_CTX);
+    if fit >= floor {
+        return CtxRung::Serve(fit);
+    }
+    if let Some(q8) = q8_fit().filter(|&q8| q8 >= floor) {
+        return CtxRung::ServeQ8(q8.min(want));
+    }
+    if overflow {
+        return CtxRung::Spill(floor);
+    }
+    CtxRung::Refuse
+}
+
+/// Whether a fit may switch a session's KV cache to q8_0 on its own: the user set no KV format and
+/// no rung already pinned one, and the model is dense with a q8_0-compatible layout — the case the
+/// auto-q8 rungs were validated on (MoE placement budgets its pager arenas apart from the fit).
+pub(crate) fn may_auto_q8(cfg: &Config, ec: &EngineConfig) -> bool {
+    cfg.moe.is_none() && !kv_auto_q8() && kv_unset(cfg, ec) && kv_q8_layout_ok(cfg)
+}
+
+/// Why [`may_auto_q8`] is false for this session — the gate it stopped at, in that function's own
+/// order — for the "no usable KV cache fits" message's `fits at q8_0 KV` line, which used to name
+/// an explicit cache format even when the q8_0 fit was simply never asked for (an MoE model, say).
+/// `None` when auto-q8 IS available (so a q8_0 fit that came back `None` is a different problem).
+pub(crate) fn auto_q8_unavailable(cfg: &Config, ec: &EngineConfig) -> Option<&'static str> {
+    if cfg.moe.is_some() {
+        Some("not applied to an MoE model")
+    } else if kv_auto_q8() {
+        Some("not priced separately: this session's cache is already q8_0")
+    } else if !kv_unset(cfg, ec) {
+        Some("an explicit INFR_KV_TYPE_K/V wins")
+    } else if !kv_q8_layout_ok(cfg) {
+        Some("this model's KV cache cannot use q8_0 (rows not 32-block aligned, or MLA, which reads f16)")
+    } else {
+        None
+    }
+}
+
+/// Bytes a recurrent layer's two state buffers allocate (`Config::recurrent_state_elems`, f32
+/// whatever the session's KV formats), or `None` for a layer that caches K/V per token. The slot's
+/// live state ([`kv_layer_alloc_bytes`]) and the one snapshot of it a slot can hold
+/// (`SeamKv::mtp_delta_ckpt`, shared by MTP rollback and the decode loop's prefill-boundary
+/// snapshot) are each this size.
+pub(crate) fn kv_recurrent_alloc_bytes(cfg: &Config, l: usize) -> Option<(usize, usize)> {
+    let f32_bytes = |elems: usize| elems * std::mem::size_of::<f32>();
+    cfg.recurrent_state_elems(l)
+        .map(|(k_elems, v_elems)| (f32_bytes(k_elems), f32_bytes(v_elems)))
+}
+
+/// Bytes layer `l`'s two cache buffers ALLOCATE at `want_ctx` and prefill chunk `ubatch` —
+/// `(K side, V side)`, exactly what the runner's cold init and `SeamKv::fork` hand `Backend::alloc`
+/// with `BufferUsage::KvCache`, and the per-layer term of every estimate ([`kv_slot_allocs`]).
 /// A recurrent layer (qwen35 DeltaNet, LFM short convolution) holds its fixed-size f32 state there
 /// instead ([`Config::recurrent_state_elems`], not `want_ctx`-scaled); an attention layer holds
 /// `kv_rows_at` rows of its own per-side width.
@@ -3315,7 +5702,8 @@ pub(crate) fn vulkan_moe_binder<'a>(
     //      (`INFR_CACHE=19g`), or a percentage of the device's AVAILABLE VRAM at first load
     //      (`INFR_CACHE=80%` — device-appropriate base: the cache lives in VRAM).
     //   2. Auto (unset): fully resident (the fast path, zero change) when the banks fit VRAM;
-    //      otherwise the pager with budget = remaining VRAM after dense+KV+headroom.
+    //      otherwise the pager with budget = remaining VRAM after dense, KV and the activation
+    //      reserve, at the tallest chunk that keeps the experts resident if one does.
     // Paging rides the adapter's paged executor split (`infr_vulkan::adapter::execute_static`'s
     // paged branch). FUSED gate_up banks (gemma-4 MoE / DiffusionGemma) page under `Role::Gate`
     // with a double-width slot, and MIXED-dtype roles (unsloth-dynamic quants bumping a subset
@@ -3333,9 +5721,10 @@ pub(crate) fn vulkan_moe_binder<'a>(
     // collapsing the budget (observed: a fully-resident 16.4 GB model "re-placed" as 5/30
     // resident on the warm second call of a bench). Warm calls leave `n_paged` at 0; nothing
     // consumes it (no binding, and the pager init below is first_load-gated anyway). A first
-    // load racing ANOTHER resident model (swap mid-drain) still reads reduced `available` —
-    // that's real pressure, deliberately not compensated; the alloc-time VRAM budget guard is
-    // the backstop against over-commit.
+    // load racing ANOTHER resident model (swap mid-drain) reads reduced `available` and waits out
+    // the bounded re-read below like a stale one; if the other model STAYS resident the run still
+    // pages on what the device holds — never on a budget past the live reading; the alloc-time
+    // VRAM budget guard is the backstop against over-commit.
     if first_load && cfg.moe.is_some() {
         // NB: the load-time expert-bank dtype gate that used to live here (field report:
         // MXFP4_MOE expert banks `expect`-panicked mid-inference before it existed) is GONE —
@@ -3365,28 +5754,125 @@ pub(crate) fn vulkan_moe_binder<'a>(
                     ec,
                     moe_kv_estimate(cfg, ec, want_ctx, ring, ubatch_rows(ec)),
                 );
+                let mut vram = vk.vram();
+                // The KV cache (SWA layers ring at window+ubatch rows, see `kv_rows_at`, and the
+                // pair is the one the runner will allocate) and the activation reserve at the
+                // session's chunk height (`moe_kv_and_act_at`).
+                let (kv_bytes, act) = moe_kv_and_act_at(cfg, ec, want_ctx, ubatch_rows(ec), align);
+                // What a paged load keeps resident beside its expert banks and its upload staging,
+                // priced exactly as the default-context fit prices it (`paged_load_held` →
+                // `moe_resident_load_held`): the resident weights at the arena floor they commit
+                // (not their raw footprint) and the staging ring.
+                let (resident, staging) = moe_resident_load_held(vk, g, cfg, ec);
+                // A first load that lands within ~150 ms of another process exiting can read that
+                // process's VRAM as still in use — `available` is `heapBudget - heapUsage`, so a
+                // buffer the driver has not released yet counts (B-PP-SLOW-RUNS) — and then page
+                // every expert layer for the whole run, or refuse it on a smaller card. Before
+                // deciding, re-read for a bounded time. ONLY a reading that would page (no height
+                // on the placement ladder keeps the experts resident) or refuse arms the wait; a
+                // reading that already keeps them resident costs no extra read. When the wait
+                // finds nothing better the decision below is exactly the one it would have made.
+                let refused = moe_expert_budget(&vram, resident, staging, kv_bytes, act).is_none();
+                // The decision a reading implies: the refusal lifted (it was refusing), or SOME
+                // height on the placement ladder keeps the experts resident (it would have paged).
+                let mut decided = |v: &infr_vulkan::VramInfo| -> bool {
+                    if refused {
+                        moe_expert_budget(v, resident, staging, kv_bytes, act).is_some()
+                    } else {
+                        moe_resident_rung(cfg, ec, resident, staging, fp.expert, v, want_ctx, align)
+                            .is_some()
+                    }
+                };
+                if !decided(&vram) {
+                    let before = vram;
+                    let started = std::time::Instant::now();
+                    let (settled, _) = settle_vram_reading(
+                        || vk.vram(),
+                        &mut decided,
+                        || std::thread::sleep(VRAM_SETTLE_STEP),
+                    );
+                    vram = settled;
+                    let elapsed_ms = started.elapsed().as_millis();
+                    match (refused, decided(&vram)) {
+                        (true, true) => tracing::info!(
+                            "MoE placement: the device released memory while this run started \
+                             ({:.2} GB → {:.2} GB allocatable after {elapsed_ms} ms); deciding \
+                             placement again",
+                            before.alloc_room() as f64 / 1e9,
+                            vram.alloc_room() as f64 / 1e9,
+                        ),
+                        (true, false) => tracing::warn!(
+                            "MoE placement: the device stayed short for {elapsed_ms} ms ({:.2} GB \
+                             allocatable); refusing to load",
+                            vram.alloc_room() as f64 / 1e9,
+                        ),
+                        (false, true) => tracing::info!(
+                            "MoE placement: the device released memory while this run started \
+                             ({:.2} GB → {:.2} GB allocatable after {elapsed_ms} ms); keeping the \
+                             experts resident",
+                            before.alloc_room() as f64 / 1e9,
+                            vram.alloc_room() as f64 / 1e9,
+                        ),
+                        (false, false) => tracing::warn!(
+                            "MoE placement: the device stayed short for {elapsed_ms} ms ({:.2} GB \
+                             allocatable); paging every expert layer",
+                            vram.alloc_room() as f64 / 1e9,
+                        ),
+                    }
+                }
                 // Budgeted against the ALLOCATOR's ceiling (`VramInfo::alloc_room`), like the
                 // dense sweeps below and the context-fit math: the last 256 MiB of "free" VRAM is
                 // the guard's headroom and can never be handed out, so an expert budget sized
                 // against the raw figure hands the pager 256 MiB of arena the allocator refuses.
-                // `moe_expert_budget` also holds back `MOE_ACT_HEADROOM` for the pager's own
-                // arenas/staging and the activation scratch neither `fp` nor `kv_bytes` counts.
+                // `moe_expert_budget` also holds back the staging, the post-load re-clamp's
+                // reserve and the activation reserve at this context and chunk, which neither `fp`
+                // nor `kv_bytes` counts: the pager then cannot consume the room the fit left for
+                // the cache, so the context the clamp accepted is the one the re-clamp keeps.
                 //
                 // Mixed oversize (an MoE model whose DENSE part alone doesn't fit) is out of
                 // scope for dense layer streaming — `None`, and we fail with a clear message
                 // instead of letting a degenerate expert budget stumble into the alloc-time VRAM
                 // guard's generic over-commit error.
                 let Some(budget) = moe_expert_budget(ec, &vram, fp.dense, kv_bytes) else {
+                let Some(mut budget) = moe_expert_budget(&vram, resident, staging, kv_bytes, act)
+                else {
                     return Err(anyhow!(
-                        "this MoE model's dense weights ({:.2} GB) + KV cache ({:.2} GB) exceed \
-                         the allocatable VRAM ({:.2} GB, free minus the guard headroom) — dense \
-                         layer streaming does not cover MoE models' dense parts; reduce ctx or \
-                         run on the CPU backend (INFR_DEV=cpu)",
-                        fp.dense as f64 / 1e9,
+                        "this MoE model's resident weights ({:.2} GB) + upload staging ({:.2} GB) \
+                         + driver reserve + KV cache ({:.2} GB) exceed the allocatable VRAM \
+                         ({:.2} GB, free minus the guard headroom) — dense layer streaming does \
+                         not cover MoE models' dense parts; reduce ctx or run on the CPU backend \
+                         (INFR_DEV=cpu)",
+                        resident as f64 / 1e9,
+                        staging as f64 / 1e9,
                         kv_bytes as f64 / 1e9,
                         vram.alloc_room() as f64 / 1e9,
                     ));
                 };
+                // A shorter prefill chunk shrinks the activation reserve (the score tiles of a
+                // model whose head dim is not 128, the ring rows of an SWA cache) and can keep the
+                // experts resident where the session's chunk pages them: paged experts never
+                // replay their decode, so the same trade the dense sweep below makes. An explicit
+                // INFR_UBATCH is the user's height.
+                if budget < fp.expert && !user_pinned_ubatch(ec) {
+                    if let Some(rung) = moe_resident_rung(
+                        cfg, ec, resident, staging, fp.expert, &vram, want_ctx, align,
+                    ) {
+                        pin_ubatch(rung);
+                        // Re-read through the pin (a racing earlier set wins: use what stuck).
+                        let (kv, act) =
+                            moe_kv_and_act_at(cfg, ec, want_ctx, ubatch_rows(ec), align);
+                        if let Some(b) = moe_expert_budget(&vram, resident, staging, kv, act) {
+                            budget = b;
+                        }
+                        if budget >= fp.expert {
+                            tracing::warn!(
+                                "MoE placement: experts resident with a {}-row prefill chunk (the \
+                                 session's chunk would have paged them); set INFR_UBATCH to override",
+                                ubatch_rows(ec).min(want_ctx),
+                            );
+                        }
+                    }
+                }
                 if budget < fp.expert {
                     // Page EVERY expert layer with the WHOLE budget (tier-2 semantics), NOT
                     // "keep the first gpu_layers banks resident and page the overflow with
@@ -3402,20 +5888,6 @@ pub(crate) fn vulkan_moe_binder<'a>(
             }
         }
     }
-    // A FUSED gate_up bank pages under `Role::Gate` (one double-width slot per expert; the model
-    // then has no `Role::Up` sources at all) — see `infr_vulkan::pager`'s MoE-session doc.
-    let moe_role_of = |name: &str| -> Option<infr_vulkan::pager::Role> {
-        use infr_vulkan::pager::Role;
-        if name.ends_with("ffn_gate_exps.weight") || name.ends_with("ffn_gate_up_exps.weight") {
-            Some(Role::Gate)
-        } else if name.ends_with("ffn_up_exps.weight") {
-            Some(Role::Up)
-        } else if name.ends_with("ffn_down_exps.weight") {
-            Some(Role::Down)
-        } else {
-            None
-        }
-    };
     // The session must exist (and answer `Backend::moe_paged` truthy) BEFORE `generate_dense_backend`
     // below uploads a single weight: the FIRST paged tensor the `bind_weight` closure sees still
     // has to bind a placeholder the adapter recognizes as paged the very first time a graph
@@ -3435,32 +5907,15 @@ pub(crate) fn vulkan_moe_binder<'a>(
         Option<std::sync::Arc<infr_core::hostpager::HostPager>>,
     )> = Vec::new();
     if first_load && n_paged > 0 {
-        use infr_vulkan::pager::Role;
         let moe = cfg.moe.as_ref().expect("n_paged > 0 implies MoE");
         let n_expert = moe.n_expert.max(1);
-        // Enumerate every paged `_exps` weight bank's (role, per-expert bytes): one arena POOL
-        // per distinct pair. A uniform split-bank model (Scout) yields the classic three pools;
-        // a fused-bank model (gemma-4 MoE / DiffusionGemma) yields a double-width Gate pool and
-        // no Up pool; a mixed-dtype role (UD quants) yields one pool per byte size, each holding
-        // exactly the layers whose banks match it (`MoePagerSession::register` re-derives the
-        // same key from the tensor bytes). `(slot_bytes, blocks-in-pool)` per pool.
-        let mut pool_blocks: Vec<(Role, usize, usize)> = Vec::new();
-        for t in g.tensors() {
-            if exps_layer(&t.name).is_none_or(|l| l >= n_paged) {
-                continue; // not a paged layer's `_exps` tensor
-            }
-            let Some(role) = moe_role_of(&t.name) else {
-                continue; // `_exps` but not a weight bank (e.g. the per-expert `.scale` vector)
-            };
-            let sb = (t.nbytes / n_expert).max(4);
-            match pool_blocks
-                .iter_mut()
-                .find(|(r, s, _)| *r == role && *s == sb)
-            {
-                Some((_, _, n)) => *n += n_expert,
-                None => pool_blocks.push((role, sb, n_expert)),
-            }
-        }
+        // Every paged layer's `_exps` weight bank, one arena POOL per distinct (role, per-expert
+        // bytes) pair (`moe_pool_blocks`). A uniform split-bank model (Scout) yields the classic
+        // three pools; a fused-bank model (gemma-4 MoE / DiffusionGemma) yields a double-width Gate
+        // pool and no Up pool; a mixed-dtype role (UD quants) yields one pool per byte size, each
+        // holding exactly the layers whose banks match it (`MoePagerSession::register` re-derives
+        // the same key from the tensor bytes).
+        let pool_blocks = moe_pool_blocks(g, cfg, n_paged);
         if pool_blocks.is_empty() {
             // Defensive: an MoE config with NO pageable `_exps` weight banks (no arch this crate
             // loads ships that). Nothing to page — stay fully resident and let the alloc-time
@@ -3477,60 +5932,54 @@ pub(crate) fn vulkan_moe_binder<'a>(
             // The session's pinned upload ring (two fence-rotated halves — see
             // `MoePagerSession`'s `ring` doc) lives in the same VRAM the arenas do: subtract it
             // from the budget BEFORE splitting arena shares so the paged footprint stays within
-            // what the caller granted (INFR_CACHE) / what the auto tier measured as free.
-            let ring_bytes = infr_core::pager::ring_bytes(pager_budget_bytes, vk.cfg().paging.ring);
-            pager_budget_bytes = pager_budget_bytes.saturating_sub(ring_bytes as u64);
-            let total_bytes: u64 = pool_blocks
+            // what the caller granted (INFR_CACHE) / what the auto tier measured as free. The
+            // pager widens the ring to hold its largest slot, so the grant is priced the same way.
+            let max_slot = pool_blocks
                 .iter()
-                .map(|&(_, sb, nb)| (sb * nb) as u64)
-                .sum::<u64>()
-                .max(1);
+                .map(|&(_, sb, _)| sb as u64)
+                .max()
+                .unwrap_or(0);
+            let ring_bytes = pager_ring_bytes(pager_budget_bytes, vk.cfg().paging.ring, max_slot);
+            pager_budget_bytes = pager_budget_bytes.saturating_sub(ring_bytes);
             // No per-pool arena ceiling: each MoE pool is a `bufferDeviceAddress` buffer read by
             // pointer, so it is NOT capped by one SSBO binding's maxStorageBufferRange (~4 GiB on
             // RADV) the way it was when the arena was a bound SSBO. A pool now holds as many experts
             // as its budget share allows — the whole point of the u64 addressing lift. The only
             // backstop is the alloc-time VRAM budget guard (`GpuPager::new` -> `alloc_arena_bda`);
-            // the proportional split below never over-subscribes VRAM because it partitions
-            // `pager_budget_bytes`, which the caller derived from the remaining VRAM.
+            // the split below reserves every pool's floor before sharing the rest, so the arenas
+            // commit no more than `pager_budget_bytes`.
             // The tier below VRAM, one host pager per expert pool, sized before the pools so a
             // `Host` bank can name it. Pool order is preserved, so pool `i`'s tier is `moe_host[i]`.
             let classes: Vec<(usize, usize)> =
                 pool_blocks.iter().map(|&(_, sb, nb)| (sb, nb)).collect();
-            let host_tier =
-                vulkan_host_tier(ec, g, "MoE", &classes, vk.capabilities().unified_memory)?;
+            // No spill is priced here: the MoE placement above keeps the whole cache in device
+            // memory.
+            let priced = price_host_tier(
+                ec,
+                infr_core::hostmem::available_bytes(),
+                vk.capabilities().unified_memory,
+                &classes,
+                None,
+            )?;
+            let host_tier = vulkan_host_tier(g, "MoE", &classes, &priced)?;
             moe_host = pool_blocks
                 .iter()
                 .zip(&host_tier)
                 .map(|(&(role, sb, _), h)| (role, sb, h.clone()))
                 .collect();
+            let slots = moe_pool_slots(&pool_blocks, n_expert, pager_budget_bytes);
             let pools: Vec<infr_vulkan::pager::MoePoolSpec> = pool_blocks
                 .iter()
                 .zip(&host_tier)
-                .map(|(&(role, sb, nb), host)| {
-                    // Budget split PROPORTIONALLY to each pool's total bank bytes — the byte share is
-                    // also the access share under uniform routing (every (layer, expert) read touches
-                    // gate+up+down alike), so proportional slots equalize expected hit rates across
-                    // pools; any fancier split would need routing statistics that don't exist at
-                    // load time.
-                    let share = (pager_budget_bytes as u128 * (sb * nb) as u128
-                        / total_bytes as u128) as u64;
-                    // Floor at `min(n_expert, nb)`: a chunked batched-prefill `Op::MoeFfn` (rows>1)
-                    // runs ALL of a layer's routed buckets in ONE dispatch
-                    // (`matmul_mmq_experts_paged`), touching up to `n_expert` DISTINCT experts of
-                    // that layer that must be simultaneously resident (the within-batch safety
-                    // invariant — see `infr_core::pager::Pager::new`'s doc). Decode's rows=1 needs
-                    // only `n_used`, but the batched bound subsumes it and `n_expert` slots is tiny
-                    // next to any real budget (Scout: 16 x ~18 MB per role). Capped at `nb` (no
-                    // point holding more slots than the pool has distinct experts).
-                    let floor = n_expert.min(nb).max(1);
-                    let budget_slots = ((share / sb as u64) as usize).clamp(floor, nb);
-                    infr_vulkan::pager::MoePoolSpec {
+                .zip(&slots)
+                .map(
+                    |((&(role, sb, _), host), &n_slots)| infr_vulkan::pager::MoePoolSpec {
                         role,
                         slot_bytes: sb,
-                        n_slots: budget_slots,
+                        n_slots,
                         host: host.clone(),
-                    }
-                })
+                    },
+                )
                 .collect();
             let cached: usize = pools.iter().map(|p| p.n_slots).sum();
             let pool_desc: Vec<String> = pool_blocks
@@ -3550,7 +5999,7 @@ pub(crate) fn vulkan_moe_binder<'a>(
             vk.init_moe_pager(infr_vulkan::pager::MoePagerLayout {
                 n_blocks,
                 pools,
-                ring_bytes,
+                ring_bytes: ring_bytes as usize,
             })
             .map_err(|e| anyhow!("{e}"))?;
         }
@@ -3582,72 +6031,18 @@ pub(crate) fn vulkan_moe_binder<'a>(
         std::collections::HashMap::new();
     // The tier BELOW VRAM, one entry per dense pool (empty = none: every miss reads the mmap).
     let mut dense_host: Vec<Option<std::sync::Arc<infr_core::hostpager::HostPager>>> = Vec::new();
+    // The KV cache's system-RAM part priced beside the dense host tier (`0` with none).
+    let mut kv_spill_host = 0u64;
     if first_load && cfg.moe.is_none() {
-        let fuse_gu = runner::fuse_gu_decision(vk.capabilities().combined_gu, g, cfg);
-        let fuse_qkv = runner::fuse_qkv_decision(vk.capabilities().combined_gu, g, cfg, ec);
-        // Candidate groups in LAYER ORDER — the cyclic-sweep schedule key. Key = names[0] (what
-        // `bind_weight` receives for the group).
-        let mut groups: Vec<Vec<String>> = Vec::new();
-        for l in 0..cfg.n_layer {
-            let p = |s: &str| format!("blk.{l}.{s}");
-            if !cfg.permute_qk_neox {
-                if fuse_qkv {
-                    groups.push(vec![
-                        p("attn_q.weight"),
-                        p("attn_k.weight"),
-                        p("attn_v.weight"),
-                    ]);
-                } else {
-                    groups.push(vec![p("attn_q.weight")]);
-                    groups.push(vec![p("attn_k.weight")]);
-                    groups.push(vec![p("attn_v.weight")]);
-                }
-            } else if !fuse_qkv {
-                // Permuted q/k stay resident (their upload bytes are load-time rewrites of the
-                // mmap); v uploads raw and can still stream.
-                groups.push(vec![p("attn_v.weight")]);
-            }
-            groups.push(vec![p("attn_output.weight")]);
-            if fuse_gu {
-                groups.push(vec![p("ffn_gate.weight"), p("ffn_up.weight")]);
-            } else {
-                groups.push(vec![p("ffn_gate.weight")]);
-                groups.push(vec![p("ffn_up.weight")]);
-            }
-            groups.push(vec![p("ffn_down.weight")]);
-        }
-        let tinfo = |n: &str| g.tensors().iter().find(|t| t.name == n);
-        // Eligible groups with their (dtype, raw bytes, numel) — a group whose tensors are
-        // missing (DeltaNet layers, gemma4 V-less layers) or whose dtype has no arena-addressed
-        // dispatch simply stays resident.
-        let eligible: Vec<(Vec<String>, infr_core::DType, usize, usize)> = groups
-            .into_iter()
-            .filter_map(|comps| {
-                let infos: Vec<_> = comps.iter().map(|n| tinfo(n)).collect::<Option<_>>()?;
-                let dt = infos[0].dtype;
-                if !infos.iter().all(|t| t.dtype == dt)
-                    || !infr_vulkan::linear::dense_stream_supported(dt)
-                {
-                    return None;
-                }
-                let raw: usize = infos.iter().map(|t| t.nbytes).sum();
-                let numel: usize = infos
-                    .iter()
-                    .map(|t| t.shape.iter().product::<usize>())
-                    .sum();
-                Some((comps, dt, raw, numel))
-            })
-            .collect();
-        let streamable_resident: u64 = eligible
-            .iter()
-            .map(|(_, dt, raw, numel)| crate::weights::tensor_resident_bytes(*dt, *numel, *raw))
-            .sum();
+        let groups = dense_stream_groups(g, cfg, ec, vk.capabilities().combined_gu);
         let fp = crate::weights::weight_footprint(g);
         let vram = vk.vram();
         // Per-layer rows ring at window+ubatch rows (see `kv_rows_at`) — what lets a mostly-SWA
         // model (gemma-4-31B: 50/60 layers SWA) price its KV small enough to take the try-resident
         // tier at real contexts instead of streaming. Explicit K/V formats must match the runner.
         let kv_fmts = |q8: bool| kv_placement_fmts(cfg, ec, q8);
+        // tier at real contexts instead of streaming.
+        let kv_fmts = |q8: bool| kv_fit_fmts(cfg, ec, q8);
         // Does weights + KV + the honest activation reserve fit at this (chunk, fmt)? Through the
         // SHARED predicate, so this decision and `kv_fit_ctx_for`'s price the same session against
         // the same ceiling — the ALLOCATOR's (`VramInfo::alloc_room`), not the raw free figure.
@@ -3657,18 +6052,16 @@ pub(crate) fn vulkan_moe_binder<'a>(
         let fits = |ubatch: usize, q8: bool| {
             let (k, v) = kv_fmts(q8);
             dense_placement_fits(cfg, ec, fp.total(), &vram, want_ctx, ubatch, k, v)
+            dense_resident_fits(cfg, ec, fp.total(), &vram, want_ctx, ubatch, align, q8)
         };
-        // Try-resident-first: a dense model goes FULLY RESIDENT (the exact pre-streaming fast
-        // path) whenever weights + this session's KV + an HONEST dense activation estimate fit
-        // the allocatable VRAM; only a genuine miss streams. The MoE tier's 2 GiB ACT_HEADROOM is
-        // sized for pager arenas/staging that a dense-resident session doesn't have — reusing it
-        // here streamed gemma-4-31B (21.9 GB weights on a 24 GB card, decode 33 t/s resident vs
-        // ~3 t/s streamed at the PCIe ceiling). If residency is chosen but a later activation
-        // alloc still misses (fragmentation, another process grabbing VRAM), the alloc-time VRAM
-        // guard fails that request cleanly — INFR_CACHE=<size> is the escape hatch that forces
-        // streaming. `kv_auto_q8()` may already be pinned by the default-ctx clamp path (see
-        // `SeamModel::clamp_default_ctx`) — then every check here prices the q8 cache the runner
-        // will actually allocate.
+        // Try-resident-first: a dense model goes FULLY RESIDENT (the exact pre-streaming fast path)
+        // whenever weights + this session's KV + an HONEST dense activation estimate fit the
+        // allocatable VRAM; only a genuine miss streams. If residency is chosen but a later
+        // activation alloc still misses (fragmentation, another process grabbing VRAM), the
+        // alloc-time VRAM guard fails that request cleanly — INFR_CACHE=<size> is the escape hatch
+        // that forces streaming. `kv_auto_q8()` may already be pinned by the default-ctx clamp path
+        // (see `SeamModel::clamp_default_ctx`) — then every check here prices the q8 cache the
+        // runner will actually allocate.
         //
         // Residency sweep: when the FULL-chunk reserve is what tips a big model into streaming,
         // try smaller prefill chunks — a smaller chunk shrinks BOTH the activation reserve
@@ -3746,6 +6139,77 @@ pub(crate) fn vulkan_moe_binder<'a>(
         // so the streaming-chunk sweep below can price the full-arena need with the exact
         // strides the pools use.
         let stride_of = infr_vulkan::linear::dense_stream_slot_stride;
+        // ── spill rung (`kv.overflow`, B62): no cache format fits beside the weights at any chunk
+        // height, but the weights fit without it, with the spill reserve (`kv_spill_reserve`: the
+        // activation reserve, the driver's later allocations, the user's margin) left free at the
+        // spilled session's chunk (`spill_ubatch`). Keep them resident and let the cache take what
+        // device memory is left, the rest in system RAM (`kv_spill_split`): reading the spilled
+        // rows costs PCIe in proportion to the depth reached, where streaming re-reads every
+        // streamed weight each token. The weights are priced at the least the arena commits for
+        // them plus the pre-load tail/driver allowance and the upload staging
+        // (`resident_load_held`), as the fit before the load prices them; because the real tails
+        // and driver memory vary by model and driver, a session this keeps resident can still be
+        // refused by the re-clamp's measured check.
+        let spill_armed = vk.kv_spill_armed() && cache_override.is_none();
+        if !resident && spill_armed {
+            let (held, staging) = resident_load_held(vk, g, cfg, ec);
+            let room = vram
+                .alloc_room()
+                .saturating_sub(held.saturating_add(staging));
+            let ubatch = spill_ubatch(ec);
+            let reserve = kv_spill_reserve(cfg, ec, want_ctx, ubatch, false);
+            if room >= reserve {
+                repin_ubatch_lower(ubatch);
+                let (k, v) = kv_fit_fmts(cfg, ec, kv_auto_q8());
+                let ring = placement_ring(cfg, ec, k, v);
+                let split = kv_spill_split(
+                    cfg,
+                    want_ctx,
+                    ring,
+                    ubatch,
+                    align,
+                    k,
+                    v,
+                    1,
+                    room,
+                    reserve,
+                    kv_spill_cap(ec),
+                );
+                let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                tracing::warn!(
+                    requested_ctx = want_ctx,
+                    kv_vram_bytes = split.vram,
+                    kv_host_bytes = split.host,
+                    "dense placement: weights resident, KV cache spilled — no {k:?}/{v:?} cache of \
+                     {want_ctx} tokens fits beside the weights, so {:.2} GiB of it is placed in \
+                     VRAM and {:.2} GiB in system RAM (INFR_KV_OVERFLOW), at a {ubatch}-row chunk",
+                    gib(split.vram),
+                    gib(split.host),
+                );
+                resident = true;
+            }
+        }
+        // Pools keyed by (dtype, stride); blocks assigned ids in layer order per pool.
+        let pools = dense_stream_pools(&groups);
+        let plan = dense_stream_plan(&groups, &pools);
+        // The pools' slot floor (`DensePoolSpec`s below): the least arena streaming can run in.
+        let stream_floor = dense_stream_floor(&pools);
+        // The largest slot the pager's ring must hold (`DensePagerSession::new` floors each half
+        // at it), so every ring priced here is `max(ring_bytes, 2 * max_slot)` — the same ring
+        // `dense_stream_load_held` prices for the fit, not the configured fraction alone.
+        let max_slot = dense_stream_max_slot(&pools);
+        // Whether a streaming budget holds the floor once its own upload ring is out of it.
+        let holds_floor = |b: u64| {
+            b.saturating_sub(pager_ring_bytes(b, ec.paging.ring, max_slot)) >= stream_floor
+        };
+        // The weights that stay resident beside the streamed ones and the upload staging, priced
+        // exactly as the streamed fit prices them (`dense_stream_resident_held`) — at the arena
+        // floor, not the bare footprint, which first-fit's block rounding leaves short. Shared so
+        // a budget and the fit hold back one set of bytes; the bare footprint was short by the
+        // arena's block rounding (Qwen3-1.7B, RX 7900 XTX: about 52 MB).
+        let (resident_weights, staging) = dense_stream_resident_held(vk, g, cfg, ec, &groups);
+        // Set when the streaming budget below is the one a wholly spilled cache leaves.
+        let mut stream_spills = false;
         let budget = match cache_override {
             Some(spec) => Some(spec.resolve(vram.available)),
             None if resident => None,
@@ -3763,23 +6227,38 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 // from the reserve). Pinned via `PlacementPins` like the residency sweep, so the
                 // prefill loop, the runner's ring sizing, and this budget all agree.
                 let q8 = kv_auto_q8();
-                let base = fp.total() - streamable_resident;
-                // Same ceiling as `fits` above (`VramInfo::alloc_room`): every byte this
-                // over-states is an arena slot the allocator then refuses.
+                // The same terms as the streamed fit (`dense_stream_fit_ctx` beside
+                // `dense_stream_load_held`), on the same ceiling (`VramInfo::alloc_room`): the
+                // resident half at its arena floor, the upload staging, the re-clamp's reserve,
+                // the KV cache, the activation reserve and the layer-major residual stream. Every
+                // byte this over-states is an arena slot the allocator then refuses, and every
+                // byte it under-states is context the fit admits and the re-clamp then cuts.
                 let budget_at = |ub: usize| {
                     let (k, v) = kv_fmts(q8);
                     dense_stream_budget_at(cfg, ec, base, &vram, want_ctx, ub, k, v)
+                    dense_stream_budget_at(
+                        cfg,
+                        ec,
+                        resident_weights,
+                        staging,
+                        &vram,
+                        want_ctx,
+                        ub,
+                        align,
+                        k,
+                        v,
+                    )
                 };
-                if !user_pinned_ubatch(ec) && !eligible.is_empty() {
-                    let need: u64 = eligible
+                if !user_pinned_ubatch(ec) && !groups.is_empty() {
+                    let need: u64 = groups
                         .iter()
-                        .map(|(_, dt, raw, _)| stride_of(*dt, *raw) as u64)
+                        .map(|grp| {
+                            infr_vulkan::linear::dense_stream_slot_stride(grp.dtype, grp.raw) as u64
+                        })
                         .sum();
                     // "Covers": the budget minus its own upload-ring share holds every block.
                     let covers = |b: u64| {
-                        b.saturating_sub(
-                            infr_core::pager::ring_bytes(b, vk.cfg().paging.ring) as u64
-                        ) >= need
+                        b.saturating_sub(pager_ring_bytes(b, ec.paging.ring, max_slot)) >= need
                     };
                     let ub_now = ubatch_rows(ec);
                     let cands = ubatch_candidates(ec);
@@ -3789,7 +6268,12 @@ pub(crate) fn vulkan_moe_binder<'a>(
                         .find(|&c| covers(budget_at(c)))
                         .unwrap_or(*cands.last().expect("cands is never empty"));
                     if pick != ub_now {
-                        pin_ubatch(pick);
+                        // LOWER, not pin: a default-context fit may have pinned the rung it
+                        // admitted the window at (`streamed_preload_fit`), and when the grant here
+                        // covers the pools only at a shorter chunk this sweep must still take it —
+                        // `pin_ubatch` would keep the taller rung and price an arena the grant
+                        // cannot hold.
+                        repin_ubatch_lower(pick);
                     }
                 }
                 Some(budget_at(ubatch_rows(ec)))
@@ -3814,6 +6298,40 @@ pub(crate) fn vulkan_moe_binder<'a>(
             }
             // The pinned upload ring lives in the same VRAM the arenas do — subtract it first.
             let ring_bytes = infr_core::pager::ring_bytes(budget, vk.cfg().paging.ring);
+                let budget = budget_at(ubatch_rows(ec));
+                // `kv.overflow`: when the cache leaves the arenas less than their floor, stream
+                // with the whole cache in system RAM instead — the spill comes after the stream.
+                let spilled = spill_armed.then(|| {
+                    dense_stream_spill_budget_at(
+                        cfg,
+                        ec,
+                        resident_weights,
+                        staging,
+                        &vram,
+                        want_ctx,
+                        spill_ubatch(ec),
+                    )
+                });
+                if let Some(spilled) = spilled.filter(|&b| !holds_floor(budget) && holds_floor(b)) {
+                    repin_ubatch_lower(spill_ubatch(ec));
+                    tracing::warn!(
+                        requested_ctx = want_ctx,
+                        "dense placement: weights streamed, KV cache spilled — the weights do not \
+                         fit resident and the cache leaves the streaming arenas less than their \
+                         floor, so the whole cache is placed in system RAM (INFR_KV_OVERFLOW)"
+                    );
+                    stream_spills = true;
+                    Some(spilled)
+                } else {
+                    Some(budget)
+                }
+            }
+        };
+        if let (Some(mut budget), false) = (budget, groups.is_empty()) {
+            // The pinned upload ring lives in the same VRAM the arenas do — subtract it first,
+            // widened to `max(ring_bytes, 2 * max_slot)` exactly as `DensePagerSession::new`
+            // allocates it and as `dense_stream_load_held` prices it for the fit.
+            let ring_bytes = pager_ring_bytes(budget, ec.paging.ring, max_slot) as usize;
             budget = budget.saturating_sub(ring_bytes as u64);
             let total_bytes: u64 = pools
                 .iter()
@@ -3825,6 +6343,42 @@ pub(crate) fn vulkan_moe_binder<'a>(
             let classes: Vec<(usize, usize)> = pools.iter().map(|&(_, s, nb)| (s, nb)).collect();
             dense_host =
                 vulkan_host_tier(ec, g, "dense", &classes, vk.capabilities().unified_memory)?;
+            // The whole cache goes to system RAM when the streaming budget is the one a wholly
+            // spilled cache leaves. It is priced before the host tier, which sizes itself from
+            // what the spill leaves of the same reading of host memory, and refused here, before
+            // a weight is uploaded, when the two do not fit together.
+            let spill = stream_spills.then(|| {
+                let (k_fmt, v_fmt) = kv_fit_fmts(cfg, ec, kv_auto_q8());
+                let ring = placement_ring(cfg, ec, k_fmt, v_fmt);
+                let split = kv_spill_split(
+                    cfg,
+                    want_ctx,
+                    ring,
+                    ubatch_rows(ec),
+                    align,
+                    k_fmt,
+                    v_fmt,
+                    1,
+                    0,
+                    0,
+                    kv_spill_cap(ec),
+                );
+                StreamedSpill {
+                    ctx: want_ctx,
+                    split,
+                    k_fmt,
+                    v_fmt,
+                }
+            });
+            let priced = price_host_tier(
+                ec,
+                infr_core::hostmem::available_bytes(),
+                vk.capabilities().unified_memory,
+                &classes,
+                spill,
+            )?;
+            kv_spill_host = priced.kv_spill_host;
+            dense_host = vulkan_host_tier(g, "dense", &classes, &priced)?;
             let specs: Vec<infr_vulkan::pager::DensePoolSpec> = pools
                 .iter()
                 .enumerate()
@@ -3842,6 +6396,8 @@ pub(crate) fn vulkan_moe_binder<'a>(
                         (budget as u128 * (stride * nb) as u128 / total_bytes as u128) as u64;
                     let floor = 2.min(nb).max(1);
                     let budget_slots = ((share / stride as u64) as usize).clamp(floor, nb);
+                    let budget_slots =
+                        ((share / stride as u64) as usize).clamp(dense_stream_floor_slots(nb), nb);
                     infr_vulkan::pager::DensePoolSpec {
                         dtype,
                         slot_bytes: stride,
@@ -3863,12 +6419,51 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 let ub = ubatch_rows(ec);
                 let kv =
                     kv_bytes_estimate_fmt(cfg, want_ctx, placement_ring(cfg, ec, k, v), ub, k, v);
+                let kv = kv_bytes_estimate_fmt(
+                    cfg,
+                    want_ctx,
+                    placement_ring(cfg, ec, k, v),
+                    ub,
+                    align,
+                    k,
+                    v,
+                );
+                // How the backend's allocation probe prices each KV buffer: a cache priced far
+                // past its rows is that probe's figure, not the context's.
+                let price = align.commit;
+                if spill_armed {
+                    let spilled = dense_stream_spill_budget_at(
+                        cfg,
+                        ec,
+                        resident_weights,
+                        staging,
+                        &vram,
+                        want_ctx,
+                        spill_ubatch(ec),
+                    );
+                    let spilled =
+                        spilled.saturating_sub(pager_ring_bytes(spilled, ec.paging.ring, max_slot));
+                    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                    return Err(anyhow!(
+                        "context {want_ctx} cannot be served on this device: even with its whole \
+                         KV cache ({:.2} GiB in {k:?}/{v:?}, each buffer priced by {price:?}) in \
+                         system RAM (INFR_KV_OVERFLOW), the activation reserve and the driver's \
+                         own later allocations leave {:.2} GiB for streaming the {:.2} GiB of \
+                         dense weights, below the streaming floor ({:.2} GiB) — use a smaller \
+                         quant of the model, free device memory, or run on the CPU backend \
+                         (INFR_DEV=cpu)",
+                        gib(kv),
+                        gib(spilled),
+                        gib(fp.total()),
+                        gib(stream_floor),
+                    ));
+                }
                 return Err(anyhow!(
                     "context {want_ctx} does not fit this device: after its KV cache ({:.2} GB in \
-                     {k:?}/{v:?}) and the activation reserve, {:.2} GB is left for streaming the \
-                     {:.2} GB of dense weights, below the streaming floor ({:.2} GB) — reduce ctx \
-                     (--ctx N / INFR_CTX=N), quantize the cache (INFR_KV_TYPE_K/V=q8_0), or run \
-                     on the CPU backend (INFR_DEV=cpu)",
+                     {k:?}/{v:?}, each buffer priced by {price:?}) and the activation reserve, \
+                     {:.2} GB is left for streaming the {:.2} GB of dense weights, below the \
+                     streaming floor ({:.2} GB) — reduce ctx (--ctx N / INFR_CTX=N), quantize the \
+                     cache (INFR_KV_TYPE_K/V=q8_0), or run on the CPU backend (INFR_DEV=cpu)",
                     kv as f64 / 1e9,
                     budget as f64 / 1e9,
                     fp.total() as f64 / 1e9,
@@ -3892,10 +6487,20 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 ring_bytes,
             })
             .map_err(|e| anyhow!("{e}"))?;
-            for (comps, pool, block_id) in planned {
-                dense_plan.insert(comps[0].clone(), (pool, block_id, comps));
+            for (grp, &(pool, block_id)) in groups.iter().zip(&plan) {
+                dense_plan.insert(grp.comps[0].clone(), (pool, block_id, grp.comps.clone()));
             }
         }
+    }
+
+    // What the session's host tiers take of host memory, and the spill priced beside them, for
+    // the post-load re-clamp's spill check (their arenas fill on first touch, so the live host
+    // probe does not see them yet).
+    if first_load {
+        pin_host_tier(
+            host_arena_bytes(&dense_host) + host_arena_bytes(moe_host.iter().map(|(_, _, h)| h)),
+            kv_spill_host,
+        );
     }
 
     // A resident weight's mapped pages are released once its bytes are in VRAM. Not on a
@@ -4048,6 +6653,10 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 };
                 vk.register_paged_expert(role, buf_id, source, n_expert)
                     .map_err(|e| anyhow!("{e}"))?;
+                // Retain the layer's identities in the order they were registered, with the bytes
+                // a resident promotion of this role takes, so the safe-point policy can ask for the
+                // next un-promoted layer without scanning the tensor set (plan 14 Q).
+                vk.note_paged_layer(l, buf_id, stride_bytes as u64 * n_expert as u64);
                 return Ok((placeholder, dt));
             }
         }
@@ -5274,6 +7883,10 @@ pub enum PrefillHead {
     /// No prefill row: the batched prefill runs exactly as in production, and only the decode
     /// rows are scored.
     Off,
+    /// Every prompt row from this position on, to the frontier: the tail of a long prompt, so a
+    /// run at depth reads back as many vocabulary-wide rows as it scores and no more. A chunk
+    /// that straddles the position runs the head over its rows from there on.
+    From(usize),
 }
 
 /// What a teacher-forced run produced: the logits at every position it scored, in position
@@ -5294,10 +7907,20 @@ pub struct ForcedLogits {
     /// The compute kernels the backend built for the run (Vulkan; empty on the CPU), so a test
     /// can assert which kernel families a configuration actually reached.
     pub kernels: Vec<&'static str>,
+    /// The backend ran with the packed int8 dot (`Capabilities::i8_dot`: the device has it and
+    /// neither `kernels.vulkan.i8_dot` nor `device.i8_dot` turned it off); `false` on the CPU. A
+    /// configuration meant to score the int8 kernels says nothing of them when this is `false`.
+    pub i8_dot: bool,
     /// What the backend's own routers selected at every position the run fed, whether or not
     /// the run was forced along another run's selection; `None` for a model with no
     /// router-selected expert layer.
     pub routing: Option<Routing>,
+    /// The first position of each chunk of the batched prefill, in order; empty when the run
+    /// scored no prefill row ([`PrefillHead::Off`]) or took no batched prefill.
+    pub chunk_starts: Vec<usize>,
+    /// Which data type each phase's Linear and attention dispatches computed in (Vulkan; `None`
+    /// on the CPU): `docs/gpu-tolerance.md`, "The op-math report".
+    pub op_math: Option<infr_core::op_math::OpMathReport>,
 }
 
 /// Drive `prompt` and then `n_steps` forced tokens through `be`, capturing the logits at every
@@ -5357,10 +7980,14 @@ pub(crate) fn forced_run(
             prompt.len()
         ));
     }
-    let want_ctx = prompt.len() + n_steps + 2;
+    let want_ctx = forced_want_ctx(prompt.len(), n_steps);
     let mut state = None;
     let mut tap = runner::PrefillTap {
-        last_only: head == PrefillHead::LastOfChunk,
+        rows: match head {
+            PrefillHead::LastOfChunk => runner::TapRows::LastOfChunk,
+            PrefillHead::From(p) => runner::TapRows::From(p),
+            PrefillHead::All | PrefillHead::Off => runner::TapRows::All,
+        },
         ..Default::default()
     };
     runner::generate_dense_backend_bound(
@@ -5396,19 +8023,26 @@ pub(crate) fn forced_run(
             "prefill logits are not one row of {vocab} per position"
         ));
     }
-    // Every row the head ran must be a prompt position before the frontier, in order, and an
-    // every-row head must have covered all of them.
+    // Every row the head ran must be a prompt position before the frontier, in order; an
+    // every-row head must have covered all of them, and a tail head exactly its tail.
     let in_order = tap.positions.windows(2).all(|w| w[0] < w[1])
         && tap.positions.last().is_none_or(|&p| p + 2 == prompt.len());
-    if !in_order
-        || (head == PrefillHead::All && prefill_rows != 0 && prefill_rows != prompt.len() - 1)
-    {
+    let covered = match head {
+        PrefillHead::All => prefill_rows == 0 || prefill_rows == prompt.len() - 1,
+        PrefillHead::From(p) => {
+            prefill_rows == 0
+                || (tap.positions.first() == Some(&p) && p + 1 + prefill_rows == prompt.len())
+        }
+        PrefillHead::LastOfChunk | PrefillHead::Off => true,
+    };
+    if !in_order || !covered {
         return Err(anyhow!(
             "the batched prefill returned rows at {:?} for a {}-token prompt",
             tap.positions,
             prompt.len()
         ));
     }
+    let chunk_starts = tap.chunk_starts;
     let mut positions = tap.positions;
     let mut logits = tap.logits;
     let mut seq = prompt.to_vec();
@@ -5478,7 +8112,10 @@ pub(crate) fn forced_run(
         prefill_rows,
         seq,
         kernels: Vec::new(),
+        i8_dot: false,
         routing,
+        chunk_starts,
+        op_math: None,
     })
 }
 
@@ -5524,13 +8161,74 @@ pub(crate) fn forced_run_vulkan(
 ) -> AResult<ForcedLogits> {
     let vk = infr_vulkan::VulkanBackend::new_with(ec.clone())
         .map_err(|e| anyhow!("vulkan init: {e}"))?;
+    vk.record_op_math();
+    let _scope = enter_model_scope(&vk, cfg);
     let bind = vulkan_upload_bind(&vk);
     // `moe_topk` writes a selection, not the scores it ranked by (`Op::MoeRoute::dst_scores`).
     let mut out = forced_run(
         &vk, &bind, g, cfg, ec, token_embd, ple, prompt, n_steps, head, route, false, next,
     )?;
     out.kernels = vk.built_kernel_names();
+    out.i8_dot = vk.capabilities().i8_dot;
+    out.op_math = Some(vk.op_math());
     Ok(out)
+}
+
+/// The KV context a forced run of a `prompt_len`-token prompt and `n_steps` forced steps asks its
+/// session for (`SeamModel::forced_logits`); a device short of room grants less
+/// (`SeamModel::forced_ctx_vulkan` reads what it grants).
+pub fn forced_want_ctx(prompt_len: usize, n_steps: usize) -> usize {
+    prompt_len + n_steps + 2
+}
+
+/// The KV context a [`forced_run_vulkan`] asking for `want_ctx` gets on this machine's Vulkan
+/// device: the same backend, weight upload and session sizing, on a one-token prompt (`first`)
+/// with nothing generated, which sizes the session and runs no forward. The session is sized
+/// against the room the uploaded weights leave (`reclamp_ctx_to_live_room`) before the prompt is
+/// read, so this is the context the real run would get, learned for the cost of a model load: a
+/// caller sees that a run would not fit before it spends anything on that run's reference.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forced_ctx_vulkan(
+    g: &Gguf,
+    cfg: &Config,
+    ec: &std::sync::Arc<EngineConfig>,
+    token_embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    first: u32,
+    want_ctx: usize,
+) -> AResult<usize> {
+    let vk = infr_vulkan::VulkanBackend::new_with(ec.clone())
+        .map_err(|e| anyhow!("vulkan init: {e}"))?;
+    let _scope = enter_model_scope(&vk, cfg);
+    let bind = vulkan_upload_bind(&vk);
+    let mut state = None;
+    runner::generate_dense_backend_bound(
+        None,
+        &vk,
+        &bind,
+        g,
+        cfg,
+        ec,
+        token_embd,
+        ple,
+        &[first],
+        0,
+        |_| {},
+        &mut state,
+        want_ctx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    state
+        .map(|s| s.max_ctx())
+        .ok_or_else(|| anyhow!("the probe left no session to read its context from"))
 }
 
 /// What a production greedy generation on Vulkan produced, and what it left in its session
@@ -5541,6 +8239,14 @@ pub struct GreedyTail {
     pub ids: Vec<u32>,
     /// How many of them came back from chained submits ([`GenStats::n_chained`]).
     pub chained: usize,
+    /// The longest chain the generation's backend allowed ([`GenStats::decode_chain_allowed`]):
+    /// what decides whether this generation could chain, which a fresh backend for the same
+    /// device cannot say, since the bound tightens as the backend measures its forwards.
+    pub chain_allowed: Option<usize>,
+    /// The generation's backend's submit splitter cap after the generation (`0`: forwards are not
+    /// split; a backend seeded to split prefill only can report a cap here and still not split
+    /// decode), reported beside a chain that backend bounded.
+    pub submit_cap: usize,
     /// The record-once decode recordings the generation made: one where the whole decode replayed
     /// a single recording, none where the backend does not replay the model.
     pub recordings: u64,
@@ -5550,6 +8256,9 @@ pub struct GreedyTail {
     /// The logits after `prompt ++ ids`: one more per-token step on the same session, which feeds
     /// the last sampled token and attends over every KV row the generation wrote.
     pub row: Vec<f32>,
+    /// Which data type each phase of the generation and the step after it computed in:
+    /// `docs/gpu-tolerance.md`, "The op-math report".
+    pub op_math: infr_core::op_math::OpMathReport,
 }
 
 /// Generate `n` greedy tokens after `prompt` on a fresh Vulkan backend for `ec`'s device through
@@ -5572,6 +8281,9 @@ pub(crate) fn greedy_tail_vulkan(
 ) -> AResult<GreedyTail> {
     let vk = infr_vulkan::VulkanBackend::new_with(ec.clone())
         .map_err(|e| anyhow!("vulkan init: {e}"))?;
+    vk.record_op_math();
+    // One scope over the generation and the step after it, which reuses its session.
+    let _scope = enter_model_scope(&vk, cfg);
     let want_ctx = prompt.len() + n + 2;
     let mut state = None;
     let (ids, stats) = generate_dense_vulkan_session(
@@ -5592,6 +8304,7 @@ pub(crate) fn greedy_tail_vulkan(
         1,    // slot_copies
     )?;
     let recordings = vk.decode_recordings();
+    let submit_cap = vk.submit_cap_now();
     let seq: Vec<u32> = prompt.iter().chain(&ids).copied().collect();
     let mut row = Vec::new();
     let (_, tail) = runner::generate_dense_backend(
@@ -5637,9 +8350,12 @@ pub(crate) fn greedy_tail_vulkan(
     Ok(GreedyTail {
         ids,
         chained: stats.n_chained,
+        chain_allowed: stats.decode_chain_allowed,
+        submit_cap,
         recordings,
         natural_stop: stats.natural_stop,
         row,
+        op_math: vk.op_math(),
     })
 }
 
@@ -5800,11 +8516,10 @@ pub(crate) fn e2b_ipl_rows(
         .try_for_each(|(dst, &tok)| -> AResult<()> {
             let tok = tok as usize;
             let r0 = tok * ple.tok_embd_row_bytes;
-            let pl_tok = dequant_block(
-                ple.tok_embd_dtype,
-                &te_bytes[r0..r0 + ple.tok_embd_row_bytes],
-            )
-            .map_err(|e| anyhow!("{e}"))?;
+            let row = te_bytes
+                .get(r0..r0 + ple.tok_embd_row_bytes)
+                .ok_or_else(|| anyhow!("token {tok} is past per_layer_token_embd.weight's rows"))?;
+            let pl_tok = dequant_block(ple.tok_embd_dtype, row).map_err(|e| anyhow!("{e}"))?;
             for (d, s) in dst.iter_mut().zip(pl_tok.iter()) {
                 *d = s * sqrt_npl;
             }
@@ -5816,6 +8531,35 @@ pub(crate) fn e2b_ipl_rows(
 /// Longest provably reusable KV prefix. Image ids are compact tags, not collision-proof
 /// identities: stop before any image row, even for equal tags. The vision encoder separately
 /// caches by exact image bytes; text-only prefix reuse is unchanged.
+#[cfg(test)]
+mod e2b_ipl_rows_tests {
+    use super::{e2b_ipl_rows, Gguf, PerLayerEmbd};
+
+    /// The host gather reads each id's row, scaled by √npl, and an id past the table's last row
+    /// is an error, not a panic.
+    #[test]
+    fn an_id_past_the_table_is_an_error() {
+        let (npl, n_layer, rows) = (4, 2, 8);
+        let tmp = crate::util::per_layer_table_gguf(npl * n_layer, rows);
+        let g = Gguf::open(tmp.path()).expect("open GGUF fixture");
+        let ple = PerLayerEmbd {
+            npl,
+            n_layer,
+            tok_embd_dtype: infr_core::DType::F32,
+            tok_embd_row_bytes: npl * n_layer * 4,
+        };
+        let out = e2b_ipl_rows(&g, &ple, &[0, rows as u32 - 1]).expect("ids in range");
+        let scale = (npl as f32).sqrt();
+        assert!(out[..npl * n_layer].iter().all(|&v| v == 0.0));
+        assert!(out[npl * n_layer..]
+            .iter()
+            .all(|&v| v == (rows - 1) as f32 * scale));
+        let e = e2b_ipl_rows(&g, &ple, &[1, rows as u32]).unwrap_err();
+        assert!(e.to_string().contains("past"), "{e}");
+    }
+}
+
+/// Longest shared prefix of the cached tokens and the new prompt (the KV rows that stay valid).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter()
@@ -6043,6 +8787,9 @@ mod seam_helper_tests {
             _ => true,
         }
     }
+        cpu_repack_reserve, Config, DType, EngineConfig, Gguf, PagedMoeLayer, PlacementPins,
+        PlacementScope,
+    };
 
     // NB: `parse_device_spec`'s own cases moved to `infr_core::config::tests` with the function
     // (this crate's duplicate of that grammar was deleted).
@@ -6098,6 +8845,255 @@ mod seam_helper_tests {
         );
     }
 
+    /// An MoE model whose expert widths the batched expert GEMMs cannot cover runs its prefill on
+    /// the small-m expert path, so its chunk is capped at
+    /// [`infr_core::tensor::MOE_SMALL_M_CHUNK_CAP`]: the default, a placement pin and an explicit
+    /// `INFR_UBATCH` alike, and through every candidate height the fit sweeps price. An aligned
+    /// model, fused or split, keeps the default on a backend with the packed int8 dot, and is
+    /// capped on one without it, which takes the small-m path for every chunk.
+    #[test]
+    fn a_width_failing_moe_model_gets_the_capped_chunk() {
+        use infr_core::tensor::{MOE_EXPERT_GEMM_TILE_N, MOE_SMALL_M_CHUNK_CAP};
+        let moe = |n_ff_exp| crate::MoeConfig {
+            n_expert: 16,
+            n_used: 2,
+            n_ff_exp,
+            scale: 1.0,
+            gating: infr_core::graph::MoeGating::Softmax,
+            norm_w: true,
+            weight_before: false,
+            n_expert_groups: 0,
+            n_expert_groups_used: 0,
+        };
+        let tile = MOE_EXPERT_GEMM_TILE_N;
+        let model = |n_embd, n_ff_exp, fused| Config {
+            n_layer: 1,
+            n_embd,
+            moe: Some(moe(n_ff_exp)),
+            gemma4_moe: fused,
+            ..Default::default()
+        };
+        let aligned = [
+            model(tile, tile, false),
+            model(2 * tile, 3 * tile, false),
+            // Fused gate|up is one GEMM of twice `n_ff_exp`: half a tile each fills it.
+            model(tile, tile / 2, true),
+        ];
+        let failing = [
+            model(tile, tile / 2, false),
+            model(tile, 3 * tile / 2, false),
+            model(3 * tile / 2, tile, false),
+            model(3 * tile / 2, tile / 2, true),
+        ];
+        let dense = Config {
+            n_layer: 1,
+            n_embd: tile / 2,
+            ..Default::default()
+        };
+        let unset = EngineConfig::default();
+        let explicit = EngineConfig {
+            device: infr_core::config::DeviceCfg {
+                ubatch: Some(512),
+                ubatch_specified: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // A backend with the packed int8 dot, so only the widths decide; the class is the default's.
+        let dot = infr_core::backend::Capabilities {
+            i8_dot: true,
+            ..Default::default()
+        };
+        let default_rows = {
+            let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+            super::ubatch_rows(&unset)
+        };
+        assert!(
+            default_rows > MOE_SMALL_M_CHUNK_CAP,
+            "the default chunk is already under the cap, so this checks nothing"
+        );
+        for cfg in aligned.iter().chain([&dense]) {
+            assert_eq!(
+                super::moe_small_m_chunk_cap(cfg, &dot),
+                None,
+                "{:?}",
+                cfg.moe
+            );
+            let pins = PlacementPins::for_model(&dot, cfg);
+            let _scope = PlacementScope::enter(std::sync::Arc::new(pins));
+            assert_eq!(super::ubatch_rows(&unset), default_rows, "{:?}", cfg.moe);
+            assert_eq!(super::ubatch_rows(&explicit), 512, "{:?}", cfg.moe);
+        }
+        for cfg in &failing {
+            assert_eq!(
+                super::moe_small_m_chunk_cap(cfg, &dot),
+                Some(MOE_SMALL_M_CHUNK_CAP),
+                "{:?}",
+                cfg.moe
+            );
+            let pins = PlacementPins::for_model(&dot, cfg);
+            let _scope = PlacementScope::enter(std::sync::Arc::new(pins));
+            assert_eq!(super::ubatch_rows(&unset), MOE_SMALL_M_CHUNK_CAP);
+            assert_eq!(super::ubatch_rows(&explicit), MOE_SMALL_M_CHUNK_CAP);
+            super::pin_ubatch(256);
+            assert_eq!(super::ubatch_rows(&unset), MOE_SMALL_M_CHUNK_CAP);
+            assert!(
+                super::ubatch_candidates(&unset)
+                    .iter()
+                    .all(|&c| c <= MOE_SMALL_M_CHUNK_CAP),
+                "a fit sweep would price a chunk past the cap"
+            );
+        }
+        // Without the packed int8 dot the batched expert GEMMs are out whatever the widths, so an
+        // aligned MoE model is capped too; a dense model is not.
+        let no_dot = infr_core::backend::Capabilities::default();
+        assert!(!no_dot.i8_dot);
+        for cfg in &aligned {
+            assert_eq!(
+                super::moe_small_m_chunk_cap(cfg, &no_dot),
+                Some(MOE_SMALL_M_CHUNK_CAP),
+                "{:?}",
+                cfg.moe
+            );
+            let pins = PlacementPins::for_model(&no_dot, cfg);
+            let _scope = PlacementScope::enter(std::sync::Arc::new(pins));
+            assert_eq!(super::ubatch_rows(&unset), MOE_SMALL_M_CHUNK_CAP);
+            assert_eq!(super::ubatch_rows(&explicit), MOE_SMALL_M_CHUNK_CAP);
+        }
+        assert_eq!(super::moe_small_m_chunk_cap(&dense, &no_dot), None);
+        // The scope a one-shot Vulkan entry point enters for a model carries the cap too, over a
+        // scope the caller made without it.
+        let _outer = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cpu = infr_cpu::CpuBackend::new();
+        let inner = super::enter_model_scope(&cpu, &failing[0]);
+        assert!(inner.is_none(), "an active scope is reused");
+        assert_eq!(super::ubatch_rows(&unset), MOE_SMALL_M_CHUNK_CAP);
+    }
+
+    /// `default_ubatch_rows` honors a backend-supplied `Capabilities::default_ubatch` on both
+    /// integrated and discrete devices, falls back identically when it is `None`, and still lets
+    /// an explicit `device.ubatch` override take precedence.
+    #[test]
+    fn default_ubatch_rows_honors_backend_override_and_fallback() {
+        use infr_core::backend::Capabilities;
+        let discrete_none = Capabilities::default();
+        assert_eq!(super::default_ubatch_rows(&discrete_none), 1024);
+
+        let igpu_none = Capabilities {
+            integrated: true,
+            compute_units: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::default_ubatch_rows(&igpu_none),
+            infr_core::integrated_ubatch_rows(2)
+        );
+
+        let igpu_unknown_cu_none = Capabilities {
+            integrated: true,
+            compute_units: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::default_ubatch_rows(&igpu_unknown_cu_none),
+            infr_core::integrated_ubatch_rows(0)
+        );
+
+        let igpu_tuned = Capabilities {
+            integrated: true,
+            compute_units: 0,
+            default_ubatch: Some(256),
+            ..Default::default()
+        };
+        assert_eq!(super::default_ubatch_rows(&igpu_tuned), 256);
+
+        let discrete_tuned = Capabilities {
+            integrated: false,
+            compute_units: 96,
+            default_ubatch: Some(512),
+            ..Default::default()
+        };
+        assert_eq!(super::default_ubatch_rows(&discrete_tuned), 512);
+
+        // `Some(0)` falls back identically to `None` rather than producing a 0-row chunk.
+        let discrete_zero = Capabilities {
+            default_ubatch: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(super::default_ubatch_rows(&discrete_zero), 1024);
+        let igpu_zero = Capabilities {
+            integrated: true,
+            compute_units: 2,
+            default_ubatch: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(super::default_ubatch_rows(&igpu_zero), 128);
+
+        // PlacementPins picks up the backend override and filters the shrink ladder below it,
+        // while explicit `device.ubatch` still wins.
+        let _scope =
+            PlacementScope::enter(std::sync::Arc::new(PlacementPins::for_caps(&igpu_tuned)));
+        let unset = EngineConfig::default();
+        assert_eq!(super::ubatch_rows(&unset), 256);
+        assert_eq!(super::ubatch_candidates(&unset), vec![256, 128]);
+        let mut pinned = EngineConfig::default();
+        pinned.device.ubatch = Some(64);
+        pinned.device.ubatch_specified = true;
+        assert_eq!(super::ubatch_rows(&pinned), 64);
+        assert_eq!(super::ubatch_candidates(&pinned), vec![64]);
+    }
+
+    /// Two backends of different classes in one process each get their own default prefill chunk:
+    /// the class comes from the pins made for each backend, not from whichever device the process
+    /// opened first. Interleaved, nested and on two threads at once, as a test
+    /// binary runs an integrated-GPU test beside a CPU one.
+    #[test]
+    fn each_backend_class_gets_its_own_default_chunk() {
+        use infr_core::backend::{Backend, Capabilities};
+        let integrated = Capabilities {
+            integrated: true,
+            compute_units: 2,
+            ..Default::default()
+        };
+        let igpu = infr_core::integrated_ubatch_rows(integrated.compute_units);
+        let cpu = infr_cpu::CpuBackend::new();
+        // What a CPU run took when no Vulkan backend had published a device class.
+        assert_eq!(super::default_ubatch_rows(&cpu.capabilities()), 1024);
+        assert_ne!(
+            igpu, 1024,
+            "the two classes share a chunk, so this checks nothing"
+        );
+        let unset = EngineConfig::default();
+        let chunk_for = |caps: &Capabilities| {
+            let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::for_caps(caps)));
+            super::ubatch_rows(&unset)
+        };
+        assert_eq!(chunk_for(&integrated), igpu);
+        {
+            let _cpu = super::enter_backend_scope(&cpu).expect("no scope was active");
+            assert_eq!(
+                super::ubatch_rows(&unset),
+                1024,
+                "the CPU took the integrated GPU's chunk"
+            );
+            assert_eq!(
+                chunk_for(&integrated),
+                igpu,
+                "nested inside the CPU's scope"
+            );
+            assert_eq!(super::ubatch_rows(&unset), 1024, "after the nested scope");
+        }
+        let (ig, dc) = std::thread::scope(|s| {
+            let ig = s.spawn(|| chunk_for(&integrated));
+            let dc = s.spawn(|| chunk_for(&Capabilities::default()));
+            (
+                ig.join().expect("igpu thread"),
+                dc.join().expect("cpu thread"),
+            )
+        });
+        assert_eq!((ig, dc), (igpu, 1024), "on two threads at once");
+    }
+
     /// The `*_specified` rule: an UNRECOGNIZED KV format name still suppresses
     /// auto-q8 (it was supplied) while yielding no dtype, and it is not ring-capable either.
     #[test]
@@ -6121,16 +9117,259 @@ mod seam_helper_tests {
             !super::kv_unset(&Config::default(), &nonsense),
             "an unparseable name still counts as an explicit choice"
         );
+    }
 
-        // The legacy both-sides alias counts too.
-        let q8 = EngineConfig {
+    /// An `EngineConfig` with these KV sides named (`None` leaves a side unset).
+    fn kv_ec(k: Option<DType>, v: Option<DType>) -> EngineConfig {
+        EngineConfig {
             kv: infr_core::config::KvCfg {
-                force_q8: true,
+                type_k: k,
+                type_k_specified: k.is_some(),
+                type_v: v,
+                type_v_specified: v.is_some(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A one-format-per-layer dense model whose rows are `n_kv * head_dim` wide.
+    fn kv_geometry(n_kv: usize, head_dim: usize) -> Config {
+        Config {
+            n_layer: 2,
+            n_embd: 256,
+            n_head: 4,
+            n_kv,
+            head_dim,
+            ..Default::default()
+        }
+    }
+
+    /// Dense placement's residency check prices the KV pair the runner allocates: an explicit
+    /// side as the user set it, only an unset side falling to auto-q8 or f16. A pinned `f32` pair
+    /// priced as f16 is placed against half the cache the runner then allocates; a pinned `q8_0`
+    /// pair priced as f16 is refused a tier it fits.
+    #[test]
+    fn dense_placement_prices_explicit_kv_formats() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = qwen3_14b();
+        let vram = xtx(XTX_FREE);
+        let (ctx, ub, align) = (32768usize, 256usize, super::KvAlign::NONE);
+        let need =
+            |k: DType, v: DType| super::dense_resident_need(&cfg, 0, ctx, false, ub, align, k, v);
+        let fits = |ec: &EngineConfig, weights: u64| {
+            super::dense_resident_fits(&cfg, ec, weights, &vram, ctx, ub, align, false)
+        };
+
+        // Weights that leave exactly an f16 cache's room.
+        let f16_room = XTX_ROOM - need(DType::F16, DType::F16);
+        assert!(fits(&EngineConfig::default(), f16_room), "unset: f16 fits");
+        assert!(
+            !fits(&kv_ec(Some(DType::F32), Some(DType::F32)), f16_room),
+            "an f32 pair needs twice the f16 cache"
+        );
+
+        // Weights that leave exactly a q8_0 cache's room.
+        let q8_room = XTX_ROOM - need(DType::Q8_0, DType::Q8_0);
+        assert!(
+            !fits(&EngineConfig::default(), q8_room),
+            "unset: f16 does not fit"
+        );
+        assert!(
+            fits(&kv_ec(Some(DType::Q8_0), Some(DType::Q8_0)), q8_room),
+            "a q8_0 pair fits the room its own cache needs"
+        );
+        assert!(
+            !fits(&kv_ec(Some(DType::Q8_0), None), q8_room),
+            "V left unset stays f16, so the pair needs more than two q8_0 sides"
+        );
+    }
+
+    /// A format the runner gates out is priced as the format the runner falls back to. Row
+    /// widths: 2 x 64 = 128 is whole 32-blocks but its 64-wide heads are not whole 128-element WHT
+    /// groups; 1 x 40 is neither; 2 x 128 is both.
+    #[test]
+    fn kv_fit_fmts_prices_a_gated_out_format_as_its_fallback() {
+        let (no_turbo, no_blocks, aligned) =
+            (kv_geometry(2, 64), kv_geometry(1, 40), kv_geometry(2, 128));
+        let both = |dt| kv_ec(Some(dt), Some(dt));
+        let fmts = |cfg: &Config, ec: &EngineConfig| super::kv_fit_fmts(cfg, ec, false);
+        let f16 = (DType::F16, DType::F16);
+
+        for turbo in [DType::Turbo2, DType::Turbo3, DType::Turbo4] {
+            assert_eq!(
+                fmts(&no_turbo, &both(turbo)),
+                f16,
+                "{turbo:?} on 64-wide heads"
+            );
+            assert_eq!(
+                fmts(&aligned, &both(turbo)),
+                (turbo, turbo),
+                "{turbo:?} aligned"
+            );
+        }
+        for blk in [DType::Q8_0, DType::Q4_0, DType::Q5_1, DType::Iq4Nl] {
+            assert_eq!(fmts(&no_blocks, &both(blk)), f16, "{blk:?} on 40-wide rows");
+            assert_eq!(fmts(&aligned, &both(blk)), (blk, blk), "{blk:?} aligned");
+        }
+        assert_eq!(
+            super::kv_fit_fmts(&no_blocks, &EngineConfig::default(), true),
+            f16,
+            "and so is the auto-q8 candidate"
+        );
+
+        // In bytes, through the MoE budget: the gated-out turbo request reserves the f16 cache.
+        let price = |ec: &EngineConfig| {
+            super::moe_kv_estimate(&no_turbo, ec, 1000, false, 512, super::KvAlign::NONE)
+        };
+        assert_eq!(
+            price(&both(DType::Turbo3)),
+            price(&EngineConfig::default()),
+            "turbo3 on 64-wide heads allocates, and so prices, f16"
+        );
+    }
+
+    /// The placement estimate's formats are the runner's (`kv_session_fmts` on Vulkan, which the
+    /// runner calls) for every session the runner opens, across formats, alignments, the
+    /// auto-q8 candidate and the MLA and V-follows-K architectures. Both sides call
+    /// the one resolver today, so this holds by construction; it is here to fail the day an
+    /// estimate stops going through it. That the runner calls it with its backend's name and the
+    /// scope's auto-q8 pin is checked on a real run by the runner's
+    /// `runner_allocates_the_kv_pair_the_fit_prices`.
+    #[test]
+    fn kv_fit_fmts_match_the_runner_resolution() {
+        let mut dsv4 = kv_geometry(1, 128);
+        dsv4.deepseek4 = true;
+        let models = [
+            kv_geometry(2, 128),
+            kv_geometry(2, 64),
+            kv_geometry(1, 40),
+            deepseek_v2_lite_kv(),
+            dsv4,
+        ];
+        let unparsed = EngineConfig {
+            kv: infr_core::config::KvCfg {
+                type_k_specified: true,
                 ..Default::default()
             },
             ..Default::default()
         };
-        assert!(!super::kv_unset(&Config::default(), &q8));
+        let named = [
+            None,
+            Some(DType::F16),
+            Some(DType::F32),
+            Some(DType::Bf16),
+            Some(DType::Q8_0),
+            Some(DType::Q4_0),
+            Some(DType::Turbo3),
+        ];
+        let mut ecs = vec![unparsed];
+        for k in named {
+            for v in named {
+                ecs.push(kv_ec(k, v));
+            }
+        }
+        let mut opened = 0;
+        for cfg in &models {
+            for ec in &ecs {
+                for auto_q8 in [false, true] {
+                    if let Ok(runner) = super::kv_session_fmts(cfg, ec, "vulkan", auto_q8) {
+                        opened += 1;
+                        assert_eq!(
+                            super::kv_fit_fmts(cfg, ec, auto_q8),
+                            runner,
+                            "{:?}/{:?} auto_q8={auto_q8} on {}x{}",
+                            ec.kv.type_k,
+                            ec.kv.type_v,
+                            cfg.n_kv,
+                            cfg.head_dim
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            opened > ecs.len(),
+            "the matrix opened sessions on several models"
+        );
+    }
+
+    /// Metal's q8_0 and f32 attention reads both sides as one dtype, so a mixed pair with either
+    /// on one side falls to f16 on both; a matched pair, a mixed pair of prepass formats and the
+    /// same mixed pair on Vulkan or the CPU keep what was asked for.
+    #[test]
+    fn kv_ladder_couples_metal_mixed_native_pairs_to_f16() {
+        let cfg = kv_geometry(2, 128);
+        let ladder =
+            |be: &str, k, v| super::kv_ladder_fmts(&cfg, &kv_ec(Some(k), Some(v)), be, false);
+        let f16 = (DType::F16, DType::F16);
+        for (k, v) in [
+            (DType::Q8_0, DType::F16),
+            (DType::F16, DType::Q8_0),
+            (DType::F32, DType::F16),
+            (DType::F16, DType::F32),
+            (DType::Q8_0, DType::F32),
+            (DType::Q8_0, DType::Q4_0),
+            (DType::Turbo3, DType::F32),
+        ] {
+            assert_eq!(ladder("metal", k, v), f16, "metal {k:?}/{v:?}");
+            for be in ["vulkan", "cpu"] {
+                assert_eq!(ladder(be, k, v), (k, v), "{be} {k:?}/{v:?}");
+            }
+        }
+        for (k, v) in [
+            (DType::Q8_0, DType::Q8_0),
+            (DType::F32, DType::F32),
+            (DType::Q4_0, DType::F16),
+            (DType::Turbo3, DType::Q5_1),
+            (DType::Bf16, DType::F16),
+        ] {
+            assert_eq!(ladder("metal", k, v), (k, v), "metal {k:?}/{v:?}");
+        }
+    }
+
+    /// The placement's auto-q8 pin is a Vulkan decision: a CPU (or Metal) session in a scope that
+    /// carries the pin still allocates f16 for an unset pair, while a Vulkan one takes q8_0.
+    #[test]
+    fn kv_ladder_honours_the_auto_q8_pin_on_vulkan_only() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        super::pin_kv_auto_q8();
+        let cfg = kv_geometry(2, 128);
+        let unset = EngineConfig::default();
+        let pinned = |be: &str| super::kv_ladder_fmts(&cfg, &unset, be, super::kv_auto_q8());
+        assert_eq!(pinned("vulkan"), (DType::Q8_0, DType::Q8_0));
+        assert_eq!(pinned("cpu"), (DType::F16, DType::F16));
+        assert_eq!(pinned("metal"), (DType::F16, DType::F16));
+        // A named q8_0 pair is not the pin: it is q8_0 on every backend.
+        let q8 = kv_ec(Some(DType::Q8_0), Some(DType::Q8_0));
+        assert_eq!(
+            super::kv_ladder_fmts(&cfg, &q8, "cpu", super::kv_auto_q8()),
+            (DType::Q8_0, DType::Q8_0)
+        );
+    }
+
+    /// The CPU arena budget holds back the cache the CPU runner allocates, an explicit f32 pair at
+    /// twice the f16 default and a gated-out format at its fallback.
+    #[test]
+    fn cpu_arena_prices_the_kv_formats_the_cpu_runner_allocates() {
+        let cfg = kv_geometry(2, 128);
+        let ctx = 1000;
+        let bytes = |ec: &EngineConfig| super::cpu_kv_bytes(&cfg, ec, ctx);
+        let f16 = bytes(&EngineConfig::default());
+        let fmt_bytes =
+            |k, v| super::kv_bytes_estimate_fmt(&cfg, ctx, false, 1, super::KvAlign::NONE, k, v);
+        assert_eq!(f16, fmt_bytes(DType::F16, DType::F16));
+        assert_eq!(bytes(&kv_ec(Some(DType::F32), Some(DType::F32))), 2 * f16);
+        assert_eq!(
+            bytes(&kv_ec(Some(DType::Q8_0), None)),
+            fmt_bytes(DType::Q8_0, DType::F16)
+        );
+        let no_turbo = kv_geometry(2, 64);
+        assert_eq!(
+            super::cpu_kv_bytes(&no_turbo, &kv_ec(Some(DType::Turbo3), None), ctx),
+            super::cpu_kv_bytes(&no_turbo, &EngineConfig::default(), ctx),
+            "turbo3 on 64-wide heads allocates f16 on the CPU too"
+        );
     }
 
     #[test]
@@ -6729,17 +9968,6 @@ mod seam_helper_tests {
     fn mla_kv_fmt_forces_f16_on_gpu_and_refuses_a_named_format() {
         let mla = deepseek_v2_lite_kv();
         let unset = EngineConfig::default();
-        let q8 = |k: Option<DType>, v: Option<DType>, force: bool| EngineConfig {
-            kv: infr_core::config::KvCfg {
-                type_k: k,
-                type_k_specified: k.is_some(),
-                type_v: v,
-                type_v_specified: v.is_some(),
-                force_q8: force,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
 
         // Nothing named: whatever the ladder resolved is forced to f16 (this is the shape an
         // auto-q8 placement pin would arrive in, which `kv_q8_layout_ok` also prevents upstream).
@@ -6749,11 +9977,11 @@ mod seam_helper_tests {
                 (DType::F16, DType::F16)
             );
         }
-        // Named non-f16 — per side, and through the legacy both-sides alias — is refused.
+        // Named non-f16, on either side or both, is refused.
         for ec in [
-            q8(Some(DType::Q8_0), None, false),
-            q8(None, Some(DType::Turbo3), false),
-            q8(None, None, true),
+            kv_ec(Some(DType::Q8_0), None),
+            kv_ec(None, Some(DType::Turbo3)),
+            kv_ec(Some(DType::Q8_0), Some(DType::Q8_0)),
         ] {
             let err = super::mla_kv_fmt(&mla, "vulkan", &ec, DType::F16, DType::F16)
                 .expect_err("must refuse");
@@ -6767,7 +9995,7 @@ mod seam_helper_tests {
             super::mla_kv_fmt(
                 &mla,
                 "vulkan",
-                &q8(Some(DType::F16), Some(DType::F16), false),
+                &kv_ec(Some(DType::F16), Some(DType::F16)),
                 DType::F16,
                 DType::F16
             )
@@ -6780,7 +10008,7 @@ mod seam_helper_tests {
             super::mla_kv_fmt(
                 &mla,
                 "cpu",
-                &q8(Some(DType::Q8_0), Some(DType::Q8_0), false),
+                &kv_ec(Some(DType::Q8_0), Some(DType::Q8_0)),
                 DType::Q8_0,
                 DType::Q8_0
             )
@@ -6811,6 +10039,22 @@ mod seam_helper_tests {
     /// guard's own 256 MiB headroom. Anything a fit or placement decision plans past this the VRAM
     /// guard will refuse, so this — not the raw free figure — is the budget.
     const XTX_ROOM: u64 = XTX_FREE - 256 * 1024 * 1024;
+
+    /// A softmax MoE shape for the placement tests: `n_expert` experts of `n_ff_exp` width, `n_used`
+    /// per token.
+    pub(super) fn test_moe(n_expert: usize, n_used: usize, n_ff_exp: usize) -> crate::MoeConfig {
+        crate::MoeConfig {
+            n_expert,
+            n_used,
+            n_ff_exp,
+            scale: 1.0,
+            gating: infr_core::graph::MoeGating::Softmax,
+            norm_w: true,
+            weight_before: false,
+            n_expert_groups: 0,
+            n_expert_groups_used: 0,
+        }
+    }
 
     /// That box's VRAM snapshot at an arbitrary free figure, as the backend would report it.
     fn xtx(available: u64) -> infr_vulkan::VramInfo {
@@ -7098,18 +10342,22 @@ mod seam_helper_tests {
         let f16 = (DType::F16, DType::F16);
         // Weights that make a resident session land EXACTLY on the ceiling (KV + reserve priced
         // from the shared primitives, weights = whatever is left of the ceiling).
-        let kv_and_act = super::dense_resident_need(
-            &cfg,
-            &EngineConfig::default(),
-            0,
-            ctx,
-            true,
-            ub,
-            f16.0,
-            f16.1,
-        );
+        let kv_and_act =
+            super::dense_resident_need(&cfg, 0, ctx, true, ub, super::KvAlign::NONE, f16.0, f16.1);
         let exact = XTX_ROOM - kv_and_act;
-        let fits = |w: u64| super::dense_placement_fits(&cfg, &ec, w, &vram, ctx, ub, f16.0, f16.1);
+        let fits = |w: u64| {
+            super::dense_placement_fits(
+                &cfg,
+                &ec,
+                w,
+                &vram,
+                ctx,
+                ub,
+                super::KvAlign::NONE,
+                f16.0,
+                f16.1,
+            )
+        };
         assert!(
             fits(exact),
             "a session that exactly fills the ceiling is resident"
@@ -7125,14 +10373,29 @@ mod seam_helper_tests {
 
         // Streaming budget: exhausted at the ceiling, and it never offers the guard's headroom.
         // A streamed session also prefills layer-major, whose whole-prompt residual stream is
-        // allocated AFTER the arenas out of the same VRAM — so the budget holds that back too.
+        // allocated AFTER the arenas out of the same VRAM — so the budget holds that back, beside
+        // the upload staging and the post-load re-clamp's reserve.
         let lm = super::layer_major_act_bytes(&cfg, ctx, ub);
         assert!(
             lm > 0,
             "the layer-major term must be a real subtraction here"
         );
-        let budget =
-            |w: u64| super::dense_stream_budget_at(&cfg, &ec, w, &vram, ctx, ub, f16.0, f16.1);
+        let staging = 16 << 20;
+        let reserve = super::POST_KV_DEVICE_RESERVE;
+        let budget = |w: u64| {
+            super::dense_stream_budget_at(
+                &cfg,
+                &ec,
+                w,
+                staging,
+                &vram,
+                ctx,
+                ub,
+                super::KvAlign::NONE,
+                f16.0,
+                f16.1,
+            )
+        };
         assert_eq!(
             budget(exact),
             0,
@@ -7140,9 +10403,10 @@ mod seam_helper_tests {
         );
         assert_eq!(
             budget(exact - (1 << 30)),
-            (1 << 30) - lm,
-            "and it is exactly the room below the ceiling less the residual stream, not the free \
-             figure"
+            super::net_of_preload_weight_overhead((1 << 30) - lm - staging - reserve),
+            "and it is exactly the room below the ceiling less the residual stream, the upload \
+             staging and the re-clamp's reserve, net of the pre-load weight/driver overhead, not \
+             the free figure"
         );
         // Forcing chunk-major back on gives those bytes to the arena, which is the knob's point.
         let chunk_major = EngineConfig {
@@ -7157,6 +10421,1484 @@ mod seam_helper_tests {
                 &cfg,
                 &chunk_major,
                 exact - (1 << 30),
+                staging,
+                &vram,
+                ctx,
+                ub,
+                super::KvAlign::NONE,
+                f16.0,
+                f16.1
+            ),
+            super::net_of_preload_weight_overhead((1 << 30) - staging - reserve),
+            "paging.layer_major = false takes the residual-stream reserve back off the budget"
+        );
+
+        // MoE expert placement: same ceiling, minus the resident weights, the staging ring, the
+        // post-load re-clamp's reserve and the activation reserve it is handed, net of the
+        // pre-load weight/driver overhead.
+        let act = 1 << 30;
+        let held = super::POST_KV_DEVICE_RESERVE;
+        assert_eq!(
+            super::moe_expert_budget(&vram, 0, 0, 0, act),
+            Some(super::net_of_preload_weight_overhead(XTX_ROOM - held - act))
+        );
+        assert_eq!(
+            super::moe_expert_budget(&vram, 0, 1 << 20, 0, act),
+            Some(super::net_of_preload_weight_overhead(
+                XTX_ROOM - held - (1 << 20) - act
+            )),
+            "the upload staging is held back beside the weights"
+        );
+        assert_eq!(
+            super::moe_expert_budget(&vram, XTX_ROOM - held, 0, 0, act),
+            Some(0)
+        );
+        assert_eq!(
+            super::moe_expert_budget(&vram, XTX_ROOM - held + 1, 0, 0, act),
+            None,
+            "a resident half past the ceiling (staging and reserve included) is a hard error, \
+             not a 256 MiB overdraft"
+        );
+        assert!(
+            XTX_ROOM < vram.available,
+            "…again a case the raw free figure would have waved through"
+        );
+    }
+
+    /// An MoE model's expert budget holds back the model's own activation reserve. A model of a
+    /// few MB keeps its experts resident in the room a 2 GiB card has left, where a fixed 2 GiB
+    /// held back nothing for them; a large model's reserve (Llama 4 Scout's shape) still covers
+    /// more than its pager placement is known to need; and ERNIE-4.5-21B-A3B at a 32K context
+    /// holds back less than the fixed 2 GiB did. The shapes are the models' published configs, as
+    /// infr reads them (`feed_forward_length` into `n_ff`).
+    #[test]
+    fn an_moe_model_holds_back_its_own_activation_reserve() {
+        const GIB: u64 = 1 << 30;
+        const FIXED: u64 = 2 * GIB;
+        // The NVIDIA MX550's free figure at a session's first load, and heap 0's size (the budget
+        // reads only the free figure).
+        let mx550 = infr_vulkan::VramInfo {
+            total: 2_147_483_648,
+            available: 1_819_869_184,
+            live: true,
+            uma: false,
+            limited_from: None,
+        };
+        let tiny = Config {
+            n_layer: 2,
+            n_head: 4,
+            head_dim: 16,
+            n_embd: 64,
+            n_ff: 128,
+            moe: Some(test_moe(64, 2, 128)),
+            ..Default::default()
+        };
+        let (dense, kv, experts) = (2_511_936u64, 262_144u64, 6_291_456u64);
+        let act = super::dense_act_reserve_at(&tiny, 214, 1024);
+        let budget =
+            super::moe_expert_budget(&mx550, dense, 0, kv, act).expect("resident half fits");
+        assert!(
+            budget >= experts,
+            "budget {budget} < the experts' {experts}"
+        );
+        assert_eq!(
+            super::moe_expert_budget(&mx550, dense, 0, kv, FIXED),
+            Some(0)
+        );
+
+        // Llama 4 Scout 17B-16E: hidden 5120, FFN 16384, expert FFN 8192, 40 heads of 128, one
+        // expert used. Its pager placement is known to need more than 512 MiB.
+        let scout = Config {
+            n_head: 40,
+            head_dim: 128,
+            n_embd: 5120,
+            n_ff: 16384,
+            moe: Some(test_moe(16, 1, 8192)),
+            ..Default::default()
+        };
+        let scout_act = super::dense_act_reserve_at(&scout, 32768, 1024);
+        assert!(scout_act >= GIB, "Scout's reserve {scout_act}");
+
+        // ERNIE-4.5-21B-A3B: hidden 2560, FFN 12288, expert FFN 1536, 20 heads of 128, 6 used.
+        let ernie = Config {
+            n_head: 20,
+            head_dim: 128,
+            n_embd: 2560,
+            n_ff: 12288,
+            moe: Some(test_moe(64, 6, 1536)),
+            ..Default::default()
+        };
+        let ernie_act = super::dense_act_reserve_at(&ernie, 32768, 1024);
+        assert!(ernie_act < FIXED, "ERNIE-21B's reserve {ernie_act}");
+    }
+
+    /// The start-up VRAM wait stops at the FIRST reading whose placement decision improves, and
+    /// returns THAT reading — not the stale first one and not the last read. Three reads, two
+    /// sleeps: the bound is up to a second away and must not be waited out.
+    #[test]
+    fn a_settling_vram_read_stops_at_the_first_improving_reading() {
+        let stale = xtx(XTX_FREE - (16 << 30));
+        let clearer = xtx(XTX_FREE - (8 << 30));
+        let clear = xtx(XTX_FREE);
+        // A fourth entry no run may reach: reading past the improvement fails the script.
+        let script = [stale, clearer, clear, xtx(0)];
+        let (mut i, mut sleeps) = (0usize, 0usize);
+        let (got, reads) = super::settle_vram_reading(
+            || {
+                let v = script[i];
+                i += 1;
+                v
+            },
+            |v| v.available >= XTX_FREE - (1 << 30),
+            || sleeps += 1,
+        );
+        assert_eq!(reads, 3, "stops at the first improvement, not at the bound");
+        assert_eq!(sleeps, 2, "one sleep between each pair of reads");
+        assert_eq!(
+            got.available, clear.available,
+            "the improved reading is the one the decision uses"
+        );
+    }
+
+    /// With nothing improving, the wait ends at exactly the bound's read count and hands back the
+    /// LAST reading: the run then pages (or refuses) on what the device actually has, exactly as it
+    /// would without the wait.
+    #[test]
+    fn a_settling_vram_read_gives_up_at_the_bound_with_the_last_reading() {
+        let mut reads_made = 0usize;
+        let mut sleeps = 0usize;
+        let (got, reads) = super::settle_vram_reading(
+            || {
+                reads_made += 1;
+                xtx(XTX_FREE - (reads_made as u64) * (1 << 20))
+            },
+            |_| false,
+            || sleeps += 1,
+        );
+        let bound = super::vram_settle_reads();
+        assert_eq!(reads, bound);
+        assert_eq!(reads_made, bound, "every read the bound allows was made");
+        assert_eq!(sleeps, bound - 1, "…and one sleep between each pair");
+        assert_eq!(
+            got.available,
+            XTX_FREE - (bound as u64) * (1 << 20),
+            "the last reading is what the decision uses"
+        );
+    }
+
+    /// The bench's `experts paged N/M` counts EXPERT layers, read off the file: a dense lead is not
+    /// one, a layer whose `_exps` tensor is not a weight bank is not one, and a dense model has
+    /// none. `cfg.n_layer` would count the dense lead too.
+    #[test]
+    fn the_expert_layer_count_skips_dense_layers() {
+        use infr_testkit::gguf::{Fill, SyntheticModel, TempGguf, TensorSpec};
+        let tensor = |name: &str| TensorSpec::new(name, vec![2, 2], Fill::Rand(0.1));
+        let g = TempGguf::write(
+            "moe-expert-layers",
+            &SyntheticModel {
+                meta: vec![],
+                tensors: vec![
+                    // Layer 0 is the dense lead: no `_exps` bank.
+                    tensor("blk.0.ffn_gate.weight"),
+                    // Split banks and a fused one on layer 2 both count once per layer.
+                    tensor("blk.1.ffn_gate_exps.weight"),
+                    tensor("blk.1.ffn_up_exps.weight"),
+                    tensor("blk.1.ffn_down_exps.weight"),
+                    tensor("blk.2.ffn_gate_up_exps.weight"),
+                    tensor("blk.3.ffn_down_exps.weight"),
+                    // Carries `_exps` but is not an expert weight bank.
+                    tensor("blk.3.ffn_gate_inp_exps.weight"),
+                ],
+            },
+        );
+        let g = Gguf::open(g.path()).expect("open the fixture");
+        let cfg = Config {
+            n_layer: 4,
+            n_layer_dense_lead: 1,
+            moe: Some(test_moe(4, 1, 8)),
+            ..Default::default()
+        };
+        assert_eq!(super::moe_expert_layers(&g, &cfg), 3);
+        assert_eq!(
+            super::moe_expert_layers(
+                &g,
+                &Config {
+                    moe: None,
+                    ..cfg.clone()
+                }
+            ),
+            0,
+            "a dense model has no expert layers"
+        );
+    }
+
+    /// A reading that already decides the placement costs exactly one read and no sleep — the
+    /// reason arming the wait only on a short reading is acceptable.
+    #[test]
+    fn a_healthy_vram_reading_costs_one_read_and_no_sleep() {
+        let mut reads = 0usize;
+        let mut sleeps = 0usize;
+        let (got, n) = super::settle_vram_reading(
+            || {
+                reads += 1;
+                xtx(XTX_FREE)
+            },
+            |_| true,
+            || sleeps += 1,
+        );
+        assert_eq!(n, 1, "a healthy first reading is the whole wait");
+        assert_eq!(reads, 1);
+        assert_eq!(sleeps, 0);
+        assert_eq!(got.available, XTX_FREE);
+    }
+
+    /// Plan 14 Q's promotion boundary is exact: the room freed since load must cover the layer's
+    /// banks, the observed activation peak AND the slack, at the byte. Demanding one more layer's
+    /// banks would fail the exact case; omitting them would fail the one-byte-short case (it would
+    /// promote there); a strict comparison would fail the exact case too.
+    #[test]
+    fn a_promotion_needs_the_exact_room_for_banks_peak_and_slack() {
+        let (banks, peak, slack) = (700u64, 200u64, 64u64);
+        assert_eq!(
+            super::next_promotable(banks + peak + slack, &[banks], peak, slack),
+            Some(0),
+            "at the exact byte the layer fits"
+        );
+        assert_eq!(
+            super::next_promotable(banks + peak + slack - 1, &[banks], peak, slack),
+            None,
+            "one byte short declines — a sum without the layer's banks would promote here"
+        );
+        assert_eq!(
+            super::next_promotable(banks + peak + slack, &[banks + 1, banks], peak, slack),
+            Some(1),
+            "a layer too big for the room is skipped, not blocking a later one"
+        );
+    }
+
+    /// Two qualifying room readings a named interval apart, and only the second may promote: a
+    /// one-off figure (another process freeing and re-taking memory) must not cost the next
+    /// forward its room. A reading that never qualifies costs one read and no wait.
+    #[test]
+    fn a_promotion_waits_for_a_second_qualifying_reading() {
+        let banks = [10u64];
+        let mut sleeps = 0usize;
+        let mut reads = [100u64, 100].into_iter();
+        let got = super::confirm_promotion(
+            || reads.next().expect("two readings"),
+            |room| super::next_promotable(room, &banks, 0, 0),
+            || sleeps += 1,
+        );
+        assert_eq!(got, Some(0), "the confirmed reading promotes the layer");
+        assert_eq!(sleeps, 1, "the second reading is one named interval later");
+
+        let mut sleeps = 0usize;
+        let mut reads = [100u64, 1].into_iter();
+        let got = super::confirm_promotion(
+            || reads.next().expect("two readings"),
+            |room| super::next_promotable(room, &banks, 0, 0),
+            || sleeps += 1,
+        );
+        assert_eq!(
+            got, None,
+            "a room that dropped before the second reading promotes nothing"
+        );
+        assert_eq!(sleeps, 1, "the second reading is still taken");
+
+        let mut sleeps = 0usize;
+        let got = super::confirm_promotion(
+            || 1u64,
+            |room| super::next_promotable(room, &banks, 0, 0),
+            || sleeps += 1,
+        );
+        assert_eq!(got, None);
+        assert_eq!(sleeps, 0, "no qualifying reading, no wait");
+    }
+
+    /// A refused allocation backs the policy off instead of asking on every safe point, and asks
+    /// again once the named retry interval has run out.
+    #[test]
+    fn a_refused_promotion_backs_off_instead_of_retrying() {
+        let now = std::time::Instant::now();
+        let mut promo =
+            super::MoePromotion::new(1, false, true, false, Some(1 << 30)).expect("armed");
+        assert!(promo.may_ask(now), "armed with no refusal on record");
+        promo.refused(now);
+        assert!(
+            !promo.may_ask(now + std::time::Duration::from_millis(1)),
+            "a refused allocation must not be retried on the next safe point"
+        );
+        assert!(
+            promo.may_ask(now + super::MOE_PROMOTE_RETRY),
+            "…but the policy asks again once the backoff has run out"
+        );
+    }
+
+    /// The three disarms plus the two shapes that leave nothing to promote: unified memory, no live
+    /// VRAM budget, an explicit `paging.cache`, no paged layer, and no room figure.
+    #[test]
+    fn a_promotion_is_disarmed_on_uma_without_a_live_budget_and_under_an_explicit_cache() {
+        let room = Some(1u64 << 30);
+        assert!(
+            super::MoePromotion::new(4, false, true, false, room).is_some(),
+            "paged, discrete, live budget, automatic placement: armed"
+        );
+        assert!(
+            super::MoePromotion::new(4, true, true, false, room).is_none(),
+            "unified memory has no separate VRAM to promote into"
+        );
+        assert!(
+            super::MoePromotion::new(4, false, false, false, room).is_none(),
+            "no live budget: no delta to measure"
+        );
+        assert!(
+            super::MoePromotion::new(4, false, true, true, room).is_none(),
+            "an explicit paging.cache pins paging"
+        );
+        assert!(
+            super::MoePromotion::new(0, false, true, false, room).is_none(),
+            "nothing is paged"
+        );
+        assert!(
+            super::MoePromotion::new(4, false, true, false, None).is_none(),
+            "the backend reports no allocatable room"
+        );
+    }
+
+    /// The planner prices the DELTA above the load baseline, never the raw room: a free that
+    /// happened before the load finished is not spent again, and the first paged layer is the one
+    /// selected.
+    #[test]
+    fn a_promotion_plans_from_room_freed_since_load() {
+        let layer = |layer: usize, bytes: u64| PagedMoeLayer {
+            layer,
+            buf_ids: vec![layer + 1],
+            bytes,
+        };
+        let now = std::time::Instant::now();
+
+        let mut promo =
+            super::MoePromotion::new(2, false, true, false, Some(1 << 30)).expect("armed");
+        let mut reads = [3u64 << 30, 3 << 30].into_iter();
+        let mut sleeps = 0usize;
+        let picked = super::plan_promotion(
+            &mut promo,
+            now,
+            || reads.next(),
+            Some(0),
+            vec![layer(3, 300 << 20), layer(7, 300 << 20)],
+            || sleeps += 1,
+        )
+        .expect("2 GB above the baseline holds a layer");
+        assert_eq!(picked.layer, 3, "the first paged layer, in layer order");
+        assert_eq!(
+            picked.buf_ids,
+            vec![4],
+            "its registered identities, unchanged"
+        );
+        assert_eq!(sleeps, 1, "the second reading confirmed it");
+
+        let mut promo =
+            super::MoePromotion::new(2, false, true, false, Some(1 << 30)).expect("armed");
+        let mut sleeps = 0usize;
+        assert!(
+            super::plan_promotion(
+                &mut promo,
+                now,
+                || Some(900 << 20),
+                Some(0),
+                vec![layer(3, 1 << 20)],
+                || sleeps += 1,
+            )
+            .is_none(),
+            "room below the load baseline is not room freed since load"
+        );
+        assert_eq!(sleeps, 0);
+    }
+
+    /// The policy never goes back over a promoted layer: the backend removes it from the live set,
+    /// so the same room selects the next paged layer, and the load baseline is never re-based
+    /// (there is no demotion path at all).
+    #[test]
+    fn the_promotion_policy_never_goes_back_over_a_promoted_layer() {
+        let layer = |layer: usize| PagedMoeLayer {
+            layer,
+            buf_ids: vec![layer],
+            bytes: 1 << 20,
+        };
+        let now = std::time::Instant::now();
+        let mut promo = super::MoePromotion::new(2, false, true, false, Some(0)).expect("armed");
+        let mut reads = [128u64 << 20, 128 << 20].into_iter();
+        let first = super::plan_promotion(
+            &mut promo,
+            now,
+            || reads.next(),
+            Some(0),
+            vec![layer(2), layer(5)],
+            || {},
+        )
+        .expect("the first layer fits");
+        assert_eq!(first.layer, 2);
+        // The backend's live paged set after that promotion: layer 2 is gone.
+        let mut reads = [128u64 << 20, 128 << 20].into_iter();
+        let second = super::plan_promotion(
+            &mut promo,
+            now,
+            || reads.next(),
+            Some(0),
+            vec![layer(5)],
+            || {},
+        )
+        .expect("the next layer fits");
+        assert_eq!(
+            second.layer, 5,
+            "the next un-promoted layer, never the promoted one again"
+        );
+        assert_eq!(promo.baseline, 0, "the load baseline is never re-based");
+    }
+
+    /// An MoE model whose activation reserve grows with the context (head dim 256: score tiles)
+    /// keeps its experts resident at a shorter prefill chunk where the tallest chunk would page
+    /// them, the walk the dense placement makes; and with no room at any chunk there is no rung.
+    #[test]
+    fn an_moe_model_takes_a_shorter_chunk_to_keep_its_experts_resident() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 30,
+            n_head: 16,
+            n_kv: 8,
+            head_dim: 256,
+            n_embd: 2816,
+            n_ff: 2112,
+            moe: Some(test_moe(128, 8, 704)),
+            ..Default::default()
+        };
+        let ec = EngineConfig::default();
+        let ctx = 131072;
+        let align = super::KvAlign::NONE;
+        let rungs = super::ubatch_candidates(&ec);
+        let (tall, short) = (rungs[0], *rungs.last().unwrap());
+        let (dense, experts) = (2 * (1u64 << 30), 12 * (1u64 << 30));
+        let need = |ub| {
+            let (kv, act) = super::moe_kv_and_act_at(&cfg, &ec, ctx, ub, align);
+            dense + kv + act + super::with_preload_weight_overhead(experts)
+        };
+        assert!(
+            need(short) < need(tall),
+            "the reserve shrinks with the chunk"
+        );
+        // A card whose room the shortest chunk fits and the tallest does not, wholly free. The
+        // slack covers the allocator guard's headroom and the post-load reserve, both of which
+        // the budget holds back (and neither of which `need` counts).
+        let card = |free: u64| infr_vulkan::VramInfo {
+            total: free,
+            available: free,
+            live: true,
+            uma: false,
+            limited_from: None,
+        };
+        let slack = 2 * 256 * 1024 * 1024;
+        let vram = card(need(short) + slack);
+        assert!(super::moe_expert_budget(&vram, dense, 0, 0, 0).is_some());
+        let rung = super::moe_resident_rung(&cfg, &ec, dense, 0, experts, &vram, ctx, align)
+            .expect("a chunk that keeps the experts resident");
+        assert!(rung < tall, "rung {rung}");
+        let (kv, act) = super::moe_kv_and_act_at(&cfg, &ec, ctx, rung, align);
+        assert!(super::moe_expert_budget(&vram, dense, 0, kv, act).unwrap() >= experts);
+        // One byte short of the shortest chunk's need: no rung.
+        let short_of = card(need(short) + slack - 1);
+        assert_eq!(
+            super::moe_resident_rung(&cfg, &ec, dense, 0, experts, &short_of, ctx, align),
+            None
+        );
+    }
+
+    /// A forced layer-major prefill holds the whole prompt's residual stream beside the reserve, so
+    /// the context fit prices it: the same budget admits a shorter context with it forced than
+    /// with the order left to placement, and exactly the context whose cache, reserve and stream
+    /// fit.
+    #[test]
+    fn a_forced_layer_major_prefill_admits_a_shorter_context() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = gemma3_12b();
+        let free = EngineConfig::default();
+        let mut forced = EngineConfig::default();
+        forced.paging.layer_major = Some(true);
+        let (budget, ub) = (8u64 << 30, 512usize);
+        let (k, v) = (DType::F16, DType::F16);
+        let align = super::KvAlign::NONE;
+        let fit = |ec: &EngineConfig| {
+            super::kv_fit_ctx_in_budget(&cfg, ec, budget, &[ub], align, k, v).expect("attention")
+        };
+        let (unforced, layer_major) = (fit(&free), fit(&forced));
+        assert!(layer_major < unforced, "{layer_major} !< {unforced}");
+        let ring = super::placement_ring(&cfg, &forced, k, v);
+        let need = |ctx| {
+            super::kv_bytes_estimate_fmt(&cfg, ctx, ring, ub, align, k, v)
+                + super::dense_act_reserve_at(&cfg, ctx, ub)
+                + super::layer_major_act_bytes(&cfg, ctx, ub)
+        };
+        assert!(need(layer_major) <= budget && need(layer_major + 1) > budget);
+    }
+
+    /// The context the pre-load fit admits for an MoE model is one at which its placement keeps
+    /// the experts resident: both price the activation reserve on the same chunk ladder. The model
+    /// is one whose reserve, not its cache, bounds the context: a small cache per token (few
+    /// layers, one KV head) and many query heads at head dim 256, whose score tiles grow with the
+    /// context; on cards of several sizes.
+    #[test]
+    fn an_moe_context_the_fit_admits_keeps_its_experts_resident() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 4,
+            n_head: 128,
+            n_kv: 1,
+            head_dim: 256,
+            n_embd: 2816,
+            n_ff: 2112,
+            moe: Some(test_moe(128, 8, 704)),
+            ..Default::default()
+        };
+        let ec = EngineConfig::default();
+        let align = super::KvAlign::NONE;
+        let (dense, experts) = (2 * (1u64 << 30), 12 * (1u64 << 30));
+        let weights =
+            dense + super::with_preload_weight_overhead(experts) + super::POST_KV_DEVICE_RESERVE;
+        for gib in [16u64, 20, 24, 32] {
+            let free = gib << 30;
+            let vram = infr_vulkan::VramInfo {
+                total: free,
+                available: free,
+                live: true,
+                uma: false,
+                limited_from: None,
+            };
+            let fit =
+                super::kv_fit_ctx_for(&cfg, &ec, weights, &vram, align, DType::F16, DType::F16)
+                    .expect("an attention model");
+            assert!(fit > 0, "{gib} GiB: nothing fits");
+            assert!(
+                super::moe_resident_rung(&cfg, &ec, dense, 0, experts, &vram, fit, align).is_some(),
+                "{gib} GiB: the fit admits {fit} tokens, at which the placement pages the experts"
+            );
+        }
+    }
+
+    /// Placement's pager grant and the paged default-context fit hold back the same bytes, so a
+    /// window the fit admits is one the post-load re-clamp keeps: the grant is exactly the pager's
+    /// arenas and upload ring, and the room left after the load is the fit's own KV + activation
+    /// budget plus the reserve the re-clamp takes. Before the alignment the grant was everything
+    /// left after the resident weights, so it also spent the fit's upload staging and the
+    /// re-clamp's reserve, and the re-clamp's budget came up short by both.
+    #[test]
+    fn the_pager_grant_leaves_the_fitted_context_its_room() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 4,
+            n_head: 8,
+            n_kv: 4,
+            head_dim: 128,
+            n_embd: 512,
+            n_ff: 1024,
+            moe: Some(test_moe(8, 2, 512)),
+            ..Default::default()
+        };
+        let ec = EngineConfig::default();
+        let align = super::KvAlign::NONE;
+        let vram = infr_vulkan::VramInfo {
+            total: 8 << 30,
+            available: 8 << 30,
+            live: true,
+            uma: false,
+            limited_from: None,
+        };
+        // The bytes a paged MoE placement commits beside its arenas, as `paged_load_held` prices
+        // them; the resident arena floor is stated rather than estimated, so the room below is
+        // what a load committing exactly these bytes leaves.
+        let resident = 1 << 30;
+        let staging = 128 << 20;
+        let floor = 256 << 20;
+        // A pool slot well inside half the ring, as the model this prices has; the ring is
+        // `max(ring_bytes, 2 * max_slot)`, and this keeps it at its configured fraction.
+        let max_slot = 32 << 20;
+        let ring = super::pager_ring_over(floor, ec.paging.ring, max_slot);
+        assert!(ring > 0, "the pager's ring is a real holdback");
+        let held = resident
+            + super::with_preload_weight_overhead(floor + ring)
+            + staging
+            + super::POST_KV_DEVICE_RESERVE;
+        let fit = super::kv_fit_ctx_for(&cfg, &ec, held, &vram, align, DType::F16, DType::F16)
+            .expect("an attention model");
+        assert!(fit >= super::MIN_SESSION_CTX, "a fit of {fit} tokens");
+        // The grant placement computes at the window the clamp opened.
+        let ub = super::ubatch_rows(&ec);
+        let (kv, act) = super::moe_kv_and_act_at(&cfg, &ec, fit, ub, align);
+        let grant = super::moe_expert_budget(&vram, resident, staging, kv, act)
+            .expect("the resident half fits");
+        // The pager spends it: its upload ring first, then arenas down to their floor. A grant
+        // smaller than the ring plus the floor leaves the pager at that floor — the fit priced a
+        // shorter chunk than the placement's default one, and the re-clamp walks the ladder again.
+        let ring_grant = super::pager_ring_bytes(grant, ec.paging.ring, max_slot);
+        let pager_total = grant.max(floor + ring_grant);
+        // What the re-clamp measures with those resident, less its own reserve.
+        let room = vram.alloc_room() - resident - staging - pager_total;
+        let budget = room - super::POST_KV_DEVICE_RESERVE;
+        let served = super::kv_fit_ctx_in_budget(
+            &cfg,
+            &ec,
+            budget,
+            &super::ubatch_candidates(&ec),
+            align,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("an attention model");
+        assert!(
+            served >= fit,
+            "the fit admitted {fit} tokens, the re-clamp keeps {served}: the pager spent the room \
+             the fit reserved for the cache"
+        );
+    }
+
+    /// A default-context fit for a model whose experts PAGE prices the session's chunk — the one
+    /// the paged placement prices ([`super::moe_kv_and_act_at`] at [`super::ubatch_rows`]) — and
+    /// not the shortest rung a window can happen to fit at. On a shape whose activation reserve
+    /// differs by more than the pager's floor and ring between the shortest rung and the session's
+    /// chunk, a fit that walked the ladder admitted a window the grant cannot host.
+    #[test]
+    fn the_paged_fit_and_the_pager_grant_price_one_chunk() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 4,
+            n_head: 32,
+            n_kv: 4,
+            head_dim: 192,
+            n_embd: 2048,
+            n_ff: 4096,
+            moe: Some(test_moe(8, 2, 512)),
+            ..Default::default()
+        };
+        let ec = EngineConfig::default();
+        let align = super::KvAlign::NONE;
+        let vram = infr_vulkan::VramInfo {
+            total: 8 << 30,
+            available: 8 << 30,
+            live: true,
+            uma: false,
+            limited_from: None,
+        };
+        let ub = super::ubatch_rows(&ec);
+        let short = *super::ubatch_candidates(&ec).last().expect("a ladder");
+        assert_eq!(super::paged_fit_candidates(&ec), vec![ub], "one chunk");
+        assert!(short < ub, "the ladder must be able to disagree");
+        // The floor and ring a pager holds back, stated rather than estimated, as in the
+        // `the_pager_grant_leaves_the_fitted_context_its_room` test beside.
+        let floor = 256 << 20;
+        let max_slot = 32 << 20;
+        let staging = 128 << 20;
+        let driver = super::POST_KV_DEVICE_RESERVE;
+        let ring = super::pager_ring_over(floor, ec.paging.ring, max_slot);
+        // A room that holds the minimum window at the session's chunk and not one token more.
+        let (kv, act) = super::moe_kv_and_act_at(&cfg, &ec, super::MIN_SESSION_CTX, ub, align);
+        let held = vram.alloc_room() - (kv + act);
+        let pager_cost = super::with_preload_weight_overhead(floor + ring);
+        assert!(
+            held > pager_cost + staging + driver,
+            "the test's resident half must be a real footprint"
+        );
+        let resident = held - pager_cost - staging - driver;
+        // The fit placement serves: the minimum window, and its grant leaves exactly the floor
+        // and ring the fit held back for the pager.
+        let fit = super::paged_fit_ctx(&cfg, &ec, held, &vram, align, DType::F16, DType::F16)
+            .expect("an attention model");
+        assert_eq!(
+            fit,
+            super::MIN_SESSION_CTX,
+            "the fit at the session's chunk"
+        );
+        let grant = super::moe_expert_budget(&vram, resident, staging, kv, act)
+            .expect("the resident half fits");
+        assert_eq!(
+            grant,
+            floor + ring,
+            "the fit and the grant must price one chunk"
+        );
+        // What the ladder acceptance used to admit: a far larger window, whose grant at the
+        // session's chunk is below the floor — the pager would take more than the fit left.
+        let budget = vram.alloc_room().saturating_sub(held);
+        let ladder = super::kv_fit_ctx_in_budget(
+            &cfg,
+            &ec,
+            budget,
+            &super::ubatch_candidates(&ec),
+            align,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("an attention model");
+        assert!(
+            ladder > fit,
+            "the shape must make the ladder admit more than the session's chunk does \
+             ({ladder} vs {fit})"
+        );
+        let (kv_l, act_l) = super::moe_kv_and_act_at(&cfg, &ec, ladder, ub, align);
+        let grant_l = super::moe_expert_budget(&vram, resident, staging, kv_l, act_l)
+            .expect("the ladder window's cache still fits beside the resident half");
+        // What the ladder window costs beyond the minimum's: its extra cache and activation. More
+        // than the floors the fit left, so the grant at the session's chunk is overdrawn whole.
+        let extra = kv_l.saturating_sub(kv) + act_l.saturating_sub(act);
+        assert!(
+            extra > floor + ring,
+            "the ladder fit of {ladder} tokens costs {extra} bytes more than the minimum at the \
+             {ub}-row chunk, not more than the {floor}-byte floor + {ring}-byte ring"
+        );
+        assert_eq!(
+            grant_l, 0,
+            "the ladder fit of {ladder} tokens grants {grant_l} at the {ub}-row chunk: the \
+             {floor}-byte floor + {ring}-byte ring are not covered"
+        );
+        // The rungs disagree by more than the floors allow: the activation reserve alone, between
+        // the shortest rung and the session's chunk, exceeds them at the admitted window.
+        let act_short = super::moe_kv_and_act_at(&cfg, &ec, ladder, short, align).1;
+        let act_chunk = super::moe_kv_and_act_at(&cfg, &ec, ladder, ub, align).1;
+        assert!(
+            act_chunk - act_short > floor + ring,
+            "the rungs disagree by {} bytes, not more than the {} the floors allow",
+            act_chunk - act_short,
+            floor + ring
+        );
+    }
+
+    /// The streamed fit's rung is the chunk its grant prices. With a room that holds a window at
+    /// the shortest rung but not at the session's chunk, the fit must report that rung
+    /// ([`super::dense_stream_fit_rung`], pinned by `streamed_preload_fit`) — pricing the chunk
+    /// without the pin leaves the arenas below their floor.
+    #[test]
+    fn the_streamed_fit_pins_the_chunk_its_grant_prices() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 4,
+            n_head: 32,
+            n_kv: 4,
+            head_dim: 128,
+            n_embd: 2048,
+            n_ff: 1024,
+            ..Default::default()
+        };
+        let ec = EngineConfig::default();
+        let align = super::KvAlign::NONE;
+        let vram = infr_vulkan::VramInfo {
+            total: 5 << 30,
+            available: 5 << 30,
+            live: true,
+            uma: false,
+            limited_from: None,
+        };
+        let ub = super::ubatch_rows(&ec);
+        let short = *super::ubatch_candidates(&ec).last().expect("a ladder");
+        assert!(short < ub, "the ladder must be able to disagree");
+        // One streamable pool: its floor is two of its slots and its ring is the pager's 256 MiB.
+        let pools = vec![(DType::F16, 4 << 20, 8)];
+        let floor = super::dense_stream_floor(&pools);
+        let max_slot = super::dense_stream_max_slot(&pools);
+        let ring = super::pager_ring_over(floor, ec.paging.ring, max_slot);
+        let staging = 128 << 20;
+        let driver = super::POST_KV_DEVICE_RESERVE;
+        // A window's terms at a rung: KV cache + activation reserve + layer-major residual stream.
+        let ctx = 4096usize;
+        let terms_at = |ubatch: usize| {
+            super::kv_bytes_estimate_fmt(
+                &cfg,
+                ctx,
+                super::placement_ring(&cfg, &ec, DType::F16, DType::F16),
+                ubatch,
+                align,
+                DType::F16,
+                DType::F16,
+            ) + super::dense_act_reserve_at(&cfg, ctx, ubatch)
+                + super::stream_layer_major_bytes(&cfg, &ec, ctx, ubatch)
+        };
+        let (req_short, req_chunk) = (terms_at(short), terms_at(ub));
+        assert!(
+            req_chunk - req_short > floor + ring,
+            "the rungs must disagree by more than the {floor}-byte floor + {ring}-byte ring \
+             ({req_chunk} vs {req_short})"
+        );
+        // The room the fit leaves is exactly what the shortest rung needs, no more.
+        let held = vram.alloc_room() - req_short;
+        let stream_cost = super::with_preload_weight_overhead(floor + ring);
+        assert!(
+            held > stream_cost + staging + driver,
+            "the test's resident half must be a real footprint"
+        );
+        let resident = held - stream_cost - staging - driver;
+        let fit =
+            super::dense_stream_fit_ctx(&cfg, &ec, held, &vram, align, DType::F16, DType::F16)
+                .expect("an attention model");
+        assert_eq!(
+            fit, ctx,
+            "the window fits at the shortest rung, and only there"
+        );
+        let rung = super::dense_stream_fit_rung(
+            &cfg,
+            &ec,
+            held,
+            fit,
+            &vram,
+            align,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("the fit holds at a rung");
+        assert_eq!(rung, short, "the fit's own rung");
+        // Pricing that rung leaves exactly the floor and the ring the fit held back.
+        let grant = super::dense_stream_budget_at(
+            &cfg,
+            &ec,
+            resident,
+            staging,
+            &vram,
+            fit,
+            rung,
+            align,
+            DType::F16,
+            DType::F16,
+        );
+        assert_eq!(grant, floor + ring, "the grant at the fit's rung");
+        let ring_grant = super::pager_ring_bytes(grant, ec.paging.ring, max_slot);
+        assert_eq!(grant - ring_grant, floor, "the arenas keep their floor");
+        // Pricing the session's chunk instead — what placement would price without the pin —
+        // overdraws the grant whole: the fit's floors less the chunk's extra activation, which
+        // saturates to nothing.
+        let chunk_grant = super::dense_stream_budget_at(
+            &cfg,
+            &ec,
+            resident,
+            staging,
+            &vram,
+            fit,
+            ub,
+            align,
+            DType::F16,
+            DType::F16,
+        );
+        assert_eq!(
+            chunk_grant, 0,
+            "pricing the {ub}-row chunk grants {chunk_grant}, not nothing against the \
+             {floor}-byte floor + {ring}-byte ring"
+        );
+    }
+
+    /// [`super::pin_streamed_fit_rung`] pins the rung of the window the session SERVES, not of the
+    /// raw fit: when the fit holds more than `want`, [`super::preload_ctx`] serves `want`, whose
+    /// room admits a TALLER rung. Pinning the raw fit's shorter rung (often the 128-row floor)
+    /// would pin away the streaming sweep's own choice and cost prefill throughput. The pin is the
+    /// assertion's own state, so deleting it or passing the raw `fit` fails this test.
+    #[test]
+    fn the_streamed_fit_pins_the_served_windows_rung() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 4,
+            n_head: 32,
+            n_kv: 4,
+            head_dim: 128,
+            n_embd: 2048,
+            n_ff: 1024,
+            ..Default::default()
+        };
+        let ec = EngineConfig::default();
+        let align = super::KvAlign::NONE;
+        let vram = infr_vulkan::VramInfo {
+            total: 5 << 30,
+            available: 5 << 30,
+            live: true,
+            uma: false,
+            limited_from: None,
+        };
+        let ub = super::ubatch_rows(&ec);
+        assert_eq!(ub, 1024, "the default chunk");
+        let terms_at = |ctx: usize, ubatch: usize| {
+            super::kv_bytes_estimate_fmt(
+                &cfg,
+                ctx,
+                super::placement_ring(&cfg, &ec, DType::F16, DType::F16),
+                ubatch,
+                align,
+                DType::F16,
+                DType::F16,
+            ) + super::dense_act_reserve_at(&cfg, ctx, ubatch)
+                + super::stream_layer_major_bytes(&cfg, &ec, ctx, ubatch)
+        };
+        // A room that holds `want` at 512 rows and not at the session's chunk, and a fit above
+        // `want` that only holds at a shorter rung still.
+        let (want, fit) = (2048usize, 4096usize);
+        assert!(fit > want, "the shape must make the fit exceed the window");
+        let held = vram.alloc_room() - terms_at(want, 512);
+        let want_rung = super::dense_stream_fit_rung(
+            &cfg,
+            &ec,
+            held,
+            want,
+            &vram,
+            align,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("the served window holds at a rung");
+        assert_eq!(want_rung, 512, "the rung the served window admits");
+        let fit_rung = super::dense_stream_fit_rung(
+            &cfg,
+            &ec,
+            held,
+            fit,
+            &vram,
+            align,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("the fit holds at a shorter rung");
+        assert!(
+            fit_rung < want_rung,
+            "the shape must make the rungs disagree ({fit_rung} vs {want_rung})"
+        );
+        assert_ne!(
+            want_rung, ub,
+            "the pinned rung must differ from the default, or a deleted pin would pass"
+        );
+        assert_eq!(
+            super::pin_streamed_fit_rung(
+                &cfg,
+                &ec,
+                held,
+                fit,
+                want,
+                &vram,
+                align,
+                DType::F16,
+                DType::F16,
+            ),
+            Some(want_rung),
+            "the served window's rung, not the raw fit's {fit_rung}"
+        );
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            want_rung,
+            "the served window's rung is the one pinned"
+        );
+    }
+
+    /// The split the pre-load spill check runs prices the footprint the refusal retake took, and
+    /// the reserve the way the re-clamp prices it: a load whose layers stream holds the
+    /// layer-major residual stream back, so the same device room seats less of the cache in VRAM.
+    /// A window whose streamed footprint leaves it wholly in VRAM is admitted; the resident
+    /// footprint (what the check used to price for every model) spills the whole cache to the host
+    /// and is refused, and so is a streamed footprint that leaves too little.
+    ///
+    /// This drives `spill_split_held` and `refuse_unhostable_kv` directly, so it guards the split's
+    /// `held`/`streamed` arithmetic and NOT the wiring in `SeamModel::preload_spill_split`, which
+    /// needs a `SeamModel` and a backend to reach.
+    #[test]
+    fn a_spills_split_prices_the_retake_footprint() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 4,
+            n_head: 8,
+            n_kv: 4,
+            head_dim: 128,
+            n_embd: 512,
+            n_ff: 1024,
+            ..Default::default()
+        };
+        let mut ec = EngineConfig::default();
+        ec.kv.overflow = true;
+        let align = super::KvAlign::NONE;
+        let ctx = 4096usize;
+        let ub = super::spill_ubatch(&ec);
+        let cache = super::kv_bytes_estimate_fmt(
+            &cfg,
+            ctx,
+            super::placement_ring(&cfg, &ec, DType::F16, DType::F16),
+            ub,
+            align,
+            DType::F16,
+            DType::F16,
+        );
+        assert_eq!(cache, 32 << 20, "4 layers x 2 sides x 4096 rows x 512 x 2B");
+        let reserve_streamed = super::kv_spill_reserve(&cfg, &ec, ctx, ub, true);
+        let reserve_resident = super::kv_spill_reserve(&cfg, &ec, ctx, ub, false);
+        assert_eq!(
+            reserve_streamed - reserve_resident,
+            super::stream_layer_major_bytes(&cfg, &ec, ctx, ub),
+            "the streamed reserve holds the layer-major prefill back, as the re-clamp does"
+        );
+        let room = 512 << 20;
+        let host_free = Some(64 << 20);
+        let split = |weights: u64, streamed: bool| {
+            super::spill_split_held(
+                &cfg,
+                &ec,
+                ctx,
+                1,
+                align,
+                DType::F16,
+                DType::F16,
+                room,
+                weights,
+                0,
+                streamed,
+            )
+        };
+        let admit = |s: super::KvSplit| {
+            super::refuse_unhostable_kv(ctx, s, host_free, 0, DType::F16, DType::F16)
+        };
+        // The streamed footprint leaves room for the whole cache in VRAM: admitted.
+        let streamed = split(128 << 20, true);
+        assert_eq!(
+            streamed.vram, cache,
+            "the streamed footprint seats the whole cache"
+        );
+        assert_eq!(streamed.host, 0, "nothing spills to the host");
+        admit(streamed).expect("the streamed footprint's spill fits the host");
+        // The resident footprint, which the check used to price regardless: the room is gone and
+        // the whole cache spills — more than the 64 MiB host can spare.
+        let resident = split(room - (16 << 20), false);
+        assert_eq!(resident.vram, 0, "the resident footprint leaves no room");
+        assert_eq!(resident.host, cache, "the whole cache spills");
+        admit(resident).expect_err("a host with no spare bytes cannot seat the spill");
+        // A streamed footprint too heavy for its own reserve: 16 MiB of the cache stay in VRAM and
+        // the other 16 MiB spill, which the host still cannot spare.
+        let tight = split(room - reserve_streamed - (16 << 20), true);
+        assert_eq!(tight.vram, 16 << 20, "four of the eight cache buffers fit");
+        assert_eq!(tight.host, cache - (16 << 20), "the rest spills");
+        admit(tight).expect_err("the tighter streamed footprint still cannot spill");
+        // The same split is admitted once the host has room for it: the spill, not the footprint,
+        // is what the check refuses on.
+        super::refuse_unhostable_kv(ctx, tight, Some(2 << 30), 0, DType::F16, DType::F16)
+            .expect("2 GiB of host seats a 16 MiB spill");
+    }
+
+    /// Placement's streaming budget and the streamed default-context fit hold back the same bytes,
+    /// so a window the fit admits is one the post-load re-clamp keeps: at the fitted context the
+    /// grant, less the ring the pager allocates, still holds the pools' slot floor. Before the
+    /// alignment the budget priced the resident half at its raw footprint, omitted the upload
+    /// staging and the re-clamp's reserve, and took only `ring_bytes` of the ring — so it spent
+    /// bytes the fit had kept, and a pool slot wider than half the configured ring made the pager
+    /// allocate more ring than the budget had subtracted.
+    #[test]
+    fn the_streaming_budget_leaves_the_fitted_context_its_room() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 4,
+            n_head: 8,
+            n_kv: 4,
+            head_dim: 128,
+            n_embd: 512,
+            n_ff: 1024,
+            ..Default::default()
+        };
+        let ec = EngineConfig::default();
+        let align = super::KvAlign::NONE;
+        let vram = infr_vulkan::VramInfo {
+            total: 8 << 30,
+            available: 8 << 30,
+            live: true,
+            uma: false,
+            limited_from: None,
+        };
+        // The resident half and the stream arenas, as `dense_stream_resident_held` and
+        // `dense_stream_load_held` price them; stated rather than estimated, so the room the fit
+        // leaves is what a load committing exactly these bytes leaves.
+        let resident = 1 << 30;
+        let staging = 128 << 20;
+        // One narrow and one wide pool. The wide slot exceeds half of what `ring_bytes` prices at
+        // the arena floor, so the ring the pager allocates is two slots, not the configured
+        // fraction.
+        let pools = vec![(DType::Q4K, 32 << 20, 8), (DType::F16, 400 << 20, 2)];
+        let floor = super::dense_stream_floor(&pools);
+        let max_slot = super::dense_stream_max_slot(&pools);
+        let ring = super::pager_ring_over(floor, ec.paging.ring, max_slot);
+        assert_eq!(ring, 2 * max_slot, "the wide slot sets the ring");
+        let configured = infr_core::pager::ring_bytes(floor, ec.paging.ring) as u64;
+        assert!(
+            ring > configured,
+            "the widening is not exercised: {ring} vs a configured {configured}"
+        );
+        let held = resident
+            + super::with_preload_weight_overhead(floor + ring)
+            + staging
+            + super::POST_KV_DEVICE_RESERVE;
+        let fit =
+            super::dense_stream_fit_ctx(&cfg, &ec, held, &vram, align, DType::F16, DType::F16)
+                .expect("an attention model");
+        assert!(fit >= super::MIN_SESSION_CTX, "a fit of {fit} tokens");
+        // The rung the fit priced, as `streamed_preload_fit` pins it.
+        let rung = super::dense_stream_fit_rung(
+            &cfg,
+            &ec,
+            held,
+            fit,
+            &vram,
+            align,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("the fit holds at a rung");
+        // The grant placement computes at the window the clamp opened.
+        let grant = super::dense_stream_budget_at(
+            &cfg,
+            &ec,
+            resident,
+            staging,
+            &vram,
+            fit,
+            rung,
+            align,
+            DType::F16,
+            DType::F16,
+        );
+        // The pager spends it: its upload ring first, then the arenas down to their floor. A
+        // grant below the ring plus the floor leaves the pager at that floor, as the MoE pager
+        // does, and the re-clamp walks the ladder again.
+        let ring_grant = super::pager_ring_bytes(grant, ec.paging.ring, max_slot);
+        assert_eq!(
+            ring_grant,
+            2 * max_slot,
+            "the pager allocates two wide slots at this grant, not the configured fraction"
+        );
+        assert!(
+            grant.saturating_sub(ring_grant) >= floor,
+            "the fit admitted {fit} tokens, but its {grant}-byte grant less a {ring_grant}-byte \
+             ring leaves less than the {floor}-byte floor"
+        );
+        // A budget priced the old way — the configured ring, unwidened — differs at this grant.
+        let unwidened = infr_core::pager::ring_bytes(grant, ec.paging.ring) as u64;
+        assert!(
+            unwidened < ring_grant,
+            "a stale budget would not differ here: {unwidened} vs {ring_grant}"
+        );
+        let streamed_total = grant.max(floor + ring_grant);
+        // What the re-clamp measures with those resident, less its own reserve.
+        let budget =
+            vram.alloc_room() - resident - staging - streamed_total - super::POST_KV_DEVICE_RESERVE;
+        let served = super::kv_fit_ctx_in_budget(
+            &cfg,
+            &ec,
+            budget,
+            &super::ubatch_candidates(&ec),
+            align,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("an attention model");
+        assert!(
+            served >= fit,
+            "the fit admitted {fit} tokens, the re-clamp keeps {served}: the streaming budget \
+             spent the room the fit reserved for the cache"
+        );
+    }
+
+    /// `with_preload_weight_overhead` and `net_of_preload_weight_overhead` are exact inverses at
+    /// the byte: every allocation `x` round-trips through `net(with(x)) == x`, one byte less never
+    /// admits `x`, and `with(net(b)) <= b` never exceeds the raw budget.
+    #[test]
+    fn preload_weight_overhead_and_net_budget_are_exact_inverses() {
+        let mut samples: Vec<u64> = (0..=64).collect();
+        samples.extend([
+            1 << 20,
+            (1 << 20) + 1,
+            (1 << 20) + 13,
+            128 << 20,
+            1 << 30,
+            16_350 * (1 << 20),
+            17_340 * (1 << 20),
+        ]);
+        for &x in &samples {
+            let gross = super::with_preload_weight_overhead(x);
+            assert_eq!(
+                super::net_of_preload_weight_overhead(gross),
+                x,
+                "round-trip failed for x={x} (gross={gross})"
+            );
+            if x > 0 {
+                assert!(
+                    super::net_of_preload_weight_overhead(gross - 1) < x,
+                    "one byte short of gross={gross} still admitted x={x}"
+                );
+            }
+            assert!(
+                super::with_preload_weight_overhead(super::net_of_preload_weight_overhead(x)) <= x,
+                "net budget {x} overdrew itself when overhead was added back"
+            );
+        }
+    }
+
+    /// A near-ceiling MoE model like Qwen3-30B-A3B Q4_K_M (17.3 GiB weights) at 32k context on a
+    /// 24 GiB card (RX 7900 XTX under Windows WDDM) must page experts rather than over-committing
+    /// all 48 layers resident and letting `reclamp_ctx_to_live_room` clamp context below 32k; and
+    /// the pager grant itself must hold back the pre-load overhead so the post-load live room
+    /// still serves all 32,784 tokens even after real arena tails and driver memory overhead. At
+    /// shallow/medium contexts (4k, 16k) on the same card the experts still stay 100% resident.
+    #[test]
+    fn near_ceiling_moe_at_32k_pages_experts_instead_of_overcommitting_resident() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        // Qwen3-30B-A3B geometry (48 layers, 32 Q heads, 4 KV heads, head_dim 128, 128E / top-8).
+        let cfg = Config {
+            n_layer: 48,
+            n_head: 32,
+            n_kv: 4,
+            head_dim: 128,
+            n_embd: 2048,
+            n_ff: 6144,
+            moe: Some(test_moe(128, 8, 768)),
+            ..Default::default()
+        };
+        let ec = EngineConfig::default();
+        let (ctx, ub) = (32768usize, 256usize);
+        let f16 = (DType::F16, DType::F16);
+        // Weights that make a resident session land EXACTLY on the ceiling (KV + reserve priced
+        // from the shared primitives, weights = whatever is left of the ceiling).
+        let kv_and_act = super::dense_resident_need(
+            &cfg,
+            &EngineConfig::default(),
+            0,
+            ctx,
+            true,
+            ub,
+            f16.0,
+            f16.1,
+        );
+        let exact = XTX_ROOM - kv_and_act;
+        let fits = |w: u64| super::dense_placement_fits(&cfg, &ec, w, &vram, ctx, ub, f16.0, f16.1);
+        let align = super::KvAlign::NONE;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Qwen3-30B-A3B Q4_K_M footprint: ~0.93 GiB always-resident (~0.99 GiB arena floor),
+        // 16.35 GiB stacked expert banks, 128 MiB staging ring.
+        let resident_floor = 1014 * MIB;
+        let resident_held = super::with_preload_weight_overhead(resident_floor);
+        let experts = 16_742 * MIB; // ~16.35 GiB
+        let staging = 128 * MIB;
+        // 24 GiB RX 7900 XTX under Windows WDDM with desktop running: ~21.05 GiB allocatable room
+        // (21.30 GiB free minus 256 MiB guard headroom). Without the pre-load overhead allowance,
+        // 21.05 - 0.99 - 0.125 - 0.25 - 3.001 - 0.10 = 16.58 GiB >= 16.35 GiB, so placement
+        // wrongly loaded all 48 layers resident and reclamp_ctx_to_live_room clamped 32784 -> 28928.
+        let vram = infr_vulkan::VramInfo {
+            total: 24 * GIB,
+            available: 21 * GIB + 308 * MIB,
+            live: true,
+            uma: false,
+            limited_from: None,
+        };
+        let want_ctx = 32784usize;
+        // 1. At 32k context, placement must NOT keep all experts resident (must page instead).
+        assert_eq!(
+            super::moe_resident_rung(
+                &cfg,
+                &ec,
+                resident_held,
+                staging,
+                experts,
+                &vram,
+                want_ctx,
+                align
+            ),
+            None,
+            "at 32k context near the 24 GiB ceiling, experts must page rather than over-commit \
+             resident and get clamped after the weight load"
+        );
+        // 2. The pager grant leaves enough real VRAM for the driver/arena overhead (~300 MiB) so
+        //    reclamp_ctx_to_live_room still serves all 32,784 tokens without clamping.
+        let ub = super::ubatch_rows(&ec);
+        let (kv, act) = super::moe_kv_and_act_at(&cfg, &ec, want_ctx, ub, align);
+        let pager_grant = super::moe_expert_budget(&vram, resident_held, staging, kv, act)
+            .expect("resident half + 32k KV fit");
+        assert!(
+            pager_grant < experts,
+            "pager grant {pager_grant} must be below full experts {experts}"
+        );
+        // Simulate real post-load VRAM: resident_floor + pager_grant + staging + 300 MiB of real
+        // arena-tail and driver-usage overhead (>2x the measured 0.14 GiB usage overhead on
+        // Qwen3-30B-A3B).
+        let real_driver_and_tails = 300 * MIB;
+        let live_room = vram
+            .alloc_room()
+            .saturating_sub(resident_floor + pager_grant + staging + real_driver_and_tails);
+        let live_budget = live_room.saturating_sub(super::POST_KV_DEVICE_RESERVE);
+        let served = super::kv_fit_ctx_in_budget(
+            &cfg,
+            &ec,
+            live_budget,
+            &super::ubatch_candidates(&ec),
+            align,
+            DType::F16,
+            DType::F16,
+        )
+        .expect("attention model");
+        assert!(
+            served >= want_ctx,
+            "after paging with grant {pager_grant} and {real_driver_and_tails} bytes of real \
+             driver/arena overhead, live room only fits {served} < {want_ctx} tokens"
+        );
+        // 3. At 4k and 16k context on the exact same card, all 48 layers still stay 100% resident.
+        for ctx in [4096usize, 16384] {
+            assert!(
+                super::moe_resident_rung(
+                    &cfg,
+                    &ec,
+                    resident_held,
+                    staging,
+                    experts,
+                    &vram,
+                    ctx,
+                    align
+                )
+                .is_some(),
+                "at {ctx} tokens on 24 GiB, Qwen3-30B-A3B must remain 100% resident"
+            );
+        }
+    }
+
+    /// A mixed-dtype role splits an MoE's expert banks into pools of different slot sizes and
+    /// block counts; when the grant is close to the floors, reserving each pool's floor first keeps
+    /// the arenas inside it. The old split gave every pool a proportional share and lifted the
+    /// below-floor pools afterwards, so the arenas took the grant plus every lifted pool's
+    /// shortfall — hundreds of MiB on a model whose bumped layers leave most pools below their
+    /// floor.
+    #[test]
+    fn moe_pool_floors_do_not_overdraw_the_grant() {
+        const MIB: u64 = 1 << 20;
+        let n_expert = 8usize;
+        // One narrow layer of Gate and five wider layers of Down: the narrow Gate pool's
+        // proportional share falls below its own floor, while the wider Down pool's stays above
+        // it — so the old clamp lifted Gate and overran the grant.
+        let pools = vec![
+            (infr_vulkan::pager::Role::Gate, 18 * MIB as usize, n_expert),
+            (
+                infr_vulkan::pager::Role::Down,
+                20 * MIB as usize,
+                5 * n_expert,
+            ),
+        ];
+        let floor: u64 = pools
+            .iter()
+            .map(|&(_, sb, _)| n_expert as u64 * sb as u64)
+            .sum();
+        for budget in [floor, floor + 100 * MIB] {
+            let slots = super::moe_pool_slots(&pools, n_expert, budget);
+            let committed: u64 = pools
+                .iter()
+                .zip(&slots)
+                .map(|(&(_, sb, _), &n)| sb as u64 * n as u64)
+                .sum();
+            assert!(
+                committed <= budget,
+                "{committed} bytes committed from a {budget}-byte grant: {slots:?} slots"
+            );
+            assert!(
+                slots
+                    .iter()
+                    .zip(&pools)
+                    .all(|(&n, &(_, _, nb))| n >= n_expert.min(nb).max(1) && n <= nb),
+                "a pool outside its floor..=blocks: {slots:?}"
+            );
+        }
+        assert_eq!(
+            super::moe_pool_slots(&pools, n_expert, floor),
+            vec![n_expert, n_expert],
+            "a grant at the floor total leaves every pool at its floor"
+        );
+        // The excess above the floors still gets spent, on the pool with room for it.
+        let slots = super::moe_pool_slots(&pools, n_expert, floor + 100 * MIB);
+        assert!(
+            slots[1] > n_expert,
+            "the wider pool did not grow from the excess: {slots:?}"
+        );
+    }
+
+    /// A dense pool's slot floor is two slots where it has the blocks for them (so the next block's
+    /// upload overlaps the previous block's dispatch) and one otherwise; the floor total is that per
+    /// pool, in bytes, and never more than the pools' own bytes. The exact value separates it from
+    /// a one-slot-per-pool floor (which would serialize the pool) and from a whole-pool arena.
+    #[test]
+    fn dense_pool_floor_is_two_slots_per_pool() {
+        const MIB: usize = 1 << 20;
+        // A seven-block pool, a single-block one (`2.min(1)` is why the one-slot case exists), and
+        // a two-block one whose stride makes its two slots the largest term.
+        let pools = vec![
+            (DType::Q4K, 3 * MIB, 7),
+            (DType::F16, 5 * MIB, 1),
+            (DType::Q8_0, 9 * MIB, 2),
+        ];
+        assert_eq!(
+            super::dense_stream_floor(&pools),
+            (2 * 3 * MIB + 5 * MIB + 2 * 9 * MIB) as u64
+        );
+        let total: u64 = pools.iter().map(|&(_, s, nb)| (s * nb) as u64).sum();
+        assert!(
+            super::dense_stream_floor(&pools) <= total,
+            "the floor is a lower bound on the pool bytes"
+        );
+        let budget =
+            |w: u64| super::dense_stream_budget_at(&cfg, &ec, w, &vram, ctx, ub, f16.0, f16.1);
+        assert_eq!(
+            super::dense_stream_floor(&[]),
+            0,
+            "a model with no streamable group has no arena to floor"
+        );
+        // One slot per pool, and every block resident, are both different from the value above.
+        assert_ne!(
+            super::dense_stream_floor(&pools),
+            (3 * MIB + 5 * MIB + 9 * MIB) as u64
+        );
+        assert_ne!(
+            super::dense_stream_floor(&pools),
+            (7 * 3 * MIB + 5 * MIB + 2 * 9 * MIB) as u64
+        );
+    }
+
+    /// `dense_stream_max_slot` is the LARGEST pool stride — the value `DensePagerSession::new`
+    /// floors each of its ring's two halves at — not the first, the last, or a sum; 0 with no pools.
+    #[test]
+    fn dense_max_slot_is_the_largest_pool_stride() {
+        const MIB: usize = 1 << 20;
+        let pools = vec![
+            (DType::F16, 3 * MIB, 4),
+            (DType::Q8_0, 7 * MIB, 2),
+            (DType::Q4K, 5 * MIB, 7),
+        ];
+        assert_eq!(super::dense_stream_max_slot(&pools), (7 * MIB) as u64);
+        assert_eq!(super::dense_stream_max_slot(&[]), 0);
+        // The first and the last pool's strides are both different from the max.
+        assert_ne!(super::dense_stream_max_slot(&pools), (3 * MIB) as u64);
+        assert_ne!(super::dense_stream_max_slot(&pools), (5 * MIB) as u64);
+        // A pool wider than every other one alone sets it.
+        assert_eq!(
+            super::dense_stream_max_slot(&[(DType::F32, 4, 1), (DType::F16, 64, 1)]),
+            64
+        );
+    }
+
+    /// Pools key on `(dtype, stride)`: equal strides of one dtype share a pool in first-seen order
+    /// and take block ids in layer order, while another stride opens its own pool.
+    #[test]
+    fn dense_pools_share_a_pool_per_dtype_and_stride() {
+        let group = |dtype: DType, raw: usize| super::DenseStreamGroup {
+            comps: vec!["blk.0.ffn_down.weight".to_string()],
+            dtype,
+            raw,
+        };
+        let groups = vec![
+            group(DType::F16, 4096),
+            group(DType::F16, 8192),
+            group(DType::F16, 4096),
+        ];
+        let stride = infr_vulkan::linear::dense_stream_slot_stride;
+        let pools = super::dense_stream_pools(&groups);
+        assert_eq!(
+            super::dense_stream_budget_at(
+                &cfg,
+                &chunk_major,
+                exact - (1 << 30),
                 &vram,
                 ctx,
                 ub,
@@ -7165,9 +11907,13 @@ mod seam_helper_tests {
             ),
             1 << 30,
             "paging.layer_major = false takes the residual-stream reserve back off the budget"
+            pools,
+            vec![
+                (DType::F16, stride(DType::F16, 4096), 2),
+                (DType::F16, stride(DType::F16, 8192), 1),
+            ],
+            "equal strides share a pool, first-seen order keeps the ids stable"
         );
-
-        // MoE expert placement: same ceiling, minus the pager's own headroom.
         assert_eq!(
             super::moe_expert_budget(&ec, &vram, 0, 0),
             Some(XTX_ROOM - super::MOE_ACT_HEADROOM)
@@ -7177,10 +11923,39 @@ mod seam_helper_tests {
             super::moe_expert_budget(&ec, &vram, XTX_ROOM + 1, 0),
             None,
             "a dense half past the ceiling is a hard error, not a 256 MiB overdraft"
+            super::dense_stream_plan(&groups, &pools),
+            vec![(0, 0), (1, 0), (0, 1)],
+            "block ids run in layer order within each pool"
         );
+    }
+
+    /// The paged fit holds back the ring the pager allocates, whose fixed point is over
+    /// `ring_bytes(arena + ring)`, not `ring_bytes` of the arena floor alone. The two differ: at a
+    /// 4 GiB floor the fixed point is over half a GiB of ring, well above the 512 MiB the floor by
+    /// itself prices.
+    #[test]
+    fn the_pager_ring_holdback_is_the_allocated_ring() {
+        let ec = EngineConfig::default();
+        let floor = 4 << 30;
+        // The smallest slot `moe_pool_blocks` can produce, so the ring is its configured fraction.
+        let max_slot = 4;
+        let r = super::pager_ring_over(floor, ec.paging.ring, max_slot);
         assert!(
-            XTX_ROOM < vram.available,
-            "…again a case the raw free figure would have waved through"
+            r > infr_core::pager::ring_bytes(floor, ec.paging.ring) as u64,
+            "the holdback {r} did not grow with the grant"
+        );
+        assert_eq!(
+            r,
+            super::pager_ring_bytes(floor + r, ec.paging.ring, max_slot),
+            "the holdback is not the ring's fixed point"
+        );
+        // A pool slot wider than half the configured ring widens it to two slots.
+        let fitted = infr_core::pager::ring_bytes(256 << 20, ec.paging.ring) as u64;
+        let wide = super::pager_ring_bytes(256 << 20, ec.paging.ring, 200 << 20);
+        assert_eq!(wide, 2 * (fitted / 2).max(200 << 20));
+        assert!(
+            wide > fitted,
+            "the slot did not widen the ring: {wide} vs {fitted}"
         );
     }
 
@@ -7400,6 +12175,48 @@ mod seam_helper_tests {
         };
         ec
     }
+    /// A host with memory to spare for any cache these tests spill, handed to the re-clamp in
+    /// place of the machine's own reading: what is under test is the device-side rule, and a
+    /// runner short of memory would otherwise be refused by [`super::refuse_unhostable_kv`].
+    const ROOMY_HOST: Option<u64> = Some(1 << 40);
+
+    /// A `Backend` that reports nothing but a name and a live allocation budget — enough to drive
+    /// [`super::reclamp_ctx_to_live_room`], which touches no other method. `room: None` stands in
+    /// for the CPU/Metal backends, which have no budget to report.
+    struct RoomOnly {
+        room: Option<u64>,
+        name: &'static str,
+        /// Whether it reports its weights streamed (`Backend::dense_paged`).
+        streamed: bool,
+        /// Whether it reports the KV spill armed (`Backend::kv_spill_armed`).
+        armed: bool,
+    }
+
+    impl RoomOnly {
+        /// A backend no KV-format pin applies to.
+        fn new(room: Option<u64>) -> Self {
+            Self {
+                room,
+                name: "room-only",
+                streamed: false,
+                armed: false,
+            }
+        }
+
+        /// A backend named as Vulkan, whose runner reads a q8_0 pin (`kv_ladder_fmts`).
+        fn vulkan(room: u64) -> Self {
+            Self {
+                room: Some(room),
+                name: "vulkan",
+                streamed: false,
+                armed: false,
+            }
+        }
+
+        /// This backend with the spill armed or not.
+        fn armed(self, armed: bool) -> Self {
+            Self { armed, ..self }
+        }
 
     fn vram_window(bytes: Option<u64>) -> infr_core::config::WindowEntry {
         infr_core::config::WindowEntry {
@@ -8124,6 +12941,119 @@ mod seam_helper_tests {
 
     /// An explicit `--ctx` is compared against that window, not the minimum: refused only when
     /// the reserve alone is what pulls the fit under it.
+    /// Plan 15 R0, the order system RAM is priced in for a streamed session whose cache spills
+    /// whole, through the function the dense placement prices it with ([`super::price_host_tier`]):
+    /// the spill first, then the weights' host tier from what it leaves, then the spill checked
+    /// beside the arena that tier is built with, all against one reading. 8 GiB available leaves 4
+    /// to spare; 6 GiB of weights page in 64 MiB blocks. An automatic tier beside a 3 GiB spill
+    /// takes the 1 GiB left and both load, where a tier sized first would take all 4. A spill past
+    /// the spare is refused, naming its size and the tier's. An explicit tier keeps exactly its
+    /// size, and a spill that does not fit beside it is refused naming both.
+    #[test]
+    fn a_spilled_cache_is_priced_before_the_weights_host_tier() {
+        use infr_core::hostmem::ArenaPlan;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let available = Some(8 * GIB);
+        let classes = [(64 * MIB as usize, 96usize)];
+        let auto = EngineConfig::default();
+        let fixed = |b: u64| {
+            let mut ec = EngineConfig::default();
+            ec.paging.dram = Some(infr_core::SizeSpec::Bytes(b));
+            ec
+        };
+        let price = |ec: &EngineConfig, host: u64| {
+            let spill = super::StreamedSpill {
+                ctx: 4096,
+                split: super::KvSplit { vram: 0, host },
+                k_fmt: DType::F16,
+                v_fmt: DType::F16,
+            };
+            super::price_host_tier(ec, available, false, &classes, Some(spill))
+        };
+        let priced = price(&auto, 3 * GIB).expect("a 3 GiB spill beside an automatic tier");
+        assert_eq!(
+            (priced.plan, priced.arena, priced.kv_spill_host),
+            (ArenaPlan::Take(GIB), GIB, 3 * GIB)
+        );
+        assert_eq!(priced.slots, vec![16]);
+        // The spill uses all of the spare: the tier steps aside, and the spill still loads.
+        let priced = price(&auto, 4 * GIB).expect("a spill of the whole spare");
+        assert_eq!(priced.arena, 0, "{:?}", priced.plan);
+        let msg = price(&auto, 4 * GIB + 1)
+            .expect_err("a spill past the spare")
+            .to_string();
+        assert!(
+            msg.contains("4.00 GiB of its") && msg.contains("0.00 GiB the weights' host tier"),
+            "{msg}"
+        );
+        // An explicit tier keeps its size beside a spill that fits with it, and one that does not.
+        let priced = price(&fixed(GIB), 3 * GIB).expect("a 3 GiB spill beside a 1 GiB tier");
+        assert_eq!((priced.plan, priced.arena), (ArenaPlan::Take(GIB), GIB));
+        let msg = price(&fixed(2 * GIB), 3 * GIB)
+            .expect_err("a spill beside a 2 GiB tier")
+            .to_string();
+        assert!(
+            msg.contains("3.00 GiB of its")
+                && msg.contains("2.00 GiB the weights' host tier")
+                && msg.contains("INFR_DRAM_CACHE"),
+            "{msg}"
+        );
+        // No spill: the tier takes the half rule's whole spare.
+        let priced = super::price_host_tier(&auto, available, false, &classes, None)
+            .expect("no spill to refuse");
+        assert_eq!(
+            (priced.plan, priced.arena),
+            (ArenaPlan::Take(4 * GIB), 4 * GIB)
+        );
+    }
+
+    /// The post-load check credits the spill placement priced against its own reading
+    /// ([`super::refuse_unpriced_kv`]): placement read 8 GiB and sized an automatic tier of 1 GiB
+    /// beside a 3 GiB spill, leaving exactly the spill. A later reading 64 MiB lower refuses that
+    /// spill when it is checked whole, and loads it when the priced part is credited, as it does a
+    /// smaller one; growth past the priced part is checked on the later reading, with the tier and
+    /// the priced part held: none fits beside that lower reading, and on a reading of 10 GiB, which
+    /// leaves 1 GiB, a spill 1 GiB past the priced one loads and a byte more is refused, naming the
+    /// part beyond the priced one.
+    #[test]
+    fn the_post_load_check_credits_the_spill_placement_priced() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let (k, v) = (DType::F16, DType::F16);
+        let (tier, priced) = (GIB, 3 * GIB);
+        let lower = Some(8 * GIB - 64 * MIB);
+        let split = |host| super::KvSplit { vram: 0, host };
+        let check = |host, free, credit| {
+            super::refuse_unpriced_kv(4096, split(host), free, tier, credit, k, v)
+        };
+        assert!(
+            super::refuse_unhostable_kv(4096, split(priced), lower, tier, k, v).is_err(),
+            "the later reading alone must refuse, or this tests nothing"
+        );
+        assert!(check(priced, lower, priced).is_ok());
+        assert!(check(priced - GIB, lower, priced).is_ok());
+        assert!(check(priced + 1, lower, priced).is_err());
+        assert!(check(priced, lower, 0).is_err());
+        let higher = Some(10 * GIB);
+        assert!(check(priced + GIB, higher, priced).is_ok());
+        let msg = check(priced + GIB + 1, higher, priced)
+            .expect_err("a spill past what the later reading leaves")
+            .to_string();
+        assert!(
+            msg.contains("4.00 GiB of its")
+                && msg.contains("3.00 GiB of it was priced")
+                && msg.contains("1.00 GiB beyond that"),
+            "{msg}"
+        );
+        // No probe refuses nothing.
+        assert!(check(priced + GIB, None, 0).is_ok());
+    }
+
+    /// The post-load rule, case by case: a window is never cut below the minimum —
+    /// `MIN_SESSION_CTX`, or the window itself when it asked for less — and below it the q8_0 cache
+    /// is tried (only then), then the spill, then the refusal. An explicit window is kept as asked
+    /// whatever fits: served without the spill armed, spilled with it when it does not fit.
     #[test]
     fn an_explicit_ctx_is_priced_against_the_pages_reserve() {
         let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
@@ -8542,6 +13472,374 @@ mod seam_helper_tests {
 
     /// The pre-load floor must never price more than any cache the runner can still settle on —
     /// that is what lets the refuse rung read it before a weight is loaded.
+    /// A qwen35 model in miniature: DeltaNet layers with a full-attention layer after them.
+    fn qwen35_small() -> Config {
+        Config {
+            n_layer: 4,
+            n_embd: 64,
+            n_head: 4,
+            n_kv: 2,
+            head_dim: 16,
+            qwen35: true,
+            full_attn_interval: 4,
+            ssm_d_conv: 4,
+            ssm_d_inner: 64,
+            ssm_d_state: 16,
+            ssm_n_group: 2,
+            ssm_dt_rank: 4,
+            ..Default::default()
+        }
+    }
+
+    /// Every KV geometry family the sizing tests cover, by name: recurrent state beside attention
+    /// (qwen35; LFM3's short convolutions around a sliding-window layer), sliding-window rings
+    /// (gemma3), MLA with and without the lightning indexer's cache, DeepSeek V4's shared K/V row
+    /// and compressed tiers, and plain attention.
+    fn kv_families() -> Vec<(&'static str, Config)> {
+        let lfm3 = Config {
+            n_layer: 3,
+            n_embd: 64,
+            n_head: 4,
+            n_kv: 2,
+            head_dim: 16,
+            lfm3: true,
+            shortconv_layers: vec![true, false, true],
+            shortconv_l_cache: 4,
+            swa_window: 4,
+            ..Default::default()
+        };
+        let deepseek32 = Config {
+            deepseek32: true,
+            indexer_head_size: 128,
+            ..deepseek_v2_lite_kv()
+        };
+        let deepseek4 = Config {
+            n_layer: 5,
+            n_embd: 4096,
+            n_head: 64,
+            n_kv: 1,
+            head_dim: 512,
+            swa_window: 128,
+            indexer_head_size: 128,
+            compress_ratios: vec![0, 0, 4, 128, 4],
+            deepseek4: true,
+            ..Default::default()
+        };
+        vec![
+            ("qwen35", qwen35_small()),
+            ("lfm3", lfm3),
+            ("gemma3 ring", gemma3_12b()),
+            ("mla", deepseek_v2_lite_kv()),
+            ("mla + indexer", deepseek32),
+            ("deepseek4", deepseek4),
+            ("plain", qwen3_14b()),
+        ]
+    }
+
+    /// Bytes the runner's cold init allocates for one slot, summed from the allocation sites' own
+    /// sizers: each layer's two buffers and a V4 layer's compressed buffers.
+    fn cold_init_bytes(
+        cfg: &Config,
+        ctx: usize,
+        ring: bool,
+        ubatch: usize,
+        row_align: usize,
+        k_fmt: DType,
+        v_fmt: DType,
+    ) -> usize {
+        (0..cfg.n_layer)
+            .map(|l| {
+                let (k, v) =
+                    super::kv_layer_alloc_bytes(cfg, l, ctx, ring, ubatch, row_align, k_fmt, v_fmt);
+                let comp: usize = super::dsv4_comp_bufs(cfg, l, ctx, k_fmt)
+                    .iter()
+                    .map(super::Dsv4CompBuf::bytes)
+                    .sum();
+                k + v + comp
+            })
+            .sum()
+    }
+
+    /// Bytes of a slot's recurrent-state snapshot, from the config alone: a second f32 copy of
+    /// every recurrent layer's two state buffers.
+    fn snapshot_bytes(cfg: &Config) -> usize {
+        (0..cfg.n_layer)
+            .filter_map(|l| cfg.recurrent_state_elems(l))
+            .map(|(k, v)| (k + v) * 4)
+            .sum()
+    }
+
+    /// The estimate is the sum of what a slot allocates, for any geometry: each layer's two cache
+    /// buffers as the runner and `SeamKv::fork` size them (`kv_layer_alloc_bytes`), a V4
+    /// compressed layer's buffers as `alloc_dsv4_comp_bufs` sizes them, and a second copy of each
+    /// recurrent layer's state for its snapshot, every buffer rounded up to the allocator's byte
+    /// alignment. Seeded draws over [`kv_families`], contexts, chunk heights, row and byte
+    /// alignments and per-side formats. An estimate that pads a row, drops the snapshot or rounds
+    /// a sum instead of each buffer differs from the sum.
+    #[test]
+    fn kv_estimate_is_the_sum_of_the_slot_allocations() {
+        let formats = [
+            DType::F16,
+            DType::Q8_0,
+            DType::F32,
+            DType::Q4_0,
+            DType::Turbo3,
+        ];
+        // No rounding; a word; the integrated GPU's 4 KiB pages; 2 MiB pages from 2 MiB with 4
+        // KiB below and a cost per allocation.
+        let costs = [
+            super::KvAllocCost::IDENTITY,
+            super::KvAllocCost::new(16, 16, u64::MAX, 0),
+            super::KvAllocCost::new(4096, 4096, 2 << 20, 0),
+            super::KvAllocCost::new(4096, 2 << 20, 2 << 20, 512),
+        ];
+        let mut rng = infr_core::pager::shapes::XorShift64::new(0x5eed_4b56);
+        let (mut recurrent, mut ringed, mut compressed, mut mixed, mut rounded) = (0, 0, 0, 0, 0);
+        for (name, cfg) in &kv_families() {
+            for _ in 0..200 {
+                let ctx = match rng.below(4) {
+                    0 => rng.below(3),
+                    1 => 1 + rng.below(200),
+                    _ => 1 + rng.below(1 << 18),
+                };
+                let ring = rng.below(2) == 1;
+                let ubatch = [8, 128, 512, 1024][rng.below(4)];
+                let align = super::KvAlign {
+                    rows: [1, 16, 64][rng.below(3)],
+                    commit: costs[rng.below(costs.len())],
+                };
+                let k_fmt = formats[rng.below(formats.len())];
+                let v_fmt = formats[rng.below(formats.len())];
+                let committed = |b: usize| align.commit.committed(b as u64) as usize;
+                let mut want = 0usize;
+                let mut pairs = Vec::new();
+                for l in 0..cfg.n_layer {
+                    let (k, v) = super::kv_layer_alloc_bytes(
+                        cfg, l, ctx, ring, ubatch, align.rows, k_fmt, v_fmt,
+                    );
+                    pairs.push((k, v));
+                    want += committed(k) + committed(v);
+                    rounded += usize::from(committed(k) != k || committed(v) != v);
+                    if cfg.is_recurrent_layer(l) {
+                        want += committed(k) + committed(v);
+                        recurrent += 1;
+                    }
+                    let comp = super::dsv4_comp_bufs(cfg, l, ctx, k_fmt);
+                    compressed += comp.len();
+                    want += comp.iter().map(|b| committed(b.bytes())).sum::<usize>();
+                    ringed += usize::from(
+                        super::kv_rows_at(cfg, l, ctx, ring, ubatch, align.rows)
+                            < ctx.next_multiple_of(align.rows),
+                    );
+                }
+                mixed += usize::from(k_fmt != v_fmt);
+                // The runner's cold init allocates its K/V pairs from the head of this list.
+                let init: Vec<(usize, usize)> =
+                    super::kv_init_allocs(cfg, ctx, ring, ubatch, align.rows, k_fmt, v_fmt)
+                        .collect();
+                assert_eq!(
+                    &init[..cfg.n_layer],
+                    &pairs[..],
+                    "{name}: the pairs lead the list"
+                );
+                assert_eq!(
+                    super::kv_bytes_estimate_fmt(cfg, ctx, ring, ubatch, align, k_fmt, v_fmt),
+                    want as u64,
+                    "{name}: ctx {ctx}, ring {ring}, chunk {ubatch}, {align:?}, {k_fmt:?}/{v_fmt:?}"
+                );
+            }
+        }
+        assert!(
+            recurrent > 0 && ringed > 0 && compressed > 0 && mixed > 0 && rounded > 0,
+            "the draws missed a family: {recurrent} recurrent layers, {ringed} ringed, \
+             {compressed} compressed buffers, {mixed} mixed-format draws, {rounded} rounded layers"
+        );
+    }
+
+    /// Each side is sized in its own format, by hand. `INFR_KV_TYPE_K=q8_0` with V at f16 on a
+    /// plain layer of 2 KV heads x 64: at 1000 rows, K is 128 000 elements in 34-byte blocks of
+    /// 32 and V is 128 000 f16. At a row alignment of 16 the rows are 1008; on an MLA model with
+    /// the indexer cache the two sides also differ in width (576 and 128 elements), so a swap of
+    /// the formats changes the estimate too. A byte alignment rounds each buffer, not their sum.
+    #[test]
+    fn kv_sizes_price_each_side_in_its_own_format() {
+        let plain = Config {
+            n_layer: 1,
+            n_embd: 256,
+            n_head: 4,
+            n_kv: 2,
+            head_dim: 64,
+            ..Default::default()
+        };
+        let (k8, v16) = (DType::Q8_0, DType::F16);
+        assert_eq!(
+            super::kv_layer_alloc_bytes(&plain, 0, 1000, false, 512, 1, k8, v16),
+            (136_000, 256_000)
+        );
+        assert_eq!(
+            super::kv_bytes_estimate_fmt(&plain, 1000, false, 512, super::KvAlign::NONE, k8, v16),
+            392_000
+        );
+        let page = super::KvAlign {
+            rows: 1,
+            commit: super::KvAllocCost::new(4096, 4096, u64::MAX, 0),
+        };
+        assert_eq!(
+            super::kv_bytes_estimate_fmt(&plain, 1000, false, 512, page, k8, v16),
+            139_264 + 258_048
+        );
+        // Classes and a cost per allocation: K (136 000 B) is below a 200 000-byte boundary and
+        // rounds to 4 KiB, V (256 000 B) is above it and rounds to 64 KiB (262 144), and each
+        // buffer adds 100 bytes.
+        let classes = super::KvAlign {
+            rows: 1,
+            commit: super::KvAllocCost::new(4096, 65_536, 200_000, 100),
+        };
+        assert_eq!(
+            super::kv_bytes_estimate_fmt(&plain, 1000, false, 512, classes, k8, v16),
+            139_264 + 100 + 262_144 + 100
+        );
+        assert_eq!(
+            super::kv_layer_alloc_bytes(&plain, 0, 1000, false, 512, 16, k8, v16),
+            (137_088, 258_048)
+        );
+        let mla = Config {
+            deepseek32: true,
+            indexer_head_size: 128,
+            ..deepseek_v2_lite_kv()
+        };
+        let rows16 = super::KvAlign {
+            rows: 16,
+            commit: super::KvAllocCost::IDENTITY,
+        };
+        // Per layer: 1008 x 576 q8_0 = 616 896 bytes of K, 1008 x 128 f16 = 258 048 of V.
+        assert_eq!(
+            super::kv_bytes_estimate_fmt(&mla, 1000, false, 512, rows16, k8, v16),
+            27 * (616_896 + 258_048)
+        );
+    }
+
+    /// The MoE expert-placement budget holds back the KV cache the runner will allocate, so it
+    /// prices the (K, V) pair the runner resolved — not one format for both sides. Pricing a
+    /// single format is wrong in both directions: an explicit `INFR_KV_TYPE_K/_V=f32` pair
+    /// allocates 4 B/elem but reserved 2, so the expert arena is sized against a cache twice the
+    /// real one and the over-commit lands on the alloc-time VRAM guard; an explicit q8_0 pair
+    /// allocates ~1.06 B/elem but reserved 2, paging experts for room the cache never took.
+    ///
+    /// One plain layer of 2 KV heads x 64 is 128 elements a side, and at 1000 rows with no
+    /// rounding: f16 256 000 B a side, f32 512 000, q8_0 4000 blocks x 34 = 136 000.
+    ///
+    /// The estimate reads the placement's auto-q8 pin as the runner does, from the scope in
+    /// force, so each half runs in a scope of its own: one with no pin, one with the pin set,
+    /// where an unset pair is the q8_0 pair a Vulkan session allocates.
+    #[test]
+    fn moe_budget_prices_the_kv_pair_the_runner_allocates() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let cfg = Config {
+            n_layer: 1,
+            n_embd: 256,
+            n_head: 4,
+            n_kv: 2,
+            head_dim: 64,
+            ..Default::default()
+        };
+        let (ctx, ub) = (1000usize, 512usize);
+        let pair = |k: Option<DType>, v: Option<DType>| EngineConfig {
+            kv: infr_core::config::KvCfg {
+                type_k: k,
+                type_k_specified: k.is_some(),
+                type_v: v,
+                type_v_specified: v.is_some(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // The MoE binder's own budget term, which the expert placement subtracts.
+        let estimate = |ec: &EngineConfig| {
+            super::moe_kv_estimate(&cfg, ec, ctx, false, ub, super::KvAlign::NONE)
+        };
+        assert_eq!(estimate(&pair(None, None)), 512_000, "f16, both sides");
+        assert_eq!(
+            estimate(&pair(Some(DType::F32), Some(DType::F32))),
+            1_024_000,
+            "f32 prices 4 B/elem on both sides"
+        );
+        assert_eq!(
+            estimate(&pair(Some(DType::Q8_0), Some(DType::Q8_0))),
+            272_000,
+            "q8_0 prices 34 B per 32 elems, ~half of f16"
+        );
+        assert_eq!(
+            estimate(&pair(Some(DType::Q8_0), None)),
+            392_000,
+            "an explicit K alone leaves V at f16"
+        );
+
+        let _pinned = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        super::pin_kv_auto_q8();
+        assert!(super::kv_auto_q8());
+        assert_eq!(
+            estimate(&pair(None, None)),
+            272_000,
+            "an unset pair under the auto-q8 pin is the q8_0 pair"
+        );
+        assert_eq!(
+            estimate(&pair(Some(DType::F32), Some(DType::F32))),
+            1_024_000,
+            "the pin does not override an explicit pair"
+        );
+    }
+
+    /// The refuse rung's floor is what the runner's cold init allocates and the fit's estimate
+    /// adds the recurrent-state snapshot to it. At the floor's own choices (the cheapest format,
+    /// the ring wherever one is possible, the shortest chunk), for every family: the floor is the
+    /// init's bytes exactly, and the estimate is those plus the snapshot, which only the recurrent
+    /// families have.
+    #[test]
+    fn kv_floor_is_the_cold_init_and_the_estimate_adds_the_snapshot() {
+        let ec = EngineConfig::default();
+        let want = 2048;
+        let ub = super::ubatch_candidates(&ec)
+            .into_iter()
+            .min()
+            .expect("a chunk height");
+        for (name, cfg) in &kv_families() {
+            let ring = super::kv_ring_wanted(cfg, &ec);
+            // Asked for f16, the floor prices q8_0, the cheaper format the runner can fall to.
+            let floor: usize =
+                super::kv_floor_alloc_bytes(cfg, &ec, want, 1, 1, DType::F16, DType::F16)
+                    .iter()
+                    .map(|&(k, v)| k + v)
+                    .sum();
+            let init = cold_init_bytes(cfg, want, ring, ub, 1, DType::Q8_0, DType::Q8_0);
+            assert_eq!(floor, init, "{name}: the floor is the cold init");
+            let snapshot = snapshot_bytes(cfg);
+            assert_eq!(
+                snapshot > 0,
+                matches!(*name, "qwen35" | "lfm3"),
+                "{name}: a snapshot"
+            );
+            let estimate = super::kv_bytes_estimate_fmt(
+                cfg,
+                want,
+                ring,
+                ub,
+                super::KvAlign::NONE,
+                DType::Q8_0,
+                DType::Q8_0,
+            );
+            assert_eq!(
+                estimate,
+                (init + snapshot) as u64,
+                "{name}: the estimate adds the snapshot"
+            );
+        }
+    }
+
+    /// The pre-load floor must never price more than any cache the runner's cold init can still
+    /// allocate — that is what lets the refuse rung read it before a weight is loaded without ever
+    /// refusing a run that would have worked. Every family, both formats the runner falls back to,
+    /// every chunk height placement may settle on, ring on and off, and two row alignments.
     #[test]
     fn kv_floor_never_exceeds_a_cache_the_runner_could_allocate() {
         let cfg = gemma3_12b();
@@ -8599,6 +13897,99 @@ mod seam_helper_tests {
                 0,
                 "B must NOT inherit A's chunk"
             );
+        }
+    }
+
+    /// [`super::repin_ubatch_lower`] lowers a chunk another decision pinned and cannot raise one:
+    /// a taller repin is ignored, so the re-clamp can only buy context with a shorter chunk.
+    #[test]
+    fn repin_ubatch_lower_lowers_and_never_raises() {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let ec = EngineConfig::default();
+        assert_eq!(super::ubatch_rows(&ec), 1024, "nothing pinned");
+        super::pin_ubatch(512);
+        assert_eq!(super::ubatch_rows(&ec), 512, "the sweep's pin");
+        super::repin_ubatch_lower(256);
+        assert_eq!(super::ubatch_rows(&ec), 256, "a lower repin wins");
+        super::repin_ubatch_lower(1024);
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            256,
+            "a taller repin must not raise the chunk"
+        );
+    }
+}
+
+// The integration tests' restatement of the residency arithmetic above, held equal to it here.
+#[cfg(test)]
+#[path = "../../tests/support/placement_room.rs"]
+mod placement_room;
+
+#[cfg(test)]
+mod placement_room_tests {
+    use super::placement_room as restated;
+    use super::Config;
+
+    /// The integration tests price a resident run with `tests/support/placement_room.rs`, which
+    /// restates private items of this module; each must stay what it restates.
+    #[test]
+    fn the_tests_restated_residency_arithmetic_is_the_placements() {
+        assert_eq!(restated::ACT_RESERVE_PAD, super::ACT_RESERVE_PAD);
+        assert_eq!(
+            restated::POST_KV_DEVICE_RESERVE,
+            super::POST_KV_DEVICE_RESERVE
+        );
+        assert_eq!(
+            restated::PRELOAD_WEIGHT_OVERHEAD_DIV,
+            super::PRELOAD_WEIGHT_OVERHEAD_DIV
+        );
+        for bytes in [0u64, 1, 25, 26, 1 << 20, 17_340 * (1 << 20)] {
+            assert_eq!(
+                restated::with_preload_weight_overhead(bytes),
+                super::with_preload_weight_overhead(bytes)
+            );
+        }
+        // (n_ff, n_embd, n_head, head_dim, head_dim_swa, swa_window, experts): a uniform
+        // head-dim-128 model, a uniform head-dim-256 sliding-window one, one whose two head dims
+        // differ, and two MoE shapes, `experts` being (n_used, n_ff_exp).
+        let shapes = [
+            (17408, 5120, 40, 128, 128, 0, None),
+            (15360, 3840, 16, 256, 256, 1024, None),
+            (21504, 5376, 32, 512, 256, 1024, None),
+            (6144, 2048, 16, 128, 128, 512, None),
+            (12288, 2560, 20, 128, 128, 0, Some((6, 1536))),
+            (16384, 5120, 40, 128, 128, 0, Some((1, 8192))),
+        ];
+        for (n_ff, n_embd, n_head, head_dim, head_dim_swa, swa_window, experts) in shapes {
+            let cfg = Config {
+                n_ff,
+                n_embd,
+                n_head,
+                head_dim,
+                head_dim_swa,
+                swa_window,
+                moe: experts.map(|(n_used, n_ff_exp)| {
+                    super::seam_helper_tests::test_moe(64, n_used, n_ff_exp)
+                }),
+                ..Default::default()
+            };
+            let shape = restated::PlainShape {
+                n_ff,
+                n_embd,
+                n_head,
+                head_dim,
+                head_dim_swa,
+                swa_window,
+                experts,
+            };
+            for (ctx, ubatch) in [(1, 1), (39, 1024), (512, 1024), (4096, 256), (131072, 1024)] {
+                assert_eq!(
+                    restated::dense_act_reserve_at(&shape, ctx, ubatch),
+                    super::dense_act_reserve_at(&cfg, ctx, ubatch),
+                    "shape {n_ff}/{n_embd}/{n_head}/{head_dim}/{head_dim_swa}/{swa_window}/\
+                     {experts:?} at ctx {ctx}, ubatch {ubatch}"
+                );
+            }
         }
     }
 }

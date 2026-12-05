@@ -33,13 +33,14 @@
 //! # The all-reduce (the optimization-critical piece)
 //!
 //! Data crosses devices via the host-LESS P2P dma-buf transport ([`crate::VulkanBackend::p2p_export`]
-//! / [`p2p_import`](crate::VulkanBackend::p2p_import)), never a host bounce. Cross-device ordering is
-//! by `VK_KHR_external_semaphore_fd` when the device pair supports it (device B's read waits on
-//! device A's GPU-side signal with NO host round-trip — see [`crate::tp_allreduce`]); a device pair
-//! that can't import an external semaphore falls back to the host-fence (`queue_wait_idle`) path,
-//! which is reported as the per-layer host-stall perf gap. Two sync points per layer (one after
-//! attn-O, one after FFN-down); the reduction is a fixed device-order sum so it is deterministic
-//! run-to-run.
+//! / [`p2p_import`](crate::VulkanBackend::p2p_import)) when the pair can share memory, else through
+//! host RAM (a device without the external-memory extensions, or a pair on different drivers,
+//! whose import is refused). Cross-device ordering is by `VK_KHR_external_semaphore_fd` when the
+//! device pair supports it (device B's read waits on device A's GPU-side signal with NO host
+//! round-trip — see [`crate::tp_allreduce`]); a device pair that can't import an external
+//! semaphore falls back to the host-fence (`queue_wait_idle`) path, which is reported as the
+//! per-layer host-stall perf gap. Two sync points per layer (one after attn-O, one after
+//! FFN-down); the reduction is a fixed device-order sum so it is deterministic run-to-run.
 //!
 //! # Scope (v1, correctness-first)
 //!
@@ -560,16 +561,7 @@ impl TensorParallelBackend {
         let mut segments = Vec::with_capacity(bounds.len());
         let mut lo = 0usize;
         for (si, &hi) in bounds.iter().enumerate() {
-            let mut sub = lowered.clone();
-            sub.ops = lowered.ops[lo..hi].to_vec();
-            let written: HashSet<TensorId> = sub.ops.iter().flat_map(|op| op.io().1).collect();
-            sub.outputs = lowered
-                .outputs
-                .iter()
-                .copied()
-                .filter(|t| written.contains(t))
-                .collect();
-            sub.no_decode_replay = true;
+            let sub = crate::multi::segment(&lowered, lo..hi);
             let mut plans = Vec::with_capacity(w);
             for rank in &self.ranks {
                 plans.push(rank.compile(&sub)?);

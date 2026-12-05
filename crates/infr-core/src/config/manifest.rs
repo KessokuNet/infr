@@ -41,8 +41,6 @@ pub enum Grammar {
     PresenceOptTrue,
     /// Set ⇒ `Some(false)` in an `Option<bool>` field, and it WINS over its opt-in sibling.
     PresenceOptFalse,
-    /// Set ⇒ the `Option<_>` field is cleared to `None` (`INFR_NO_GEMV_REG`).
-    PresenceClears,
     /// `budget::flag_from`: set and neither `""` nor `"0"` ⇒ `true`.
     Flag,
     /// Set AND `!= "0"` ⇒ the field is `true`.
@@ -71,7 +69,7 @@ pub enum Grammar {
 
 /// What a BAD value does in the ENVIRONMENT layer today — which R1 freezes.
 ///
-/// Most keys swallow it (`.and_then(parse).ok().unwrap_or(default)`); six reject it loudly and
+/// Most keys swallow it (`.and_then(parse).ok().unwrap_or(default)`); a few reject it loudly and
 /// must keep doing so (`INFR_TUNE` among them, strict from the day it was added). The FILE layer is stricter for everyone: a value that does not parse into
 /// a known key's type is always a hard error there, which is why `ctx = "banana"` fails to load
 /// from a file while `INFR_CTX=banana` is still silently ignored.
@@ -129,7 +127,6 @@ knobs! {
     "INFR_UBATCH_PARALLEL"      => "device.ubatch_parallel",   Int,  Ignored, "128",     migrated;
     "INFR_SUBMIT_DISPATCHES"    => "device.submit_dispatches", Int,  Error,   "64",      migrated;
     "INFR_GPU_WAIT_TIMEOUT_MS"  => "device.gpu_wait_timeout_ms", Int, Error,  "30000",   migrated;
-    "INFR_SG"                   => "device.subgroup_pref",     Literal, Error, "16",     migrated;
 
     // ── sampling ─────────────────────────────────────────────────────────────
     "INFR_TEMP"                 => "sampling.temp",       Float,      Ignored, "0.6",  migrated;
@@ -166,13 +163,9 @@ knobs! {
     // ── kernels.vulkan — coopmat / capability masking ────────────────────────
     "INFR_NO_COOPMAT"   => "kernels.vulkan.coopmat",      PresenceInv, Ignored, "1", migrated;
     "INFR_CM_8X8"       => "kernels.vulkan.coopmat_8x8",  Presence,    Ignored, "1", migrated;
-    "INFR_BF16_COOPMAT" => "kernels.vulkan.bf16_coopmat", Presence,    Ignored, "1", migrated;
-    "INFR_F8_COOPMAT"   => "kernels.vulkan.f8_coopmat",   Presence,    Ignored, "1", migrated;
     "INFR_F8_PREPACK"   => "kernels.vulkan.f8_prepack",   Presence,    Ignored, "1", migrated;
     "INFR_I8_COOPMAT"   => "kernels.vulkan.i8_coopmat",   Presence,    Ignored, "1", migrated;
     "INFR_I8_ROW_SCALE" => "kernels.vulkan.i8_row_scale", Presence,    Ignored, "1", migrated;
-    "INFR_NO_I8CM_KQ"   => "kernels.vulkan.i8cm_kq",      PresenceInv, Ignored, "1", migrated;
-    "INFR_NO_DP4A_KQ"   => "kernels.vulkan.dp4a_kq",      PresenceInv, Ignored, "1", migrated;
     "INFR_NO_F16"       => "kernels.vulkan.f16",          PresenceInv, Ignored, "1", migrated;
     "INFR_NO_I8DOT"     => "kernels.vulkan.i8_dot",       PresenceInv, Ignored, "1", migrated;
     "INFR_FORCE_WAVE64" => "kernels.vulkan.force_wave64", Presence,    Ignored, "1", migrated;
@@ -194,27 +187,19 @@ knobs! {
     "INFR_NO_MMV_Q4K_META"  => "kernels.vulkan.mmv_q4k_meta",   PresenceInv, Ignored, "1",  migrated;
     "INFR_NO_MMV_M4"        => "kernels.vulkan.mmv_m4",         PresenceInv, Ignored, "1",  migrated;
     "INFR_NO_MMV_O4"        => "kernels.vulkan.mmv_o4",         PresenceInv, Ignored, "1",  migrated;
-    "INFR_MMV_MW"           => "kernels.vulkan.mmv_mw",         TriState,    Ignored, "0",  migrated;
-    "INFR_MMV_MW_WARPS"     => "kernels.vulkan.mmv_mw_warps",   Int,         Ignored, "4",  migrated;
     "INFR_MMV_FUSE_QUANT"   => "kernels.vulkan.mmv_fuse_quant", Presence,    Ignored, "1",  migrated;
     "INFR_NO_MROW"          => "kernels.vulkan.mrow",           PresenceInv, Ignored, "1",  migrated;
     "INFR_NO_MROW16"        => "kernels.vulkan.mrow16",         PresenceInv, Ignored, "1",  migrated;
     "INFR_NO_F32_MROW"      => "kernels.vulkan.f32_mrow",       PresenceInv, Ignored, "1",  migrated;
     "INFR_NO_F32_V4"        => "kernels.vulkan.f32_v4",         PresenceInv, Ignored, "1",  migrated;
-    "INFR_MOE_SMALL_M"      => "kernels.vulkan.moe_small_m",    Int,         Ignored, "16", migrated;
-    "INFR_CANVAS_CHUNK_N"   => "kernels.vulkan.canvas_chunk_n", Int,         Ignored, "5",  migrated;
 
     // ── kernels.vulkan — attention ───────────────────────────────────────────
-    "INFR_FLASH_SPLITS"   => "kernels.vulkan.flash_splits",     Int,              Ignored, "2",  migrated;
-    "INFR_FLASH_BM"       => "kernels.vulkan.flash_bm32",       Literal,          Ignored, "32", migrated;
-    "INFR_FLASH_MIN_ROWS" => "kernels.vulkan.flash_min_rows",   Int,              Ignored, "8",  migrated;
     "INFR_FLASH_STAGE"    => "kernels.vulkan.flash_stage",      Presence,         Ignored, "1",  migrated;
     "INFR_FLASH_DEQUANT"  => "kernels.vulkan.flash_dequant",    Presence,         Ignored, "1",  migrated;
     "INFR_NO_FLASH_WARP"  => "kernels.vulkan.flash_warp",       PresenceInv,      Ignored, "1",  migrated;
     "INFR_NO_NC_FA"       => "kernels.vulkan.nc_fa",            PresenceInv,      Ignored, "1",  migrated;
     "INFR_NO_QK_WARP"     => "kernels.vulkan.qk_warp",          PresenceInv,      Ignored, "1",  migrated;
     "INFR_NO_PV_WARP"     => "kernels.vulkan.pv_warp",          PresenceInv,      Ignored, "1",  migrated;
-    "INFR_PV_SPLITS"      => "kernels.vulkan.pv_splits",        Int,              Ignored, "2",  migrated;
     "INFR_NO_ATTN_HD"     => "kernels.vulkan.no_attn_hd_spec",  Presence,         Ignored, "1",  migrated;
     "INFR_NO_ATTN_DECODE" => "kernels.vulkan.attn_decode",      PresenceInv,      Ignored, "1",  migrated;
     "INFR_ATTN_DECODE_GQA" => "kernels.vulkan.attn_decode_gqa", TriState,         Ignored, "1",  migrated;
@@ -228,7 +213,6 @@ knobs! {
     "INFR_NO_DN_SPLIT"        => "kernels.vulkan.dn_split",           PresenceInv, Ignored, "1", migrated;
     "INFR_DELTA_STRIDED"      => "kernels.vulkan.delta_strided",      Presence,    Ignored, "1", migrated;
     "INFR_NO_PUSH_DESC"       => "kernels.vulkan.push_desc",          PresenceInv, Ignored, "1", migrated;
-    "INFR_GFX_QUEUE"          => "kernels.vulkan.gfx_queue",          Presence,    Ignored, "1", migrated;
     "INFR_NO_PIPELINE_CACHE"  => "kernels.vulkan.pipeline_cache_disk", PresenceInv, Ignored, "1", migrated;
     "INFR_NO_VRAM_GUARD"      => "kernels.vulkan.no_vram_guard",      Presence,    Ignored, "1", migrated;
     "INFR_VRAM_LIMIT"         => "kernels.vulkan.vram_limit",         Size,        Error,   "4g", migrated;
@@ -240,19 +224,6 @@ knobs! {
     // ── kernels.vulkan — BDA chunk caps ──────────────────────────────────────
     "INFR_BDA_CHUNK_ELEMS" => "kernels.vulkan.bda_chunk_elems", Int, Ignored, "1024", migrated;
     "INFR_BDA_CHUNK_BYTES" => "kernels.vulkan.bda_chunk_bytes", Int, Ignored, "4096", migrated;
-
-    // ── kernels.vulkan.gemv ──────────────────────────────────────────────────
-    "INFR_NO_GEMV_RM"     => "kernels.vulkan.gemv.no_rm",     Presence,       Ignored, "1",     migrated;
-    "INFR_GEMV_RM"        => "kernels.vulkan.gemv.rm",        Int,            Ignored, "4",     migrated;
-    "INFR_GEMV_RM_MAXOUT" => "kernels.vulkan.gemv.rm_maxout", Int,            Ignored, "16384", migrated;
-    "INFR_GEMV_RM_MINOUT" => "kernels.vulkan.gemv.rm_minout", Int,            Ignored, "1024",  migrated;
-    "INFR_NO_GEMV_SG"     => "kernels.vulkan.gemv.no_sg",     Presence,       Ignored, "1",     migrated;
-    "INFR_NO_GEMV_ID_SG"  => "kernels.vulkan.gemv.no_id_sg",  Presence,       Ignored, "1",     migrated;
-    "INFR_GEMV_SG_MINOUT" => "kernels.vulkan.gemv.sg_minout", Int,            Ignored, "1024",  migrated;
-    "INFR_GEMV_SG_MAXOUT" => "kernels.vulkan.gemv.sg_maxout", Int,            Ignored, "4096",  migrated;
-    "INFR_GEMV_SG_NR"     => "kernels.vulkan.gemv.sg_nr",     Int,            Ignored, "4",     migrated;
-    "INFR_NO_GEMV_REG"    => "kernels.vulkan.gemv.variant",   PresenceClears, Ignored, "1",     migrated;
-    "INFR_GEMV_VARIANT"   => "kernels.vulkan.gemv.variant",   Text,           Ignored, "rm",    migrated;
 
     // ── kernels.vulkan.tuning / tune ─────────────────────────────────────────
     // The per-device tuning table's user layer (`infr-vulkan`'s `tuning` module). `INFR_TUNE` is
@@ -283,10 +254,13 @@ knobs! {
     "INFR_METAL_NOMOE"            => "kernels.metal.moe",           PresenceInv, Ignored, "1", migrated;
 
     // ── kernels.cpu ──────────────────────────────────────────────────────────
-    "INFR_CPU_SPIN"        => "kernels.cpu.spin",      Int,           Ignored, "4096", migrated;
-    "INFR_CPU_NO_SPINPOOL" => "kernels.cpu.spinpool",  SetNotZeroInv, Ignored, "1",    migrated;
-    "INFR_CPU_REPACK_MB"   => "kernels.cpu.repack_mb", Int,           Ignored, "1024", migrated;
-    "INFR_CPU_MAX_TIER"    => "kernels.cpu.max_tier",  Text,          Error,   "scalar", migrated;
+    "INFR_CPU_SPIN"           => "kernels.cpu.spin",            Int,           Ignored, "4096",   migrated;
+    "INFR_CPU_NO_SPINPOOL"    => "kernels.cpu.spinpool",        SetNotZeroInv, Ignored, "1",      migrated;
+    "INFR_CPU_REPACK_MB"      => "kernels.cpu.repack_mb",       Int,           Ignored, "1024",   migrated;
+    "INFR_CPU_PREFILL_ROWS"   => "kernels.cpu.prefill_rows",    Int,           Ignored, "64",     migrated;
+    "INFR_CPU_PREFILL_TOKENS" => "kernels.cpu.prefill_tokens",  Int,           Ignored, "32",     migrated;
+    "INFR_CPU_PREFILL_SPAN"   => "kernels.cpu.prefill_span",    Int,           Ignored, "512",    migrated;
+    "INFR_CPU_MAX_TIER"       => "kernels.cpu.max_tier",        Text,          Error,   "scalar", migrated;
 
     // ── kernels — graph shape, `infr-llama` ──────────────────────────────────
     "INFR_NO_QKV_FUSE"      => "kernels.qkv_fuse",      PresenceInv, Ignored, "1", migrated;
@@ -410,6 +384,35 @@ pub const NOT_MIGRATED: &[(&str, &str)] = &[
 ///   `INFR_KV_POOL_MB` — REMOVED for `[[kv.window]]` and `[kv.pages]`. The env layer
 ///   refuses them with an error naming the replacement (`kv::REMOVED_KV_ENV`). Do not add them
 ///   to `Config`.
+/// - `INFR_NO_DP4A_KQ` — DEAD, never released: the Vulkan tuning parameter `gemm.dp4a_kq`
+///   (`INFR_TUNE=gemm.dp4a_kq=false`) replaced it and `kernels.vulkan.dp4a_kq`. The only reference
+///   left is `config::tests::removed_dp4a_kq_spellings_are_not_read`, which holds both unread. Do
+///   not add either to `Config`.
+/// - `INFR_NO_I8CM_KQ`, `INFR_MMV_Q4K_META`, `INFR_GFX_QUEUE` — DEAD, never
+///   released: aliases of the Vulkan tuning parameters `gemm_i8cm_kq.enabled`,
+///   `mmv_mrow.q4k_packed_meta` and `queue.family`, removed with their `kernels.vulkan.*` keys
+///   (`i8cm_kq`, `mmv_q4k_meta`, `gfx_queue`). The only reference left is
+///   `config::tests::removed_unreleased_tuning_aliases_are_not_read`, which holds them unread. Do
+///   not add them to `Config`.
+/// - `INFR_MMV_MW_WARPS` — DEAD, removed after v0.3.0: the alias of the Vulkan tuning parameter
+///   `mmv_mw.warps` (itself removed since), removed with `kernels.vulkan.mmv_mw_warps`. The only
+///   reference left is `config::tests::removed_mmv_mw_warps_spellings_are_not_read`, which holds
+///   both unread. Do not add either to `Config`.
+/// - `INFR_MMV_MW` — DEAD, removed after v0.3.0: the switch of the int8 decode GEMV set, removed
+///   with `kernels.vulkan.mmv_mw`; the Vulkan tuning parameter `mmv_mw.decode_int8@<format>`
+///   replaced both (`INFR_TUNE=mmv_mw.decode_int8=false` for every format). The only reference
+///   left is `config::tests::removed_mmv_mw_spellings_are_not_read`, which holds both unread. Do
+///   not add either to `Config`.
+/// - `INFR_SG`, `INFR_NO_GEMV_RM`, `INFR_GEMV_RM`, `INFR_GEMV_RM_MAXOUT`, `INFR_GEMV_RM_MINOUT`,
+///   `INFR_NO_GEMV_SG`, `INFR_NO_GEMV_ID_SG`, `INFR_GEMV_SG_MINOUT`, `INFR_GEMV_SG_MAXOUT`,
+///   `INFR_GEMV_SG_NR`, `INFR_NO_GEMV_REG`, `INFR_GEMV_VARIANT`, `INFR_MOE_SMALL_M`,
+///   `INFR_CANVAS_CHUNK_N`, `INFR_FLASH_SPLITS`, `INFR_FLASH_BM`, `INFR_FLASH_MIN_ROWS`,
+///   `INFR_PV_SPLITS` — DEAD, removed after v0.3.0: aliases of Vulkan tuning parameters, removed
+///   with their config keys (`device.subgroup_pref`, the `[kernels.vulkan.gemv]` group,
+///   `kernels.vulkan.moe_small_m`, `canvas_chunk_n`, `flash_splits`, `flash_bm32`,
+///   `flash_min_rows`, `pv_splits`). The only reference left is
+///   `config::tests::removed_shipped_tuning_aliases_are_not_read`, which holds them unread. Do not
+///   add them to `Config`.
 pub const NOT_KNOBS: &[&str] = &[
     "INFR_TP",
     "INFR_EP",
@@ -420,4 +423,28 @@ pub const NOT_KNOBS: &[&str] = &[
     "INFR_KV_OVERFLOW_VRAM_MB",
     "INFR_KV_OVERFLOW_RESERVE_MB",
     "INFR_KV_POOL_MB",
+    "INFR_NO_DP4A_KQ",
+    "INFR_NO_I8CM_KQ",
+    "INFR_MMV_Q4K_META",
+    "INFR_GFX_QUEUE",
+    "INFR_MMV_MW_WARPS",
+    "INFR_MMV_MW",
+    "INFR_SG",
+    "INFR_NO_GEMV_RM",
+    "INFR_GEMV_RM",
+    "INFR_GEMV_RM_MAXOUT",
+    "INFR_GEMV_RM_MINOUT",
+    "INFR_NO_GEMV_SG",
+    "INFR_NO_GEMV_ID_SG",
+    "INFR_GEMV_SG_MINOUT",
+    "INFR_GEMV_SG_MAXOUT",
+    "INFR_GEMV_SG_NR",
+    "INFR_NO_GEMV_REG",
+    "INFR_GEMV_VARIANT",
+    "INFR_MOE_SMALL_M",
+    "INFR_CANVAS_CHUNK_N",
+    "INFR_FLASH_SPLITS",
+    "INFR_FLASH_BM",
+    "INFR_FLASH_MIN_ROWS",
+    "INFR_PV_SPLITS",
 ];

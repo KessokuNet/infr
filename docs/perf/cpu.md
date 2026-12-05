@@ -103,16 +103,611 @@ does **not** rescue decode (weights still ≫ 128 MB).
   **8-row cache-blocking tiles** (activation loaded once, reused across 8 weight
   rows). This is already the "native format, lossy-but-fast, cache- friendly"
   strategy; it is why a Q4_K_M model is already tight.
+- **Prefill `Op::Linear` blocked for the caches one thread gets**
+  (`crates/infr-cpu/src/prefill.rs`). On the packed VNNI GEMM a task holds
+  several 8-row groups and runs them over the tokens a block at a time, so a
+  block's activations are read from L2 once per group instead of streaming from
+  L3 or DRAM once per group, and the tokens go through the whole weight a span
+  at a time sized to the smallest last-level instance. The decode-once per-row
+  kernels (Q6_K, Q5_0 on x86-64 at AVX2 and up, and Q4_K below AVX-512, where
+  its 8-row tile does not take it) decode a task's eight rows once and take the
+  same token blocks and spans. The other per-row batch kernels decode their row
+  on every call and keep the fixed schedule (eight rows a task, every token in
+  one call) unless a size is forced: token blocks or spans there repeat the
+  decode, and both measured slower (below). The sizes come from
+  `infr_plat::cache` (the OS's cache report, each instance divided among the
+  workers on it), with the formula and its constants in the module doc;
+  `kernels.cpu.prefill_*` force them. Bit-identical under any blocking
+  (`linear_prefill_is_bit_identical_under_every_blocking`). Measured below.
 - **Prefill conv1d parallelized** over the virtual `[state‖x]` sequence
   (`ac9c228`). Bit-identical; isolated kernel ~7.3× but end-to-end flat (conv1d
   is <1% of GEMM-bound prefill).
+
+## Prefill cache blocking: measured (2026-11-29)
+
+Ryzen 9 9950X3D, Windows 11, 16 compute threads (one per core),
+`infr --config <empty file> bench --dev cpu MODEL -p {512,2048} -n 0 -r 3`,
+`main` at `30effffb` (A) against the change (B), six rounds with the order
+flipped each round, under `agent-lock perf`. Each cell is the mean of the six
+rounds' 3-rep averages, in t/s, with the range across rounds. Load is
+`\Processor(_Total)\% Processor Time` averaged over each run, the bench itself
+included.
+
+| Model                      | Route       | pp512 A           | pp512 B            | pp2048 A        | pp2048 B        | Load A / B      |
+| -------------------------- | ----------- | ----------------- | ------------------ | --------------- | --------------- | --------------- |
+| Qwen3-1.7B Q4_K_M          | packed GEMM | 1081.9 (998–1149) | 1131.1 (1122–1146) | 643.3 (637–650) | 656.0 (635–665) | 34–40% / 41–45% |
+| gemma-3-1b-it Q4_K_M       | per-row     | 574.0 (563–592)   | 577.2 (565–596)    | 496.7 (482–513) | 504.9 (494–514) | 48–53% / 49–52% |
+| Llama-3.2-1B-Instruct Q8_0 | per-row     | 352.4 (341–360)   | 355.1 (344–363)    | 303.7 (295–307) | 305.6 (303–309) | 46–50% / 46–48% |
+
+On the packed route the gain is about 2% at pp2048, and it repeated in two
+earlier six-round runs of the same packed code (+1.6%, +2.0%); A's pp512 spread
+here is wide, and the earlier runs put pp512 at +0.5% and +2.0%. The per-row
+routes are within noise: they keep the fixed schedule. Two earlier versions also
+blocked them. With L2 token blocks they lost 5.0% (gemma) and 3.2% (Llama) at
+pp512 and gained 1.9% and 0.6% at pp2048; with spans only they lost 2.3% and
+2.9% at pp512 and 3.8% and 3.5% at pp2048. A three-round check of the spans-only
+build forced back to the fixed schedule (`prefill_rows = 8`, tokens and span
+unbounded) matched A, so the loss was the blocking, not the code path.
+
+Forced sizes on Qwen3-1.7B (three rounds each, two runs): the fixed schedule
+matched A (pp2048 643.1 and 644.4); 16 rows and 32 tokens gave 657.6 and 647.8;
+256 rows and 256 tokens lost badly (pp2048 561.7 and 564.9, pp512 801.7 and
+820.9). The automatic sizes (11 groups of 8 rows and 92 tokens on the
+2048-input, 12288-row gate/up projection) land with the best of them. The X3D
+part's large L3 already serves the activations quickly, so a part with a smaller
+L3 may gain more; that is not measured (`backlog.md` § B235).
+
+**The span level.** Here the automatic span is 5888 tokens (half the smaller
+CCD's 32 MiB L3 over 2848 bytes a token), so neither pp512 nor pp2048 ever
+splits, and the rows above do not measure it. Forced spans that do split, each
+span repacking every group, measured against no split:
+`infr --config <empty file> bench --dev cpu unsloth/Qwen3-1.7B-GGUF:Q4_K_M -p 2048 -n 0 -r 3`,
+with `INFR_CPU_PREFILL_SPAN` unset, 1024 or 512, one release build of the commit
+"feat(cpu): size the prefill Linear blocking from the caches", six rounds of the
+three with their order rotated each round, under `agent-lock perf` (no other
+agent job ran; CPU load was not sampled for this run): no split 661.2 t/s
+(657.9–666.1), span 1024 (two spans) 661.0 (651.8–667.6), span 512 (four spans)
+659.1 (651.0–669.0). The split costs nothing measurable, so the span stays on.
+With the ubatch raised so the span splits, up to activations past the last-level
+cache, it moved no end-to-end figure on a Ryzen 5 7600 either (see "The span at
+long prompts, and cache counters").
+
+## Decode-once per-row kernels, blocked: measured (2026-11-30)
+
+The per-row batch kernels for Q8_0, Q4_K, Q6_K and Q5_0 (x86-64, AVX2 and up;
+Q4_K takes them only below AVX-512, where its 8- and 2-row tiles do not run) are
+split into a decode and a per-token dot (`kernels/rows.rs`), so a prefill task
+decodes its eight rows once per span and runs the automatic token blocks over
+them (`prefill::for_decoded_rows_mut`). **Q8_0 takes the route only below
+AVX-512** (see the conclusion at the end of this section), so its default-tier
+rows below describe the decode-once build, not the shipped one. Ryzen 9 9950X3D,
+Windows 11, 16 compute threads,
+`infr --config <empty file> bench --dev cpu MODEL -p {512,2048} -n 0 -r 3`,
+`main` at `4d1ec6f5` (A) against the change (B), six rounds with the order
+flipped each round, under `agent-lock perf`; "AVX2" runs both builds with
+`INFR_CPU_MAX_TIER=avx2`, which keeps every kernel's dispatch to its AVX2 code
+(the build is still `target-cpu=native`, so it emulates an AVX2-only CPU only in
+the kernels). Each cell is the mean of the six rounds' 3-rep averages, in t/s,
+with the range across rounds. Load is `\Processor(_Total)\% Processor Time`
+averaged over each run, the bench included: 31–50% throughout, no other agent
+job.
+
+| Model                      | Tier    | pp512 A         | pp512 B         | pp2048 A        | pp2048 B        |
+| -------------------------- | ------- | --------------- | --------------- | --------------- | --------------- |
+| gemma-3-1b-it Q4_K_M       | default | 593.8 (582–605) | 644.8 (640–650) | 517.7 (515–519) | 589.3 (573–595) |
+| Llama-3.2-1B-Instruct Q8_0 | default | 361.8 (349–367) | 365.0 (363–367) | 307.5 (301–310) | 318.2 (315–320) |
+| gemma-3-1b-it Q4_K_M       | AVX2    | 410.4 (408–415) | 442.1 (432–451) | 377.0 (375–379) | 419.7 (405–425) |
+| Llama-3.2-1B-Instruct Q8_0 | AVX2    | 395.6 (391–399) | 410.9 (406–416) | 334.6 (333–337) | 356.2 (355–357) |
+
+So +8.6% and +13.8% on gemma (its Q5_0 gate/up/q/k/v; its Q4_K and Q6_K
+`ffn_down` takes the packed GEMM at the default tier), +0.9% and +3.5% on Llama
+at the default tier (the AVX-512 Q8_0 dot), and +3.9% to +11.3% with AVX2
+forced, every round of every cell but one Llama pp512 round (−0.4%) above A.
+
+Two earlier schedules of the same kernels, each measured the same way, lost on
+Llama pp512 at the default tier (a third build, meant to fix the first, ran the
+first schedule by mistake and measured the same as it):
+
+- **The cache-fit row count** (the packed GEMM's rule: as many rows as fit a
+  quarter of L2, capped for balance: 4 to 64 rows a task on Llama): −1.0% (six
+  rounds; −1.0% again in ten rounds of that cell alone), with gains elsewhere.
+  Forcing 8 rows recovered it and forcing every token into one block lost 4.7%,
+  so the task count, not the token blocks, was the cost: a per-row task's rows
+  share nothing, and fewer tasks balance worse.
+- **Eight rows a task, every row decoded before the first dot:** −1.5% at pp512
+  (six rounds), and −2 to −3% at both counts with the token blocks off. Main's
+  kernel dots each row straight after decoding it, while it is in L1, and so
+  does the measured build (the table above): it decodes each row just before its
+  first token block's dot.
+
+**The same build on a Ryzen 5 7600** (Zen 4, AVX-512 VNNI, 32 MB L3, Linux, 12
+compute threads; run by the Linux session): `main` at `f9048cc8` (A) against
+`a9af7c58` (B, kernel-identical to the table above), the same command, six
+rounds flipped, CPU 90–97% busy with the bench's own threads, no other job:
+
+| Model                      | Route            | pp512 A | pp512 B | pp2048 A | pp2048 B |
+| -------------------------- | ---------------- | ------- | ------- | -------- | -------- |
+| Qwen3-1.7B Q4_K_M          | packed GEMM      | 443.2   | 442.9   | 257.7    | 258.5    |
+| gemma-3-1b-it Q4_K_M       | decode-once Q5_0 | 212.4   | 228.1   | 200.8    | 215.6    |
+| Llama-3.2-1B-Instruct Q8_0 | decode-once Q8_0 | 118.2   | 114.9   | 104.1    | 102.1    |
+
+gemma gained 7.4% and 7.3%, above A in 6 of 6 rounds; Llama lost 2.8% and 1.9%,
+below A in every round, with the ranges disjoint (46 tokens a block, 11 on the
+9216-byte `ffn_down` rows).
+
+**The same routes on an Intel i7-1355U** (Raptor Lake-U, AVX2 and AVX-VNNI, no
+AVX-512, 12 threads, Arch Linux; run by the laptop's session): `main` at
+`5d976bac` (A) against `6f5547ae` (B, the same AVX2 routes as `a9af7c58`), the
+same command, six rounds alternated under `agent-lock perf`. Means in t/s:
+
+| Model                      | Route            | pp512 A | pp512 B | pp2048 A | pp2048 B |
+| -------------------------- | ---------------- | ------- | ------- | -------- | -------- |
+| Qwen3-1.7B Q4_K_M          | decode-once Q4_K | 46.35   | 47.32   | 34.35    | 35.72    |
+| gemma-3-1b-it Q4_K_M       | decode-once Q5_0 | 79.23   | 84.63   | 74.35    | 80.78    |
+| Llama-3.2-1B-Instruct Q8_0 | decode-once Q8_0 | 78.25   | 77.74   | 61.05    | 64.04    |
+
+Qwen3 gained 2.1% and 4.0% (every route there is per-row: Q4_K and Q6_K below
+AVX-512), gemma 6.8% and 8.7%. Llama's means leave out round 3, whose B cells
+had desktop interference: over the five clean rounds it lost 0.65% at pp512, B
+lower in all five, and gained 4.9% at pp2048.
+
+**So Q8_0 takes the decode-once route below AVX-512 only** (`q8_0_decodes_once`
+in `crates/infr-cpu/src/lib.rs`). At AVX2 it lost 0.65% at pp512 on the i7-1355U
+and gained 4.9% at pp2048 there, and 3.9% and 6.5% on the 9950X3D held to AVX2.
+By plan 21's rule (a gain and no loss) that was first declined, then accepted by
+the owner (2026-11-30): the small loss is on short prompts, and deep prefill,
+where it gains, is where speed matters more. At AVX-512 it lost at both sizes on
+the 7600, so there Llama runs `main`'s kernels and schedule, with the same bits,
+through the refactored `Q8_0Rows::batch` (which adds the activation length
+checks); the 9950X3D's default-tier Llama row above describes the decode-once
+build, not the shipped one. The AVX-512 question is `backlog.md` § B236.
+
+## The span at long prompts, and cache counters (2026-11-30)
+
+Plan 21 S5 and S7, on a Ryzen 5 7600 (Zen 4, AVX-512 VNNI, one 32 MiB L3, Linux
+6.18.9, 12 compute threads; run by the Linux session, GPUs idle, no other job).
+The pool reports `ThreadShare { l2: 524288, llc: 33554432 }`: the L2 is a
+per-thread share, the last level the smallest whole instance, and a route's span
+is half of that over its activation bytes a token, rounded down to whole token
+blocks. On Qwen3-1.7B that is 5852 tokens on the 2048-input projections (2848
+bytes a token) and 1956 on the 6144-input `ffn_down` (8544 bytes), as
+`cpu prefill blocks` logs them. Prefill runs in ubatch-sized chunks, so a span
+only splits when `-u` is raised past it.
+
+**The span (S5).**
+`infr --config <empty file> bench --dev cpu unsloth/Qwen3-1.7B-GGUF:Q4_K_M -p P -n 0 -u P -r 2`,
+automatic span against `prefill_span = 1000000` (no split) and
+`prefill_span = 4096`, in t/s; CPU 99–100% busy system-wide, no other job:
+
+| Prompt  | Build      | Rounds                | auto | spans under auto (2048-in / `ffn_down`) | no split | span 4096 |
+| ------- | ---------- | --------------------- | ---- | --------------------------------------- | -------- | --------- |
+| pp8192  | `8a4813e6` | 3, order rotated      | 43.4 | 2 / 5 (logged)                          | 43.1     | 43.0      |
+| pp16384 | `d9211b2a` | 1 (about 44 min each) | 18.5 | 3 / 9 (computed, not logged)            | 18.5     | 18.5      |
+
+The forced 4096 is smaller than the automatic span on the 2048-input projections
+and larger on `ffn_down`. Unsplit, a pp8192 chunk's 2048-input activations
+(about 23 MB) still fit the L3 and only `ffn_down`'s (about 70 MB) outgrow it;
+at pp16384 both do (about 47 and 140 MB).
+
+At pp8192 the per-round means are auto 43.7, 43.1, 43.3; no split 43.2, 43.5,
+42.7; span 4096 43.0, 42.8, 43.1: auto +0.5% and span 4096 −0.4% against no
+split, inside the round-to-round spread. At pp16384 all three ran 18.5 t/s
+(spreads at most 0.3%); a second round was started and stopped, since one run
+takes 44 minutes. Neither prompt measures the span well: at pp2048 a token takes
+3.9 ms (258.6 t/s, below), which bounds the Linear work a token, against 23.1 ms
+at pp8192 and 54 ms at pp16384, so the Linears are at most about 17% and 7% of
+those runs and attention, which grows with depth, is the rest (pp16384 ran an
+earlier build: the commit between them changed the per-row kernels, and every
+Linear in these runs logged the packed GEMM). So the span has no end-to-end
+effect at these depths, and its sizing stays; a change of a few percent inside
+the Linears (about ±3% at pp8192) is below what these runs resolve.
+
+**Cache counters (S7).** Automatic blocking (A) against the fixed schedule (B:
+`prefill_rows = 8`, `prefill_tokens` and `prefill_span` 1000000), Qwen3-1.7B
+Q4_K_M, `bench --dev cpu -p 2048 -n 0 -r 3` under `perf stat -x,`, release build
+of `8a4813e6`, three rounds with the order alternated and two event groups of
+five (the NMI watchdog holds the sixth counter, so nothing was multiplexed): six
+runs per arm. At pp2048 the automatic span does not split, so this measures the
+row groups and token blocks, not the span. Throughput: A 258.6 t/s
+(255.0–261.1), B 252.4 (249.2–257.3), A +2.4%.
+
+The counters cover the whole process, model load and the warm-up pass included,
+so the ratios understate the blocked Linear's own change. The `amd_l3` uncore
+PMU is not loaded on this host, so L3 misses are read from the core side: the L2
+prefetches that also missed the L3, and the fills served from DRAM. Means over
+each arm's three runs, in billions:
+
+| Event                                                | A      | B      | B/A   |
+| ---------------------------------------------------- | ------ | ------ | ----- |
+| `cycles`                                             | 1649.3 | 1695.3 | 1.028 |
+| `instructions`                                       | 2219.6 | 2216.1 | 0.998 |
+| `l2_cache_req_stat.dc_access_in_l2`                  | 197.7  | 201.2  | 1.018 |
+| `l2_cache_req_stat.ls_rd_blk_c` (L2 demand miss)     | 43.8   | 46.5   | 1.061 |
+| `l2_pf_miss_l2_hit_l3.all` (L2 prefetch, L3 hit)     | 115.1  | 126.8  | 1.102 |
+| `ls_dmnd_fills_from_sys.local_ccx` (demand fill, L3) | 37.6   | 37.8   | 1.005 |
+| `l2_pf_miss_l2_l3.all` (L2 prefetch, L3 miss)        | 1.33   | 1.35   | 1.015 |
+| `ls_any_fills_from_sys.dram_io_all` (any fill, DRAM) | 0.353  | 0.341  | 0.967 |
+| `ls_dmnd_fills_from_sys.dram_io_near` (demand, DRAM) | 0.124  | 0.119  | 0.962 |
+
+So the automatic blocks gain from L2 reuse: about 6% fewer L2 demand misses and
+9% fewer L2 prefetches served from the L3, for about 3% fewer cycles and the
+same instructions. DRAM fills are within about 4%, slightly higher under the
+automatic blocks in every round (the weights stream once a pass either way).
+
+## MoE expert GEMMs: blocking and task order, measured (2026-11-30)
+
+Plan 21 S3. The staged `Op::MoeFfn` runs each expert's GEMM over the bucket of
+tokens routed to it, as a flat list of 64-row tasks (`moe::gemm_tasks`). Two
+changes were measured, both bit-identical and both now behind a setting, off by
+default:
+
+- **`kernels.cpu.moe_blocking`**: the expert GEMMs take the prefill blocking
+  (`moe::stage_blocking`). A bucket larger than one token block holds its rows
+  (packed 8-row groups at AVX-512 VNNI, the cached Q4_K pack, or decode-once
+  rows below it) while its tokens pass a block at a time. The blocks logged
+  (`RUST_LOG=infr_cpu=debug`, `cpu prefill blocks: MoE …`): on Qwen3-30B-A3B 92
+  tokens a block on the Q4_K gate/up and 244 on the `ffn_down`, every group of a
+  task held; on ERNIE-4.5-21B-A3B 72 and 120.
+- **`kernels.cpu.moe_largest_first`**: the tasks are claimed largest bucket
+  first (longest processing time first) instead of in expert order.
+
+**The routing.** `infr bench`'s prompt at the time (token ids 0 to 99,
+repeating) sent nearly every token to one expert: on Qwen3-30B-A3B at 1024-row
+chunks one expert took 1010 to 1023 tokens in every layer and about half got
+none (`INFR_MOE_COUNTS_DEBUG=1`). Real text spreads them: on 9 KB of markdown
+the hottest expert takes 330 to 834, the median 13 to 44, the 90th percentile
+144 to 196, and 100 to 128 of 128 experts get some. So every cell below was also
+measured on real text. `infr bench` has since moved to seeded random ids across
+the vocabulary (random ids, as `llama-bench` feeds; it draws
+`rand() % n_vocab`), so the pp512 and pp2048 rows below are not comparable with
+MoE bench figures taken after that change (see "The bench prompt's routing,
+before and after" below). The real-text runs were:
+`infr --config <empty file> run --dev cpu --max-new 1 MODEL "<prompt>"` with the
+first 9000 bytes of this file (at `74d3b272`) as the prompt, 3236 tokens on
+Qwen3 and 3543 on ERNIE, timed from the prefill line it prints (tokens over
+milliseconds).
+
+**Setup.** Ryzen 9 9950X3D, Windows 11, 16 compute threads, both models Q4_K_M
+from the HF cache and resident in the page cache (about 44 GB free).
+`infr --config <empty file> bench --dev cpu MODEL -p {512,2048} -n 0 -r 3` and
+the real-text run, per build, the three builds rotated through all six orders
+across six rounds (three at AVX2), under `agent-lock perf`, no other agent job;
+`\Processor(_Total)\% Processor Time` averaged 21 to 36% over each run. A0 is
+`main` at `74d3b272`. A is A0 with the largest-first order always on, and B is
+A0 with the blocking always on: the measured builds predate the two settings, so
+each ran its change unconditionally, with the same automatic sizes the setting
+gives (on these two models the cache fit already held every group of a task, as
+the setting's per-task cap now does). Each cell is the mean of the rounds in
+t/s, with their range; each change against A0, with the rounds it was above A0
+in.
+
+| Model | Tier    | Cell   | A0                  | A (largest first)   | B (blocking)        | A/A0        | B/A0        |
+| ----- | ------- | ------ | ------------------- | ------------------- | ------------------- | ----------- | ----------- |
+| Qwen3 | default | pp512  | 417.8 (415.2–419.9) | 415.6 (407.8–418.6) | 415.2 (409.3–418.9) | −0.5% (1/6) | −0.6% (1/6) |
+| Qwen3 | default | pp2048 | 239.4 (238.7–240.2) | 240.0 (236.0–241.5) | 240.8 (237.3–243.0) | +0.3% (5/6) | +0.6% (4/6) |
+| Qwen3 | default | real   | 71.7 (67.9–73.5)    | 69.3 (68.5–70.4)    | 71.7 (70.3–73.6)    | −3.2% (1/6) | +0.1% (3/6) |
+| ERNIE | default | pp512  | 482.1 (470.0–487.1) | 484.8 (481.8–488.4) | 484.0 (482.3–485.6) | +0.6% (2/6) | +0.4% (3/6) |
+| ERNIE | default | pp2048 | 382.7 (381.3–383.9) | 383.7 (382.0–385.1) | 383.1 (375.1–385.5) | +0.3% (4/6) | +0.1% (5/6) |
+| ERNIE | default | real   | 117.3 (114.1–119.9) | 113.7 (100.5–120.5) | 117.9 (116.7–119.8) | −3.0% (1/6) | +0.6% (5/6) |
+| Qwen3 | AVX2    | pp512  | 128.6 (127.6–129.3) | 129.8 (129.1–130.2) | 130.8 (130.6–130.9) | +1.0% (3/3) | +1.7% (3/3) |
+| Qwen3 | AVX2    | pp2048 | 103.4 (103.3–103.5) | 104.5 (104.4–104.7) | 106.5 (106.5–106.6) | +1.1% (3/3) | +3.0% (3/3) |
+| Qwen3 | AVX2    | real   | 53.0 (52.2–54.5)    | 52.2 (51.6–52.8)    | 53.2 (52.8–53.7)    | −1.4% (2/3) | +0.4% (2/3) |
+| ERNIE | AVX2    | pp512  | 115.7 (111.5–117.9) | 117.1 (114.4–118.8) | 119.8 (119.7–119.9) | +1.2% (2/3) | +3.5% (3/3) |
+| ERNIE | AVX2    | pp2048 | 106.0 (105.7–106.3) | 106.4 (106.0–106.8) | 108.2 (106.3–109.2) | +0.3% (3/3) | +2.0% (3/3) |
+| ERNIE | AVX2    | real   | 69.4 (69.2–69.7)    | 68.8 (67.7–69.9)    | 68.8 (67.4–70.1)    | −1.0% (1/3) | −0.9% (1/3) |
+
+"AVX2" runs every build with `INFR_CPU_MAX_TIER=avx2`, where the blocked routes
+are the decode-once kernels instead of the packed GEMM. An earlier six-round run
+on Qwen3 at the default tier measured a third build, the blocking and the
+largest-first order both always on, in place of B: A against A0 −0.8% / +0.8% /
+−3.6% (pp512, pp2048, real; 2, 6 and 1 of 6 rounds above), and that build
+against A −0.6% on real text (2 of 6) and +0.9% at pp2048 (6 of 6).
+
+**So both stay off.** The largest-first order lost on real text on both models
+at both tiers (about 3% at the default tier, below A0 in five rounds of six),
+while gaining up to +1.2% on the old bench prompt (at AVX2), whose one hot
+expert is the case it was meant for. The blocking gained on that prompt, up to
++3.0% at pp2048 and +3.5% at pp512 with AVX2 forced and every round above A0
+there, but not on real text (+0.1% and +0.6% at the default tier, +0.4% and
+−0.9% at AVX2, inside the spread): real text's buckets are a few hundred tokens
+at most, which the per-call kernels already stream from a large L3. A CPU with a
+smaller L3, or a longer chunk, may differ; both settings are kept so it can be
+tried (`backlog.md` § B235).
+
+**On the Ryzen 5 7600** (Zen 4, 32 MiB L3, Arch Linux, 6 compute threads,
+2026-12-01), the smaller L3 the paragraph above asks about. One release build at
+`9cae897b`, before `f67c4ced`, so `infr bench` still fed the old prompt (ids 0
+to 99, the one-hot-expert case) as in the table above. Both settings were
+measured through `--set`:
+
+- **Blocking:** off against `kernels.cpu.moe_blocking=true`, alternated over
+  three rounds per tier.
+- **Largest-first:** one pair at the default tier.
+
+The runs per arm and round were:
+
+- `infr --config <empty file> bench --dev cpu MODEL -p 512 -n 0 -r 3` and the
+  same at `-p 2048`;
+- the real-text run above, with the same 9000 bytes (3236 tokens on Qwen3, 3543
+  on ERNIE);
+- a shorter real-text run, the first 1500 bytes (602 and 656 tokens).
+
+Both models were Q4_K_M from the HF cache, in the page cache with about 27 GB
+free. The runs were serialized by hand with no other job (no `agent-lock` on
+this box). The busy share of all CPUs was 94 to 97% over each arm, more than six
+workers on twelve logical CPUs alone would give; why was not looked into. The
+1-minute load was 2.1 before the first arm and 10 to 12 before every later one,
+the previous arm's own.
+
+Each model's first arm (off, round 1) started from a cold mapping: its first
+pp512 rep read 55.7 t/s on ERNIE and 14.1 on Qwen3, against about 200 and 170
+warm. The pp512 column is therefore each round's fastest rep, not the mean of
+three. Each cell is the mean of the three rounds in t/s, with the number of
+rounds in which on was above off:
+
+| Model | Tier    | Cell       | Off   | On (blocking) | On/off      |
+| ----- | ------- | ---------- | ----- | ------------- | ----------- |
+| Qwen3 | default | pp512 best | 173.9 | 171.7         | −1.2% (1/3) |
+| Qwen3 | default | pp2048     | 89.9  | 90.7          | +0.9% (2/3) |
+| Qwen3 | default | real       | 62.4  | 64.2          | +3.0% (2/3) |
+| Qwen3 | default | short      | 156.4 | 155.8         | −0.4% (1/3) |
+| ERNIE | default | pp512 best | 207.4 | 204.4         | −1.4% (1/3) |
+| ERNIE | default | pp2048     | 154.0 | 149.0         | −3.2% (0/3) |
+| ERNIE | default | real       | 116.4 | 115.9         | −0.4% (1/3) |
+| ERNIE | default | short      | 198.2 | 195.5         | −1.4% (0/3) |
+| Qwen3 | AVX2    | pp512 best | 46.5  | 47.0          | +1.1% (3/3) |
+| Qwen3 | AVX2    | pp2048     | 37.0  | 37.1          | +0.3% (2/3) |
+| Qwen3 | AVX2    | real       | 31.8  | 32.6          | +2.4% (3/3) |
+| Qwen3 | AVX2    | short      | 45.6  | 45.7          | +0.2% (2/3) |
+| ERNIE | AVX2    | pp512 best | 42.0  | 42.4          | +1.0% (3/3) |
+| ERNIE | AVX2    | pp2048     | 38.4  | 39.1          | +1.8% (3/3) |
+| ERNIE | AVX2    | real       | 36.1  | 36.4          | +0.9% (3/3) |
+| ERNIE | AVX2    | short      | 41.9  | 42.1          | +0.3% (3/3) |
+
+Qwen3's default-tier real-text gain rests on its cold first round. Off read 60.0
+there, against 63.9 and 63.1 later, and that run decoded at 2.6 tok/s against
+about 11 in every other arm: the old bench prompt before it had paged in little
+more than one expert a layer. Without round 1, Qwen3's default-tier cells read
++0.1% (pp512 best), +2.1% (pp2048), +0.4% (real) and −1.7% (short), mixed signs
+around level.
+
+The largest-first pair at the default tier, one round each with largest-first
+run first (not alternated), read as follows:
+
+- **Qwen3:** −1.4% at pp512 (fastest rep), −1.1% at pp2048, +4.6% on real text
+  and +1.0% short.
+- **ERNIE:** +1.4%, +3.4%, +0.1% and −1.4%.
+
+One unalternated round decides nothing at this spread.
+
+**So on the 7600 the blocking stays off at the default tier, and may gain with
+AVX2 forced.**
+
+- **Default tier (AVX-512 VNNI):** it loses on ERNIE at every cell (−3.2% at
+  pp2048, below off in all three rounds), and on Qwen3 it is level, with mixed
+  signs, once the cold round is set aside.
+- **AVX2 forced:** it was above off in 22 of 24 rounds across both models and
+  every cell. Real text gains +0.9% and +2.4%, every round above off, and short
+  text +0.2% and +0.3%. Nothing lost.
+
+This is the result the 9950X3D did not give: there, the AVX2 real-text cells
+were +0.4% and −0.9%, inside the spread. Three rounds a cell is thin for gains
+this size. A per-tier default (blocking on at AVX2) needs it repeated over six
+rounds, on real text and the new bench prompt. AVX2-only x86 CPUs are the ones
+it would reach.
+
+## The bench prompt's routing, before and after (2026-11-30)
+
+`infr bench` used to feed token ids 0 to 99, repeating; it now feeds seeded
+random ids across the vocabulary (`SeamModel::bench_prompt`). Measured on
+Qwen3-30B-A3B Q4_K_M, CPU backend, Ryzen 9 9950X3D, Windows 11, 16 compute
+threads, the model in the page cache. A is `97b7a379` (the old prompt), B is
+this change; both release builds made beforehand, then one
+`agent-lock perf --what "bench prompt routing before/after"` run with no other
+agent job (CPU load not sampled).
+
+**Routing.** One run per build of
+`INFR_MOE_COUNTS_DEBUG=1 infr --config <empty file> bench --dev cpu MODEL -p 2048 -n 0 -r 1`,
+the 48 layers' `MOE_COUNTS` lines of the first 1024-row chunk (128 experts, 8 a
+token), summarized across layers as min / quartiles / max:
+
+| Prompt         | Hottest expert's tokens        | Median expert's tokens | Experts with any token   |
+| -------------- | ------------------------------ | ---------------------- | ------------------------ |
+| A: ids 0 to 99 | 668 / 926 / 1000 / 1019 / 1023 | 0 / 0 / 0 / 0 / 12     | 44 / 54 / 57 / 61 / 93   |
+| B: random ids  | 685 / 928 / 974 / 1017 / 1023  | 0 / 2 / 5 / 12 / 40    | 61 / 79 / 91 / 104 / 126 |
+
+Random ids reach more experts (a median layer has 91 of 128 in use against 57)
+and lift the median expert, but they do not spread the load the way real text
+does: the hottest expert still takes more than 900 of 1024 tokens in 39 of 48
+layers (38 with A), where on 9 KB of real text (above) it takes 330 to 834. This
+run's A reads lower than the earlier figure for the same prompt quoted above
+(1010 to 1023 in every layer, about half the experts idle); what differs between
+the two readings was not looked into. A random sequence is not text either, and
+this model sends most of it to one expert per layer. The new prompt is random
+ids, as `llama-bench` feeds (it draws `rand() % n_vocab`; an MSVC build's
+`RAND_MAX` of 32767 keeps a Windows `llama-bench` to ids below 32768).
+`llama-bench`'s own routing was not measured. The prompt is not a stand-in for
+real text, so MoE work is still measured on real text as well: since 2026-12-01
+that is `infr bench --workload text` (`docs/perf/benchmarking.md`, "Workloads"),
+and the default workload decodes random ids too.
+
+**Throughput.**
+`infr --config <empty file> bench --dev cpu MODEL -p 2048 -n 0 -r 3`, counts
+off, A and B alternated over three rounds: A 242.0, 241.7, 241.8 t/s (mean
+241.8), B 239.3, 239.6, 238.7 (mean 239.2), B −1.1% and below A in all three
+rounds.
+
+## Packed GEMM token tiles, measured (2026-11-30)
+
+Plan 21 S4b. The packed AVX-512 VNNI GEMM (`repack::q4k_gemm_group_out`,
+`repack::q6k_gemm_group_out`) runs a tile of tokens through each pass over a
+packed 8-row group, so one 64-byte weight load feeds a dpbusd chain per token of
+the tile. The tile was four tokens. It is now `kernels.cpu.packed_tile` (4, 6 or
+8; unset 8), on the dense `Op::Linear`, the MoE expert GEMMs and the MoE router
+alike; a call's remainder runs as one narrower pass instead of one pass per
+token, and the automatic token blocks are whole numbers of the tile. Every width
+gives the same bits: each token's sums are its own
+(`repack::bench::every_tile_width_gives_the_single_token_bits`, and the Linear
+and MoE blocking tests run every width against the four-token tile).
+
+**The microbench.** `repack::bench::packed_gemm_time_by_reduction_length` (an
+ignored test, run by hand in release) times one 8-row group over 96 tokens on
+one thread, every width interleaved over 15 rounds after a warm-up, in ns per
+super-block per token. Ryzen 9 9950X3D, Windows 11, pinned to logical CPU 0
+(`start /affinity 1`), under `agent-lock perf`, three runs; the tile-4 column is
+the median of the three runs' medians, the ratios their range:
+
+| Format | nb  | Group KiB | Tile 4 (ns) | 6/4         | 8/4         | Faster of 6 and 8 |
+| ------ | --- | --------- | ----------- | ----------- | ----------- | ----------------- |
+| Q4_K   | 3   | 8.4       | 7.63        | 0.899–0.910 | 0.880–0.899 | 8 (3/3)           |
+| Q4_K   | 4   | 11.2      | 7.17        | 0.919–0.925 | 0.914–0.923 | 8 (2/3)           |
+| Q4_K   | 8   | 22.5      | 6.98        | 0.933–0.935 | 0.916–0.922 | 8 (3/3)           |
+| Q4_K   | 10  | 28.1      | 6.42        | 0.937–0.969 | 0.914–0.960 | 8 (3/3)           |
+| Q4_K   | 12  | 33.8      | 7.16        | 0.919–0.925 | 0.892–0.895 | 8 (3/3)           |
+| Q4_K   | 16  | 45.0      | 7.24        | 0.916–0.918 | 0.894–0.896 | 8 (3/3)           |
+| Q4_K   | 24  | 67.5      | 6.39        | 0.947–0.949 | 0.922–0.940 | 8 (3/3)           |
+| Q4_K   | 32  | 90.0      | 7.27        | 0.902–0.928 | 0.886–0.918 | 8 (3/3)           |
+| Q4_K   | 40  | 112.5     | 7.05        | 0.922–0.937 | 0.901–0.920 | 8 (3/3)           |
+| Q4_K   | 48  | 135.0     | 6.53        | 0.961–0.966 | 0.970–0.978 | 6 (3/3)           |
+| Q4_K   | 56  | 157.5     | 7.21        | 0.935–0.937 | 0.921–0.930 | 8 (3/3)           |
+| Q4_K   | 64  | 180.0     | 6.78        | 0.954–0.968 | 0.965–0.981 | 6 (3/3)           |
+| Q4_K   | 80  | 225.0     | 7.21        | 0.940–0.954 | 0.948–0.966 | 6 (3/3)           |
+| Q4_K   | 100 | 281.2     | 7.24        | 0.929–0.941 | 0.928–0.942 | 8 (2/3)           |
+| Q6_K   | 3   | 9.1       | 8.30        | 0.975–0.981 | 0.960–0.963 | 8 (3/3)           |
+| Q6_K   | 4   | 12.1      | 8.10        | 0.973–0.995 | 0.953–0.964 | 8 (3/3)           |
+| Q6_K   | 8   | 24.2      | 8.23        | 0.960–0.966 | 0.932–0.938 | 8 (3/3)           |
+| Q6_K   | 10  | 30.3      | 8.37        | 0.955–0.973 | 0.915–0.928 | 8 (3/3)           |
+| Q6_K   | 12  | 36.4      | 8.04        | 0.983–0.986 | 0.923–0.926 | 8 (3/3)           |
+| Q6_K   | 16  | 48.5      | 8.38        | 0.943–0.946 | 0.903–0.904 | 8 (3/3)           |
+| Q6_K   | 24  | 72.8      | 8.26        | 0.941–0.948 | 0.896–0.905 | 8 (3/3)           |
+| Q6_K   | 32  | 97.0      | 8.31        | 0.948–0.961 | 0.911–0.929 | 8 (3/3)           |
+| Q6_K   | 40  | 121.2     | 8.33        | 0.956–0.957 | 0.922–0.929 | 8 (3/3)           |
+| Q6_K   | 48  | 145.5     | 8.34        | 0.957–0.965 | 0.950–0.963 | 8 (3/3)           |
+| Q6_K   | 56  | 169.8     | 8.72        | 0.938–0.954 | 0.912–0.935 | 8 (3/3)           |
+| Q6_K   | 64  | 194.0     | 8.47        | 0.962–0.978 | 0.948–0.966 | 8 (2/3)           |
+| Q6_K   | 80  | 242.5     | 8.65        | 0.965–0.976 | 0.968–0.983 | 6 (2/3)           |
+| Q6_K   | 100 | 303.1     | 8.41        | 0.987–0.994 | 0.943–0.978 | 8 (3/3)           |
+
+Every wider tile beats four at every `nb`, on both formats: 2 to 12% on Q4_K,
+0.5 to 10% on Q6_K. Eight beats six almost everywhere; on Q4_K six wins at nb
+48, 64 and 80 by about 1% but loses at 56 and 100, a pattern with no trend in
+the group's size, so no break point by `nb` was taken. The time per super-block
+per token does not rise as the group outgrows L1d (8.4 to 303 KiB): there is no
+L1 ceiling for S4's reduction split to win back.
+
+On a Ryzen 5 7600 (Zen 4, Linux), the same microbench at `9a03ac20`, pinned,
+median of three runs solo and of six with the SMT sibling busy: Q6_K six tokens
+6 to 8% faster than four at every `nb` and eight 5 to 6%, so six is best there;
+Q4_K eight 0.5 to 5% faster (mostly 1.5 to 3% from nb 8 up), six 0 to 2%. No L1
+ceiling either, solo or paired; the paired run took about 1.95× the solo time,
+flat in `nb`, so the shared VNNI and load ports limit it, not L1.
+
+**End to end.** One release build of this change, the setting at 4, 6 and 8 (and
+unset, then a variant that chose six for Q4_K rows of 48 or more super-blocks,
+which matched eight within the spread), rotated each round, six rounds, under
+`agent-lock perf` with no other agent job; CPU load was not sampled.
+`infr --config <empty file> --set kernels.cpu.packed_tile=N bench --dev cpu MODEL -p {512,2048} -n 0 -r 3`
+and real text, `infr run --dev cpu --max-new 1 MODEL "<prompt>"` with the first
+9000 bytes of this file at `9a03ac20` (3236 tokens on the Qwen3 models, 3244 on
+SmolLM3), timed from its prefill line. Ryzen 9 9950X3D, 16 compute threads, all
+models Q4_K_M from the HF cache. Each cell is the mean of the six rounds in t/s,
+with their range; each wider tile against four, with the rounds it was above
+four in:
+
+| Model         | Cell   | 4                      | 6                      | 8                      | 6/4         | 8/4         |
+| ------------- | ------ | ---------------------- | ---------------------- | ---------------------- | ----------- | ----------- |
+| Qwen3-1.7B    | pp512  | 1146.8 (1069.2–1172.5) | 1185.0 (1171.1–1200.6) | 1172.8 (1085.9–1202.9) | +3.3% (6/6) | +2.3% (5/6) |
+| Qwen3-1.7B    | pp2048 | 663.5 (654.5–679.2)    | 680.1 (669.1–696.0)    | 680.4 (664.9–696.8)    | +2.5% (6/6) | +2.5% (6/6) |
+| Qwen3-1.7B    | real   | 398.0 (380.4–405.4)    | 401.5 (392.7–406.5)    | 409.0 (403.4–421.7)    | +0.9% (5/6) | +2.8% (6/6) |
+| SmolLM3-3B    | pp512  | 679.5 (647.3–716.4)    | 688.8 (649.2–743.7)    | 700.1 (678.4–757.5)    | +1.4% (3/6) | +3.0% (5/6) |
+| SmolLM3-3B    | pp2048 | 466.8 (463.5–472.0)    | 479.0 (476.8–482.2)    | 481.8 (477.8–485.4)    | +2.6% (6/6) | +3.2% (6/6) |
+| SmolLM3-3B    | real   | 278.2 (272.4–283.0)    | 284.3 (281.3–285.3)    | 278.7 (268.4–285.9)    | +2.2% (6/6) | +0.2% (3/6) |
+| Qwen3-8B      | pp512  | 319.8 (308.4–323.6)    | 335.7 (334.7–337.1)    | 344.0 (342.7–345.6)    | +5.0% (6/6) | +7.6% (6/6) |
+| Qwen3-8B      | pp2048 | 214.8 (212.0–217.0)    | 221.8 (219.8–223.4)    | 225.2 (224.1–226.0)    | +3.2% (6/6) | +4.8% (6/6) |
+| Qwen3-8B      | real   | 149.5 (147.0–151.4)    | 152.8 (149.5–154.7)    | 153.0 (149.4–155.7)    | +2.2% (6/6) | +2.4% (6/6) |
+| Qwen3-30B-A3B | real   | 69.2 (68.4–70.0)       | 70.5 (69.0–73.6)       | 70.2 (67.8–72.1)       | +2.0% (4/6) | +1.6% (5/6) |
+
+**So the default is eight.** Both wider tiles gain over four at depth on every
+dense model (pp2048 +2.5 to +4.8% at eight, every round above four), and
+shallow; eight is ahead of six or level at pp2048 on all three and at pp512 on
+two, and on real text the two trade places (six +2.2% against +0.2% on SmolLM3,
+eight +2.8% against +0.9% on Qwen3-1.7B, level on Qwen3-8B and the MoE). Four,
+six and eight stay behind the setting.
+
+**End to end on the Ryzen 5 7600** (Zen 4, Arch Linux, 6 cores). Zen 4's
+microbench preferred six on Q6_K, so this checks whether that holds end to end.
+It used a release build at `9cae897b`, which has this change, and the same
+commands as above with the setting at 4, 6 and 8. That build is from before
+`f67c4ced`, so the bench prompt was the old ids 0 to 99; on a dense model the
+work does not depend on the ids. The order was rotated each round over six
+rounds, serialized by hand with no other agent job started (no `agent-lock` on
+this box). The busy share of all CPUs over each run was 94 to 96%, and the
+1-minute load stayed at 11 to 12 on 12 threads, which is the run itself.
+
+The models were Qwen3-1.7B Q4_K_M (Q4_K except half its `attn_v` and `ffn_down`
+layers and the tied embedding, which are Q6_K) and Qwen3-1.7B Q6_K, both from
+the HF cache. The real text was the same 3236-token prompt. The pp512/pp2048
+rounds and the real-text rounds were two separate six-round runs; a bench cell
+is three reps a round, a real-text cell one prefill a round. Each cell is the
+mean in t/s, with the range across rounds. The ratio columns give the rounds the
+first tile was ahead in:
+
+| Model             | Cell   | 4                   | 6                   | 8                   | 6/4         | 8/4         | 6/8         |
+| ----------------- | ------ | ------------------- | ------------------- | ------------------- | ----------- | ----------- | ----------- |
+| Qwen3-1.7B Q4_K_M | pp512  | 437.7 (433.9–448.1) | 443.7 (439.4–454.0) | 439.5 (437.5–443.5) | +1.4% (6/6) | +0.4% (5/6) | +1.0% (6/6) |
+| Qwen3-1.7B Q4_K_M | pp2048 | 254.1 (251.2–257.3) | 255.2 (251.1–258.9) | 254.9 (252.3–259.7) | +0.4% (3/6) | +0.3% (4/6) | +0.1% (4/6) |
+| Qwen3-1.7B Q4_K_M | real   | 193.8 (186.4–197.6) | 195.1 (188.2–201.0) | 190.8 (186.6–198.4) | +0.7% (5/6) | −1.6% (2/6) | +2.3% (6/6) |
+| Qwen3-1.7B Q6_K   | pp512  | 378.6 (377.2–381.6) | 383.3 (382.0–385.2) | 383.1 (382.0–384.7) | +1.2% (6/6) | +1.2% (6/6) | +0.1% (4/6) |
+| Qwen3-1.7B Q6_K   | pp2048 | 231.7 (230.5–232.6) | 234.3 (232.5–238.6) | 233.5 (232.1–236.5) | +1.1% (6/6) | +0.8% (6/6) | +0.3% (4/6) |
+| Qwen3-1.7B Q6_K   | real   | 175.7 (170.5–181.7) | 182.3 (176.5–187.0) | 176.2 (175.3–178.3) | +3.7% (6/6) | +0.2% (4/6) | +3.5% (6/6) |
+
+On the 7600 six is never behind eight. At pp512 and pp2048 the two are within
+about 1%. On real text six leads by 3.5% on the Q6_K file, at least 0.6% in
+every round, and by 2.3% on the Q4_K_M file, where the rounds range from +0.1%
+(a near tie) to +4.9%. Eight gains much less over four here than on the 9950X3D:
+at most 1.2% on the benches, against 2.3 to 7.6% there.
+
+Six is ahead on the Q6_K file at every cell, so the microbench's preference
+holds end to end there. On the Q4_K_M file the picture is weaker: six leads only
+on real text, and that file's Q6_K tensors are about a fifth of its linear
+weight bytes, enough to carry part of the gain; the microbench found eight 0.5
+to 5% faster than six on Q4_K. So the data supports six for Q6_K on Zen 4 and
+does not settle whether Q4_K should follow. On a 7600,
+`--set kernels.cpu.packed_tile=6` is faster or level in every cell measured.
+
+**Q6_K end to end on the 9950X3D** (2026-12-01). The same question on Zen 5,
+with Q6_K files: a release build of `c5fc26ce`, the setting at 4, 6 and 8
+rotated each round over six rounds, the commands above, pp512/pp2048 three reps
+a round and one real-text prefill a round (the same 3236-token prompt), all in
+one `agent-lock perf` run with no other agent job (34 minutes); desktop load was
+not sampled. Ryzen 9 9950X3D, 16 compute threads; Qwen3-1.7B Q6_K and Qwen3-8B
+Q6_K from unsloth's repos in the HF cache. Columns as in the 7600 table:
+
+| Model           | Cell   | 4                      | 6                      | 8                      | 6/4         | 8/4         | 6/8         |
+| --------------- | ------ | ---------------------- | ---------------------- | ---------------------- | ----------- | ----------- | ----------- |
+| Qwen3-1.7B Q6_K | pp512  | 1081.6 (1060.3–1096.1) | 1098.3 (1085.1–1110.1) | 1104.0 (1087.0–1116.2) | +1.5% (6/6) | +2.1% (5/6) | −0.5% (2/6) |
+| Qwen3-1.7B Q6_K | pp2048 | 655.2 (648.8–662.2)    | 660.7 (654.7–664.8)    | 665.4 (652.3–670.9)    | +0.8% (5/6) | +1.5% (5/6) | −0.7% (1/6) |
+| Qwen3-1.7B Q6_K | real   | 381.6 (349.0–416.7)    | 389.4 (362.9–419.3)    | 395.8 (385.4–418.7)    | +2.0% (4/6) | +3.7% (6/6) | −1.6% (1/6) |
+| Qwen3-8B Q6_K   | pp512  | 291.7 (288.4–292.7)    | 299.6 (297.3–301.6)    | 307.9 (306.6–308.3)    | +2.7% (6/6) | +5.6% (6/6) | −2.7% (0/6) |
+| Qwen3-8B Q6_K   | pp2048 | 198.2 (197.0–198.6)    | 203.4 (202.5–204.3)    | 205.8 (200.5–207.3)    | +2.6% (6/6) | +3.9% (6/6) | −1.2% (1/6) |
+| Qwen3-8B Q6_K   | real   | 132.8 (131.5–134.1)    | 135.5 (134.0–136.5)    | 137.0 (135.7–138.2)    | +2.0% (6/6) | +3.1% (6/6) | −1.1% (0/6) |
+
+On Zen 5 eight is ahead of six on Q6_K in every cell, by 0.5 to 2.7%, and on
+Qwen3-8B in at least five of six rounds per cell (every round at pp512 and on
+real text). Both beat four everywhere. The 1.7B real-text rounds were noisy (the
+four-tile range spans 349 to 417), but eight still won five of six there. So the
+two CPUs disagree: Zen 4 favours six for Q6_K, Zen 5 eight, which a per-format
+default cannot serve. The default stays eight; a per-CPU choice (six on Zen 4
+for Q6_K) is the open option, and `--set kernels.cpu.packed_tile=6` remains the
+setting to use on a 7600.
 
 ## The bottleneck ranking (why the list is ordered as it is)
 
 1. **Fewer bytes (native quant coverage)** — dominant decode lever.
 2. **Hugepages / madvise on the weight mmap** — real TLB win on the GB stream.
 3. **Op fusion** — cuts intermediate DRAM round-trips.
-4. **Prefill tile tuning** to the X3D topology — real but measure-first.
+4. **Prefill cache blocking** — landed, sized per CPU, on the packed GEMM and
+   the decode-once per-row kernels (above).
 5. **Software prefetch** — micro-opt, usually a wash. Not a strategy.
 
 ---
@@ -121,8 +716,8 @@ does **not** rescue decode (weights still ≫ 128 MB).
 
 The worklist's quant-coverage, madvise and DeltaNet head-parallel slices all
 landed (results snapshot above). What it left open — native AVX-512 f16/bf16
-dots, prefill tile tuning to the X3D topology, broader op fusion, and the
-deferred DeltaNet input-clone elimination — is in `backlog.md` § B101.
+dots, broader op fusion, a VNNI tier for IQ4_XS, and the declined DeltaNet
+input-clone elimination — is in `backlog.md` § B101.
 
 **Re-bless discipline** for any CPU slice that changes precision: a golden only
 gets re-blessed after the new output is _verified correct/coherent_ — never
@@ -132,13 +727,13 @@ path) AND that the CPU result matches the GPU int8 result within tolerance. A
 golden diff that changes _which_ tokens are produced in a way that looks like
 garbage is a bug, not a precision flip.
 
-## Measurement (prerequisite for prefill tile tuning, useful throughout)
+## Measurement (useful throughout)
 
 "Should help in theory" gets verified with counters, not intuition. `perf` is
 **not installed** on the dev box; installing it (or an equivalent that reads
 `LLC-load-misses`, `dTLB-load-misses`, `stalled-cycles-backend`) lets us
 classify each stall as DRAM-bound (→ only fewer bytes helps), TLB-bound (→
-madvise / hugepages), or cache-miss slack (→ prefill tile tuning). For hotspot
+madvise / hugepages), or cache-miss slack (→ cache blocking). For hotspot
 attribution use `samply` (never ad-hoc timers); for A/B throughput use
 `infr bench --dev cpu` / `infr compare`.
 
@@ -148,3 +743,157 @@ Explicit `_mm_prefetch` of weights is a micro-opt, not a strategy: the HW
 prefetcher already predicts the sequential weight stream, and a mistuned
 prefetch distance evicts useful lines. Only revisit if `perf` shows
 latency-bound (not bandwidth-bound) stalls on an _irregular_ access pattern.
+
+## Measurements moved from the backlog and side docs
+
+Each entry keeps the model or shape, the raw number, and the date and hardware
+the source recorded. A CPU-only run has no device driver, so those entries name
+the CPU and leave the driver out.
+
+### DeepSeek V4 compressed layers (`backlog.md` B-DSV4-CPU-PERF)
+
+Entry dated 2026-11-16; a quiet Ryzen 9 9950X3D, 32 threads, CPU backend.
+`dsv4_cpu_bench.rs` times one decode row at V4-Flash's geometry over random f16
+caches:
+
+- CSA layer at 64k context: 1.05–1.15 ms/token in total (indexer 0.36–0.39 ms,
+  attention 0.71–0.77 ms).
+- HCA layer: 0.66–0.70 ms/token. Over the compressed layers, about 21 × 1.1 + 20
+  × 0.7 ≈ 37 ms/token.
+- Attention is flat in the context: 0.63–0.77 ms from 2k to 64k. The HCA layer
+  at 2k (16 compressed rows) takes 0.23–0.24 ms.
+- Batched prefill (`dsv4_cpu_fixture_bench`, synthetic, 512 tokens): 1589.1 /
+  1620.2 ms one position per graph against 27.9 / 27.5 ms batched, nearly all
+  per-graph fixed cost.
+- MoE prefill (`dsv4_cpu_moe_prefill_bench`, one V4-Flash routed-expert layer,
+  Q2_K banks in RAM): 0.63 / 0.62 ms/row in a 1024-row chunk (the default
+  height), 0.81 in a 512-row one, against 5.73 / 5.70 ms one row at a time; 2.8
+  ms/row at 64 rows and barely any gain at 16.
+
+### DeepSeek-V4-Flash Q2_K_S (`backlog.md` B-DSV4-REAL)
+
+Entry dated 2026-08-13, run 2026-11-16; Ryzen 9 9950X3D, 32 threads, 64 GB
+Windows box, CPU backend. `ggml-org/DeepSeek-V4-Flash-0731-GGUF:Q2_K_S` (98.6
+GB), a 5-token prompt, `--ctx 1024`:
+
+| tree       | cache           | prefill (5 tok) | decode        |
+| ---------- | --------------- | --------------- | ------------- |
+| `879a8677` | 12g             | 147.09 s        | 123338 ms/tok |
+| this fix   | 12g             | 16.21 s         | 1284 ms/tok   |
+| this fix   | default 21.6 GB | 16.03 s         | 1199 ms/tok   |
+
+The decode figure is the run's average over 9 to 10 tokens, the first included.
+The 48-token default run measured 815 ms/token as the 21.6 GB arena warmed
+(72.8% expert hits). At 12g a decode token reads 0.805 GB, at the 1.05 GB/s the
+drive's four concurrent positioned reads reach.
+
+### Qwen3-1.7B pp512 and decode (`backlog.md` B173)
+
+Entry dated 2026-11-14, re-measured 2026-11-15; Windows CPU, 16 threads,
+`INFR_PROF_OPS=1` on one warm pp512 forward of the final build:
+
+- Qwen3-1.7B pp512: 435.4 ms in total. The 2048×6144 Q4_K gate/up GEMMs 138.17
+  ms (2467.3 µs/call, 12.86 GFLOP each, about 5.2 TOPS int8), `Attention` 77.63
+  ms (2772.4 µs/layer), the 2048×2048 Q4_K Linears 53.02 ms, the Q6_K `ffn_down`
+  43.68 ms, `GatedAct` 18.17 ms.
+- LFM3-1.7B measured 399.4–444.8 ms over three forwards in the same window (the
+  box was shared); the 2048×7680 gate/up took 148.70–165.23 ms of it.
+- Qwen3-1.7B tg128: 56.72–56.83 t/s against llama.cpp's 59.88–60.24.
+  Single-threaded it is level: 31.66 against 31.82 tg32.
+- A fresh process's first forward: single-thread pp512 first rep 70.37 t/s
+  against 118.05–118.16 warm.
+
+### Expert dots through the shared decoders (`backlog.md` B177)
+
+Entry dated 2026-11-14; warm `tg64` reps on the Windows box. Routing the four
+hand-written Q4_K/Q5_K/Q6_K/Q8_0 expert decoders through `factor_block` +
+`expand_factored`:
+
+- ERNIE-4.5-21B-A3B: 12.13–12.19 t/s against 24.75–25.68 hand-written.
+- Qwen3-30B-A3B: 10.33–10.89 against 26.20–26.88.
+- A single-thread microbenchmark (since deleted): the shared Q4_K decode 78–79
+  ns/block against 52–55 hand-written; Q6_K 79–82 against 105–108.
+
+### ERNIE repack budget (`backlog.md` B180)
+
+Entry dated 2026-11-14; Windows CPU. Old build (HEAD `62f85532`): warm pp512
+78–89 t/s at the default budget against 115–125 at `repack_mb=0`, with
+`Op::MoeFfn` at 155 ms/layer against 82 ms. The new build measures the same
+either way: 449–463 t/s both, two pairs interleaved.
+
+### Qwen3 decode through `bytes_to_f32` (`backlog.md` B178)
+
+Entry dated 2026-11-14. ERNIE and Qwen3 decode ran 3.4–3.5× slower while every
+non-factored expert dtype dequantized per row through `bytes_to_f32`.
+
+### Dense CPU prefill and decode against llama.cpp (`backlog.md` B188)
+
+2026-11-15; Windows CPU, two interleaved rounds of four reps:
+
+| Model, run       | infr t/s                            | llama.cpp t/s                       |
+| ---------------- | ----------------------------------- | ----------------------------------- |
+| LFM3-1.7B pp512  | 1226.86–1251.96 and 1069.51–1206.10 | 1135.79–1193.56 and 1112.89–1159.61 |
+| LFM3-1.7B tg128  | 59.36 and 59.62                     | 53.95–61.40                         |
+| Qwen3-1.7B pp512 | 1078.38–1111.61 and 1026.68–1143.06 | 1128.14–1141.88 and 1120.53–1151.13 |
+| Qwen3-1.7B tg128 | 56.83 and 56.72                     | 59.88–60.24                         |
+
+### aarch64 `dotprod` against scalar (`math.md`)
+
+2026-11-19, GitHub-hosted `macos-15` (Apple Silicon) runners, release; CPU
+backend, so no device driver. `kernel_speed_by_tier`, `ns/row`, two runs:
+
+| Kernel     | run 1 scalar | run 1 `dotprod` | run 1 speed | run 2 scalar | run 2 `dotprod` | run 2 speed |
+| ---------- | -----------: | --------------: | ----------: | -----------: | --------------: | ----------: |
+| q4k        |        450.9 |            81.3 |       5.54× |        551.6 |            72.3 |       7.63× |
+| q6k        |       1546.8 |            86.5 |      17.88× |       2112.0 |            91.8 |      23.00× |
+| q8_0       |         74.8 |            61.4 |       1.22× |        127.9 |            87.4 |       1.46× |
+| q4k_batch  |        196.5 |            76.6 |       2.57× |        312.8 |           103.0 |       3.04× |
+| q6k_batch  |        237.5 |            51.5 |       4.61× |        284.6 |            56.0 |       5.08× |
+| q8_0_batch |         85.6 |            50.8 |       1.68× |         95.2 |            74.8 |       1.27× |
+
+Whole model, Qwen3-0.6B Q4_K_M, medians in t/s (`scalar` =
+`INFR_CPU_MAX_TIER=scalar`, `uncapped` = the `dotprod` tier):
+
+| Test  | `scalar` rounds     | `uncapped` rounds     | Medians        | Ratio |
+| ----- | ------------------- | --------------------- | -------------- | ----: |
+| pp512 | 51.39, 54.07, 61.94 | 88.26, 101.80, 105.04 | 54.07 → 101.80 | 1.88× |
+| tg64  | 5.88, 8.45, 10.58   | 63.76, 78.30, 72.10   | 8.45 → 72.10   | 8.53× |
+
+So Qwen3-0.6B Q4_K_M decodes about 8.5× faster than scalar and prefills only
+about 1.9×; pp512 is about 100 t/s on those runners (`backlog.md` B206).
+
+### Paired A/B deltas (`math.md`)
+
+2026-11-17, Windows, native builds, eight rounds of three reps, three binaries
+interleaved per round:
+
+- `head` against `main`, gemma-3-1b pp512: −12.1 t/s (−2.1%), below in 7 of 8
+  rounds.
+- `after5` against `main`, Qwen3-1.7B pp512: +6.7 t/s (+0.6%), below in 2 of 8.
+- `after5` against `main`, gemma-3-1b pp512: +1.6 t/s (+0.3%), below in 5 of 8.
+- Baseline builds: gemma-3-1b pp512 −4.0 t/s (−1.1%), below in 5 of 8;
+  Qwen3-1.7B pp512 −1.5 t/s (−0.4%), below in 6 of 8.
+
+### Baseline-build op times and whole-model gains (`math.md`)
+
+Qwen3-1.7B Q4_K_M pp512 per-op profile (`INFR_PROF_OPS=1`, the last of two reps,
+16 threads, three alternations):
+
+- `Attention` per call: baseline build 39.0–40.3 ms before and 3.09–3.19 ms
+  after; native 2.90–3.10 (`origin/main`) and 2.93–3.14 (this branch).
+- `WriteKv`: baseline 744–794 µs before and 128–142 after; native 202–224 before
+  and 134–139 after.
+
+Whole-model, median paired gain of the baseline build: Qwen3-1.7B prefill
++207.9% (3.1×), gemma-3-1b prefill +54.9% (1.55×), reference-mode decode +90.5%
+(1.9×).
+
+### Activation split (`backlog.md` B210)
+
+2026-11-19. Medians −0.69% to +1.43% against `1b16e66b`, against an A-against-A
+noise of up to 1.22%.
+
+### `target-cpu=native` (`windows.md`)
+
+Ryzen 9 9950X3D; date not stated in the source. Qwen3-0.6B on `--dev cpu`: ~380
+→ ~580 tok/s prefill and ~48 → ~61 tok/s decode.

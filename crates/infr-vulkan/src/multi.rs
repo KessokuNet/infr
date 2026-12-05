@@ -61,6 +61,26 @@ pub(crate) fn refuse_scratch_across_cuts(graph: &Graph, ends: &[usize], who: &st
     Ok(())
 }
 
+/// The plan of one segment, `ops` of `graph`: the same tensor declarations (so handles match the
+/// bindings), those ops, only the outputs they write, on the static per-execute path, and marked
+/// a part of a routed forward when `graph` runs routed experts (`Graph::part_of_routed`), so a
+/// segment without an expert layer makes the model's per-model choices as the others do.
+pub(crate) fn segment(graph: &Graph, ops: std::ops::Range<usize>) -> Graph {
+    let mut sub = graph.clone();
+    sub.ops = graph.ops[ops].to_vec();
+    let written: std::collections::HashSet<TensorId> =
+        sub.ops.iter().flat_map(|op| op.io().1).collect();
+    sub.outputs = graph
+        .outputs
+        .iter()
+        .copied()
+        .filter(|t| written.contains(t))
+        .collect();
+    sub.no_decode_replay = true;
+    sub.part_of_routed = graph.has_routed_experts();
+    sub
+}
+
 /// The capabilities a multi-device wrapper reports for the work the runner sizes from them: the
 /// MOST conservative value over every rank. A world mixing a discrete card with an integrated GPU
 /// must size its prefill chunk for the integrated one (whose hang watchdog the smaller chunk
@@ -76,7 +96,23 @@ fn merge_conservative(mut caps: impl Iterator<Item = Capabilities>) -> Capabilit
     let mut c = caps
         .next()
         .expect("a multi-device backend has at least one rank");
+    let effective_ubatch = |x: &Capabilities| {
+        x.default_ubatch.filter(|&r| r > 0).unwrap_or_else(|| {
+            if x.integrated {
+                infr_core::integrated_ubatch_rows(x.compute_units)
+            } else {
+                1024
+            }
+        })
+    };
+    // Track the minimum effective default chunk and whether any rank set an explicit positive
+    // `default_ubatch` across each rank's unmutated capabilities so multi-rank merges are strictly
+    // order-independent even when 3+ ranks mix `None` and `Some(...)`.
+    let mut min_ubatch = effective_ubatch(&c);
+    let mut any_explicit = c.default_ubatch.filter(|&r| r > 0).is_some();
     for o in caps {
+        min_ubatch = min_ubatch.min(effective_ubatch(&o));
+        any_explicit |= o.default_ubatch.filter(|&r| r > 0).is_some();
         c.integrated |= o.integrated;
         // 0 = unknown, which `infr_core::integrated_ubatch_rows` treats as the smallest part, so
         // the plain minimum is also the conservative choice.
@@ -84,7 +120,11 @@ fn merge_conservative(mut caps: impl Iterator<Item = Capabilities>) -> Capabilit
         c.max_shared_memory_bytes = c.max_shared_memory_bytes.min(o.max_shared_memory_bytes);
         c.unified_memory &= o.unified_memory;
         c.kv_swa_ring &= o.kv_swa_ring;
+        // Without the dot, MoE prefill takes the small-batch expert path, whose chunk the runner
+        // caps; one rank without it must cap the world's chunk.
+        c.i8_dot &= o.i8_dot;
     }
+    c.default_ubatch = any_explicit.then_some(min_ubatch);
     c
 }
 
@@ -110,7 +150,10 @@ mod tests {
     /// merged class is the one that keeps the integrated device inside its watchdog.
     #[test]
     fn merged_capabilities_take_the_weakest_rank() {
-        let discrete = caps(false, 96, 65536);
+        let discrete = Capabilities {
+            i8_dot: true,
+            ..caps(false, 96, 65536)
+        };
         let igpu = caps(true, 2, 32768);
         for order in [[discrete.clone(), igpu.clone()], [igpu, discrete.clone()]] {
             let m = merge_conservative(order.into_iter());
@@ -121,10 +164,120 @@ mod tests {
             assert_eq!(m.compute_units, 2);
             assert_eq!(m.max_shared_memory_bytes, 32768);
             assert!(!m.unified_memory, "budget as the discrete rank does");
+            assert!(!m.i8_dot, "a rank without the int8 dot caps the MoE chunk");
         }
-        let one = merge_conservative(std::iter::once(discrete));
+        let one = merge_conservative(std::iter::once(discrete.clone()));
         assert!(!one.integrated);
         assert_eq!(one.compute_units, 96);
+        assert!(one.i8_dot);
+        assert_eq!(one.default_ubatch, None);
+
+        // `default_ubatch` merges conservatively in both rank orders:
+        // - discrete Some(1024) + integrated Some(256) -> Some(256)
+        let d_1024 = Capabilities {
+            default_ubatch: Some(1024),
+            ..discrete.clone()
+        };
+        let i_256 = Capabilities {
+            default_ubatch: Some(256),
+            ..caps(true, 0, 49152)
+        };
+        for order in [
+            [d_1024.clone(), i_256.clone()],
+            [i_256.clone(), d_1024.clone()],
+        ] {
+            let m = merge_conservative(order.into_iter());
+            assert_eq!(m.default_ubatch, Some(256));
+        }
+        // - discrete None (effective 1024) + integrated Some(256) -> Some(256)
+        for order in [[discrete.clone(), i_256.clone()], [i_256, discrete]] {
+            let m = merge_conservative(order.into_iter());
+            assert_eq!(m.default_ubatch, Some(256));
+        }
+        // - discrete Some(1024) + integrated None (cu=2, effective 128) -> Some(128)
+        let i_none = caps(true, 2, 32768);
+        for order in [[d_1024.clone(), i_none.clone()], [i_none, d_1024]] {
+            let m = merge_conservative(order.into_iter());
+            assert_eq!(m.default_ubatch, Some(128));
+        }
+
+        // - 3-rank mix of `None` and `Some`: all 6 permutations agree on `Some(512)`
+        //   (A: discrete cu=0 None -> 1024, B: integrated cu=8 None -> 512,
+        //    C: discrete cu=32 Some(1024) -> 1024).
+        let a = caps(false, 0, 65536);
+        let b = caps(true, 8, 32768);
+        let c = Capabilities {
+            default_ubatch: Some(1024),
+            ..caps(false, 32, 65536)
+        };
+        let ranks = [a, b, c];
+        for perm in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let m = merge_conservative(perm.into_iter().map(|i| ranks[i].clone()));
+            assert_eq!(m.default_ubatch, Some(512), "perm {perm:?}");
+        }
+
+        // - `Some(0)` is treated like `None` (both alone and mixed with `None` or `Some`).
+        let zero_discrete = Capabilities {
+            default_ubatch: Some(0),
+            ..caps(false, 96, 65536)
+        };
+        let zero_igpu = Capabilities {
+            default_ubatch: Some(0),
+            ..caps(true, 2, 32768)
+        };
+        assert_eq!(
+            merge_conservative(std::iter::once(zero_discrete.clone())).default_ubatch,
+            None
+        );
+        assert_eq!(
+            merge_conservative([zero_discrete.clone(), zero_igpu.clone()].into_iter())
+                .default_ubatch,
+            None
+        );
+        let explicit_512 = Capabilities {
+            default_ubatch: Some(512),
+            ..caps(false, 96, 65536)
+        };
+        for order in [
+            [zero_igpu.clone(), explicit_512.clone()],
+            [explicit_512, zero_igpu],
+        ] {
+            let m = merge_conservative(order.into_iter());
+            assert_eq!(m.default_ubatch, Some(128));
+        }
+    }
+
+    /// A segment answers for the forward it was cut from: one without an expert layer still says
+    /// the model runs routed experts, and one cut from a dense graph says it does not. The source
+    /// is marked by hand here; that the mark follows an `Op::MoeFfn` is `infr-core`'s
+    /// `has_routed_experts_follows_the_ops`.
+    #[test]
+    fn a_segment_keeps_the_forwards_routed_mark() {
+        let mut g = Graph::new();
+        let d = || TensorDesc::new(vec![4], DType::F32);
+        let x = g.input(d());
+        let y = g.output(d());
+        g.push(Op::Scale {
+            x,
+            dst: y,
+            s: 2.0,
+            n: 4,
+        });
+        let dense = segment(&g, 0..1);
+        assert!(!dense.has_routed_experts());
+        assert!(dense.no_decode_replay);
+        assert_eq!(dense.outputs, vec![y]);
+
+        let mut routed = g.clone();
+        routed.part_of_routed = true;
+        assert!(segment(&routed, 0..1).has_routed_experts());
     }
 
     /// `x → [a = scale(x)] | cut | y = a + x`: `a` is scratch written before the cut and read after
@@ -181,10 +334,7 @@ mod tests {
     #[test]
     #[ignore = "requires a discrete and an integrated Vulkan GPU"]
     fn wrappers_report_an_integrated_rank_behind_a_discrete_rank_0() {
-        let Some(devs) = infr_testkit::gpu_devices_or_skip_noted(
-            VulkanBackend::enumerate_devices_from_env(),
-            |d| d.is_default_pick,
-        ) else {
+        let Some(devs) = crate::test_gpus() else {
             return; // no Vulkan — self-skip
         };
         let open = |i: usize| VulkanBackend::new_on(i).expect("open device");

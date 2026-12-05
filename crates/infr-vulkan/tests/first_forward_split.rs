@@ -5,19 +5,22 @@
 //! On every other discrete device nothing is cut.
 //!
 //! The slow class is forced on the hardware here with `kernels.vulkan.force_wave64`
-//! (`INFR_FORCE_WAVE64`); the reference for the output is the same forced backend with the
-//! splitter off (`device.submit_dispatches = 0`), since the wave64 path runs other kernels than
-//! the native one.
+//! (`INFR_FORCE_WAVE64`) where the device can pin 64; a device that cannot is run as it is when
+//! that is slow already (`slow_class_support`), and skipped otherwise. The reference for the
+//! output is the same backend with the splitter off (`device.submit_dispatches = 0`), since the
+//! wave64 path runs other kernels than the native one.
 //!
 //! Observable: `VulkanBackend::segment_cuts().watchdog`, the submits a forward cut before its
 //! recording ended because the splitter's cap was reached.
 //!
 //! Run: `cargo test -p infr-vulkan --release --test first_forward_split -- --ignored --nocapture`
 use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage};
-use infr_core::config::{Config, ConfigLayer};
 use infr_core::{DType, Graph, Op, TensorDesc};
 use infr_vulkan::VulkanBackend;
 use std::sync::Arc;
+
+mod slow_class_support;
+use slow_class_support::SlowBy;
 
 const DT: DType = DType::Q8_0;
 const DIM: usize = 256;
@@ -28,12 +31,9 @@ const ROWS: usize = 8;
 
 /// A backend on the `INFR_DEV` device; `wave64` forces the slow class.
 fn backend(wave64: bool, submit_dispatches: Option<usize>) -> VulkanBackend {
-    let mut cfg = Config::default();
-    let env = ConfigLayer::env().expect("test environment config");
-    cfg.device.dev = Config::load_from_layers(&[env]).device.dev;
+    let mut cfg = infr_testkit::env_device_config();
     cfg.device.submit_dispatches = submit_dispatches;
-    infr_testkit::honour_env(&mut cfg);
-    // After `honour_env`, which copies the environment's `force_wave64` over the config's.
+    // After `env_device_config`, which copies the environment's `force_wave64` over the default.
     cfg.kernels.vulkan.force_wave64 |= wave64;
     VulkanBackend::new_with(Arc::new(cfg)).expect("Vulkan device")
 }
@@ -124,12 +124,16 @@ fn assert_bitwise(label: &str, got: &[f32], want: &[f32]) {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn gpu_seam_first_forward_split_on_a_slow_device() {
-    let (want, unsplit_cuts) = run(&backend(true, Some(0)), ROWS);
+    let Some(by) = slow_class_support::slow_by(&backend(false, None).tuning_report().device) else {
+        return;
+    };
+    let wave64 = by == SlowBy::Wave64;
+    let (want, unsplit_cuts) = run(&backend(wave64, Some(0)), ROWS);
     assert_eq!(unsplit_cuts, 0);
-    let be = backend(true, None);
-    println!("forced wave64: initial cap {}", be.submit_cap_now());
+    let be = backend(wave64, None);
+    println!("slow by {by:?}: initial cap {}", be.submit_cap_now());
     let (got, cuts) = run(&be, ROWS);
-    println!("forced wave64: first prefill forward cut {cuts} time(s)");
+    println!("slow by {by:?}: first prefill forward cut {cuts} time(s)");
     assert!(
         cuts > 0,
         "the first forward of a slow-class device was not split"

@@ -1,13 +1,13 @@
 //! The tuning table's tests (`docs/plan/10-tunable-kernels.md` §3.6): the schema, the rows'
-//! hygiene, parameter ranges, the resolution order and failure handling, the aliases, the shader
-//! inventory, and the snapshot of every fixture device's resolved set.
+//! hygiene, parameter ranges, the resolution order and failure handling, the shader inventory, and
+//! the snapshot of every fixture device's resolved set.
 
 use std::path::{Path, PathBuf};
 
 use infr_core::config::{Config, ConfigLayer, ConfigOverrides, PartialConfig};
 
 use super::classes::{ShaderClass, SHADER_CLASSES};
-use super::families::{self, Kind, Value, ALIASES, PARAMS};
+use super::families::{self, Kind, Value, PARAMS};
 use super::resolve::{resolve_with, Resolved};
 use super::table::{self, Row};
 use super::{DeviceFacts, Tuning};
@@ -62,6 +62,59 @@ pub(crate) fn fixtures() -> Vec<(String, DeviceFacts)> {
         .collect()
 }
 
+/// Each fixture's `tested` value, in file order: who has held that device class to the tolerance
+/// gate (`docs/plan/20-reference-kernels.md` §3.3). Test-side only; it is not a device fact.
+fn fixture_tested() -> Vec<(String, Option<String>)> {
+    let text = std::fs::read_to_string(tuning_dir().join("fixtures.toml")).expect("fixtures.toml");
+    let doc: toml::Table = toml::from_str(&text).expect("fixtures.toml parses");
+    doc["device"]
+        .as_array()
+        .expect("[[device]]")
+        .iter()
+        .map(|d| {
+            let t = d.as_table().expect("a device is a table");
+            let id = t["id"].as_str().expect("id").to_string();
+            let tested = t.get("tested").map(|v| {
+                v.as_str()
+                    .unwrap_or_else(|| panic!("{id}: `tested` is a string"))
+                    .to_string()
+            });
+            (id, tested)
+        })
+        .collect()
+}
+
+/// Every fixture says whether its class is tested, with one of the three values.
+#[test]
+fn every_fixture_has_a_tested_value() {
+    let all = fixture_tested();
+    assert_eq!(all.len(), fixtures().len());
+    let bad: Vec<String> = all
+        .iter()
+        .filter(|(_, t)| {
+            !matches!(
+                t.as_deref(),
+                Some("maintainer") | Some("contributor") | Some("no")
+            )
+        })
+        .map(|(id, t)| format!("{id}: {t:?}"))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "fixtures without `tested = \"maintainer\" | \"contributor\" | \"no\"`: {bad:?}"
+    );
+    // The untested classes plan 20 §3.3 names move to the reference values.
+    for id in [
+        "unknown",
+        "intel-arc-a770-anv",
+        "nvidia-rtx2080ti",
+        "rx580-gcn-radv",
+    ] {
+        let t = all.iter().find(|(i, _)| i == id).map(|(_, t)| t.as_deref());
+        assert_eq!(t, Some(Some("no")), "{id}");
+    }
+}
+
 pub(crate) fn fixture(id: &str) -> DeviceFacts {
     fixtures()
         .into_iter()
@@ -78,6 +131,11 @@ fn resolve_fixture(id: &str, cfg: &Config) -> Resolved {
 /// runs with. For other modules' tests.
 pub(crate) fn fixture_tuning(id: &str) -> Tuning {
     resolve_fixture(id, &Config::default()).tuning
+}
+
+/// [`fixture_tuning`] under an environment layer of `pairs` (`INFR_*` name, value).
+pub(crate) fn fixture_tuning_env(id: &str, pairs: &[(&str, &str)]) -> Tuning {
+    resolve_fixture(id, &env_cfg(pairs)).tuning
 }
 
 fn value_of(r: &Resolved, key: &str) -> (String, String) {
@@ -149,6 +207,14 @@ fn builtin_rows_are_well_formed() {
             assert!(
                 r.source.iter().any(|(k, v)| k == f && !v.trim().is_empty()),
                 "row `{}` cites no `source.{f}`",
+                r.id
+            );
+            // A source still waiting on its measurement says so, and does not pass.
+            assert!(
+                !r.source
+                    .iter()
+                    .any(|(k, v)| k == f && v.contains("PENDING")),
+                "row `{}`: `source.{f}` is still PENDING",
                 r.id
             );
         }
@@ -294,6 +360,14 @@ fn every_parameter_is_in_range_and_round_trips() {
                                 .expect("a choice has more than one word")
                                 .to_string(),
                         ),
+                        (Value::Text(t), families::Ty::Schedule(_)) => {
+                            // `auto` and the fixed values are always valid alternatives.
+                            Value::Text(if t == "auto" {
+                                "1".to_string()
+                            } else {
+                                "auto".to_string()
+                            })
+                        }
                         (Value::Text(_), _) => Value::Text("other".to_string()),
                         _ => unreachable!(),
                     };
@@ -316,7 +390,8 @@ fn every_parameter_is_in_range_and_round_trips() {
 // ── the defaults are today's rules, verbatim ─────────────────────────────────
 
 /// The generic defaults and rows reproduce, on every fixture, exactly the value each migrated
-/// rule computed before the table existed (copied here from the pre-table code).
+/// rule computed before the table existed (copied here from the pre-table code), except the int8
+/// coopmat K-quant GEMM on RDNA4 under the AMD proprietary driver, which a later row keeps off.
 #[test]
 fn defaults_are_the_pre_table_rules() {
     for (id, f) in fixtures() {
@@ -331,46 +406,126 @@ fn defaults_are_the_pre_table_rules() {
         // adapter.rs's split_k_cu_for_driver + amd_proprietary_driver, and i8cm_kq_wanted's gate.
         let amd_prop = f.driver.as_deref() == Some("AMD_PROPRIETARY");
         assert_eq!(t.split_k_scale_by_cu, amd_prop, "{id}");
-        assert_eq!(t.i8cm_kq_enabled, amd_prop, "{id}");
+        // Except on RDNA4, where `amd-proprietary-rdna4-i8cm-kq-off` (added after the table)
+        // keeps the int8 coopmat KQ path off until it is measured there.
+        assert_eq!(t.i8cm_kq_enabled, amd_prop && f.arch != "AmdRdna4", "{id}");
         assert_eq!(
             (t.split_k_fixed_grid, t.split_k_fill_per_cu),
             (128, 4),
             "{id}"
         );
         assert_eq!(t.i8cm_kq_l_fill_per_cu, 2, "{id}");
-        // recorder.rs's mmv_o4.
+        // recorder.rs's mmv_o4 and adapter.rs's mmv_mw / mrow_arm int8 entry thresholds (except
+        // where built-in rows lower min_elems to 0 and min_m to 2).
+        let small_mw = matches!(id.as_str(), "intel-rplu-igpu-anv" | "mx550-nvidia");
+        let small_mrow = matches!(
+            id.as_str(),
+            "intel-rplu-igpu-anv" | "mx550-nvidia" | "raphael-igpu-amdwin"
+        );
+        assert_eq!(
+            t.mmv_mw_min_elems,
+            if small_mw { 0 } else { 2 << 20 },
+            "{id}"
+        );
+        assert_eq!(
+            (
+                t.mmv_mrow_min_elems,
+                t.mmv_mrow_min_m,
+                t.mmv_mrow_max_out_f,
+                t.mmv_mrow_wide_out_f_max,
+                t.mmv_mrow_m16_wide_out_f_max,
+            ),
+            (
+                if small_mrow { 0 } else { 8 << 20 },
+                if small_mrow { 2 } else { 3 },
+                65536,
+                65536,
+                if id == "mx550-nvidia" { 8192 } else { 65536 },
+            ),
+            "{id}"
+        );
         assert_eq!(
             (t.mmv_o4_max_in_f, t.mmv_o4_all_widths),
             (2048, f.integrated),
             "{id}"
         );
-        // adapter.rs's per-dtype mmv WARPS default.
-        for &(_, dt) in super::MMV_MW_DTYPES {
-            let want = if dt == infr_core::DType::Q4K { 1 } else { 8 };
-            assert_eq!(t.mmv_mw_warps(dt), Some(want), "{id} {dt:?}");
-        }
-        // The config defaults the old read sites used.
-        let d = Config::default();
-        let g = &d.kernels.vulkan.gemv;
-        assert_eq!(t.gemv_variant, g.variant, "{id}");
-        assert_eq!(t.gemv_rm_enabled, !g.no_rm);
+        // The per-format int8 decode set defaults to all 12 formats (`DEFAULT_DECODE_INT8`),
+        // except where `radv-rdna4-q4k-decode-float` turns Q4_K off on RDNA4 under RADV.
+        assert_eq!(
+            decode_int8_set(&t),
+            if id == "rx9060xt-radv" {
+                DEFAULT_DECODE_INT8_NO_Q4K.to_vec()
+            } else {
+                DEFAULT_DECODE_INT8.to_vec()
+            },
+            "{id}"
+        );
+        // The defaults the old read sites used, which their config fields held.
+        assert_eq!(t.gemv_variant.as_deref(), Some("reg"), "{id}");
+        assert!(t.gemv_rm_enabled, "{id}");
         assert_eq!(
             (t.gemv_rm_rows, t.gemv_rm_min_out, t.gemv_rm_max_out),
-            (g.rm, g.rm_minout, g.rm_maxout)
+            (2, 2048, usize::MAX),
+            "{id}"
         );
-        assert_eq!(
-            (t.gemv_sg_enabled, t.gemv_id_sg_enabled),
-            (!g.no_sg, !g.no_id_sg)
-        );
+        assert!(t.gemv_sg_enabled && t.gemv_id_sg_enabled, "{id}");
         assert_eq!(
             (t.gemv_sg_rows, t.gemv_sg_min_out, t.gemv_sg_max_out),
-            (g.sg_nr, g.sg_minout, g.sg_maxout)
+            (2, 2048, 8192),
+            "{id}"
         );
-        let v = &d.kernels.vulkan;
-        assert_eq!(t.flash_min_rows, v.flash_min_rows);
-        assert_eq!(t.flash_force_bm32, v.flash_bm32);
-        assert_eq!(t.moe_small_m, v.moe_small_m);
-        assert_eq!(t.canvas_chunks, v.canvas_chunk_n);
+        // The family default; `radv-igpu-flash-min-rows` holds integrated RADV to the 24 the
+        // flash prefill needs to amortize its fixed cost over 2 CUs.
+        let radv_igpu = f.driver.as_deref() == Some("MESA_RADV") && f.integrated;
+        let xe1_anv_igpu = f.arch == "IntelXe1"
+            && f.driver.as_deref() == Some("INTEL_OPEN_SOURCE_MESA")
+            && f.integrated;
+        let rdna2_amdwin_igpu =
+            f.arch == "AmdRdna2" && f.driver.as_deref() == Some("AMD_PROPRIETARY") && f.integrated;
+        let mx550 = f.driver.as_deref() == Some("NVIDIA_PROPRIETARY") && f.device_id == 0x1f9f;
+        assert_eq!(t.flash_min_rows, if radv_igpu { 24 } else { 8 }, "{id}");
+        assert_eq!(t.flash_min_head_rows, 64, "{id}");
+        assert_eq!(
+            t.flash_min_kv_deep,
+            if xe1_anv_igpu || rdna2_amdwin_igpu {
+                1024
+            } else {
+                8192
+            },
+            "{id}"
+        );
+        assert!(t.mmv_q4k_packed_meta, "{id}");
+        assert_eq!(t.attn_nc_fa_gqa_heads, 2, "{id}");
+        assert!(t.attn_mrows_enabled, "{id}");
+        assert_eq!(
+            (t.attn_mrows_min_rows, t.attn_mrows_min_kv),
+            if xe1_anv_igpu || rdna2_amdwin_igpu {
+                (4, 2048)
+            } else if mx550 {
+                (2, 1024)
+            } else {
+                (12, 8192)
+            },
+            "{id}"
+        );
+        // recorder.rs's flash tile pick; the row `radv-rdna4-flash-bm32` forces 32 rows there.
+        let rdna4_radv = f.arch == "AmdRdna4" && f.driver.as_deref() == Some("MESA_RADV");
+        assert_eq!(t.flash_force_bm32, rdna4_radv, "{id}");
+        // `radv-rdna4-flash-sg-rows` (RDNA4 RADV) and `amd-proprietary-rdna3-flash-sg-rows`
+        // (discrete RDNA3 AMD Windows) take attn_flash_sg.
+        let rdna3_amdwin_discrete =
+            f.arch == "AmdRdna3" && f.driver.as_deref() == Some("AMD_PROPRIETARY") && !f.integrated;
+        assert_eq!(t.flash_sg_rows, rdna4_radv || rdna3_amdwin_discrete, "{id}");
+        assert_eq!(t.flash_gqa_fold, rdna3_amdwin_discrete, "{id}");
+        // The family default; `radv-rdna3-flash-row-own` (RADV) and
+        // `amd-proprietary-rdna3-flash-row-own` (the AMD Windows driver) take the accumulator-O
+        // prefill on the discrete RDNA3 parts they were measured on (bit-identical output).
+        let rdna3_discrete = f.arch == "AmdRdna3"
+            && matches!(f.driver.as_deref(), Some("MESA_RADV" | "AMD_PROPRIETARY"))
+            && !f.integrated;
+        assert_eq!(t.flash_row_own, rdna3_discrete, "{id}");
+        assert_eq!(t.moe_small_m, 8, "{id}");
+        assert_eq!(t.canvas_chunks, 3, "{id}");
         assert_eq!((t.flash.splits, t.pv.splits), (0, 0));
         assert!(t.rmsnorm_wide && t.rmsnorm_wide_min_dim == 2048);
     }
@@ -534,15 +689,228 @@ params = { "gemv_sg.rows" = 2, "attn_canvas.chunks" = 5 }
     );
 }
 
+/// A user row matching `arch = "AmdRdna3"` reaches an RDNA3 card and not an RDNA4 one, whose
+/// architecture has its own name.
+#[test]
+fn an_rdna3_row_does_not_reach_rdna4() {
+    let file = rows(
+        r#"
+[[row]]
+id = "rdna3-only"
+match = { vendor = "amd", arch = "AmdRdna3" }
+params = { "gemv_sg.rows" = 2 }
+"#,
+    );
+    let path = Path::new("my-tune.toml");
+    let source = |id: &str| {
+        let r = resolve_with(
+            &fixture(id),
+            &Config::default(),
+            &[],
+            Some((path, file.clone())),
+        )
+        .unwrap();
+        value_of(&r, "gemv_sg.rows").1
+    };
+    assert_eq!(
+        source("rx7900xtx-radv"),
+        "tuning file my-tune.toml row rdna3-only"
+    );
+    assert_eq!(source("rx9060xt-radv"), "default");
+}
+
+/// The int8 coopmat K-quant GEMM stays off on an RDNA4 card under the AMD proprietary driver,
+/// whose driver-wide row turns it on for RDNA3: the layout probe now arms it there, and nothing
+/// has measured it. RDNA3 under that driver keeps it on; a user still opts in.
+#[test]
+fn i8cm_kq_stays_off_on_rdna4_under_amd_proprietary() {
+    let rdna4 = fixture("rx9060xt-amdwin");
+    let builtin = table::builtin();
+    let r = resolve_with(&rdna4, &Config::default(), builtin, None).unwrap();
+    assert_eq!(
+        value_of(&r, "gemm_i8cm_kq.enabled"),
+        (
+            "false".into(),
+            "row amd-proprietary-rdna4-i8cm-kq-off".into()
+        )
+    );
+    assert!(!r.tuning.i8cm_kq_enabled);
+    let on = env_cfg(&[("INFR_TUNE", "gemm_i8cm_kq.enabled=true")]);
+    let r = resolve_with(&rdna4, &on, builtin, None).unwrap();
+    assert!(r.tuning.i8cm_kq_enabled);
+    assert!(fixture_tuning("rx7900xtx-amdwin").i8cm_kq_enabled);
+    assert!(!fixture_tuning("rx9060xt-radv").i8cm_kq_enabled);
+}
+
 /// A qualified setting applies to its qualifier only and beats an unqualified one at its level.
 #[test]
 fn qualifiers_are_per_slot() {
-    let cfg = env_cfg(&[("INFR_TUNE", "mmv_mw.warps@q6_k=4,mmv_mw.warps=2")]);
+    let cfg = env_cfg(&[(
+        "INFR_TUNE",
+        "mmv_mw.decode_int8@q6_k=true,mmv_mw.decode_int8=false",
+    )]);
     let r = resolve_with(&fixture("unknown"), &cfg, &[], None).unwrap();
-    assert_eq!(value_of(&r, "mmv_mw.warps@q6_k").0, "4");
-    assert_eq!(value_of(&r, "mmv_mw.warps@q4_k").0, "2");
-    assert_eq!(r.tuning.mmv_mw_warps(infr_core::DType::Q6K), Some(4));
-    assert_eq!(r.tuning.mmv_mw_warps(infr_core::DType::Q5K), Some(2));
+    assert_eq!(
+        value_of(&r, "mmv_mw.decode_int8@q6_k"),
+        (
+            "true".into(),
+            "env INFR_TUNE (mmv_mw.decode_int8@q6_k)".into()
+        )
+    );
+    assert_eq!(
+        value_of(&r, "mmv_mw.decode_int8@q5_k"),
+        ("false".into(), "env INFR_TUNE (mmv_mw.decode_int8)".into())
+    );
+    assert!(r.tuning.mmv_decode_int8(infr_core::DType::Q6K));
+    assert!(!r.tuning.mmv_decode_int8(infr_core::DType::Q5K));
+}
+
+/// The generic `mmv_mw.decode_int8` default set: all 13 `MMV_MW_DTYPES` formats, in order.
+const DEFAULT_DECODE_INT8: &[infr_core::DType] = {
+    use infr_core::DType::*;
+    &[
+        Q4K, Q6K, Q2K, Q3K, Q5K, Q8_0, Q4_0, Q5_0, Q4_1, Q5_1, Iq4Nl, Iq4Xs, Q2_0,
+    ]
+};
+
+/// [`DEFAULT_DECODE_INT8`] without Q4_K: what the row `radv-rdna4-q4k-decode-float` leaves.
+const DEFAULT_DECODE_INT8_NO_Q4K: &[infr_core::DType] = {
+    use infr_core::DType::*;
+    &[
+        Q6K, Q2K, Q3K, Q5K, Q8_0, Q4_0, Q5_0, Q4_1, Q5_1, Iq4Nl, Iq4Xs, Q2_0,
+    ]
+};
+
+/// The formats `t` puts on the int8 decode tier, in `MMV_MW_DTYPES` order.
+fn decode_int8_set(t: &Tuning) -> Vec<infr_core::DType> {
+    super::MMV_MW_DTYPES
+        .iter()
+        .map(|&(_, d)| d)
+        .filter(|&d| t.mmv_decode_int8(d))
+        .collect()
+}
+
+/// `mmv_mw.decode_int8` at its generic defaults is the int8 decode set of the old unset
+/// `kernels.vulkan.mmv_mw` on every fixture; every format off is the old `mmv_mw = false` (the
+/// empty set) and every format on the old `mmv_mw = true` (all eleven), whether set unqualified
+/// from the environment or the command line, pinned in code per format, or pinned in code once
+/// unqualified as the tolerance gate's float runs do (`vulkan_float`), and over the table rows as
+/// well as without them: the unqualified pin beats the qualified RDNA4 RADV row, so the gate's
+/// Float class on that card still takes Q4_K off int8 with every other format.
+#[test]
+fn decode_int8_defaults_and_overrides() {
+    let all: Vec<_> = super::MMV_MW_DTYPES.iter().map(|&(_, d)| d).collect();
+    assert_eq!(all.len(), 13);
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    for (id, f) in fixtures() {
+        let generic = resolve_with(&f, &no_rows, table::builtin(), None).unwrap();
+        assert_eq!(
+            decode_int8_set(&generic.tuning),
+            DEFAULT_DECODE_INT8,
+            "{id}"
+        );
+        for (on, want) in [(false, Vec::new()), (true, all.clone())] {
+            let mut unqualified = Config::default();
+            unqualified
+                .kernels
+                .vulkan
+                .tune
+                .pin("mmv_mw.decode_int8", &on.to_string());
+            let mut pinned = Config::default();
+            for &(q, _) in super::MMV_MW_DTYPES {
+                pinned
+                    .kernels
+                    .vulkan
+                    .tune
+                    .pin(&format!("mmv_mw.decode_int8@{q}"), &on.to_string());
+            }
+            let cfgs = [
+                env_cfg(&[("INFR_TUNE", &format!("mmv_mw.decode_int8={on}"))]),
+                Config::load_from_layers(&[cli_layer(&[&format!(
+                    "kernels.vulkan.tune.mmv_mw.decode_int8={on}"
+                )])]),
+                pinned,
+                unqualified,
+            ];
+            for cfg in &cfgs {
+                for rows in [table::builtin(), &[][..]] {
+                    let r = resolve_with(&f, cfg, rows, None).unwrap();
+                    assert_eq!(decode_int8_set(&r.tuning), want, "{id} {on}");
+                }
+            }
+        }
+    }
+    // The gate's exact case: its unqualified pin over the qualified row, rows on, on the card the
+    // row matches.
+    let mut gate = Config::default();
+    gate.kernels.vulkan.tune.pin("mmv_mw.decode_int8", "false");
+    let r = resolve_fixture("rx9060xt-radv", &gate);
+    assert!(decode_int8_set(&r.tuning).is_empty());
+    assert_eq!(
+        value_of(&r, "mmv_mw.decode_int8@q4_k").1,
+        value_of(&r, "mmv_mw.decode_int8@q6_k").1
+    );
+}
+
+/// Table rows move per-format int8 decode only on the fixtures they name:
+/// `radv-rdna4-q4k-decode-float` turns Q4_K off on RDNA4 under RADV; all other fixtures keep all
+/// 12 formats on by default, and `rows = false` or a user setting takes Q4_K back on RDNA4.
+#[test]
+fn rdna4_radv_takes_float_q4k_decode() {
+    const RDNA4: &str = "rx9060xt-radv";
+    for (id, _) in fixtures() {
+        let t = fixture_tuning(&id);
+        for &(q, dt) in super::MMV_MW_DTYPES {
+            let want = !(id == RDNA4 && q == "q4_k");
+            assert_eq!(t.mmv_decode_int8(dt), want, "{id} {q}");
+        }
+    }
+    assert_eq!(
+        value_of(
+            &resolve_fixture(RDNA4, &Config::default()),
+            "mmv_mw.decode_int8@q4_k"
+        ),
+        ("false".into(), "row radv-rdna4-q4k-decode-float".into())
+    );
+    // Q8_0, Q5_K, Q4_1, and Q3_K are on by default across all fixtures without table rows.
+    for id in [
+        "mx550-nvidia",
+        "intel-rplu-igpu-anv",
+        "intel-arc-a770-anv",
+        "nvidia-rtx2080ti",
+        "rx7900xtx-amdwin",
+    ] {
+        let r = resolve_fixture(id, &Config::default());
+        for q in ["q8_0", "q5_k", "q4_1", "q3_k"] {
+            assert_eq!(
+                value_of(&r, &format!("mmv_mw.decode_int8@{q}")),
+                ("true".into(), "default".into()),
+                "{id} {q}"
+            );
+        }
+    }
+    // The RDNA4 card under the AMD Windows driver keeps int8: the row names RADV.
+    let mut amdwin = fixture(RDNA4);
+    amdwin.driver = Some("AMD_PROPRIETARY".into());
+    let r = resolve_with(&amdwin, &Config::default(), table::builtin(), None).unwrap();
+    assert!(r.tuning.mmv_decode_int8(infr_core::DType::Q4K));
+    let mut cfg = Config::default();
+    cfg.kernels.vulkan.tuning.rows = false;
+    assert!(resolve_fixture(RDNA4, &cfg)
+        .tuning
+        .mmv_decode_int8(infr_core::DType::Q4K));
+    let back = env_cfg(&[("INFR_TUNE", "mmv_mw.decode_int8@q4_k=true")]);
+    assert!(resolve_fixture(RDNA4, &back)
+        .tuning
+        .mmv_decode_int8(infr_core::DType::Q4K));
+    let q8_off = env_cfg(&[("INFR_TUNE", "mmv_mw.decode_int8@q8_0=false")]);
+    assert!(!resolve_fixture("mx550-nvidia", &q8_off)
+        .tuning
+        .mmv_decode_int8(infr_core::DType::Q8_0));
+    assert!(!resolve_fixture("intel-rplu-igpu-anv", &q8_off)
+        .tuning
+        .mmv_decode_int8(infr_core::DType::Q8_0));
 }
 
 /// A built-in row value that fails validation is dropped and the parameter falls through; a
@@ -607,312 +975,14 @@ params = { "moe.small_m" = 65, "gemv_sg.rows" = 4, "no_such.param" = 1, "quant_q
     assert!(e.contains("takes no qualifier"), "{e}");
     let e = err(resolve_with(
         &facts,
-        &env_cfg(&[("INFR_SG", "16")]).tap_sg(17),
+        &env_cfg(&[("INFR_TUNE", "device.sg_pref=17")]),
         &[],
         None,
     ));
     assert!(
-        e.contains("must be 16 or 32") && e.contains("INFR_SG"),
+        e.contains("must be 16 or 32") && e.contains("INFR_TUNE (device.sg_pref)"),
         "{e}"
     );
-}
-
-trait TapSg {
-    fn tap_sg(self, v: u32) -> Self;
-}
-impl TapSg for Config {
-    /// Put a value the env layer would refuse onto the field directly, as a TOML file can.
-    fn tap_sg(mut self, v: u32) -> Self {
-        self.device.subgroup_pref = Some(v);
-        self
-    }
-}
-
-/// `(name, value)` pairs: an environment, or the parameter values it must resolve to.
-type Pairs<'a> = &'a [(&'a str, &'a str)];
-
-// ── aliases ──────────────────────────────────────────────────────────────────
-
-/// The alias table names exactly the config paths the config layers record as aliases.
-#[test]
-fn alias_table_matches_the_config_list() {
-    let mut ours: Vec<&str> = ALIASES.iter().map(|a| a.path).collect();
-    let mut theirs: Vec<&str> = infr_core::config::tune::TUNE_ALIASES.to_vec();
-    ours.sort_unstable();
-    theirs.sort_unstable();
-    assert_eq!(ours, theirs);
-    for a in ALIASES {
-        assert!(
-            !families::alias_env_names(a.path).is_empty(),
-            "alias `{}` has no INFR_* name",
-            a.path
-        );
-    }
-}
-
-/// Every alias, set through the env layer exactly as a user sets it today, writes the parameter
-/// the old read site read, with the value it computed (its clamp and its fallback included), and
-/// labels the source with the alias's name.
-#[test]
-fn every_alias_writes_the_old_value() {
-    let facts = fixture("rx7900xtx-amdwin");
-    // (env pairs, [(parameter key, resolved value)]).
-    let cases: &[(Pairs, Pairs)] = &[
-        // The 7900 XTX cannot pin 16: the width in use is 32, as the backend always fell back to.
-        (&[("INFR_SG", "16")], &[("device.sg_pref", "32")]),
-        (&[("INFR_SG", "32")], &[("device.sg_pref", "32")]),
-        (&[("INFR_NO_GEMV_RM", "")], &[("gemv_rm.enabled", "false")]),
-        (&[("INFR_GEMV_RM", "4")], &[("gemv_rm.rows", "4")]),
-        (&[("INFR_GEMV_RM", "3")], &[("gemv_rm.rows", "3")]),
-        (
-            &[("INFR_GEMV_RM_MAXOUT", "9000")],
-            &[("gemv_rm.max_out", "9000")],
-        ),
-        (
-            &[("INFR_GEMV_RM_MINOUT", "1000")],
-            &[("gemv_rm.min_out", "1000")],
-        ),
-        (&[("INFR_NO_GEMV_SG", "")], &[("gemv_sg.enabled", "false")]),
-        (
-            &[("INFR_NO_GEMV_ID_SG", "")],
-            &[("gemv_id_sg.enabled", "false")],
-        ),
-        (
-            &[("INFR_GEMV_SG_MINOUT", "512")],
-            &[("gemv_sg.min_out", "512")],
-        ),
-        (
-            &[("INFR_GEMV_SG_MAXOUT", "4096")],
-            &[("gemv_sg.max_out", "4096")],
-        ),
-        (&[("INFR_GEMV_SG_NR", "8")], &[("gemv_sg.rows", "8")]),
-        (&[("INFR_GEMV_VARIANT", "sg")], &[("gemv.variant", "sg")]),
-        (&[("INFR_NO_GEMV_REG", "")], &[("gemv.variant", "none")]),
-        (
-            &[("INFR_NO_GEMV_REG", ""), ("INFR_GEMV_VARIANT", "sg")],
-            &[("gemv.variant", "none")],
-        ),
-        (
-            &[("INFR_NO_I8CM_KQ", "")],
-            &[("gemm_i8cm_kq.enabled", "false")],
-        ),
-        (
-            &[("INFR_MMV_MW_WARPS", "4")],
-            &[("mmv_mw.warps@q4_k", "4"), ("mmv_mw.warps@q6_k", "4")],
-        ),
-        (&[("INFR_GFX_QUEUE", "1")], &[("queue.family", "graphics")]),
-        (&[("INFR_KQ_FMA_GEMV", "1")], &[("gemv.kq_fma", "true")]),
-        (&[("INFR_KQ_FMA_GEMV", "0")], &[("gemv.kq_fma", "false")]),
-        (&[("INFR_MOE_SMALL_M", "16")], &[("moe.small_m", "16")]),
-        (&[("INFR_MOE_SMALL_M", "100000")], &[("moe.small_m", "64")]),
-        (
-            &[("INFR_CANVAS_CHUNK_N", "5")],
-            &[("attn_canvas.chunks", "5")],
-        ),
-        (
-            &[("INFR_CANVAS_CHUNK_N", "0")],
-            &[("attn_canvas.chunks", "1")],
-        ),
-        (&[("INFR_FLASH_SPLITS", "4")], &[("attn_flash.splits", "4")]),
-        (&[("INFR_FLASH_SPLITS", "0")], &[("attn_flash.splits", "0")]),
-        (
-            &[("INFR_FLASH_SPLITS", "5000000000")],
-            &[("attn_flash.splits", "0")],
-        ),
-        (
-            &[("INFR_FLASH_BM", "32")],
-            &[("attn_flash.force_bm32", "true")],
-        ),
-        (
-            &[("INFR_FLASH_BM", "64")],
-            &[("attn_flash.force_bm32", "false")],
-        ),
-        (
-            &[("INFR_FLASH_MIN_ROWS", "8")],
-            &[("attn_flash.min_rows", "8")],
-        ),
-        (&[("INFR_PV_SPLITS", "2")], &[("attn_pv.splits", "2")]),
-    ];
-    let mut covered: Vec<&str> = Vec::new();
-    for (env, want) in cases {
-        let cfg = env_cfg(env);
-        let r = resolve_with(&facts, &cfg, table::builtin(), None)
-            .unwrap_or_else(|e| panic!("{env:?}: {e}"));
-        for (key, v) in *want {
-            let (got, src) = value_of(&r, key);
-            assert_eq!(&got, v, "{env:?} → {key}");
-            assert!(
-                src.starts_with("env alias ") && env.iter().any(|(k, _)| src.contains(k)),
-                "{env:?} → {key}: source {src:?} does not name the alias"
-            );
-        }
-        for (k, _) in *env {
-            covered.push(k);
-        }
-    }
-    // Every alias's every env spelling is exercised above.
-    for a in ALIASES {
-        for env in families::alias_env_names(a.path).split('/') {
-            assert!(covered.contains(&env), "alias env `{env}` has no case");
-        }
-    }
-    // Unsettable spellings stay no-ops, as they were: `i8cm_kq = true` does not force the
-    // tier on where the driver row is off, `INFR_MMV_MW_WARPS` past u32 keeps the defaults.
-    let r = resolve_with(
-        &fixture("rx7900xtx-radv"),
-        &Config::load_from_layers(&[cli_layer(&["kernels.vulkan.i8cm_kq=true"])]),
-        table::builtin(),
-        None,
-    )
-    .unwrap();
-    // (An explicitly set no-op spelling is recorded as an "unset" at its level.)
-    let (v, src) = value_of(&r, "gemm_i8cm_kq.enabled");
-    assert_eq!(v, "false");
-    assert!(
-        src.starts_with("default; cli alias") && src.ends_with("(unset)"),
-        "{src}"
-    );
-    let r = resolve_with(
-        &facts,
-        &env_cfg(&[("INFR_MMV_MW_WARPS", "5000000000")]),
-        &[],
-        None,
-    )
-    .unwrap();
-    let (v, src) = value_of(&r, "mmv_mw.warps@q4_k");
-    assert_eq!(v, "1");
-    assert!(src.starts_with("default;"), "{src}");
-}
-
-/// An alias set by a hand-built config (no layer recorded it, as `be_with` builds them) still
-/// applies, labelled as a config alias; one set to its own default through a layer still counts
-/// as set.
-#[test]
-fn aliases_apply_without_a_layer_record() {
-    let mut cfg = Config::default();
-    cfg.kernels.vulkan.flash_splits = Some(4);
-    cfg.kernels.vulkan.gemv.sg_nr = 4;
-    let r = resolve_with(&fixture("unknown"), &cfg, &[], None).unwrap();
-    assert_eq!(
-        value_of(&r, "attn_flash.splits"),
-        (
-            "4".into(),
-            "config alias kernels.vulkan.flash_splits (INFR_FLASH_SPLITS)".into()
-        )
-    );
-    assert_eq!(value_of(&r, "gemv_sg.rows").0, "4");
-    // Set to the default value through a layer: still that layer's setting, and it outranks a
-    // lower layer's tuning key.
-    let cfg = Config::load_from_layers(&[
-        file_layer("[kernels.vulkan.tune]\n\"gemv_sg.rows\" = 4\n"),
-        env_layer(&[("INFR_GEMV_SG_NR", "2")]),
-    ]);
-    let r = resolve_with(&fixture("unknown"), &cfg, &[], None).unwrap();
-    assert_eq!(
-        value_of(&r, "gemv_sg.rows"),
-        ("2".into(), "env alias INFR_GEMV_SG_NR".into())
-    );
-}
-
-/// Precedence between an alias and the new key: at the SAME level the new key wins; across
-/// levels the higher level wins whichever spelling it uses.
-#[test]
-fn alias_and_key_precedence() {
-    let facts = fixture("unknown");
-    let same_level = env_cfg(&[
-        ("INFR_FLASH_SPLITS", "4"),
-        ("INFR_TUNE", "attn_flash.splits=2"),
-    ]);
-    let r = resolve_with(&facts, &same_level, &[], None).unwrap();
-    assert_eq!(value_of(&r, "attn_flash.splits").0, "2");
-    let same_file = Config::load_from_layers(&[file_layer(
-        "[kernels.vulkan]\nflash_splits = 4\n[kernels.vulkan.tune]\n\"attn_flash.splits\" = 2\n",
-    )]);
-    let r = resolve_with(&facts, &same_file, &[], None).unwrap();
-    assert_eq!(value_of(&r, "attn_flash.splits").0, "2");
-    // Env alias over a config-file key.
-    let cfg = Config::load_from_layers(&[
-        file_layer("[kernels.vulkan.tune]\n\"attn_flash.splits\" = 2\n"),
-        env_layer(&[("INFR_FLASH_SPLITS", "4")]),
-    ]);
-    let r = resolve_with(&facts, &cfg, &[], None).unwrap();
-    assert_eq!(
-        value_of(&r, "attn_flash.splits"),
-        ("4".into(), "env alias INFR_FLASH_SPLITS".into())
-    );
-    // Cli key over an env alias.
-    let cfg = Config::load_from_layers(&[
-        env_layer(&[("INFR_FLASH_SPLITS", "4")]),
-        cli_layer(&["kernels.vulkan.tune.attn_flash.splits=8"]),
-    ]);
-    let r = resolve_with(&facts, &cfg, &[], None).unwrap();
-    assert_eq!(value_of(&r, "attn_flash.splits").0, "8");
-    // Cli alias over an env key.
-    let cfg = Config::load_from_layers(&[
-        env_layer(&[("INFR_TUNE", "attn_flash.splits=8")]),
-        cli_layer(&["kernels.vulkan.flash_splits=3"]),
-    ]);
-    let r = resolve_with(&facts, &cfg, &[], None).unwrap();
-    assert_eq!(
-        value_of(&r, "attn_flash.splits"),
-        (
-            "3".into(),
-            "cli alias --set kernels.vulkan.flash_splits".into()
-        )
-    );
-}
-
-/// The `kernels.vulkan.gemv` group resolves, for any env state, to tuning values that make the
-/// GEMV dispatchers choose exactly what the pre-config per-call env reads chose (the same states
-/// as `recorder.rs`'s `gemv_knobs_resolve_matches_env_reads`).
-#[test]
-fn gemv_aliases_resolve_like_the_old_env_reads() {
-    let states: &[&[(&str, &str)]] = &[
-        &[],
-        &[
-            ("INFR_NO_GEMV_RM", ""),
-            ("INFR_NO_GEMV_SG", ""),
-            ("INFR_NO_GEMV_ID_SG", ""),
-            ("INFR_NO_GEMV_REG", ""),
-        ],
-        &[
-            ("INFR_GEMV_RM", "4"),
-            ("INFR_GEMV_RM_MAXOUT", "9000"),
-            ("INFR_GEMV_RM_MINOUT", "1000"),
-            ("INFR_GEMV_SG_MINOUT", "512"),
-            ("INFR_GEMV_SG_MAXOUT", "4096"),
-            ("INFR_GEMV_SG_NR", "8"),
-            ("INFR_GEMV_VARIANT", "o4"),
-        ],
-        &[("INFR_GEMV_RM", "xx"), ("INFR_GEMV_SG_NR", "yy")],
-    ];
-    for st in states {
-        let get = |k: &str| st.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
-        let t = resolve_with(&fixture("unknown"), &env_cfg(st), &[], None)
-            .unwrap()
-            .tuning;
-        let num = |k: &str, d: u64| get(k).and_then(|s| s.parse::<u64>().ok()).unwrap_or(d);
-        let variant = if get("INFR_NO_GEMV_REG").is_some() {
-            None
-        } else {
-            get("INFR_GEMV_VARIANT").or_else(|| Some("reg".to_string()))
-        };
-        // A name with no build (`o4` here) found nothing and took the RM path: `None`.
-        let variant = variant.filter(|v| crate::gemm::GEMV_RM_V2_VARIANTS.contains(&v.as_str()));
-        assert_eq!(t.gemv_variant, variant, "{st:?}");
-        assert_eq!(t.gemv_rm_enabled, get("INFR_NO_GEMV_RM").is_none());
-        assert_eq!(u64::from(t.gemv_rm_rows), num("INFR_GEMV_RM", 2));
-        assert_eq!(
-            t.gemv_rm_max_out as u64,
-            num("INFR_GEMV_RM_MAXOUT", u64::MAX)
-        );
-        assert_eq!(t.gemv_rm_min_out as u64, num("INFR_GEMV_RM_MINOUT", 2048));
-        assert_eq!(t.gemv_sg_enabled, get("INFR_NO_GEMV_SG").is_none());
-        assert_eq!(t.gemv_id_sg_enabled, get("INFR_NO_GEMV_ID_SG").is_none());
-        assert_eq!(t.gemv_sg_min_out as u64, num("INFR_GEMV_SG_MINOUT", 2048));
-        assert_eq!(t.gemv_sg_max_out as u64, num("INFR_GEMV_SG_MAXOUT", 8192));
-        assert_eq!(u64::from(t.gemv_sg_rows), num("INFR_GEMV_SG_NR", 2));
-    }
 }
 
 // ── the report ───────────────────────────────────────────────────────────────
@@ -923,12 +993,54 @@ fn hash_tracks_the_values() {
     let a = resolve_fixture("rx7900xtx-amdwin", &Config::default()).report;
     let b = resolve_fixture("rx7900xtx-amdwin", &Config::default()).report;
     assert_eq!(a.hash(), b.hash());
-    let c = resolve_fixture("rx7900xtx-amdwin", &env_cfg(&[("INFR_GEMV_SG_NR", "4")])).report;
+    let c = resolve_fixture(
+        "rx7900xtx-amdwin",
+        &env_cfg(&[("INFR_TUNE", "gemv_sg.rows=4")]),
+    )
+    .report;
     assert_ne!(a.hash(), c.hash());
     assert_eq!(a.hash().len(), 8);
 }
 
-/// Each fixture's resolved set (`infr tune show`'s text under the default config) matches its
+/// [`AttnSplit::fold_count`] raises the split count past [`super::ATTN_PREFILL_MAX_SPLITS`] up to
+/// [`super::FLASH_FOLD_MAX_SPLITS`] to refill a shrunken GQA-folded grid across `compute_units`,
+/// aligns the split count to full CU waves (capping at max(2, two waves)), honors
+/// an explicit `splits` pin, and respects the minimum keys-per-split floor.
+#[test]
+fn fold_count_raises_splits_for_shrunken_grid() {
+    use super::FLASH_FOLD_MAX_SPLITS;
+    let mut split = fixture_tuning("rx7900xtx-amdwin").flash;
+    assert_eq!(split.splits, 0);
+    // On 96 CUs:
+    // - 4 base WGs (MoE pp8 at BM=64): step = 24 → 24 splits (96 WGs = 1 × 96 CUs, no tail wave).
+    // - 8 base WGs (MoE pp8 at BM=32 / 8B pp2,pp4 / 1.7B pp16): 24 splits (192 WGs = 2 × 96 CUs).
+    // - 16 base WGs (1.7B pp32 at BM=32): 12 splits (192 WGs = 2 × 96 CUs).
+    assert_eq!(split.fold_count(4, 16_384, 96), 24);
+    assert_eq!(split.fold_count(4, 32_768, 96), 24);
+    assert_eq!(split.fold_count(8, 16_384, 96), 24);
+    assert_eq!(split.fold_count(8, 32_768, 96), 24);
+    assert_eq!(split.fold_count(16, 32_768, 96), 12);
+    // 68-SM device (RTX 2080 Ti): 8 base WGs → 17 splits (136 WGs = 2 × 68 SMs).
+    assert_eq!(split.fold_count(8, 32_768, 68), 17);
+    // 32-CU device (RX 9060 XT): 8 base WGs → 8 splits (64 WGs = 2 × 32 CUs).
+    assert_eq!(split.fold_count(8, 32_768, 32), 8);
+    // Small CU count and `base >= cu` stay monotonic at 2 splits (no jump back to 32).
+    assert_eq!(split.fold_count(8, 32_768, 2), 2);
+    assert_eq!(split.fold_count(32, 32_768, 32), 2);
+    assert_eq!(split.fold_count(33, 32_768, 32), 2);
+    // Short kv span clamps to kv / FLASH_FOLD_MIN_KV_PER_SPLIT (256) without snapping to 0.
+    assert_eq!(split.fold_count(4, 2_048, 96), 8);
+    // Unknown CU count (0) still uses target_wg / base_wg.
+    assert_eq!(split.fold_count(4, 32_768, 0), FLASH_FOLD_MAX_SPLITS);
+    // When target_wg is small, compute_units / base_wg still drives the raise.
+    split.target_wg = 16;
+    assert_eq!(split.fold_count(4, 32_768, 96), 24);
+    // Explicit `splits` pin overrides the policy.
+    split.splits = 6;
+    assert_eq!(split.fold_count(4, 32_768, 96), 6);
+}
+
+/// Each fixture's resolved set (rendered as unpadded TOML under the default config) matches its
 /// checked-in snapshot. A table change that moves a value on hardware it does not name fails
 /// here. Regenerate with `TUNING_SNAPSHOT_UPDATE=1` and review the diff.
 #[test]
@@ -937,8 +1049,12 @@ fn fixture_snapshots() {
     let update = std::env::var_os("TUNING_SNAPSHOT_UPDATE").is_some();
     let mut failed = Vec::new();
     for (id, _) in fixtures() {
-        let got = resolve_fixture(&id, &Config::default()).report.show();
-        let path = dir.join(format!("{id}.txt"));
+        let got = resolve_fixture(&id, &Config::default())
+            .report
+            .snapshot_toml();
+        toml::from_str::<toml::Value>(&got)
+            .unwrap_or_else(|e| panic!("{id}.toml is not valid TOML: {e}\n{got}"));
+        let path = dir.join(format!("{id}.toml"));
         if update {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(&path, &got).unwrap();
@@ -958,6 +1074,53 @@ fn fixture_snapshots() {
         "tuning snapshots changed:\n{}",
         failed.join("\n")
     );
+}
+
+/// `snapshot_toml` emits unpadded `[params]` lines with single spaces around `=` so changing one
+/// parameter's key or value width never re-pads any other line, and escapes quotes/backslashes.
+#[test]
+fn snapshot_toml_has_no_column_padding_churn() {
+    let base = resolve_fixture("rx7900xtx-amdwin", &Config::default()).report;
+    let base_text = base.snapshot_toml();
+    assert!(base_text.ends_with('\n'));
+    assert!(!base_text.contains("\r\n"));
+
+    let base_params: Vec<&str> = base_text
+        .split_once("\n[params]\n")
+        .expect("[params] table")
+        .1
+        .lines()
+        .collect();
+    assert_eq!(base_params.len(), base.params.len());
+    for line in &base_params {
+        assert!(
+            line.contains("\" = { value = \"")
+                && line.contains("\", source = \"")
+                && line.ends_with("\" }"),
+            "unexpected padding or layout in [params] line: {line}"
+        );
+        assert!(
+            !line.contains("  "),
+            "multi-space alignment padding in [params] line: {line}"
+        );
+    }
+
+    // Widening one parameter's key and value (with characters needing TOML escapes) must leave
+    // every other `[params]` line byte-identical and still parse as valid TOML.
+    let mut widened = base.clone();
+    widened.params[0].key = "device.a_much_longer_parameter_key_name_than_any_other".to_string();
+    widened.params[0].value = r#"very_long_"quoted"\value_0123456789"#.to_string();
+    let widened_text = widened.snapshot_toml();
+    toml::from_str::<toml::Value>(&widened_text).expect("widened snapshot parses as TOML");
+    let widened_params: Vec<&str> = widened_text
+        .split_once("\n[params]\n")
+        .expect("[params] table")
+        .1
+        .lines()
+        .collect();
+    assert_eq!(widened_params.len(), base_params.len());
+    assert_ne!(widened_params[0], base_params[0]);
+    assert_eq!(&widened_params[1..], &base_params[1..]);
 }
 
 // ── the shader inventory ─────────────────────────────────────────────────────
@@ -1098,8 +1261,8 @@ fn values_past_each_bound_are_refused() {
         ("attn_canvas.chunks", "0", "1..="),
         ("moe.small_m", "65", "0..=64"),
         ("device.sg_pref", "64", "16 or 32"),
-        ("mmv_mw.warps", "3", "1|2|4|8|16"),
-        ("mmv_mw.warps@q4_k", "32", "1|2|4|8|16"),
+        ("mmv_mw.decode_int8", "2", "true or false"),
+        ("mmv_mw.decode_int8@q4_k", "maybe", "true or false"),
         ("gemv.variant", "bogus", "reg|sg|dbuf|wg128|none"),
         ("gemv.variant", "REG", "reg|sg|dbuf|wg128|none"),
     ];
@@ -1120,7 +1283,7 @@ fn values_past_each_bound_are_refused() {
         "attn_pv.splits=8",
         "attn_pv.max_splits=8",
         "moe.small_m=64",
-        "mmv_mw.warps=16",
+        "mmv_mw.decode_int8@iq4_nl=off",
         "gemv.variant=none",
         "gemv.variant=wg128",
     ] {
@@ -1180,205 +1343,14 @@ fn a_split_count_past_the_scratch_panics() {
     .count(1, 1);
 }
 
-// ── old knobs at their edges: exactly the old behaviour ──────────────────────
-
-/// What a resolved alias must give, for one raw environment value.
-#[derive(Debug, PartialEq)]
-enum Old {
-    /// The parameter's value (what the old read site used, or an equivalent the kernels treat
-    /// identically).
-    Is(String),
-    /// Refused with an error naming the knob (only values that wrote out of bounds before).
-    Refused,
-}
-
-/// For every old environment knob and the edge inputs — empty, whitespace, malformed, negative,
-/// zero, at and past each bound, past `u32` and past `u64` — the resolved parameter is exactly
-/// what the old read site at the merge base computed from the same input. Each `old` closure
-/// transcribes that read site: the env layer's `num`/`opt_num`/presence grammar (`s.parse()`,
-/// untrimmed), then the site's own fallback or clamp.
-#[test]
-fn old_knobs_at_their_edges_behave_as_before() {
-    let inputs = [
-        "",
-        " ",
-        " 4",
-        "abc",
-        "-1",
-        "0",
-        "1",
-        "2",
-        "3",
-        "4",
-        "8",
-        "9",
-        "32",
-        "64",
-        "65",
-        "100000",
-        "4294967296",
-        "99999999999999999999",
-        "sg",
-        "none",
-        "reg",
-    ];
-    let num32 = |raw: &str, d: u64| raw.parse::<u32>().map(u64::from).ok().unwrap_or(d);
-    let numz = |raw: &str, d: u64| raw.parse::<usize>().map(|v| v as u64).ok().unwrap_or(d);
-    let splits = |raw: &str| match raw.parse::<usize>() {
-        Err(_) => Old::Is("0".into()),
-        Ok(v) => match u32::try_from(v).ok().filter(|&n| n > 0) {
-            None => Old::Is("0".into()),
-            Some(n) if n <= super::ATTN_PREFILL_MAX_SPLITS => Old::Is(n.to_string()),
-            Some(_) => Old::Refused,
-        },
-    };
-    let show = |v: u64| {
-        if v == u64::MAX {
-            "max".to_string()
-        } else {
-            v.to_string()
-        }
-    };
-    type OldFn<'a> = Box<dyn Fn(&str) -> Old + 'a>;
-    let specs: Vec<(&str, &str, OldFn)> = vec![
-        (
-            "INFR_GEMV_RM",
-            "gemv_rm.rows",
-            Box::new(|r| Old::Is(num32(r, 2).to_string())),
-        ),
-        (
-            "INFR_GEMV_RM_MAXOUT",
-            "gemv_rm.max_out",
-            Box::new(|r| Old::Is(show(numz(r, u64::MAX)))),
-        ),
-        (
-            "INFR_GEMV_RM_MINOUT",
-            "gemv_rm.min_out",
-            Box::new(|r| Old::Is(numz(r, 2048).to_string())),
-        ),
-        (
-            "INFR_GEMV_SG_MINOUT",
-            "gemv_sg.min_out",
-            Box::new(|r| Old::Is(numz(r, 2048).to_string())),
-        ),
-        (
-            "INFR_GEMV_SG_MAXOUT",
-            "gemv_sg.max_out",
-            Box::new(|r| Old::Is(numz(r, 8192).to_string())),
-        ),
-        (
-            "INFR_GEMV_SG_NR",
-            "gemv_sg.rows",
-            Box::new(|r| Old::Is(num32(r, 2).to_string())),
-        ),
-        // An unknown name, the empty one included, found no build: the RM path, as `none`.
-        (
-            "INFR_GEMV_VARIANT",
-            "gemv.variant",
-            Box::new(|r| {
-                Old::Is(
-                    if crate::gemm::GEMV_RM_V2_VARIANTS.contains(&r) {
-                        r
-                    } else {
-                        "none"
-                    }
-                    .into(),
-                )
-            }),
-        ),
-        (
-            "INFR_NO_GEMV_REG",
-            "gemv.variant",
-            Box::new(|_| Old::Is("none".into())),
-        ),
-        (
-            "INFR_NO_GEMV_RM",
-            "gemv_rm.enabled",
-            Box::new(|_| Old::Is("false".into())),
-        ),
-        (
-            "INFR_NO_GEMV_SG",
-            "gemv_sg.enabled",
-            Box::new(|_| Old::Is("false".into())),
-        ),
-        (
-            "INFR_NO_GEMV_ID_SG",
-            "gemv_id_sg.enabled",
-            Box::new(|_| Old::Is("false".into())),
-        ),
-        (
-            "INFR_NO_I8CM_KQ",
-            "gemm_i8cm_kq.enabled",
-            Box::new(|_| Old::Is("false".into())),
-        ),
-        (
-            "INFR_MOE_SMALL_M",
-            "moe.small_m",
-            Box::new(|r| Old::Is(numz(r, 8).min(64).to_string())),
-        ),
-        (
-            "INFR_CANVAS_CHUNK_N",
-            "attn_canvas.chunks",
-            Box::new(|r| Old::Is(numz(r, 3).max(1).to_string())),
-        ),
-        ("INFR_FLASH_SPLITS", "attn_flash.splits", Box::new(splits)),
-        ("INFR_PV_SPLITS", "attn_pv.splits", Box::new(splits)),
-        (
-            "INFR_FLASH_BM",
-            "attn_flash.force_bm32",
-            Box::new(|r| Old::Is((r == "32").to_string())),
-        ),
-        (
-            "INFR_FLASH_MIN_ROWS",
-            "attn_flash.min_rows",
-            Box::new(|r| Old::Is(numz(r, 24).to_string())),
-        ),
-        // The multi-warp GEMV is unreachable (`unified_mmv_row1`), so the old WARPS value reached
-        // no dispatch whatever it was; a count with no build now leaves the default instead of
-        // carrying a number nothing reads. A built count is kept as before.
-        (
-            "INFR_MMV_MW_WARPS",
-            "mmv_mw.warps@q6_k",
-            Box::new(|r| {
-                let w = r.parse::<usize>().ok().and_then(|w| u32::try_from(w).ok());
-                Old::Is(match w {
-                    Some(w @ (1 | 2 | 4 | 8 | 16)) => w.to_string(),
-                    _ => "8".into(),
-                })
-            }),
-        ),
-    ];
-    let facts = fixture("rx7900xtx-amdwin");
-    for (env, key, old) in &specs {
-        for raw in inputs {
-            let want = old(raw);
-            let got = match resolve_with(&facts, &env_cfg(&[(env, raw)]), table::builtin(), None) {
-                Ok(r) => Old::Is(value_of(&r, key).0),
-                Err(e) => {
-                    assert!(e.contains(env), "{env}={raw:?}: error names no knob: {e}");
-                    Old::Refused
-                }
-            };
-            assert_eq!(got, want, "{env}={raw:?} → `{key}`");
-        }
-    }
-    // `INFR_SG` keeps its loud env grammar: anything but 16 or 32 is refused by the env layer.
-    for raw in ["", " ", "16 ", "17", "64", "abc"] {
-        let get = |k: &str| (k == "INFR_SG").then(|| raw.to_string());
-        assert!(
-            infr_core::config::env::parse(&get).is_err(),
-            "INFR_SG={raw:?}"
-        );
-    }
-}
-
-/// The subgroup width the report (and its hash) carries is the one IN USE: `INFR_SG=16` on a
-/// device that cannot pin 16 resolves to 32, and says why; where 16 is pinnable it stays 16.
+/// The subgroup width the report (and its hash) carries is the one IN USE:
+/// `INFR_TUNE=device.sg_pref=16` on a device that cannot pin 16 resolves to 32, and says why; where
+/// 16 is pinnable it stays 16.
 #[test]
 fn an_unpinnable_sg_pref_reports_the_width_in_use() {
     let r = resolve_with(
         &fixture("unknown"),
-        &env_cfg(&[("INFR_SG", "16")]),
+        &env_cfg(&[("INFR_TUNE", "device.sg_pref=16")]),
         &[],
         None,
     )
@@ -1386,7 +1358,7 @@ fn an_unpinnable_sg_pref_reports_the_width_in_use() {
     let (v, src) = value_of(&r, "device.sg_pref");
     assert_eq!(v, "32");
     assert!(
-        src.contains("INFR_SG") && src.contains("cannot pin 16"),
+        src.contains("INFR_TUNE") && src.contains("cannot pin 16"),
         "{src}"
     );
     assert_eq!(r.tuning.sg_pref, 32);
@@ -1398,7 +1370,7 @@ fn an_unpinnable_sg_pref_reports_the_width_in_use() {
     );
     let r = resolve_with(
         &fixture("intel-arc-a770-anv"),
-        &env_cfg(&[("INFR_SG", "16")]),
+        &env_cfg(&[("INFR_TUNE", "device.sg_pref=16")]),
         &[],
         None,
     )
@@ -1408,38 +1380,122 @@ fn an_unpinnable_sg_pref_reports_the_width_in_use() {
 
 // ── precedence edge cases ────────────────────────────────────────────────────
 
-/// An alias set at a higher level to a value with no effect (its unset spelling) resets the
-/// parameter to what the table gives, beating a lower level's tuning key: the higher level wins
-/// whichever spelling it uses.
+/// The resolver and `TuneMap::value_for` (which `infr tune check` reads the user's tuning with)
+/// apply the same entries in the same order: for configs that mix levels, qualified and
+/// unqualified keys, and repeated keys within one level, every slot an entry reaches resolves to
+/// the value `value_for` reads for it.
 #[test]
-fn an_unset_alias_at_a_higher_level_wins() {
-    let facts = fixture("rx7900xtx-amdwin");
-    let cfg = Config::load_from_layers(&[
-        file_layer("[kernels.vulkan.tune]\n\"mmv_mw.warps\" = 4\n"),
-        cli_layer(&["kernels.vulkan.mmv_mw_warps=none"]),
+fn the_resolver_and_value_for_agree() {
+    let pin = |cfg: &mut Config, key: &str, value: &str| cfg.kernels.vulkan.tune.pin(key, value);
+    let mut mixed = Config::load_from_layers(&[
+        file_layer(
+            "[kernels.vulkan.tune]
+\"mmv_mw.decode_int8@q6_k\" = false
+\"mmv_mw.decode_int8\" = false
+",
+        ),
+        env_layer(&[(
+            "INFR_TUNE",
+            "mmv_mw.decode_int8=true,moe.small_m=4,moe.small_m=16,attn_flash.splits=4",
+        )]),
+        cli_layer(&["kernels.vulkan.tune.mmv_mw.decode_int8@q4_k=false"]),
     ]);
-    let r = resolve_with(&facts, &cfg, table::builtin(), None).unwrap();
-    let (v, src) = value_of(&r, "mmv_mw.warps@q4_k");
-    assert_eq!(v, "1");
-    assert!(
-        src.contains("cli alias") && src.contains("(unset)"),
-        "{src}"
+    pin(&mut mixed, "attn_flash.splits", "2");
+    // Within one level a qualified key applies after an unqualified one, wherever it is listed.
+    let same_level = env_cfg(&[(
+        "INFR_TUNE",
+        "mmv_mw.decode_int8@q6_k=false,mmv_mw.decode_int8=true",
+    )]);
+    // A pin listed before a command-line setting still wins, by its level.
+    let mut pin_first = Config::default();
+    pin(&mut pin_first, "mmv_mw.decode_int8", "false");
+    pin_first.kernels.vulkan.tune.entries.extend(
+        cli_layer(&["kernels.vulkan.tune.mmv_mw.decode_int8=true"])
+            .kernels
+            .vulkan
+            .tune
+            .unwrap()
+            .entries,
     );
-    // `i8cm_kq = true` was always "let the driver decide": over a lower key turning the GEMM off,
-    // it restores the row's value on the driver the row names.
-    let cfg = Config::load_from_layers(&[
-        env_layer(&[("INFR_TUNE", "gemm_i8cm_kq.enabled=false")]),
-        cli_layer(&["kernels.vulkan.i8cm_kq=true"]),
+    let mut compared = 0;
+    for cfg in [&mixed, &same_level, &pin_first] {
+        let r = resolve_with(&fixture("unknown"), cfg, &[], None).unwrap();
+        for p in &r.report.params {
+            if let Some(want) = cfg.kernels.vulkan.tune.value_for(&p.key) {
+                assert_eq!(p.value, want, "{}: {:?}", p.key, cfg.kernels.vulkan.tune);
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared >= 10, "only {compared} slots compared");
+    // The cases the configs exist for, read the same way both sides.
+    assert_eq!(
+        mixed
+            .kernels
+            .vulkan
+            .tune
+            .value_for("mmv_mw.decode_int8@q6_k"),
+        Some("true")
+    );
+    assert_eq!(
+        mixed
+            .kernels
+            .vulkan
+            .tune
+            .value_for("mmv_mw.decode_int8@q4_k"),
+        Some("false")
+    );
+    assert_eq!(
+        mixed.kernels.vulkan.tune.value_for("moe.small_m"),
+        Some("16")
+    );
+    assert_eq!(
+        mixed.kernels.vulkan.tune.value_for("attn_flash.splits"),
+        Some("2")
+    );
+    assert_eq!(
+        same_level
+            .kernels
+            .vulkan
+            .tune
+            .value_for("mmv_mw.decode_int8@q6_k"),
+        Some("false")
+    );
+    assert_eq!(
+        pin_first
+            .kernels
+            .vulkan
+            .tune
+            .value_for("mmv_mw.decode_int8@q4_k"),
+        Some("false")
+    );
+}
+
+/// A code pin (`TuneMap::pin`, as the tolerance gate's float runs write `gemm_i8cm_kq.enabled =
+/// false`) wins over the same parameter from `INFR_TUNE` and from `--set`, and over the table row
+/// that turns it on, and is labelled as a pin.
+#[test]
+fn a_code_pin_wins_over_every_user_level() {
+    let mut cfg = Config::load_from_layers(&[
+        env_layer(&[("INFR_TUNE", "gemm_i8cm_kq.enabled=true")]),
+        cli_layer(&["kernels.vulkan.tune.gemm_i8cm_kq.enabled=true"]),
     ]);
-    let r = resolve_with(&facts, &cfg, table::builtin(), None).unwrap();
-    assert_eq!(value_of(&r, "gemm_i8cm_kq.enabled").0, "true");
-    // At the SAME level the new key still wins over the alias's unset.
-    let cfg = Config::load_from_layers(&[cli_layer(&[
-        "kernels.vulkan.mmv_mw_warps=none",
-        "kernels.vulkan.tune.mmv_mw.warps=4",
-    ])]);
-    let r = resolve_with(&facts, &cfg, table::builtin(), None).unwrap();
-    assert_eq!(value_of(&r, "mmv_mw.warps@q4_k").0, "4");
+    assert!(
+        resolve_fixture("rx7900xtx-amdwin", &cfg)
+            .tuning
+            .i8cm_kq_enabled
+    );
+    // The pin goes FIRST in the list, so it can only win by its level, not by coming last.
+    let mut pinned = infr_core::config::TuneMap::default();
+    pinned.pin("gemm_i8cm_kq.enabled", "false");
+    pinned.entries.append(&mut cfg.kernels.vulkan.tune.entries);
+    cfg.kernels.vulkan.tune = pinned;
+    let r = resolve_fixture("rx7900xtx-amdwin", &cfg);
+    assert!(!r.tuning.i8cm_kq_enabled);
+    assert_eq!(
+        value_of(&r, "gemm_i8cm_kq.enabled"),
+        ("false".into(), "code pin gemm_i8cm_kq.enabled".into())
+    );
 }
 
 /// Within one command line the whole-map spelling and per-key spellings of `tune` merge.
@@ -1452,33 +1508,6 @@ fn tune_spellings_on_one_command_line_merge() {
     let r = resolve_with(&fixture("unknown"), &cfg, &[], None).unwrap();
     assert_eq!(value_of(&r, "gemv_sg.rows").0, "8");
     assert_eq!(value_of(&r, "moe.small_m").0, "4");
-}
-
-/// A `Config` built in code records no layers, so a numeric alias field equal to its config
-/// default cannot be told from an unset one and counts as unset (a tuning key in the same config
-/// then wins); a different value counts as set at the config level.
-#[test]
-fn a_code_built_alias_at_its_default_is_unset() {
-    let mut cfg = Config::default();
-    cfg.kernels.vulkan.gemv.sg_nr = 2;
-    cfg.kernels
-        .vulkan
-        .tune
-        .entries
-        .push(infr_core::config::TuneEntry {
-            key: "gemv_sg.rows".into(),
-            value: "4".into(),
-            level: infr_core::config::TuneLevel::Config,
-        });
-    let r = resolve_with(&fixture("unknown"), &cfg, &[], None).unwrap();
-    assert_eq!(value_of(&r, "gemv_sg.rows").0, "4");
-    cfg.kernels.vulkan.gemv.sg_nr = 8;
-    let r = resolve_with(&fixture("unknown"), &cfg, &[], None).unwrap();
-    // Same level: the key beats the alias.
-    assert_eq!(value_of(&r, "gemv_sg.rows").0, "4");
-    cfg.kernels.vulkan.tune.entries.clear();
-    let r = resolve_with(&fixture("unknown"), &cfg, &[], None).unwrap();
-    assert_eq!(value_of(&r, "gemv_sg.rows").0, "8");
 }
 
 // ── row match keys ───────────────────────────────────────────────────────────
@@ -1554,6 +1583,139 @@ fn the_structural_tie_check_can_fail() {
         "vendor = \"amd\", cu_max = 20"
     ))
     .is_empty());
+}
+
+/// `device.llc_bytes` resolves a setting over a row over the default, 0, which stands for the
+/// measured figure (settled on first read, `crate::llc`): a device row gives the card's published
+/// figure and `INFR_TUNE` wins over it.
+#[test]
+fn llc_bytes_takes_a_setting_then_the_row_then_the_default() {
+    let llc = |f: &DeviceFacts, cfg: &Config| {
+        let r = resolve_with(f, cfg, table::builtin(), None).expect("resolves");
+        let p = r
+            .report
+            .params
+            .iter()
+            .find(|p| p.key == "device.llc_bytes")
+            .expect("reported");
+        assert_eq!(p.value, r.tuning.llc_bytes.to_string());
+        (r.tuning.llc_bytes, p.source.clone())
+    };
+    let none = Config::default();
+    let default = (0, "default".to_string());
+
+    // No row: the default, for the measurement to settle.
+    assert_eq!(llc(&fixture("raphael-igpu-amdwin"), &none), default);
+    // A row: the published figure.
+    let row = "device row amd-proprietary-rx7900xtx-llc".to_string();
+    assert_eq!(llc(&fixture("rx7900xtx-amdwin"), &none), (96 << 20, row));
+    // The row bypassed: the default again.
+    let mut off = Config::default();
+    off.kernels.vulkan.tuning.disable = vec!["amd-proprietary-rx7900xtx-llc".to_string()];
+    assert_eq!(llc(&fixture("rx7900xtx-amdwin"), &off), default);
+    // A setting wins over a row and over the default.
+    let set = env_cfg(&[("INFR_TUNE", "device.llc_bytes=12345")]);
+    for id in ["rx7900xtx-amdwin", "raphael-igpu-amdwin"] {
+        assert_eq!(
+            llc(&fixture(id), &set),
+            (12345, "env INFR_TUNE (device.llc_bytes)".to_string()),
+            "{id}"
+        );
+    }
+
+    // Each published row gives its card its figure on both drivers.
+    for (id, want) in [
+        ("rx7900xtx-amdwin", 96u64 << 20),
+        ("rx7900xtx-radv", 96 << 20),
+        ("rx9060xt-amdwin", 32 << 20),
+        ("rx9060xt-radv", 32 << 20),
+    ] {
+        assert_eq!(llc(&fixture(id), &none).0, want, "{id}");
+    }
+    // The RX 7900 XT shares the XTX's PCI id with 84 CUs and a smaller cache, and the RX 9060 the
+    // 9060 XT's with 28: neither takes the other card's figure.
+    for (id, cus) in [("rx7900xtx-amdwin", 84), ("rx9060xt-radv", 28)] {
+        let f = DeviceFacts {
+            compute_units: cus,
+            ..fixture(id)
+        };
+        assert_eq!(llc(&f, &none), default, "{id} at {cus} CUs");
+    }
+}
+
+/// `attn_split.decode_gqa_heads` defaults to `2` across every device, a setting overrides it
+/// (with `auto`, a fixed value, or a ladder), a ladder round-trips canonically, and a step or
+/// ladder the parameter cannot use is refused.
+#[test]
+fn decode_gqa_heads_defaults_to_2_and_takes_a_ladder() {
+    let key = "attn_split.decode_gqa_heads";
+    let none = Config::default();
+    for id in [
+        "raphael-igpu-radv",
+        "rx7900xtx-amdwin",
+        "mx550-nvidia",
+        "unknown",
+    ] {
+        let (v, src) = value_of(&resolve_fixture(id, &none), key);
+        assert_eq!((v.as_str(), src.as_str()), ("2", "default"), "{id}");
+    }
+    // A setting wins over the default: fixed, `auto`, or a ladder.
+    let set = env_cfg(&[("INFR_TUNE", "attn_split.decode_gqa_heads=1")]);
+    assert_eq!(
+        value_of(&resolve_fixture("rx7900xtx-amdwin", &set), key).0,
+        "1"
+    );
+    let auto = env_cfg(&[("INFR_TUNE", "attn_split.decode_gqa_heads=auto")]);
+    assert_eq!(
+        value_of(&resolve_fixture("rx7900xtx-amdwin", &auto), key).0,
+        "auto"
+    );
+    let row = env_cfg(&[("INFR_TUNE", "attn_split.decode_gqa_heads=1@0; 2@1.5;4@4")]);
+    let (v, src) = value_of(&resolve_fixture("rx7900xtx-amdwin", &row), key);
+    assert_eq!(v, "1@0;2@1.5;4@4");
+    assert!(src.contains("INFR_TUNE"), "{src}");
+    // A value the parameter cannot run is refused: a step outside {1,2,4}, and a ladder whose
+    // thresholds do not ascend from 0.
+    let p = families::find(key).expect("the parameter");
+    assert!(super::resolve::validate(p, "3").is_err());
+    assert!(super::resolve::validate(p, "1@0;3@1").is_err());
+    assert!(super::resolve::validate(p, "1@0;2@0").is_err());
+    assert!(super::resolve::validate(p, "auto").is_ok());
+    assert!(super::resolve::validate(p, "1@0;2@1;4@4").is_ok());
+}
+
+/// The schedule type spells its ladder steps with `;`, the separator `Schedule::parse` and
+/// `Display` use. The lists that carry a value (`INFR_TUNE`, `--set kernels.vulkan.tune=<list>`)
+/// split their entries on `,`, so a range that showed `,` would teach a spelling they cannot
+/// round-trip.
+#[test]
+fn the_schedule_range_spells_ladder_steps_with_a_semicolon() {
+    let p = families::find("attn_split.decode_gqa_heads").expect("the parameter");
+    let range = p.ty.describe();
+    assert!(range.contains(";<value>@<threshold>"), "{range}");
+    assert!(!range.contains(','), "{range}");
+}
+
+/// The tuning hash leaves out a measured figure at its default, so the same card, driver and
+/// settings hash alike however the measurement came out, and covers it once a row or setting
+/// gives it.
+#[test]
+fn the_hash_leaves_out_a_measured_figure() {
+    let mut r = resolve_fixture("raphael-igpu-amdwin", &Config::default()).report;
+    let before = r.hash();
+    r.settle(
+        "device.llc_bytes",
+        "423332",
+        "measured by the bandwidth sweep",
+    );
+    assert_eq!(r.hash(), before, "a measurement moved the hash");
+    let set = resolve_fixture(
+        "raphael-igpu-amdwin",
+        &env_cfg(&[("INFR_TUNE", "device.llc_bytes=423332")]),
+    )
+    .report;
+    assert_ne!(set.hash(), before, "a setting of the figure is not hashed");
+    assert_eq!(families::MEASURED, &["device.llc_bytes"]);
 }
 
 /// `rows = false` is "generic defaults only": on AMD's proprietary driver it also turns off the
@@ -1639,8 +1801,11 @@ fn queue_family_follows_the_device_facts() {
     radv.driver = Some("MESA_RADV".to_string());
     let r = resolve_with(&radv, &Config::default(), table::builtin(), None).unwrap();
     assert_eq!(r.tuning.queue_family, Graphics);
-    // The alias, and a user's value on an integrated device.
-    let r = resolve_fixture("rx580-gcn-radv", &env_cfg(&[("INFR_GFX_QUEUE", "1")]));
+    // A user's value, on a discrete device and on an integrated one.
+    let r = resolve_fixture(
+        "rx580-gcn-radv",
+        &env_cfg(&[("INFR_TUNE", "queue.family=graphics")]),
+    );
     assert_eq!(r.tuning.queue_family, Graphics);
     let r = resolve_with(
         &radv,
@@ -1741,17 +1906,28 @@ fn decode_chunk_floor_follows_the_device_facts() {
     assert!(e.contains("out of range"), "{e}");
 }
 
-/// `gemv.kq_fma` is on only where the driver does not report an accelerated packed int8 dot,
-/// which is where the fp32 decode GEMVs were measured (an RX 580 under RADV). The RX 7900 XTX and
-/// the integrated GPU keep the kernels they were tuned with; `INFR_KQ_FMA_GEMV` and `INFR_TUNE`
-/// set it either way.
+/// `gemv.kq_fma` defaults to on only where the driver does not report an accelerated packed int8
+/// dot (an RX 580 under RADV), plus built-in rows for integrated Intel Xe1 under Mesa ANV and the
+/// NVIDIA MX550. Other devices keep the kernels they were tuned with; `rows = false` restores the
+/// dot-fact default, and `INFR_TUNE` sets it either way.
 #[test]
 fn kq_fma_follows_the_dot_fact() {
     let on = |id: &str| fixture_tuning(id).gemv_kq_fma;
     assert!(on("rx580-gcn-radv"));
+    assert!(on("intel-rplu-igpu-anv"));
+    assert!(on("mx550-nvidia"));
+    assert!(!on("intel-arc-a770-anv"));
     assert!(!on("rx7900xtx-amdwin"));
     assert!(!on("rx7900xtx-radv"));
     assert!(!on("raphael-igpu-amdwin"));
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    assert!(
+        !resolve_fixture("intel-rplu-igpu-anv", &no_rows)
+            .tuning
+            .gemv_kq_fma
+    );
+    assert!(!resolve_fixture("mx550-nvidia", &no_rows).tuning.gemv_kq_fma);
     // The dot fact alone decides: matrix units do not turn it on or off.
     let mut f = fixture("rx7900xtx-amdwin");
     f.matrix_units = false;
@@ -1768,11 +1944,1185 @@ fn kq_fma_follows_the_dot_fact() {
             .tuning
             .gemv_kq_fma
     );
-    let r = resolve_fixture("rx7900xtx-amdwin", &env_cfg(&[("INFR_KQ_FMA_GEMV", "1")]));
+    let r = resolve_fixture(
+        "rx7900xtx-amdwin",
+        &env_cfg(&[("INFR_TUNE", "gemv.kq_fma=true")]),
+    );
     assert!(r.tuning.gemv_kq_fma);
     let r = resolve_fixture(
         "rx580-gcn-radv",
         &env_cfg(&[("INFR_TUNE", "gemv.kq_fma=false")]),
     );
     assert!(!r.tuning.gemv_kq_fma);
+}
+
+/// `gemv.kq_warp` is off by default on every device except integrated Intel Xe1 under Mesa ANV and
+/// the NVIDIA MX550 (enabled via built-in rows; `rows = false` restores `false` on both), and
+/// `gemv.kq_warp_rows` defaults to 2 and admits only 2 or 4.
+#[test]
+fn kq_warp_defaults_off_and_rows_is_two_or_four() {
+    const ON_BY_ROW: &[&str] = &["intel-rplu-igpu-anv", "mx550-nvidia"];
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        assert_eq!(
+            r.tuning.gemv_kq_warp,
+            ON_BY_ROW.contains(&id.as_str()),
+            "{id}: unexpected gemv.kq_warp default"
+        );
+        assert_eq!(r.tuning.gemv_kq_warp_rows, 2, "{id}: default rows != 2");
+        let nr = resolve_with(&f, &no_rows, table::builtin(), None).unwrap();
+        assert!(!nr.tuning.gemv_kq_warp, "{id}: on with rows=false");
+        let r = resolve_with(
+            &f,
+            &env_cfg(&[("INFR_TUNE", "gemv.kq_warp=true,gemv.kq_warp_rows=4")]),
+            table::builtin(),
+            None,
+        )
+        .unwrap();
+        assert!(r.tuning.gemv_kq_warp, "{id}: INFR_TUNE did not enable it");
+        assert_eq!(
+            r.tuning.gemv_kq_warp_rows, 4,
+            "{id}: INFR_TUNE did not set rows=4"
+        );
+    }
+    let f = fixture("mx550-nvidia");
+    for bad in ["1", "3", "8", "0"] {
+        let cfg = env_cfg(&[("INFR_TUNE", &format!("gemv.kq_warp_rows={bad}"))]);
+        assert!(
+            resolve_with(&f, &cfg, table::builtin(), None).is_err(),
+            "gemv.kq_warp_rows={bad} should be rejected"
+        );
+    }
+}
+
+/// `gemm.kq_fma` is off by default on every device. Where int8 arms run, a prefill with only its
+/// Q4_0/Q4_K/Q6_K Linears on f32 measured further from the CPU reference than all-int8 (gemma-3,
+/// outside its Int8 row); where none run, the tile meets the float rows, but the default waits
+/// for that tier's prefill to be f32 throughout.
+/// `INFR_TUNE` turns it on, on any device; whether the device can then take the kernel (shared
+/// memory, grid width) is `kq_fma_plan`'s check.
+#[test]
+fn the_kq_fma_gemm_is_off_unless_set() {
+    let all = fixtures();
+    assert!(
+        all.iter().any(|(_, f)| !f.dot_accelerated),
+        "no fixture without an accelerated dot"
+    );
+    for (id, f) in &all {
+        let r = resolve_with(f, &Config::default(), &[], None).unwrap();
+        assert!(!r.tuning.gemm_kq_fma, "{id}: on by default");
+        let r = resolve_with(f, &env_cfg(&[("INFR_TUNE", "gemm.kq_fma=true")]), &[], None).unwrap();
+        assert!(r.tuning.gemm_kq_fma, "{id}: INFR_TUNE did not set it");
+    }
+}
+
+/// `gemm.dp4a_kq` is on on every fixture but the ones its table rows name, and `INFR_TUNE`
+/// turns it off. The user's setting wins over a table row either way, from `--set`, a config
+/// file's `[kernels.vulkan.tune]` table or `INFR_TUNE`: `true` turns back on what a row turned
+/// off, `false` turns off what the default left on.
+#[test]
+fn dp4a_kq_gemm_is_on_unless_turned_off() {
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    const MX550: &str = "mx550-nvidia";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        assert_eq!(r.tuning.gemm_dp4a_kq, id != IGPU && id != MX550, "{id}");
+        let cfg = env_cfg(&[("INFR_TUNE", "gemm.dp4a_kq=false")]);
+        let r = resolve_with(&f, &cfg, table::builtin(), None).unwrap();
+        assert!(
+            !r.tuning.gemm_dp4a_kq,
+            "{id}: INFR_TUNE did not turn it off"
+        );
+    }
+    assert_eq!(
+        value_of(&resolve_fixture(IGPU, &Config::default()), "gemm.dp4a_kq"),
+        (
+            "false".into(),
+            "row intel-xe-lp-anv-integrated-no-dp4a-kq".into()
+        )
+    );
+    assert_eq!(
+        value_of(&resolve_fixture(MX550, &Config::default()), "gemm.dp4a_kq"),
+        ("false".into(), "device row nvidia-mx550-no-dp4a-kq".into())
+    );
+    // The discrete Xe1 part under the same driver and other NVIDIA cards keep it.
+    assert!(fixture_tuning("intel-arc-a770-anv").gemm_dp4a_kq);
+    assert!(fixture_tuning("nvidia-rtx2080ti").gemm_dp4a_kq);
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    assert!(resolve_fixture(IGPU, &no_rows).tuning.gemm_dp4a_kq);
+    assert!(resolve_fixture(MX550, &no_rows).tuning.gemm_dp4a_kq);
+    let facts = fixture(IGPU);
+    let off_row = rows(
+        r#"
+[[row]]
+id = "dp4a-kq-off"
+match = { vendor = "intel" }
+params = { "gemm.dp4a_kq" = false }
+"#,
+    );
+    let resolve = |cfg: &Config| resolve_with(&facts, cfg, &off_row, None).unwrap();
+    let (v, src) = value_of(&resolve(&Config::default()), "gemm.dp4a_kq");
+    assert_eq!((v.as_str(), src.as_str()), ("false", "row dp4a-kq-off"));
+    for (sets, want) in [
+        (&["kernels.vulkan.tune.gemm.dp4a_kq=true"][..], true),
+        (&["kernels.vulkan.tune.gemm.dp4a_kq=false"], false),
+    ] {
+        let r = resolve(&Config::load_from_layers(&[cli_layer(sets)]));
+        assert_eq!(r.tuning.gemm_dp4a_kq, want, "{sets:?} over the row");
+        let r = resolve_with(
+            &facts,
+            &Config::load_from_layers(&[cli_layer(sets)]),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.tuning.gemm_dp4a_kq, want, "{sets:?} over the default");
+    }
+    // A config file's tuning table, and the environment's, reach it too.
+    let file = Config::load_from_layers(&[file_layer(
+        "[kernels.vulkan.tune]\n\"gemm.dp4a_kq\" = true\n",
+    )]);
+    assert!(resolve(&file).tuning.gemm_dp4a_kq);
+    let env = env_cfg(&[("INFR_TUNE", "gemm.dp4a_kq=true")]);
+    assert!(resolve(&env).tuning.gemm_dp4a_kq);
+}
+
+/// `device.i8_dot` is on everywhere, and `gemm.mmq_lo` only on the class its table row names,
+/// integrated Xe1 (Xe-LP and Xe-LPG) under ANV, where one int8 code per activation failed
+/// gemma-3's tolerance rows. Every other fixture keeps one code, the RX 7900 XTX included: it
+/// fails that row on one code only with its cooperative matrices turned off (docs/backlog.md,
+/// B-DP4A-GEMMA3-INT8). `rows = false` and `INFR_TUNE` turn it back off there.
+#[test]
+fn mmq_lo_is_on_only_on_the_class_its_row_names() {
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        assert!(r.tuning.i8_dot, "{id}");
+        assert_eq!(r.tuning.gemm_mmq_lo, id == IGPU, "{id}");
+    }
+    assert_eq!(
+        value_of(&resolve_fixture(IGPU, &Config::default()), "gemm.mmq_lo"),
+        (
+            "true".into(),
+            "row intel-xe-lp-anv-integrated-mmq-lo".into()
+        )
+    );
+    // The discrete Xe1 part under the same driver keeps one code: the row names `integrated`.
+    assert!(!fixture_tuning("intel-arc-a770-anv").gemm_mmq_lo);
+    let mut cfg = Config::default();
+    cfg.kernels.vulkan.tuning.rows = false;
+    assert!(!resolve_fixture(IGPU, &cfg).tuning.gemm_mmq_lo);
+    let r = resolve_fixture(IGPU, &env_cfg(&[("INFR_TUNE", "gemm.mmq_lo=false")]));
+    assert!(!r.tuning.gemm_mmq_lo);
+}
+
+/// `gemm.mmq_wide` defaults to `off` (`gemm.mmq_wide_min_m` = `65`) everywhere except on
+/// integrated Intel Xe1 under Mesa ANV (`intel-xe-lp-anv-integrated-gemm-mmq-wide`) and the
+/// NVIDIA MX550 (`nvidia-mx550-gemm-mmq-wide`), where verified rows set `128x64`. Both honor
+/// `rows = false` and `INFR_TUNE` overrides across all valid values (`off`, `128x64`, `128x128`)
+/// and reject invalid spellings or zero `min_m`.
+#[test]
+fn mmq_wide_defaults_overrides_and_validation() {
+    use crate::gemm::MmqWideTile::{Off, Tile128x128, Tile128x64};
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    const MX550: &str = "mx550-nvidia";
+    const RAPHAEL_WIN: &str = "raphael-igpu-amdwin";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        let (want_tile, want_val, want_src) = match id.as_str() {
+            IGPU => (
+                Tile128x64,
+                "128x64",
+                "row intel-xe-lp-anv-integrated-gemm-mmq-wide",
+            ),
+            MX550 => (
+                Tile128x64,
+                "128x64",
+                "device row nvidia-mx550-gemm-mmq-wide",
+            ),
+            RAPHAEL_WIN => (
+                Tile128x64,
+                "128x64",
+                "row amd-proprietary-rdna2-integrated-mmq-wide",
+            ),
+            _ => (Off, "off", "default"),
+        };
+        assert_eq!(r.tuning.gemm_mmq_wide, want_tile, "{id}");
+        assert_eq!(r.tuning.gemm_mmq_wide_min_m, 65, "{id}");
+        assert_eq!(
+            value_of(&r, "gemm.mmq_wide"),
+            (want_val.into(), want_src.into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "gemm.mmq_wide_min_m"),
+            ("65".into(), "default".into()),
+            "{id}"
+        );
+    }
+    // Untested discrete Intel/NVIDIA parts keep `off`.
+    assert_eq!(fixture_tuning("intel-arc-a770-anv").gemm_mmq_wide, Off);
+    assert_eq!(fixture_tuning("nvidia-rtx2080ti").gemm_mmq_wide, Off);
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    assert_eq!(resolve_fixture(IGPU, &no_rows).tuning.gemm_mmq_wide, Off);
+    assert_eq!(resolve_fixture(MX550, &no_rows).tuning.gemm_mmq_wide, Off);
+    assert_eq!(
+        resolve_fixture(RAPHAEL_WIN, &no_rows).tuning.gemm_mmq_wide,
+        Off
+    );
+    assert_eq!(
+        resolve_fixture(MX550, &env_cfg(&[("INFR_TUNE", "gemm.mmq_wide=off")]))
+            .tuning
+            .gemm_mmq_wide,
+        Off
+    );
+    for (word, want) in [
+        ("off", Off),
+        ("128x64", Tile128x64),
+        ("128x128", Tile128x128),
+    ] {
+        let r = resolve_fixture(
+            "unknown",
+            &env_cfg(&[("INFR_TUNE", &format!("gemm.mmq_wide={word}"))]),
+        );
+        assert_eq!(r.tuning.gemm_mmq_wide, want, "{word}");
+    }
+    let r = resolve_fixture(
+        "unknown",
+        &env_cfg(&[("INFR_TUNE", "gemm.mmq_wide_min_m=128")]),
+    );
+    assert_eq!(r.tuning.gemm_mmq_wide_min_m, 128);
+    let bad_tile = resolve_with(
+        &fixture("unknown"),
+        &env_cfg(&[("INFR_TUNE", "gemm.mmq_wide=64x64")]),
+        table::builtin(),
+        None,
+    );
+    assert!(bad_tile.is_err(), "unknown mmq_wide tile should fail");
+    let bad_min = resolve_with(
+        &fixture("unknown"),
+        &env_cfg(&[("INFR_TUNE", "gemm.mmq_wide_min_m=0")]),
+        table::builtin(),
+        None,
+    );
+    assert!(bad_min.is_err(), "gemm.mmq_wide_min_m=0 should fail");
+}
+
+/// `mmv_mrow.min_elems`, `mmv_mrow.min_m`, `mmv_mrow.max_out_f`, `mmv_mrow.wide_out_f_max`, and
+/// `mmv_mrow.m16_wide_out_f_max` default to `8 << 20`, `3`, `65536`, `65536`, `65536` except where
+/// built-in rows override them (integrated Intel Xe1 under Mesa ANV, integrated AMD RDNA2 under
+/// `AMD_PROPRIETARY`, and the NVIDIA MX550 lower `min_elems` to `0` and `min_m` to `2`; MX550
+/// explicitly opts out of `m16_wide_out_f_max` to `8192`), honor overrides from `INFR_TUNE`,
+/// `[kernels.vulkan.tune]`, and `--set` (including `max`), and reject `min_m` values outside
+/// `2..=16`.
+#[test]
+fn mmv_mrow_thresholds_default_and_override() {
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    const MX550: &str = "mx550-nvidia";
+    const RAPHAEL_WIN: &str = "raphael-igpu-amdwin";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        let (want_elems, want_m, want_src) = match id.as_str() {
+            IGPU => (0, 2, "row intel-xe-lp-anv-integrated-mrow-int8-small"),
+            MX550 => (0, 2, "device row nvidia-mx550-mrow-int8-small"),
+            RAPHAEL_WIN => (0, 2, "row amd-proprietary-rdna2-integrated-mrow-int8-small"),
+            _ => (8 << 20, 3, "default"),
+        };
+        let (want_wide, want_wide_src) = (65536, "default");
+        let (want_m16_wide, want_m16_wide_src) = match id.as_str() {
+            MX550 => (8192, "device row nvidia-mx550-mrow-wide-out-f"),
+            _ => (65536, "default"),
+        };
+        assert_eq!(
+            (
+                r.tuning.mmv_mrow_min_elems,
+                r.tuning.mmv_mrow_min_m,
+                r.tuning.mmv_mrow_max_out_f,
+                r.tuning.mmv_mrow_wide_out_f_max,
+                r.tuning.mmv_mrow_m16_wide_out_f_max,
+            ),
+            (want_elems, want_m, 65536, want_wide, want_m16_wide),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "mmv_mrow.min_elems"),
+            (want_elems.to_string(), want_src.into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "mmv_mrow.min_m"),
+            (want_m.to_string(), want_src.into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "mmv_mrow.max_out_f"),
+            ("65536".into(), "default".into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "mmv_mrow.wide_out_f_max"),
+            (want_wide.to_string(), want_wide_src.into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "mmv_mrow.m16_wide_out_f_max"),
+            (want_m16_wide.to_string(), want_m16_wide_src.into()),
+            "{id}"
+        );
+    }
+
+    // Discrete Xe1 under ANV, other NVIDIA GPUs, and every AMD/unknown fixture stay at default.
+    for id in [
+        "intel-arc-a770-anv",
+        "nvidia-rtx2080ti",
+        "rx7900xtx-radv",
+        "rx9060xt-radv",
+        "raphael-igpu-radv",
+        "unknown",
+    ] {
+        let t = fixture_tuning(id);
+        assert_eq!(
+            (
+                t.mmv_mrow_min_elems,
+                t.mmv_mrow_min_m,
+                t.mmv_mrow_max_out_f,
+                t.mmv_mrow_wide_out_f_max,
+                t.mmv_mrow_m16_wide_out_f_max,
+            ),
+            (8 << 20, 3, 65536, 65536, 65536),
+            "{id}"
+        );
+    }
+
+    // `rows = false` restores the generic defaults on Xe1, MX550, and Raphael Windows.
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    for id in [IGPU, MX550, RAPHAEL_WIN] {
+        let t = resolve_fixture(id, &no_rows).tuning;
+        assert_eq!(
+            (
+                t.mmv_mrow_min_elems,
+                t.mmv_mrow_min_m,
+                t.mmv_mrow_max_out_f,
+                t.mmv_mrow_wide_out_f_max,
+                t.mmv_mrow_m16_wide_out_f_max,
+            ),
+            (8 << 20, 3, 65536, 65536, 65536),
+            "{id} rows=false"
+        );
+    }
+
+    let env = resolve_fixture(
+        "rx7900xtx-radv",
+        &env_cfg(&[(
+            "INFR_TUNE",
+            "mmv_mrow.min_elems=0,mmv_mrow.min_m=2,mmv_mrow.max_out_f=max,\
+             mmv_mrow.wide_out_f_max=max,mmv_mrow.m16_wide_out_f_max=max",
+        )]),
+    );
+    assert_eq!(
+        (
+            env.tuning.mmv_mrow_min_elems,
+            env.tuning.mmv_mrow_min_m,
+            env.tuning.mmv_mrow_max_out_f,
+            env.tuning.mmv_mrow_wide_out_f_max,
+            env.tuning.mmv_mrow_m16_wide_out_f_max,
+        ),
+        (0, 2, usize::MAX, usize::MAX, usize::MAX)
+    );
+    assert_eq!(value_of(&env, "mmv_mrow.max_out_f").0, "max");
+    assert_eq!(value_of(&env, "mmv_mrow.wide_out_f_max").0, "max");
+    assert_eq!(value_of(&env, "mmv_mrow.m16_wide_out_f_max").0, "max");
+
+    let file = resolve_fixture(
+        IGPU,
+        &Config::load_from_layers(&[file_layer(
+            "[kernels.vulkan.tune]\n\
+             \"mmv_mrow.min_elems\" = 1048576\n\
+             \"mmv_mrow.min_m\" = 4\n\
+             \"mmv_mrow.max_out_f\" = 200000\n\
+             \"mmv_mrow.wide_out_f_max\" = 32768\n\
+             \"mmv_mrow.m16_wide_out_f_max\" = 16384\n",
+        )]),
+    );
+    assert_eq!(
+        (
+            file.tuning.mmv_mrow_min_elems,
+            file.tuning.mmv_mrow_min_m,
+            file.tuning.mmv_mrow_max_out_f,
+            file.tuning.mmv_mrow_wide_out_f_max,
+            file.tuning.mmv_mrow_m16_wide_out_f_max,
+        ),
+        (1_048_576, 4, 200_000, 32_768, 16_384)
+    );
+
+    let cli = resolve_fixture(
+        MX550,
+        &Config::load_from_layers(&[cli_layer(&[
+            "kernels.vulkan.tune.mmv_mrow.min_elems=8388608",
+            "kernels.vulkan.tune.mmv_mrow.min_m=16",
+            "kernels.vulkan.tune.mmv_mrow.max_out_f=0",
+            "kernels.vulkan.tune.mmv_mrow.wide_out_f_max=0",
+            "kernels.vulkan.tune.mmv_mrow.m16_wide_out_f_max=12288",
+        ])]),
+    );
+    assert_eq!(
+        (
+            cli.tuning.mmv_mrow_min_elems,
+            cli.tuning.mmv_mrow_min_m,
+            cli.tuning.mmv_mrow_max_out_f,
+            cli.tuning.mmv_mrow_wide_out_f_max,
+            cli.tuning.mmv_mrow_m16_wide_out_f_max,
+        ),
+        (8 << 20, 16, 0, 0, 12_288)
+    );
+
+    for bad in ["mmv_mrow.min_m=1", "mmv_mrow.min_m=17"] {
+        let e = resolve_with(
+            &fixture("unknown"),
+            &env_cfg(&[("INFR_TUNE", bad)]),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(e.contains("out of range"), "{bad}: {e}");
+    }
+}
+
+/// `mmv_mw.min_elems` defaults to `2 << 20` (`2097152`) on every fixture except integrated Intel
+/// Xe1 under Mesa ANV and the NVIDIA MX550 (whose built-in rows lower it to `0`), restores the
+/// default under `rows = false`, and honors overrides from `INFR_TUNE`, `[kernels.vulkan.tune]`,
+/// and `--set` (including `0`, `2097152`, and `max`).
+#[test]
+fn mmv_mw_min_elems_default_and_override() {
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    const MX550: &str = "mx550-nvidia";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        let (want, want_src) = match id.as_str() {
+            IGPU => (0, "row intel-xe-lp-anv-integrated-mmv-mw-min-elems"),
+            MX550 => (0, "device row nvidia-mx550-mmv-mw-min-elems"),
+            _ => (2 << 20, "default"),
+        };
+        assert_eq!(r.tuning.mmv_mw_min_elems, want, "{id}");
+        assert_eq!(
+            value_of(&r, "mmv_mw.min_elems"),
+            (want.to_string(), want_src.into()),
+            "{id}"
+        );
+    }
+
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    for id in [IGPU, MX550] {
+        assert_eq!(
+            resolve_fixture(id, &no_rows).tuning.mmv_mw_min_elems,
+            2 << 20,
+            "{id} rows=false"
+        );
+    }
+
+    let env_zero = resolve_fixture(
+        "rx7900xtx-radv",
+        &env_cfg(&[("INFR_TUNE", "mmv_mw.min_elems=0")]),
+    );
+    assert_eq!(env_zero.tuning.mmv_mw_min_elems, 0);
+    assert_eq!(value_of(&env_zero, "mmv_mw.min_elems").0, "0");
+
+    let env_max = resolve_fixture(
+        "rx7900xtx-radv",
+        &env_cfg(&[("INFR_TUNE", "mmv_mw.min_elems=max")]),
+    );
+    assert_eq!(env_max.tuning.mmv_mw_min_elems, usize::MAX);
+    assert_eq!(value_of(&env_max, "mmv_mw.min_elems").0, "max");
+
+    let file = resolve_fixture(
+        IGPU,
+        &Config::load_from_layers(&[file_layer(
+            "[kernels.vulkan.tune]\n\
+             \"mmv_mw.min_elems\" = 1048576\n",
+        )]),
+    );
+    assert_eq!(file.tuning.mmv_mw_min_elems, 1_048_576);
+
+    let cli = resolve_fixture(
+        MX550,
+        &Config::load_from_layers(&[cli_layer(&["kernels.vulkan.tune.mmv_mw.min_elems=2097152"])]),
+    );
+    assert_eq!(cli.tuning.mmv_mw_min_elems, 2 << 20);
+}
+
+/// `mmv_mw.q2_warp` defaults to `off` on every fixture except integrated Intel Xe1 under Mesa ANV
+/// (`intel-xe-lp-anv-integrated-mmv-q2-warp` -> `nr2`) and the NVIDIA MX550
+/// (`nvidia-mx550-mmv-q2-warp` -> `k16_nr1`), restores `off` under `rows = false`, honors
+/// overrides across `off`, `nr2`, `k16_nr1`, and `k16_nr2` (from `INFR_TUNE`,
+/// `[kernels.vulkan.tune]`, and `--set`), and rejects invalid spellings.
+#[test]
+fn mmv_mw_q2_warp_defaults_overrides_and_validation() {
+    use crate::gemm::Q2WarpMode::{K16Nr1, K16Nr2, Nr2, Off};
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    const MX550: &str = "mx550-nvidia";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        let (want_mode, want_val, want_src) = match id.as_str() {
+            IGPU => (Nr2, "nr2", "row intel-xe-lp-anv-integrated-mmv-q2-warp"),
+            MX550 => (K16Nr1, "k16_nr1", "device row nvidia-mx550-mmv-q2-warp"),
+            _ => (Off, "off", "default"),
+        };
+        assert_eq!(r.tuning.mmv_q2_warp, want_mode, "{id}");
+        assert_eq!(
+            value_of(&r, "mmv_mw.q2_warp"),
+            (want_val.into(), want_src.into()),
+            "{id}"
+        );
+    }
+    // Untested discrete Intel/NVIDIA parts keep `off`.
+    assert_eq!(fixture_tuning("intel-arc-a770-anv").mmv_q2_warp, Off);
+    assert_eq!(fixture_tuning("nvidia-rtx2080ti").mmv_q2_warp, Off);
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    assert_eq!(resolve_fixture(IGPU, &no_rows).tuning.mmv_q2_warp, Off);
+    assert_eq!(resolve_fixture(MX550, &no_rows).tuning.mmv_q2_warp, Off);
+    assert_eq!(
+        resolve_fixture(IGPU, &env_cfg(&[("INFR_TUNE", "mmv_mw.q2_warp=off")]))
+            .tuning
+            .mmv_q2_warp,
+        Off
+    );
+    assert_eq!(
+        resolve_fixture(MX550, &env_cfg(&[("INFR_TUNE", "mmv_mw.q2_warp=off")]))
+            .tuning
+            .mmv_q2_warp,
+        Off
+    );
+    for (word, want) in [
+        ("off", Off),
+        ("nr2", Nr2),
+        ("k16_nr1", K16Nr1),
+        ("k16_nr2", K16Nr2),
+    ] {
+        let r = resolve_fixture(
+            "unknown",
+            &env_cfg(&[("INFR_TUNE", &format!("mmv_mw.q2_warp={word}"))]),
+        );
+        assert_eq!(r.tuning.mmv_q2_warp, want, "{word}");
+        assert_eq!(value_of(&r, "mmv_mw.q2_warp").0, word);
+    }
+    let file = resolve_fixture(
+        IGPU,
+        &Config::load_from_layers(&[file_layer(
+            "[kernels.vulkan.tune]\n\
+             \"mmv_mw.q2_warp\" = \"k16_nr1\"\n",
+        )]),
+    );
+    assert_eq!(file.tuning.mmv_q2_warp, K16Nr1);
+    let cli = resolve_fixture(
+        MX550,
+        &Config::load_from_layers(&[cli_layer(&["kernels.vulkan.tune.mmv_mw.q2_warp=k16_nr2"])]),
+    );
+    assert_eq!(cli.tuning.mmv_q2_warp, K16Nr2);
+    let f = fixtures()
+        .into_iter()
+        .find(|(id, _)| id == "unknown")
+        .unwrap()
+        .1;
+    let err = resolve_with(
+        &f,
+        &env_cfg(&[("INFR_TUNE", "mmv_mw.q2_warp=nr4")]),
+        table::builtin(),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("mmv_mw.q2_warp"),
+        "expected invalid mmv_mw.q2_warp error, got: {err}"
+    );
+}
+
+/// `attn_flash.min_head_rows` (default 64) and `attn_flash.min_kv_deep` (default 8192, lowered to
+/// 1024 on integrated Intel Xe1 under Mesa ANV and integrated AMD RDNA2 under `AMD_PROPRIETARY`)
+/// resolve per fixture, restore generic defaults under `rows = false`, and honor overrides from
+/// `INFR_TUNE`, `[kernels.vulkan.tune]`, and `--set` (including `0` and `max`).
+#[test]
+fn attn_flash_depth_and_head_thresholds_default_and_override() {
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    const MX550: &str = "mx550-nvidia";
+    const RAPHAEL_WIN: &str = "raphael-igpu-amdwin";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        let (want_kv_deep, want_kv_src) = match id.as_str() {
+            IGPU => (1024, "row intel-xe-lp-anv-integrated-attn-depth-short"),
+            RAPHAEL_WIN => (
+                1024,
+                "row amd-proprietary-rdna2-integrated-attn-depth-short",
+            ),
+            _ => (8192, "default"),
+        };
+        assert_eq!(
+            (
+                r.tuning.flash_min_head_rows,
+                r.tuning.flash_min_kv_deep,
+                r.tuning.attn_nc_fa_gqa_heads,
+            ),
+            (64, want_kv_deep, 2),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "attn_flash.min_head_rows"),
+            ("64".into(), "default".into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "attn_flash.min_kv_deep"),
+            (want_kv_deep.to_string(), want_kv_src.into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "attn_nc_fa.gqa_heads"),
+            ("2".into(), "default".into()),
+            "{id}"
+        );
+    }
+
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    for id in [IGPU, MX550, RAPHAEL_WIN] {
+        let t = resolve_fixture(id, &no_rows).tuning;
+        assert_eq!(
+            (
+                t.flash_min_head_rows,
+                t.flash_min_kv_deep,
+                t.attn_nc_fa_gqa_heads
+            ),
+            (64, 8192, 2),
+            "{id} rows=false"
+        );
+    }
+
+    let env = resolve_fixture(
+        "rx7900xtx-radv",
+        &env_cfg(&[(
+            "INFR_TUNE",
+            "attn_flash.min_head_rows=0,attn_flash.min_kv_deep=max",
+        )]),
+    );
+    assert_eq!(
+        (env.tuning.flash_min_head_rows, env.tuning.flash_min_kv_deep),
+        (0, usize::MAX)
+    );
+    assert_eq!(value_of(&env, "attn_flash.min_head_rows").0, "0");
+    assert_eq!(value_of(&env, "attn_flash.min_kv_deep").0, "max");
+
+    let file = resolve_fixture(
+        IGPU,
+        &Config::load_from_layers(&[file_layer(
+            "[kernels.vulkan.tune]\n\
+             \"attn_flash.min_head_rows\" = 32\n\
+             \"attn_flash.min_kv_deep\" = 4096\n",
+        )]),
+    );
+    assert_eq!(
+        (
+            file.tuning.flash_min_head_rows,
+            file.tuning.flash_min_kv_deep
+        ),
+        (32, 4096)
+    );
+
+    let cli = resolve_fixture(
+        MX550,
+        &Config::load_from_layers(&[cli_layer(&[
+            "kernels.vulkan.tune.attn_flash.min_head_rows=16",
+            "kernels.vulkan.tune.attn_flash.min_kv_deep=2048",
+        ])]),
+    );
+    assert_eq!(
+        (cli.tuning.flash_min_head_rows, cli.tuning.flash_min_kv_deep),
+        (16, 2048)
+    );
+}
+
+/// `attn_mrows.{enabled,min_rows,min_kv}` default to `(true, 12, 8192)` on every fixture except
+/// integrated Intel Xe1 under Mesa ANV (`(true, 4, 2048)`), integrated AMD RDNA2 under
+/// `AMD_PROPRIETARY` (`(true, 4, 2048)`), and the NVIDIA MX550 (`(true, 2, 1024)`), restore
+/// generic defaults under `rows = false`, honor overrides from `INFR_TUNE`,
+/// `[kernels.vulkan.tune]`, and `--set`, and reject out-of-range `attn_mrows.min_rows` outside
+/// `2..=64`.
+#[test]
+fn attn_mrows_thresholds_default_and_override() {
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    const MX550: &str = "mx550-nvidia";
+    const RAPHAEL_WIN: &str = "raphael-igpu-amdwin";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        let (want_rows, want_kv, want_src) = match id.as_str() {
+            IGPU => (4, 2048, "row intel-xe-lp-anv-integrated-attn-depth-short"),
+            RAPHAEL_WIN => (
+                4,
+                2048,
+                "row amd-proprietary-rdna2-integrated-attn-depth-short",
+            ),
+            MX550 => (2, 1024, "device row nvidia-mx550-attn-depth-short"),
+            _ => (12, 8192, "default"),
+        };
+        assert_eq!(
+            (
+                r.tuning.attn_mrows_enabled,
+                r.tuning.attn_mrows_min_rows,
+                r.tuning.attn_mrows_min_kv,
+            ),
+            (true, want_rows, want_kv),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "attn_mrows.enabled"),
+            ("true".into(), "default".into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "attn_mrows.min_rows"),
+            (want_rows.to_string(), want_src.into()),
+            "{id}"
+        );
+        assert_eq!(
+            value_of(&r, "attn_mrows.min_kv"),
+            (want_kv.to_string(), want_src.into()),
+            "{id}"
+        );
+    }
+
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    for id in [IGPU, MX550, RAPHAEL_WIN] {
+        let t = resolve_fixture(id, &no_rows).tuning;
+        assert_eq!(
+            (
+                t.attn_mrows_enabled,
+                t.attn_mrows_min_rows,
+                t.attn_mrows_min_kv,
+            ),
+            (true, 12, 8192),
+            "{id} rows=false"
+        );
+    }
+
+    let env = resolve_fixture(
+        "rx7900xtx-radv",
+        &env_cfg(&[(
+            "INFR_TUNE",
+            "attn_mrows.enabled=false,attn_mrows.min_rows=2,attn_mrows.min_kv=max",
+        )]),
+    );
+    assert_eq!(
+        (
+            env.tuning.attn_mrows_enabled,
+            env.tuning.attn_mrows_min_rows,
+            env.tuning.attn_mrows_min_kv,
+        ),
+        (false, 2, usize::MAX)
+    );
+    assert_eq!(value_of(&env, "attn_mrows.enabled").0, "false");
+    assert_eq!(value_of(&env, "attn_mrows.min_rows").0, "2");
+    assert_eq!(value_of(&env, "attn_mrows.min_kv").0, "max");
+
+    let file = resolve_fixture(
+        IGPU,
+        &Config::load_from_layers(&[file_layer(
+            "[kernels.vulkan.tune]\n\
+             \"attn_mrows.enabled\" = true\n\
+             \"attn_mrows.min_rows\" = 4\n\
+             \"attn_mrows.min_kv\" = 4096\n",
+        )]),
+    );
+    assert_eq!(
+        (
+            file.tuning.attn_mrows_enabled,
+            file.tuning.attn_mrows_min_rows,
+            file.tuning.attn_mrows_min_kv,
+        ),
+        (true, 4, 4096)
+    );
+
+    let cli = resolve_fixture(
+        MX550,
+        &Config::load_from_layers(&[cli_layer(&[
+            "kernels.vulkan.tune.attn_mrows.enabled=off",
+            "kernels.vulkan.tune.attn_mrows.min_rows=64",
+            "kernels.vulkan.tune.attn_mrows.min_kv=0",
+        ])]),
+    );
+    assert_eq!(
+        (
+            cli.tuning.attn_mrows_enabled,
+            cli.tuning.attn_mrows_min_rows,
+            cli.tuning.attn_mrows_min_kv,
+        ),
+        (false, 64, 0)
+    );
+
+    for bad in ["attn_mrows.min_rows=1", "attn_mrows.min_rows=65"] {
+        let e = resolve_with(
+            &fixture("unknown"),
+            &env_cfg(&[("INFR_TUNE", bad)]),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(e.contains("out of range"), "{bad}: {e}");
+    }
+}
+
+/// `submit.ubatch_rows` defaults to `1024` on discrete GPUs and
+/// `infr_core::integrated_ubatch_rows(compute_units)` on integrated GPUs (`128` at `<= 2` CU or
+/// unknown), resolves to `256` on integrated Intel Xe1 under Mesa ANV via
+/// `intel-xe-lp-anv-integrated-submit-ubatch-rows`, restores the generic default under
+/// `rows = false`, honors overrides from `INFR_TUNE`, `[kernels.vulkan.tune]`, and `--set`, and
+/// rejects out-of-range values outside `16..=4096`.
+#[test]
+fn submit_ubatch_rows_default_and_override() {
+    const IGPU: &str = "intel-rplu-igpu-anv";
+    for (id, f) in fixtures() {
+        let r = resolve_with(&f, &Config::default(), table::builtin(), None).unwrap();
+        let (want, want_src) = if id == IGPU {
+            (256, "row intel-xe-lp-anv-integrated-submit-ubatch-rows")
+        } else if f.integrated {
+            (
+                infr_core::integrated_ubatch_rows(f.compute_units),
+                "default",
+            )
+        } else {
+            (1024, "default")
+        };
+        assert_eq!(r.tuning.submit_ubatch_rows, want, "{id}");
+        assert_eq!(
+            value_of(&r, "submit.ubatch_rows"),
+            (want.to_string(), want_src.into()),
+            "{id}"
+        );
+    }
+
+    // `rows = false` restores the generic default (`128` for integrated with `compute_units = 0`).
+    let mut no_rows = Config::default();
+    no_rows.kernels.vulkan.tuning.rows = false;
+    let generic = resolve_fixture(IGPU, &no_rows);
+    assert_eq!(generic.tuning.submit_ubatch_rows, 128);
+    assert_eq!(
+        value_of(&generic, "submit.ubatch_rows"),
+        ("128".into(), "default".into())
+    );
+
+    // An integrated device with more CUs scales its generic default via `integrated_ubatch_rows`.
+    let mut big_igpu = fixture("raphael-igpu-radv");
+    big_igpu.compute_units = 8;
+    let scaled = resolve_with(&big_igpu, &Config::default(), table::builtin(), None).unwrap();
+    assert_eq!(scaled.tuning.submit_ubatch_rows, 512);
+    assert_eq!(
+        value_of(&scaled, "submit.ubatch_rows"),
+        ("512".into(), "default".into())
+    );
+
+    // Overrides via `INFR_TUNE`, config file, and CLI `--set` all take effect.
+    let env = resolve_fixture(IGPU, &env_cfg(&[("INFR_TUNE", "submit.ubatch_rows=512")]));
+    assert_eq!(env.tuning.submit_ubatch_rows, 512);
+    assert_eq!(
+        value_of(&env, "submit.ubatch_rows"),
+        ("512".into(), "env INFR_TUNE (submit.ubatch_rows)".into())
+    );
+
+    let file = resolve_fixture(
+        "rx7900xtx-radv",
+        &Config::load_from_layers(&[file_layer(
+            "[kernels.vulkan.tune]\n\
+             \"submit.ubatch_rows\" = 256\n",
+        )]),
+    );
+    assert_eq!(file.tuning.submit_ubatch_rows, 256);
+
+    let cli = resolve_fixture(
+        IGPU,
+        &Config::load_from_layers(&[cli_layer(&["kernels.vulkan.tune.submit.ubatch_rows=128"])]),
+    );
+    assert_eq!(cli.tuning.submit_ubatch_rows, 128);
+
+    // Range endpoints `16` and `4096` are accepted; `0`, `15`, `4097` are rejected.
+    for ok in [16usize, 4096] {
+        let r = resolve_fixture(
+            "unknown",
+            &env_cfg(&[("INFR_TUNE", &format!("submit.ubatch_rows={ok}"))]),
+        );
+        assert_eq!(r.tuning.submit_ubatch_rows, ok);
+    }
+    for bad in [
+        "submit.ubatch_rows=0",
+        "submit.ubatch_rows=15",
+        "submit.ubatch_rows=4097",
+    ] {
+        let e = resolve_with(
+            &fixture("unknown"),
+            &env_cfg(&[("INFR_TUNE", bad)]),
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(e.contains("out of range"), "{bad}: {e}");
+    }
+}
+
+// ── tuning table audit ───────────────────────────────────────────────────────
+
+/// `audit_table` flags a row entry that already matches the resolved default, while keeping an
+/// entry that overrides a broader row back to the generic default (such as
+/// `amd-proprietary-rdna4-i8cm-kq-off`) and respecting device-dependent defaults (`queue.family`).
+#[test]
+fn table_audit_flags_redundant_defaults_and_preserves_broader_overrides() {
+    let fx = fixtures();
+    let synthetic = rows(
+        r#"
+[[row]]
+id = "noop-flash-row-own"
+match = { vendor = "amd", arch = "AmdRdna3", driver = "AMD_PROPRIETARY", integrated = false }
+params = { "attn_flash.row_own" = false }
+
+[[row]]
+id = "broad-i8cm-on"
+match = { vendor = "amd", driver = "AMD_PROPRIETARY" }
+params = { "gemm_i8cm_kq.enabled" = true }
+
+[[row]]
+id = "rdna4-i8cm-off"
+match = { vendor = "amd", arch = "AmdRdna4", driver = "AMD_PROPRIETARY" }
+params = { "gemm_i8cm_kq.enabled" = false }
+
+[[row]]
+id = "noop-discrete-queue-auto"
+match = { vendor = "amd", driver = "AMD_PROPRIETARY", integrated = false }
+params = { "queue.family" = "auto" }
+
+[[row]]
+id = "real-integrated-queue-auto"
+match = { vendor = "amd", driver = "AMD_PROPRIETARY", integrated = true }
+params = { "queue.family" = "auto" }
+"#,
+    );
+
+    let audit = table::audit_table(&synthetic, &fx);
+    assert_eq!(
+        audit.redundant_defaults,
+        vec![
+            table::RedundantDefault {
+                row_id: "noop-flash-row-own".into(),
+                param: "attn_flash.row_own".into(),
+                value: "false".into(),
+            },
+            table::RedundantDefault {
+                row_id: "noop-discrete-queue-auto".into(),
+                param: "queue.family".into(),
+                value: "auto".into(),
+            },
+        ]
+    );
+    // `rdna4-i8cm-off` reverts to the generic default (`false`), so it is neither redundant nor a
+    // default-promotion candidate; `real-integrated-queue-auto` has only one non-redundant row.
+    assert!(audit.default_candidates.is_empty());
+}
+
+/// `audit_table` emits a `DefaultAuditCandidate` when two or more non-redundant rows set the same
+/// non-default `(param, value)`, marks cross-tier (integrated + discrete) spans accurately, and
+/// skips per-card measured facts (`device.llc_bytes`).
+#[test]
+fn table_audit_flags_multi_device_default_candidates_and_cross_tier() {
+    let fx = fixtures();
+    let synthetic = rows(
+        r#"
+[[row]]
+id = "discrete-row-own"
+match = { vendor = "amd", arch = "AmdRdna3", driver = "AMD_PROPRIETARY", integrated = false }
+params = { "attn_flash.row_own" = true }
+
+[[row]]
+id = "igpu-row-own"
+match = { vendor = "amd", arch = "AmdRdna2", driver = "AMD_PROPRIETARY", integrated = true }
+params = { "attn_flash.row_own" = true }
+
+[[row]]
+id = "rdna3-sg-rows"
+match = { vendor = "amd", arch = "AmdRdna3", driver = "AMD_PROPRIETARY", integrated = false }
+params = { "attn_flash.sg_rows" = true }
+
+[[row]]
+id = "rdna4-sg-rows"
+match = { vendor = "amd", arch = "AmdRdna4", driver = "MESA_RADV" }
+params = { "attn_flash.sg_rows" = true }
+
+[[row]]
+id = "single-force-bm32"
+match = { vendor = "amd", arch = "AmdRdna4", driver = "MESA_RADV" }
+params = { "attn_flash.force_bm32" = true }
+
+[[row]]
+id = "amdwin-llc"
+match = { vendor = "amd", driver = "AMD_PROPRIETARY", device_id = "0x744c", cu_min = 96 }
+params = { "device.llc_bytes" = 100663296 }
+
+[[row]]
+id = "radv-llc"
+match = { vendor = "amd", driver = "MESA_RADV", device_id = "0x744c", cu_min = 96 }
+params = { "device.llc_bytes" = 100663296 }
+"#,
+    );
+
+    let audit = table::audit_table(&synthetic, &fx);
+    assert!(audit.redundant_defaults.is_empty());
+    assert_eq!(
+        audit.default_candidates,
+        vec![
+            table::DefaultAuditCandidate {
+                param: "attn_flash.row_own".into(),
+                value: "true".into(),
+                default_value: "false".into(),
+                row_ids: vec!["discrete-row-own".into(), "igpu-row-own".into()],
+                spans_integrated_and_discrete: true,
+            },
+            table::DefaultAuditCandidate {
+                param: "attn_flash.sg_rows".into(),
+                value: "true".into(),
+                default_value: "false".into(),
+                row_ids: vec!["rdna3-sg-rows".into(), "rdna4-sg-rows".into()],
+                spans_integrated_and_discrete: false,
+            },
+        ]
+    );
+    let formatted = audit.format();
+    assert!(formatted.contains("[cross-tier: integrated + discrete]"));
+    assert!(formatted.contains("attn_flash.row_own = true"));
+    assert!(formatted.contains("attn_flash.sg_rows = true"));
+
+    let clean = table::TableAudit::default();
+    assert!(clean.is_clean());
+    assert!(clean.format().contains("no warnings"));
+}
+
+/// The built-in `table.toml` must carry zero redundant defaults.
+#[test]
+fn builtin_table_has_no_redundant_defaults() {
+    let audit = table::audit_builtin_table();
+    assert!(
+        audit.redundant_defaults.is_empty(),
+        "built-in table.toml has redundant defaults:\n{}",
+        audit.format()
+    );
+}
+
+/// Rows matching no fixture in `fixtures.toml` are still audited cleanly: an unconstrained
+/// `integrated` matcher probes both integrated and discrete so `queue.family = "auto"` is not
+/// falsely flagged as redundant, and `spans_integrated_and_discrete` only counts tiers where the
+/// entry actually differs from the generic default.
+#[test]
+fn table_audit_handles_rows_matching_no_fixture() {
+    let fx = fixtures();
+    let synthetic = rows(
+        r#"
+[[row]]
+id = "xe2-anv-queue-auto"
+match = { vendor = "intel", arch = "IntelXe2", driver = "INTEL_OPEN_SOURCE_MESA" }
+params = { "queue.family" = "auto" }
+
+[[row]]
+id = "xe2-prop-queue-auto"
+match = { vendor = "intel", arch = "IntelXe2", driver = "INTEL_PROPRIETARY_WINDOWS" }
+params = { "queue.family" = "auto" }
+
+[[row]]
+id = "xe2-discrete-noop-queue-auto"
+match = { vendor = "intel", arch = "IntelXe2", driver = "INTEL_OPEN_SOURCE_MESA", integrated = false }
+params = { "queue.family" = "auto" }
+
+[[row]]
+id = "xe2-noop-row-own"
+match = { vendor = "intel", arch = "IntelXe2", driver = "INTEL_OPEN_SOURCE_MESA" }
+params = { "attn_flash.row_own" = false }
+"#,
+    );
+
+    let audit = table::audit_table(&synthetic, &fx);
+    assert_eq!(
+        audit.redundant_defaults,
+        vec![
+            table::RedundantDefault {
+                row_id: "xe2-discrete-noop-queue-auto".into(),
+                param: "queue.family".into(),
+                value: "auto".into(),
+            },
+            table::RedundantDefault {
+                row_id: "xe2-noop-row-own".into(),
+                param: "attn_flash.row_own".into(),
+                value: "false".into(),
+            },
+        ]
+    );
+    // Both `xe2-*-queue-auto` rows differ from the default only on integrated (`graphics`), so
+    // `spans_integrated_and_discrete` must be `false`.
+    assert_eq!(
+        audit.default_candidates,
+        vec![table::DefaultAuditCandidate {
+            param: "queue.family".into(),
+            value: "auto".into(),
+            default_value: "graphics".into(),
+            row_ids: vec!["xe2-anv-queue-auto".into(), "xe2-prop-queue-auto".into()],
+            spans_integrated_and_discrete: false,
+        }]
+    );
+}
+
+/// Slice 1 of `B-TUNABLE-KERNEL-SHAPES`: all 13 newly exposed kernel-shape parameters resolve to
+/// their prior hardcoded defaults on every fixture device, and `INFR_TUNE` overrides round-trip
+/// into `Tuning`.
+#[test]
+fn slice1_kernel_shape_defaults_and_overrides() {
+    for (id, _) in fixtures() {
+        let t = fixture_tuning(&id);
+        assert_eq!(t.gemm_warp_bm32_max_m, 24, "{id}");
+        assert_eq!(t.gemm_warp_bm16_max_m, 16, "{id}");
+        assert_eq!(t.gemm_warp_wide_min_grid, 128, "{id}");
+        assert!(!t.gemm_warp_wide_tile, "{id}");
+        assert!(!t.gemm_warp_direct_a, "{id}");
+        assert_eq!(t.gemm_dp4a_kq_min_rows, 64, "{id}");
+        assert_eq!(t.mmv_mrow_narrow_max_m, 4, "{id}");
+        assert_eq!(t.mmv_mrow_max_m, 16, "{id}");
+        assert_eq!(t.moe_mmq_bm32_max_avg_rows, 24, "{id}");
+        assert_eq!(t.moe_mmq_wide_bn_max_k, 1024, "{id}");
+        assert!(t.moe_mmq_wide_bn_small_tile, "{id}");
+        assert_eq!(t.split_k_min_k, 1024, "{id}");
+        assert_eq!(t.split_k_max_splits, 8, "{id}");
+    }
+
+    let t = fixture_tuning_env(
+        "unknown",
+        &[(
+            "INFR_TUNE",
+            "gemm_warp.bm32_max_m=32,gemm_warp.bm16_max_m=8,gemm_warp.wide_min_grid=64,\
+             gemm_warp.wide_tile=true,gemm_warp.direct_a=true,gemm.dp4a_kq_min_rows=32,\
+             mmv_mrow.narrow_max_m=6,mmv_mrow.max_m=8,moe_mmq.bm32_max_avg_rows=16,\
+             moe_mmq.wide_bn_max_k=2048,moe_mmq.wide_bn_small_tile=false,\
+             split_k.min_k=2048,split_k.max_splits=16",
+        )],
+    );
+    assert_eq!(t.gemm_warp_bm32_max_m, 32);
+    assert_eq!(t.gemm_warp_bm16_max_m, 8);
+    assert_eq!(t.gemm_warp_wide_min_grid, 64);
+    assert!(t.gemm_warp_wide_tile);
+    assert!(t.gemm_warp_direct_a);
+    assert_eq!(t.gemm_dp4a_kq_min_rows, 32);
+    assert_eq!(t.mmv_mrow_narrow_max_m, 6);
+    assert_eq!(t.mmv_mrow_max_m, 8);
+    assert_eq!(t.moe_mmq_bm32_max_avg_rows, 16);
+    assert_eq!(t.moe_mmq_wide_bn_max_k, 2048);
+    assert!(!t.moe_mmq_wide_bn_small_tile);
+    assert_eq!(t.split_k_min_k, 2048);
+    assert_eq!(t.split_k_max_splits, 16);
 }

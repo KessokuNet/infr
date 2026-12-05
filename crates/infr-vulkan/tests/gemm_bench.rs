@@ -832,7 +832,9 @@ fn qwen35_dn_attn_bench() {
 #[test]
 #[ignore = "requires a Vulkan GPU (perf micro-bench)"]
 fn decode_attn_variants_bench() {
-    let be = bench_support::backend();
+    // The benchmark compares kernel variants, not the depth ladder: pin one head a workgroup so
+    // the prologue grid below stays `nh`.
+    let be = bench_support::backend_with(|v| v.tune.pin("attn_split.decode_gqa_heads", "1"));
     let (nh, nkv, hd) = profile(&be, (2usize, 1usize, 64usize), (16, 8, 128));
     let kv_len = profile(&be, 257usize, 8000);
     let cap = kv_len + 65;
@@ -879,7 +881,7 @@ fn decode_attn_variants_bench() {
         .alloc(nh * n_chunks * hd * 4, BufferUsage::Activations)
         .unwrap();
     run("static split adaptive", &|rec| {
-        rec.attention_kv_split(
+        rec.attn_kv_split(
             q.as_ref(),
             kc.as_ref(),
             vc.as_ref(),
@@ -906,7 +908,7 @@ fn decode_attn_variants_bench() {
     });
     // dyn split, same chunks
     run("dyn split adaptive", &|rec| {
-        rec.attention_kv_split_dyn(
+        rec.attn_kv_split_dyn(
             q.as_ref(),
             kc.as_ref(),
             vc.as_ref(),
@@ -938,7 +940,7 @@ fn decode_attn_variants_bench() {
     let args = be.alloc(16, BufferUsage::Activations).unwrap();
     run("dynac capacity", &|rec| {
         rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh, 64, 0);
-        rec.attention_kv_split_dynac(
+        rec.attn_kv_split_dynac(
             q.as_ref(),
             kc.as_ref(),
             vc.as_ref(),
@@ -948,6 +950,7 @@ fn decode_attn_variants_bench() {
             pacc2.as_ref(),
             params.as_ref(),
             args.as_ref(),
+            kv_len,
             nh,
             nkv,
             hd,
@@ -963,7 +966,7 @@ fn decode_attn_variants_bench() {
     // SELF_CHUNK in-kernel logic cost.
     run("dynac tight adaptive", &|rec| {
         rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh, chunk, 0);
-        rec.attention_kv_split_dynac(
+        rec.attn_kv_split_dynac(
             q.as_ref(),
             kc.as_ref(),
             vc.as_ref(),
@@ -973,6 +976,7 @@ fn decode_attn_variants_bench() {
             pacc.as_ref(),
             params.as_ref(),
             args.as_ref(),
+            kv_len,
             nh,
             nkv,
             hd,
@@ -987,7 +991,7 @@ fn decode_attn_variants_bench() {
     // dyn split with chunk=64 all live (the earlier env-sweep shape)
     let n64 = kv_len.div_ceil(64);
     run("dyn split c64", &|rec| {
-        rec.attention_kv_split_dyn(
+        rec.attn_kv_split_dyn(
             q.as_ref(),
             kc.as_ref(),
             vc.as_ref(),

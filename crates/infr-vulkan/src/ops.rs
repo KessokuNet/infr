@@ -625,6 +625,8 @@ impl VulkanBackend {
             .collect::<Result<Vec<_>>>()?;
         let binding = self.eager_bind(&k, &vk_bufs)?;
 
+        #[cfg(test)]
+        crate::recorder::note_test_grid(k.name, [groups, 1, 1]);
         let shared = &self.shared;
         self.one_shot(|cmd| unsafe {
             shared
@@ -679,7 +681,7 @@ impl VulkanBackend {
         // recorder's `kernel("rope", …, 28)` — the kernel cache is shared by name, so a smaller
         // range here would create a pipeline layout that doesn't contain the shader's block
         // (VUID-VkComputePipelineCreateInfo-layout-10069).
-        let k = self.kernel("rope", crate::gemm::rope_spv(), 2, 28);
+        let k = self.kernel("rope", crate::gemm::rope_spv(), 3, 28);
         let mut push = [0u8; 28];
         push[0..4].copy_from_slice(&(t as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n_heads as u32).to_ne_bytes());
@@ -688,7 +690,9 @@ impl VulkanBackend {
         push[16..20].copy_from_slice(&theta.to_ne_bytes());
         push[20..24].copy_from_slice(&0u32.to_ne_bytes()); // pos_offset
         push[24..28].copy_from_slice(&0u32.to_ne_bytes()); // out_base (eager: write at row 0)
-        self.run_kernel(k, &[x], t * n_heads * hd, &push, (t * n_heads) as u32)
+        let groups = (t * n_heads).div_ceil(crate::recorder::ROPE_WG) as u32;
+        let freqs = infr_core::math::rope_freqs(theta, rope_dim);
+        self.run_kernel(k, &[x, &freqs], t * n_heads * hd, &push, groups)
     }
 
     /// SwiGLU activation: `y[i] = silu(gate[i]) * up[i]`.
@@ -732,13 +736,113 @@ impl VulkanBackend {
         push[4..8].copy_from_slice(&(nh as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(nkv as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(hd as u32).to_ne_bytes());
-        self.run_kernel(kern, &[q, k, v], t * nh * hd, &push, (t * nh) as u32)
+        let groups = (t * nh).div_ceil(crate::recorder::ATTENTION_WG) as u32;
+        self.run_kernel(kern, &[q, k, v], t * nh * hd, &push, groups)
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod math_glsl_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
+    use infr_core::backend::Buffer;
+    use std::sync::Arc;
+
+    /// Host RoPE over `x` `[t, nh, hd]` as `rope.comp` computes it: token `p` at position
+    /// `pos0 + p`, the first `rd` lanes rotated (interleaved NORM pairs, or NEOX split halves), the
+    /// angle divided by `ff[pair]` when given and its sine negated for the backward build, and
+    /// lanes `rd..hd` passed through.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn host_rope(
+        x: &[f32],
+        t: usize,
+        nh: usize,
+        hd: usize,
+        rd: usize,
+        theta: f32,
+        pos0: usize,
+        ff: Option<&[f32]>,
+        neox: bool,
+        backward: bool,
+    ) -> Vec<f32> {
+        let mut want = x.to_vec();
+        let hf = rd / 2;
+        for p in 0..t {
+            for h in 0..nh {
+                let base = (p * nh + h) * hd;
+                for i in 0..hf {
+                    let freq = (theta as f64).powf(-2.0 * i as f64 / rd as f64) as f32;
+                    let mut ang = (pos0 + p) as f32 * freq;
+                    if let Some(ff) = ff {
+                        ang /= ff[i];
+                    }
+                    let (mut s, co) = ang.sin_cos();
+                    if backward {
+                        s = -s;
+                    }
+                    let (i0, i1) = if neox {
+                        (i, i + hf)
+                    } else {
+                        (2 * i, 2 * i + 1)
+                    };
+                    let (a, b) = (x[base + i0], x[base + i1]);
+                    want[base + i0] = a * co - b * s;
+                    want[base + i1] = a * s + b * co;
+                }
+            }
+        }
+        want
+    }
+
+    /// Host causal GQA attention with a standard softmax: q `[t, nh, hd]`, k/v `[t, nkv, hd]` →
+    /// `[t, nh, hd]`, as `attn.comp` computes it with an online one.
+    pub(crate) fn host_attention(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+    ) -> Vec<f32> {
+        let scale = 1.0 / (hd as f32).sqrt();
+        let group = nh / nkv;
+        let mut want = vec![0f32; t * nh * hd];
+        for ti in 0..t {
+            for h in 0..nh {
+                let kvh = h / group;
+                let qv = &q[(ti * nh + h) * hd..(ti * nh + h) * hd + hd];
+                let mut scores = vec![0f32; ti + 1];
+                let mut mx = f32::NEG_INFINITY;
+                for j in 0..=ti {
+                    let kv = &k[(j * nkv + kvh) * hd..(j * nkv + kvh) * hd + hd];
+                    let mut d = 0f32;
+                    for x in 0..hd {
+                        d += qv[x] * kv[x];
+                    }
+                    d *= scale;
+                    scores[j] = d;
+                    mx = mx.max(d);
+                }
+                let mut sum = 0f32;
+                for s in scores.iter_mut() {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                let ob = (ti * nh + h) * hd;
+                for j in 0..=ti {
+                    let p = scores[j] / sum;
+                    let vv = &v[(j * nkv + kvh) * hd..(j * nkv + kvh) * hd + hd];
+                    for x in 0..hd {
+                        want[ob + x] += p * vv[x];
+                    }
+                }
+            }
+        }
+        want
+    }
 
     #[test]
     fn wave64_pins_every_pipeline_to_64_and_full_only_where_allowed() {
@@ -824,6 +928,14 @@ mod tests {
         // none of which assumes 32 lanes; `wave64_probe.comp` reads the real subgroups on purpose;
         // `attn_decode_gqa.comp` requires subgroupSize 64 and addresses its lanes directly.
         const WIDTH_AGNOSTIC: &[&str] = &["attn_decode_gqa", "moe_topk", "wave64_probe"];
+        // `native_bf16_sgrot*` / `native_mrow_bf16_sgrot` reduce with a `subgroupRotate` butterfly
+        // over `gl_SubgroupSize` and walk `gl_NumSubgroups` partials (handling 8/16/32/64 natively).
+        const WIDTH_AGNOSTIC: &[&str] = &[
+            "moe_topk",
+            "wave64_probe",
+            "native_bf16_sgrot",
+            "native_mrow_bf16_sgrot",
+        ];
 
         let (mut covered, mut agnostic, mut coopmat) = (0, 0, 0);
         for entry in std::fs::read_dir(env!("OUT_DIR")).expect("OUT_DIR") {
@@ -977,32 +1089,209 @@ mod tests {
         }
     }
 
+    /// rope_angle.glsl, which every RoPE shader takes its angle from, against the host: `sin`
+    /// and `cos` against f64 over the RoPE domain (to its 2^24 limit, densely around the odd
+    /// multiples of pi/4, plus tiny and negative angles, and NaN past the limit), and the divide
+    /// the rotary shaders take from math.glsl (`math_div`) on RoPE's own quotients, bit for bit
+    /// against the CPU's binary32 `a / b` (the frequencies are the CPU's own table, see
+    /// `rope_freq_table_is_the_cpu_table_built_once`). The trig bound follows from the
+    /// reduction: `r` is within about 2^-24 ABSOLUTE of `x - k*pi/2` over the domain, however
+    /// small `r` is, and the polynomials and the final rounding add about another 2^-24, so 2^-22
+    /// absolute has room; below pi/4 there is no reduction and the bound is 2 ulp of the result.
+    /// The GLSL built-ins miss it on drivers that use the 2^-11 the spec allows.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn rope_angle_matches_f64() {
+        let be = VulkanBackend::new().unwrap();
+        let spv = crate::gemm::spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/rope_angle_test.spv"
+        )));
+        let run = |mode: u32, n: usize, x: &[f32]| -> Vec<f32> {
+            let k = be.kernel("rope_angle_test", &spv, 2, 8);
+            let mut push = [0u8; 8];
+            push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+            push[4..8].copy_from_slice(&mode.to_ne_bytes());
+            let out_len = if mode == 0 { 2 * n } else { n };
+            be.run_kernel(k, &[x], out_len, &push, (n as u32).div_ceil(64))
+                .unwrap()
+        };
+
+        // The divide, against binary32 `/`: RoPE's own angle-by-divisor quotients and a spread
+        // of operand magnitudes.
+        let mut pairs: Vec<f32> = Vec::new();
+        for pos in (0..131072u32).step_by(509) {
+            for (i, f) in infr_core::math::rope_freqs(5e5, 64).iter().enumerate() {
+                pairs.extend([pos as f32 * f, 1.0 + i as f32 * 0.25]);
+                // gemma4's "never rotate" divisor.
+                pairs.extend([pos as f32 * f, 1e30]);
+            }
+        }
+        let mut seed = 0x2545_f491u32;
+        for _ in 0..1 << 16 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                // Exponents within 2^-20..2^20, any significand: normal operands and quotient.
+                f32::from_bits((seed & 0x007f_ffff) | ((107 + (seed >> 23) % 41) << 23))
+            };
+            pairs.extend([next(), next()]);
+        }
+        let got = run(1, pairs.len() / 2, &pairs);
+        let bad: Vec<_> = pairs
+            .chunks(2)
+            .zip(&got)
+            .filter(|(ab, g)| (ab[0] / ab[1]).to_bits() != g.to_bits())
+            .take(8)
+            .map(|(ab, g)| (ab[0], ab[1], *g))
+            .collect();
+        assert!(bad.is_empty(), "math_div differs from a / b: {bad:?}");
+
+        // sin and cos over the RoPE domain.
+        let mut xs: Vec<f32> = (0..1 << 20)
+            .map(|i| i as f32 * (1.25 * 131072.0 / (1 << 20) as f32))
+            .collect();
+        for &theta in &[1e4f32, 5e5, 1e6] {
+            let freqs = infr_core::math::rope_freqs(theta, 128);
+            for pos in (0..131072u32).step_by(61) {
+                xs.extend(freqs.iter().step_by(7).map(|f| pos as f32 * f));
+            }
+        }
+        // Positions to the domain limit, where pair 0's angle (its frequency is 1) is the
+        // position itself: a spread, and dense samples around the odd multiples of pi/4, where
+        // a rounded `x * 2/pi` picks the wrong quadrant.
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let limit = infr_core::math::ROPE_ANGLE_MAX;
+        xs.extend(
+            (0..1 << 18).map(|_| 131072.0 + (next() >> 8) as f32 * (limit - 131072.0) / limit),
+        );
+        let odd_max = (limit as f64 / std::f64::consts::FRAC_PI_4) as u32 / 2;
+        for _ in 0..1 << 16 {
+            let j = 2 * (next() % odd_max) + 1;
+            let c = (j as f64 * std::f64::consts::FRAC_PI_4) as f32;
+            for d in -3i32..=3 {
+                let v = f32::from_bits(c.to_bits().wrapping_add_signed(d));
+                if v <= limit {
+                    xs.push(v);
+                }
+            }
+        }
+        xs.push(limit);
+        xs.extend((0..126).map(|e| 2f32.powi(-e)));
+        xs.extend([1e-30f32, 3e-8]);
+        // The quadrant boundaries and their binary32 neighbours.
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+        for c in [FRAC_PI_4, FRAC_PI_2, PI, 3.0 * FRAC_PI_2, TAU] {
+            xs.extend([
+                c,
+                f32::from_bits(c.to_bits() - 1),
+                f32::from_bits(c.to_bits() + 1),
+            ]);
+        }
+        let neg: Vec<f32> = xs.iter().map(|x| -x).collect();
+        xs.extend(neg);
+        let got = run(0, xs.len(), &xs);
+        let ulp = |v: f64| {
+            let v = v.abs().max(f32::MIN_POSITIVE as f64);
+            2f64.powi(v.log2().floor() as i32 - 23)
+        };
+        let (mut worst_abs, mut worst_ulp) = (0f64, 0f64);
+        let mut bad = Vec::new();
+        for (i, &x) in xs.iter().enumerate() {
+            let xd = x as f64;
+            for (g, w) in [(got[2 * i], xd.sin()), (got[2 * i + 1], xd.cos())] {
+                let err = (g as f64 - w).abs();
+                let ok = if xd.abs() < std::f64::consts::FRAC_PI_4 {
+                    worst_ulp = worst_ulp.max(err / ulp(w));
+                    err <= 2.0 * ulp(w)
+                } else {
+                    worst_abs = worst_abs.max(err);
+                    err <= 2f64.powi(-22)
+                };
+                if !ok && bad.len() < 8 {
+                    bad.push((x, g, w));
+                }
+            }
+        }
+        println!(
+            "rope_sincos over {} angles: worst {worst_abs:.3e} absolute (|x| >= pi/4), \
+             {worst_ulp:.2} ulp (|x| < pi/4)",
+            xs.len()
+        );
+        assert!(bad.is_empty(), "rope_sincos misses its bound: {bad:?}");
+        let past = [f32::from_bits(limit.to_bits() + 1), 3e7, 1e10, -1e10];
+        let got = run(0, past.len(), &past);
+        assert!(
+            got.iter().all(|v| v.is_nan()),
+            "rope_sincos past 2^24 must be NaN: {past:?} -> {got:?}"
+        );
+    }
+
+    /// The frequency table every rotary kernel binds holds [`infr_core::math::rope_freqs`] bit for
+    /// bit, and a second request for the same shape returns the same buffer rather than uploading
+    /// another (red if `rope_freq_table` builds per call or keys on less than theta and rope_dim).
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn rope_freq_table_is_the_cpu_table_built_once() {
+        let be = VulkanBackend::new().unwrap();
+        let read = |b: &dyn Buffer| {
+            let mut bytes = vec![0u8; b.len_bytes()];
+            be.download(b, &mut bytes).unwrap();
+            bytemuck::cast_slice::<u8, u32>(&bytes).to_vec()
+        };
+        for (theta, d) in [(1e4f32, 128usize), (1e6, 128), (5e5, 64), (12345.678, 512)] {
+            let t = be.rope_freq_table(theta, d).unwrap();
+            let want: Vec<u32> = infr_core::math::rope_freqs(theta, d)
+                .iter()
+                .map(|f| f.to_bits())
+                .collect();
+            assert_eq!(read(t.as_ref()), want, "theta {theta} rope_dim {d}");
+            assert!(Arc::ptr_eq(&t, &be.rope_freq_table(theta, d).unwrap()));
+        }
+        let a = be.rope_freq_table(1e4, 128).unwrap();
+        assert!(!Arc::ptr_eq(&a, &be.rope_freq_table(1e6, 128).unwrap()));
+        assert!(!Arc::ptr_eq(&a, &be.rope_freq_table(1e4, 64).unwrap()));
+    }
+
     #[test]
     #[ignore = "requires a Vulkan GPU"]
     fn rope_matches_host() {
         let be = VulkanBackend::new().unwrap();
-        let (t, nh, hd, rd, theta) = (4usize, 2usize, 8usize, 8usize, 10000.0f32);
+        // More (token, head) pairs than one workgroup holds, the last workgroup ragged, so a grid
+        // sized short of them leaves rows un-roped.
+        let (t, nh, hd, rd, theta) = (13usize, 11usize, 8usize, 8usize, 10000.0f32);
         let x: Vec<f32> = (0..t * nh * hd).map(|i| (i as f32) * 0.03).collect();
         let got = be.rope(&x, t, nh, hd, rd, theta).unwrap();
         // host reference (ggml NORM interleaved)
-        let mut want = x.clone();
-        for pos in 0..t {
-            for h in 0..nh {
-                let base = (pos * nh + h) * hd;
-                for i in 0..rd / 2 {
-                    let freq = (theta as f64).powf(-2.0 * i as f64 / rd as f64) as f32;
-                    let ang = pos as f32 * freq;
-                    let (s, co) = ang.sin_cos();
-                    let a = x[base + 2 * i];
-                    let b = x[base + 2 * i + 1];
-                    want[base + 2 * i] = a * co - b * s;
-                    want[base + 2 * i + 1] = a * s + b * co;
-                }
-            }
-        }
+        let want = host_rope(&x, t, nh, hd, rd, theta, 0, None, false, false);
         for (g, w) in got.iter().zip(want.iter()) {
             assert!((g - w).abs() < 1e-4, "{g} vs {w}");
         }
+    }
+
+    /// More rotation pairs than `rope.comp` has lanes in a workgroup: every pair must rotate.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn rope_wider_than_a_workgroup_matches_host() {
+        let be = VulkanBackend::new().unwrap();
+        let hd = 2 * (2 * crate::recorder::ROPE_WG + 16);
+        let (t, nh, theta) = (3usize, 5usize, 1e4f32);
+        let x: Vec<f32> = (0..t * nh * hd).map(|i| (i as f32 * 0.37).sin()).collect();
+        let got = be.rope(&x, t, nh, hd, hd, theta).unwrap();
+        let want = host_rope(&x, t, nh, hd, hd, theta, 0, None, false, false);
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-6, "worst |gpu - host| {worst:e}");
     }
 
     #[test]
@@ -1065,51 +1354,25 @@ mod tests {
     #[ignore = "requires a Vulkan GPU"]
     fn attention_matches_host() {
         let be = VulkanBackend::new().unwrap();
-        let (t, nh, nkv, hd) = (5usize, 4usize, 2usize, 8usize);
+        // More (token, head) pairs than one workgroup holds, the last workgroup ragged, so a grid
+        // sized short of them leaves rows unwritten (the readback buffer starts zeroed, which no
+        // row of this output is).
+        let (t, nh, nkv, hd) = (13usize, 12usize, 4usize, 8usize);
         let q: Vec<f32> = (0..t * nh * hd).map(|i| (i as f32 * 0.013).sin()).collect();
         let k: Vec<f32> = (0..t * nkv * hd)
             .map(|i| (i as f32 * 0.017).cos())
             .collect();
-        let v: Vec<f32> = (0..t * nkv * hd).map(|i| i as f32 * 0.011).collect();
-        let got = be.attention(&q, &k, &v, t, nh, nkv, hd).unwrap();
-
-        // host reference: causal GQA with standard softmax
-        let scale = 1.0 / (hd as f32).sqrt();
-        let group = nh / nkv;
-        let mut want = vec![0f32; t * nh * hd];
-        for ti in 0..t {
-            for h in 0..nh {
-                let kvh = h / group;
-                let qv = &q[(ti * nh + h) * hd..(ti * nh + h) * hd + hd];
-                let mut scores = vec![0f32; ti + 1];
-                let mut mx = f32::NEG_INFINITY;
-                for j in 0..=ti {
-                    let kv = &k[(j * nkv + kvh) * hd..(j * nkv + kvh) * hd + hd];
-                    let mut d = 0f32;
-                    for x in 0..hd {
-                        d += qv[x] * kv[x];
-                    }
-                    d *= scale;
-                    scores[j] = d;
-                    mx = mx.max(d);
-                }
-                let mut sum = 0f32;
-                for s in scores.iter_mut() {
-                    *s = (*s - mx).exp();
-                    sum += *s;
-                }
-                let ob = (ti * nh + h) * hd;
-                for j in 0..=ti {
-                    let p = scores[j] / sum;
-                    let vv = &v[(j * nkv + kvh) * hd..(j * nkv + kvh) * hd + hd];
-                    for x in 0..hd {
-                        want[ob + x] += p * vv[x];
-                    }
-                }
-            }
-        }
+        let v: Vec<f32> = (0..t * nkv * hd).map(|i| 0.1 + i as f32 * 0.011).collect();
+        let (got, grids) = crate::recorder::capture_test_grids(|| {
+            be.attention(&q, &k, &v, t, nh, nkv, hd).unwrap()
+        });
+        let want = host_attention(&q, &k, &v, t, nh, nkv, hd);
+        assert_eq!(got.len(), want.len());
         for (g, w) in got.iter().zip(want.iter()) {
             assert!((g - w).abs() < 1e-4, "{g} vs {w}");
         }
+        // One thread per (token, head) pair: the grid is the pairs in `ATTENTION_WG`-wide groups.
+        let groups = (t * nh).div_ceil(crate::recorder::ATTENTION_WG) as u32;
+        assert_eq!(grids, [("attention", [groups, 1, 1])]);
     }
 }

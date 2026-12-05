@@ -11,6 +11,17 @@
 //! Run: `INFR_DEV=Vulkan0 cargo nextest run --release -p infr-llama --test mapped_release
 //! --run-ignored all`. Self-skips on an integrated GPU, where nothing is released.
 
+// Each shared with other test files, which use more of them than this one does.
+#[allow(dead_code)]
+#[path = "support/hostroom.rs"]
+mod hostroom;
+#[allow(dead_code)]
+#[path = "support/placement_room.rs"]
+mod placement_room;
+#[allow(dead_code)]
+#[path = "support/vram_settle.rs"]
+mod vram_settle;
+
 use infr_core::WeightSource;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -22,10 +33,8 @@ fn find_gguf(repo: &str, file: &str) -> Option<PathBuf> {
 
 /// The device these tests load on (`INFR_DEV`, else the default pick).
 fn engine_cfg(release: bool) -> infr_llama::EngineConfig {
-    let mut cfg = infr_llama::EngineConfig::default();
-    cfg.device.dev = std::env::var("INFR_DEV").ok();
+    let mut cfg = infr_testkit::env_device_config();
     cfg.paging.release_uploaded = release;
-    infr_testkit::honour_env(&mut cfg);
     cfg
 }
 
@@ -92,11 +101,33 @@ fn gpu_seam_resident_upload_releases_mapped_pages() {
         );
         return;
     }
+    // Reads the device's memory in use, so that each run opens once what the backend before it
+    // freed has landed. Open through both runs, as the room below is read beside it; with the
+    // disk pipeline cache off, as only the runs' own backends need it.
+    let mut reader_cfg = engine_cfg(true);
+    reader_cfg.kernels.vulkan.pipeline_cache_disk = false;
+    let reader = infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(reader_cfg))
+        .expect("a reader backend on the test device");
+    // Both runs are resident, one at a time.
+    let bytes = std::fs::metadata(&path).expect("model file").len();
+    let verdict = vram_settle::on_fresh_backend(
+        &reader,
+        || infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(engine_cfg(true))).ok(),
+        |vk| hostroom::resident_device_verdict(vk, bytes),
+    );
+    if let Some(Err(why)) = verdict {
+        eprintln!(
+            "skip: Qwen3-1.7B {why}, on Vulkan{} ({})",
+            dev.index, dev.name
+        );
+        return;
+    }
 
     // Off first, and dropped before the second load: each model has its own mapping, and the
     // probe reads only the mapping of the model it is given.
     let (kept_text, kept, kept_steady, kept_model) = run(&path, false);
     drop(kept_model);
+    vram_settle::settled_use(&reader);
     eprintln!(
         "release off: {:.1}% resident, {:.1}% after a second turn",
         kept * 100.0,

@@ -22,7 +22,7 @@ mod patch;
 use super::forced::{self, Case, Reference, Scored};
 use infr_llama::mutation::Planted;
 use infr_llama::seam::{ForcedLogits, ForcedOn};
-use infr_llama::tolerance::{tolerance, PathClass};
+use infr_llama::tolerance::{gate, tolerance, PathClass};
 use infr_testkit::gguf::{Fill, TempGguf};
 use patch::Patch;
 use PathClass::{Float, FloatNoCoopmat, Int8};
@@ -42,7 +42,13 @@ enum Bug {
     RouterIgnoresBias,
     ReplayFeedsStaleToken,
     ReplayRewritesLastRow,
+    FullAttentionWindow,
 }
+
+/// The window [`Bug::FullAttentionWindow`] narrows full attention to: a quarter of the deep case's
+/// depth, so its tail attends past it, and far longer than any of the gate's own prompts, which it
+/// leaves computing what they did.
+const DEEP_WINDOW: usize = gate::DEEP_DEPTH / 4;
 
 /// What [`Bug::RmsEpsScaled`] multiplies the RMSNorm epsilon by.
 const EPS_FACTOR: f32 = 10.0;
@@ -67,6 +73,7 @@ impl Bug {
             Bug::ReplayRewritesLastRow => {
                 "(k) a replayed decode leaves the last V row it wrote negated"
             }
+            Bug::FullAttentionWindow => "(l) full attention narrowed to a window",
         }
     }
 
@@ -81,6 +88,7 @@ impl Bug {
             }),
             Bug::ReplayFeedsStaleToken => Some(Planted::ReplayFeedsStaleToken),
             Bug::ReplayRewritesLastRow => Some(Planted::ReplayRewritesLastRow),
+            Bug::FullAttentionWindow => Some(Planted::FullAttentionWindow(DEEP_WINDOW)),
             _ => None,
         }
     }
@@ -139,6 +147,23 @@ const QWEN3: Target = Target {
     ffn_last: "ffn_down",
     resid_layer: 14,
     neox: true,
+    synthetic: false,
+    batched_prefill: true,
+    smoke: &[],
+    gate_up: ("ffn_gate", "ffn_up"),
+    fine_misses: &[],
+};
+
+/// Llama-3.2-1B-Instruct: NORM (interleaved) rope and no per-head q/k norm, and a Q4_K_M file
+/// whose `ffn_down` tensors mix `Q4_K` and `Q6_K`; the layer named here holds a `Q4_K` one, which
+/// [`Bug::NibbleMap`] needs.
+const LLAMA32: Target = Target {
+    key: "llama32-1b",
+    table: "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+    ffn_layer: 6,
+    ffn_last: "ffn_down",
+    resid_layer: 8,
+    neox: false,
     synthetic: false,
     batched_prefill: true,
     smoke: &[],
@@ -298,7 +323,8 @@ fn open_planted(t: &Target, bug: Bug) -> Case {
         | Bug::RmsEpsScaled
         | Bug::AttnResidualDropped
         | Bug::ReplayFeedsStaleToken
-        | Bug::ReplayRewritesLastRow => {}
+        | Bug::ReplayRewritesLastRow
+        | Bug::FullAttentionWindow => {}
     }
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     let file = TempGguf::write_copy(dir, &format!("planted-{}-{bug:?}", t.key), &p.bytes);
@@ -517,18 +543,31 @@ fn planted_bugs_fail_the_gate_on_the_cpu() {
     demonstrate(&MOE, ForcedOn::CpuReference, runs, MOE_BUGS);
 }
 
-/// Qwen3-0.6B Q4_K_M, the shipped int8 kernels and the int8-free ones.
-#[test]
-#[ignore = "needs Qwen3-0.6B Q4_K_M and a Vulkan GPU"]
-fn gpu_planted_qwen3() {
+/// A Q4_K_M dense model with an Int8 and a fine Float row, on the GPU: the shipped int8 kernels
+/// and the int8-free ones, every dense bug and the nibble map.
+fn demonstrate_quant_on_the_gpu(t: &Target) {
     let mut bugs = DENSE_BUGS.to_vec();
     bugs.push(Bug::NibbleMap);
     demonstrate(
-        &QWEN3,
+        t,
         ForcedOn::Vulkan,
         &[("gpu", Int8), ("gpu-float", Float)],
         &bugs,
     );
+}
+
+/// Qwen3-0.6B Q4_K_M, the shipped int8 kernels and the int8-free ones.
+#[test]
+#[ignore = "needs Qwen3-0.6B Q4_K_M and a Vulkan GPU"]
+fn gpu_planted_qwen3() {
+    demonstrate_quant_on_the_gpu(&QWEN3);
+}
+
+/// Llama-3.2-1B-Instruct Q4_K_M, the same: the llama architecture's NORM rope.
+#[test]
+#[ignore = "needs Llama-3.2-1B-Instruct Q4_K_M and a Vulkan GPU"]
+fn gpu_planted_llama32() {
+    demonstrate_quant_on_the_gpu(&LLAMA32);
 }
 
 /// The planted bugs' own size on gemma-3-1b: each planted copy on the CPU reference against the
@@ -581,4 +620,62 @@ fn gpu_planted_ernie_f16() {
 #[ignore = "requires a Vulkan GPU"]
 fn gpu_planted_router_bias() {
     demonstrate(&MOE, ForcedOn::Vulkan, &[("gpu", Float)], MOE_BUGS);
+}
+
+/// What the deep case is for (`docs/gpu-tolerance.md`, "At depth"): Qwen3-0.6B with its full
+/// attention narrowed to [`DEEP_WINDOW`] keys ([`Bug::FullAttentionWindow`]) passes the gate on
+/// its short prompts, which fit inside the window, and fails its deep rows, whose tail attends
+/// past it. The clean model passes both first, so the failure is the bug's.
+#[test]
+#[ignore = "deep: needs Qwen3-0.6B Q4_K_M and a Vulkan GPU"]
+fn gpu_deep_tolerance_planted_window_qwen3() {
+    let t = &QWEN3;
+    let _guard = forced::watchdog("the deep planted window", forced::DEEP_GATE_TIMEOUT);
+    let Some(mut clean) = open_clean(t) else {
+        return;
+    };
+    let mut test = open_planted(t, Bug::FullAttentionWindow);
+    let runs = &[("gpu-float", Float)];
+    let on = ForcedOn::Vulkan;
+    let label = Bug::FullAttentionWindow.label();
+    let reference = forced::reference(&clean);
+    let short = forced::evaluate_with(label, t.table, &reference, &test, on, runs, |_, _, _, _| {});
+    drop(reference);
+    for case in [&mut clean, &mut test] {
+        forced::make_deep(case, gate::DEEP_DEPTH);
+    }
+    let Some(device) = forced::deep_device_for(t.key, &clean, 2) else {
+        return;
+    };
+    let reference = forced::reference(&clean);
+    let control = forced::evaluate_with(
+        "clean control",
+        t.table,
+        &reference,
+        &clean,
+        on,
+        runs,
+        |_, _, _, _| {},
+    );
+    let deep = forced::evaluate_with(label, t.table, &reference, &test, on, runs, |_, _, _, _| {});
+    println!(
+        "PLANTED model={} device={device} bug=FullAttentionWindow short={short:?}",
+        t.key
+    );
+    println!(
+        "PLANTED model={} device={device} bug=FullAttentionWindow deep={deep:?}",
+        t.key
+    );
+    assert!(
+        short.is_empty(),
+        "the window of {DEEP_WINDOW} keys failed the short prompts, which fit inside it: {short:?}"
+    );
+    assert!(
+        control.is_empty(),
+        "the clean model fails its deep rows on {device}, so nothing is measured: {control:?}"
+    );
+    assert!(
+        deep.iter().any(|f| f.contains("KL")),
+        "the window of {DEEP_WINDOW} keys passed the deep rows on {device}: {deep:?}"
+    );
 }

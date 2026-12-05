@@ -38,7 +38,6 @@
 //!
 //! Run: `cargo test -p infr-vulkan --release --test streamed_nc_gemm -- --ignored --nocapture`
 use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage};
-use infr_core::config::{Config, ConfigLayer};
 use infr_core::{DType, Graph, Op, TensorDesc};
 use infr_vulkan::pager::{
     buffer_identity, DenseBytes, DensePagerLayout, DensePoolSpec, DenseSource,
@@ -251,6 +250,7 @@ fn streamed_prefill_takes_the_non_coopmat_gemm() {
         eprintln!("skip: the non-coopmat GEMM tier runs only without f16 coopmat");
         return;
     }
+    let lo = two_codes(&be);
     drop(be);
     let mut cases = vec![Case {
         dt: DType::Bf16,
@@ -265,7 +265,7 @@ fn streamed_prefill_takes_the_non_coopmat_gemm() {
                 dt: DType::Q8_0,
                 out_f: 128,
                 skip_rows: 128,
-                tiled: "native_gemm_mmq_q8_0",
+                tiled: nc_mmq_q8_0(lo),
                 gemv: "native_q8_0",
             },
             // Min-carrying, so the `sact` binding is in play.
@@ -273,7 +273,11 @@ fn streamed_prefill_takes_the_non_coopmat_gemm() {
                 dt: DType::Q4K,
                 out_f: 192,
                 skip_rows: 0,
-                tiled: "native_gemm_mmq_q4k_streamed",
+                tiled: if lo {
+                    "native_gemm_mmq_q4k_lo"
+                } else {
+                    "native_gemm_mmq_q4k_streamed"
+                },
                 gemv: "native_q4k",
             },
         ]);
@@ -285,12 +289,38 @@ fn streamed_prefill_takes_the_non_coopmat_gemm() {
     }
 }
 
+/// Whether this backend's non-coopmat tier runs two activation codes (`gemm.mmq_lo`).
+fn two_codes(be: &VulkanBackend) -> bool {
+    let p = be
+        .tuning_report()
+        .params
+        .iter()
+        .find(|p| p.key == "gemm.mmq_lo")
+        .expect("gemm.mmq_lo in the tuning report");
+    p.value == "true"
+}
+
+/// The non-coopmat tier's Q8_0 GEMM: the tile that reads both activation codes when
+/// the tuning parameter `gemm.mmq_lo` is on, else the one-code tile.
+fn nc_mmq_q8_0(lo: bool) -> &'static str {
+    if lo {
+        "native_gemm_mmq_q8_0_lo"
+    } else {
+        "native_gemm_mmq_q8_0"
+    }
+}
+
 /// The GEMM a coopmat device with int8 dot takes for Q4_K with no warp tile for its `out_f` (a
-/// multiple of 64 and not of 128): the int8 coopmat K-quant GEMM where the device runs it, else
-/// the dp4a mmq GEMM — for a streamed weight the arena-addressed build of that same shader.
+/// multiple of 64 and not of 128): the int8 coopmat K-quant GEMM where the device runs it, in the
+/// build for its accumulator layout, else the dp4a mmq GEMM — for a streamed weight the
+/// arena-addressed build of that same shader.
 fn narrow_q4k_gemm(be: &VulkanBackend) -> &'static str {
     if be.int8_coopmat_prefill() {
-        "native_gemm_i8cm_q4k_m"
+        if be.int8_coopmat_gfx12() {
+            "native_gemm_i8cm_q4k_m_gfx12"
+        } else {
+            "native_gemm_i8cm_q4k_m"
+        }
     } else {
         "native_gemm_mmq_q4k_streamed"
     }
@@ -335,6 +365,7 @@ fn streamed_breaching_weight_keeps_the_gemv() {
     };
     let caps = probe.capabilities();
     let narrow_q4k = narrow_q4k_gemm(&probe);
+    let lo = two_codes(&probe);
     drop(probe);
     // A shape whose route on this device is the tiled GEMM the tests above observe.
     let c = match (caps.f16_coopmat(), caps.i8_dot) {
@@ -342,7 +373,7 @@ fn streamed_breaching_weight_keeps_the_gemv() {
             dt: DType::Q8_0,
             out_f: 128,
             skip_rows: 0,
-            tiled: "native_gemm_mmq_q8_0",
+            tiled: nc_mmq_q8_0(lo),
             gemv: "native_q8_0",
         },
         (false, false) => Case {
@@ -364,12 +395,9 @@ fn streamed_breaching_weight_keeps_the_gemv() {
             return;
         }
     };
-    let mut cfg = Config::default();
-    let env = ConfigLayer::env().expect("test environment config");
-    cfg.device.dev = Config::load_from_layers(&[env]).device.dev;
+    let mut cfg = infr_testkit::env_device_config();
     // The whole weight is exactly the cap, so it breaches; a 64-row chunk of it does not.
     cfg.kernels.vulkan.bda_chunk_elems = Some((c.out_f * IN_F) as u64);
-    infr_testkit::honour_env(&mut cfg);
     let be = VulkanBackend::new_with(Arc::new(cfg)).expect("Vulkan device");
     let label = label(&c);
     let wb = weight_bytes(c.dt, c.out_f);
@@ -723,11 +751,8 @@ fn breaching_weight_in_the_multi_row_band_takes_the_gemv() {
         out_f: 192,
         skip_rows: 0,
     };
-    let mut cfg = Config::default();
-    let env = ConfigLayer::env().expect("test environment config");
-    cfg.device.dev = Config::load_from_layers(&[env]).device.dev;
+    let mut cfg = infr_testkit::env_device_config();
     cfg.kernels.vulkan.bda_chunk_elems = Some((c.out_f * c.in_f) as u64);
-    infr_testkit::honour_env(&mut cfg);
     let be = VulkanBackend::new_with(Arc::new(cfg)).expect("Vulkan device");
     let wb = infr_testkit::synth_weight(c.dt, c.out_f * c.in_f, 7);
     let x = infr_testkit::gen_f32(c.m * c.in_f, 11);

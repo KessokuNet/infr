@@ -21,59 +21,60 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
+    // `theta` is unused here: the frequencies come from the bound `rf` table.
     uint t; uint nheads; uint hd; uint rope_dim; float theta; uint pos_offset; uint out_base;
 #ifdef KV_BDA
     // -DKV_BDA (#74 slice 3, OUT_F16 only): write the f16 K cache by device address (kv_addr.glsl
     // `k_addr`, d_lo/d_hi); the `y` binding disappears, cache stays bound inert for the barrier —
     // see Recorder::rope_f16_at.
     uint d_lo; uint d_hi;
-    // Paged cache store: logical rows resolve through the table. `page_rows == 0` is linear.
-    uint page_rows; uint page_lo; uint page_hi;
 #endif
 } pc;
 layout(binding = 0) readonly buffer XB { float x[]; };
-// Per-pair frequency divisors (`rope_dim/2` floats): the rotation angle is DIVIDED by ff[pair]
-// (deepseek2's YaRN k_pe ramp, the llama3 `rope_freqs.weight`). They bind right after the inputs
-// (x, then params under USE_PARAMS) and shift y one slot later — the hazard tracker treats the
-// TRAILING binding as the write, and the recorder binds [x, (params,) ff, y], so the output must
-// come last for the store→read barrier. Under KV_BDA y is never declared, but the recorder still
-// binds the cache inert in that last slot.
+// The per-pair frequencies (`rope_dim/2` floats): the CPU reference's `rope_freqs` table for this
+// op's theta and rope_dim, built on the host (`VulkanBackend::rope_freq_table`), so the angle
+// `pos * rf[pair]` is the CPU's. Then the optional per-pair frequency divisors (`rope_dim/2`
+// floats): the rotation angle is DIVIDED by ff[pair] (deepseek2's YaRN k_pe ramp, the llama3
+// `rope_freqs.weight`). Both bind right after the inputs (x, then params under USE_PARAMS) and
+// shift y later — the hazard tracker treats the TRAILING binding as the write, and the recorder
+// binds [x, (params,) rf, (ff,) y], so the output must come last for the store→read barrier.
+// Under KV_BDA y is never declared, but the recorder still binds the cache inert in that last
+// slot.
 #ifdef USE_PARAMS
-layout(binding = 1) readonly buffer PB { uint p_pos; uint p_kvlen;
-#ifdef KV_BDA
-    uint p_pagelo; uint p_pagehi;
-#endif
-};
+layout(binding = 1) readonly buffer PB { uint p_pos; uint p_kvlen; };
+layout(binding = 2) readonly buffer RF { float rf[]; };
 #ifdef FREQ_FACTORS
-layout(binding = 2) readonly buffer FB { float ff[]; };
+layout(binding = 3) readonly buffer FB { float ff[]; };
+#ifndef KV_BDA
+layout(binding = 4) buffer YB { float16_t y[]; };
+#endif
+#else
 #ifndef KV_BDA
 layout(binding = 3) buffer YB { float16_t y[]; };
 #endif
-#else
-#ifndef KV_BDA
-layout(binding = 2) buffer YB { float16_t y[]; };
-#endif
 #endif
 #else
+layout(binding = 1) readonly buffer RF { float rf[]; };
 #ifdef FREQ_FACTORS
-layout(binding = 1) readonly buffer FB { float ff[]; };
+layout(binding = 2) readonly buffer FB { float ff[]; };
 #endif
 #ifdef OUT_F16
 #ifndef KV_BDA
 #ifdef FREQ_FACTORS
-layout(binding = 2) buffer YB { float16_t y[]; };
+layout(binding = 3) buffer YB { float16_t y[]; };
 #else
-layout(binding = 1) buffer YB { float16_t y[]; };
+layout(binding = 2) buffer YB { float16_t y[]; };
 #endif
 #endif
 #else
 #ifdef FREQ_FACTORS
-layout(binding = 2) buffer YB { float y[]; };
+layout(binding = 3) buffer YB { float y[]; };
 #else
-layout(binding = 1) buffer YB { float y[]; };
+layout(binding = 2) buffer YB { float y[]; };
 #endif
 #endif
 #endif
+#include "rope_angle.glsl"
 #if defined(OUT_F16) && defined(KV_BDA)
 #include "kv_addr.glsl"
 #define KVWH(idx, val) kv_store_half(k_addr, (idx), (val))
@@ -84,29 +85,12 @@ layout(binding = 1) buffer YB { float y[]; };
 void main() {
 #if defined(OUT_F16) && defined(KV_BDA)
     k_addr = kv_base(pc.d_lo, pc.d_hi);
-    uint64_t pt = 0ul;
-    if (pc.page_rows > 0u) {
-#ifdef USE_PARAMS
-        pt = kv_base(p_pagelo, p_pagehi);
-#else
-        pt = kv_base(pc.page_lo, pc.page_hi);
-#endif
-    }
 #endif
     // Flat index across `Recorder::dispatch_wide`'s 2-D split of a grid wider than
     // `maxComputeWorkGroupCount[0]`; equal to `gl_GlobalInvocationID.x` when unsplit.
-    uint first = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * gl_WorkGroupSize.x
+    uint idx = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * gl_WorkGroupSize.x
         + gl_LocalInvocationID.x;
-    // Grid-stride over (token, head, slot): slots [0, hf) rotate one pair, the rest copy two tail
-    // elements of [rope_dim, hd). Pair-level threads keep a decode dispatch (t=1) from launching
-    // workgroups that are mostly one live lane.
-    uint hf = pc.rope_dim / 2u;
-    uint hd2 = (pc.hd + 1u) / 2u;
-    uint total = pc.t * pc.nheads * hd2;
-    uint stride = gl_NumWorkGroups.x * gl_NumWorkGroups.y * gl_WorkGroupSize.x;
-    for (uint gi = first; gi < total; gi += stride) {
-    uint idx = gi / hd2;
-    uint i = gi - idx * hd2;
+    if (idx >= pc.t * pc.nheads) { return; }
 #ifdef USE_PARAMS
     uint pos = p_pos + idx / pc.nheads;
     uint out_base = pc.out_base * p_pos; // pc.out_base is the 0/1 multiplier in dyn mode
@@ -115,39 +99,28 @@ void main() {
     uint out_base = pc.out_base;
 #endif
     uint base = idx * pc.hd;
-    uint r = idx / pc.nheads;
-    uint h = idx - r * pc.nheads;
-    uint orow = out_base + r;
-#if defined(OUT_F16) && defined(KV_BDA)
-    if (pc.page_rows > 0u) { orow = kv_paged_row(pt, pc.page_rows, orow); }
-#endif
-    uint obase = (orow * pc.nheads + h) * pc.hd;
+    uint obase = out_base * pc.nheads * pc.hd + base;
     // Passthrough only the un-rotated tail [rope_dim, hd); the rotated loop below overwrites
     // [0, rope_dim), so copying it here too just doubled the store traffic (into the KV cache
     // under KV_BDA). Final bytes are identical (as in qk_norm_rope.comp's partial-RoPE tail).
-    if (i >= hf) {
-        uint e = pc.rope_dim + 2u * (i - hf);
-        for (uint k = e; k < min(e + 2u, pc.hd); k++) {
 #ifdef OUT_F16
-            KVWH(obase + k, x[base + k]);
+    for (uint i = pc.rope_dim; i < pc.hd; i++) { KVWH(obase + i, x[base + i]); }
 #else
-            y[obase + k] = x[base + k];
+    for (uint i = pc.rope_dim; i < pc.hd; i++) { y[obase + i] = x[base + i]; }
 #endif
-        }
-        continue;
-    }
-    {
-        float freq = pow(pc.theta, -2.0 * float(i) / float(pc.rope_dim));
-        float ang = float(pos) * freq;
+    uint hf = pc.rope_dim / 2u;
+    for (uint i = 0u; i < hf; i++) {
+        precise float ang = float(pos) * rf[i];
 #ifdef FREQ_FACTORS
-        ang /= ff[i];
+        ang = math_div(ang, ff[i]);
 #endif
+        vec2 sc = rope_sincos(ang);
 #ifdef BACKWARD
-        float s = -sin(ang);
+        float s = -sc.x;
 #else
-        float s = sin(ang);
+        float s = sc.x;
 #endif
-        float co = cos(ang);
+        float co = sc.y;
 #ifdef NEOX
         uint i0 = i, i1 = i + hf;
 #else
@@ -162,6 +135,5 @@ void main() {
         y[obase + i0] = a * co - b * s;
         y[obase + i1] = a * s + b * co;
 #endif
-    }
     }
 }

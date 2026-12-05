@@ -9,6 +9,8 @@ use half::f16;
 use infr_core::{backend::BufferUsage, error::Result, Backend};
 
 use super::{as_vk_buf, VulkanBackend};
+use crate::caps::I8cmLayout;
+use crate::tuning::ladder::{Ladder, Schedule};
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn spv_words(bytes: &[u8]) -> Vec<u32> {
@@ -33,6 +35,134 @@ include!(concat!(env!("OUT_DIR"), "/native_gemm_map.rs"));
 pub(crate) fn native_mrow_kernel_name(dtype: infr_core::DType) -> Option<&'static str> {
     // Delegate to the SPIR-V table the recorder loads, so the gate cannot name a missing build.
     native_mrow_spv(dtype).map(|(name, _)| name)
+}
+
+/// Which `native_gemv_bf16.comp` build variant to dispatch for `DType::Bf16`.
+///
+/// Precedence when multiple opt-in tuning parameters are enabled:
+/// `gemv.bf16_dot` (requires `caps.f16 && caps.bf16 && caps.bf16_dot`) takes precedence over
+/// `gemv.subgroup_rotate` (requires `caps.subgroup_rotate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bf16GemvVariant {
+    Default,
+    Bf16Dot,
+    SubgroupRotate,
+}
+
+/// Select the `native_gemv_bf16.comp` build variant for the device's capabilities and tuning.
+pub(crate) fn bf16_gemv_variant(
+    caps: &infr_core::backend::Capabilities,
+    tuning: &crate::tuning::Tuning,
+) -> Bf16GemvVariant {
+    if tuning.gemv_bf16_dot && caps.f16 && caps.bf16 && caps.bf16_dot {
+        Bf16GemvVariant::Bf16Dot
+    } else if tuning.gemv_subgroup_rotate && caps.subgroup_rotate {
+        Bf16GemvVariant::SubgroupRotate
+    } else {
+        Bf16GemvVariant::Default
+    }
+}
+
+/// Whether the opt-in `VK_NV_cooperative_vector` F16 decode (`m = 1`) GEMV (`native_f16_coopvec`
+/// / `native_f16_coopvec_res`) may dispatch for this device, tuning, shape, and BDA alignment.
+pub(crate) fn f16_coopvec_gemv_ok(
+    caps: &infr_core::backend::Capabilities,
+    tuning: &crate::tuning::Tuning,
+    rows: usize,
+    in_f: usize,
+    out_f: usize,
+    arena_addr: u64,
+) -> bool {
+    caps.f16
+        && caps.coopvec
+        && tuning.gemv_coopvec
+        && rows == 1
+        && in_f > 0
+        && out_f > 0
+        && in_f.is_multiple_of(32)
+        && out_f.is_multiple_of(16)
+        && arena_addr.is_multiple_of(64)
+}
+
+/// SPIR-V (kernel-cache name + words) for `native_gemv_f16_coopvec.comp` (`res = false`) and its
+/// `-DUSE_RES` fused-residual twin (`res = true`).
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_f16_coopvec_spv(res: bool) -> (&'static str, &'static [u32]) {
+    macro_rules! v {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            let s = S
+                .get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice();
+            ($name, s)
+        }};
+    }
+    if res {
+        v!("native_f16_coopvec_res")
+    } else {
+        v!("native_f16_coopvec")
+    }
+}
+
+/// Whether the opt-in `VK_NV_cooperative_matrix2` epilogue variant of the FP8 cooperative-matrix
+/// Q8_0 prefill GEMM (`native_gemm_f8cm_cm2_q8_0{,_n128}`) may dispatch.
+pub(crate) fn f8cm_coopmat2_ok(
+    caps: &infr_core::backend::Capabilities,
+    tuning: &crate::tuning::Tuning,
+) -> bool {
+    caps.f8_coopmat() && caps.coopmat2 && tuning.gemm_f8cm_enabled && tuning.gemm_f8cm_coopmat2
+}
+
+/// SPIR-V (kernel-cache name + words) for `native_gemv_bf16.comp`'s opt-in variants
+/// (`Bf16Dot` / `SubgroupRotate`) and default build.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_bf16_build_spv(
+    variant: Bf16GemvVariant,
+    res: bool,
+) -> (&'static str, &'static [u32]) {
+    macro_rules! v {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            let s = S
+                .get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice();
+            ($name, s)
+        }};
+    }
+    match (variant, res) {
+        (Bf16GemvVariant::Default, false) => v!("native_bf16"),
+        (Bf16GemvVariant::Default, true) => v!("native_bf16_res"),
+        (Bf16GemvVariant::Bf16Dot, false) => v!("native_bf16_dot"),
+        (Bf16GemvVariant::Bf16Dot, true) => v!("native_bf16_dot_res"),
+        (Bf16GemvVariant::SubgroupRotate, false) => v!("native_bf16_sgrot"),
+        (Bf16GemvVariant::SubgroupRotate, true) => v!("native_bf16_sgrot_res"),
+    }
+}
+
+/// SPIR-V (kernel-cache name + words) for `native_gemv_bf16.comp -DMROW`'s opt-in variants
+/// (`Bf16Dot` / `SubgroupRotate`) and default build.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_mrow_bf16_spv(variant: Bf16GemvVariant) -> (&'static str, &'static [u32]) {
+    macro_rules! v {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            let s = S
+                .get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice();
+            ($name, s)
+        }};
+    }
+    match variant {
+        Bf16GemvVariant::Default => v!("native_mrow_bf16"),
+        Bf16GemvVariant::Bf16Dot => v!("native_mrow_bf16_dot"),
+        Bf16GemvVariant::SubgroupRotate => v!("native_mrow_bf16_sgrot"),
+    }
 }
 
 /// The dense layer-streaming decode GEMV (kernel-cache name + SPIR-V): reads the weight from a
@@ -159,11 +289,11 @@ pub(crate) fn native_mrow_spv(dtype: infr_core::DType) -> Option<(&'static str, 
 /// GEMV) — kernel-cache name + SPIR-V, the ONLY weight build for this family (the bound-SSBO
 /// resident build died with the eager `Recorder::linear_native_rm` caller, its sole consumer). `rm`
 /// is 2 or 4; `res`: `linear_add_native`'s fallback route (RM=1..8 out_f band, reached when the SG
-/// route and the default "reg" variant route both miss — e.g. `INFR_NO_GEMV_REG`) dispatches this
-/// table with `res = true`, so the residual arm is load-bearing for
-/// [`crate::recorder::Recorder::linear_add_native_at`], not just a parity convenience. Only
-/// the K-quant formats that dominate decode (Q4_K/Q6_K) have RM builds; everything else stays on
-/// the RM=1 path.
+/// route and the default "reg" variant route both miss — e.g. `gemv.variant = none`) dispatches
+/// this table with `res = true`, so the residual arm is load-bearing for
+/// [`crate::recorder::Recorder::linear_add_native_at`], not just a parity convenience. Only the
+/// K-quant formats that dominate decode (Q4_K/Q6_K) have RM builds; everything else stays on the
+/// RM=1 path.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_rm_streamed_build_spv(
     dtype: infr_core::DType,
@@ -204,7 +334,7 @@ pub(crate) const GEMV_RM_V2_VARIANTS: &[&str] = &["reg", "sg", "dbuf", "wg128"];
 /// weight build for this family (the bound-SSBO resident build died with the eager
 /// `Recorder::linear_native_rm_v2` caller, its sole consumer). Returns (kernel_name, spv) for the
 /// given variant + dtype + res combination. `res`: `linear_add_native`'s default route (the "reg"
-/// variant, `INFR_GEMV_VARIANT`/`INFR_NO_GEMV_REG` escapes aside) dispatches THIS table with
+/// variant, the `gemv.variant` escapes aside) dispatches THIS table with
 /// `res = true`, so the residual arm is load-bearing for
 /// [`crate::recorder::Recorder::linear_add_native_at`], not just a parity convenience.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -245,7 +375,7 @@ pub(crate) fn native_rm_v2_streamed_build_spv(
 /// this family (the bound-SSBO resident build died with the eager `Recorder::linear_native_sg`
 /// caller, its sole consumer). NOT bit-identical to the tree GEMV — reordered accumulation; the
 /// caller must gate to the projection band and re-bless any changed golden. Only Q6_K has an SG
-/// build (on Q4_K the tree/RM kernel already saturates — SG regressed). `nr` ∈ {2,4,8}; `res`:
+/// build (see `native_sg_choice` on Q4_K). `nr` ∈ {2,4,8}; `res`:
 /// `linear_add_native`'s SG route ([`crate::recorder::Recorder::linear_add_native`]) dispatches this
 /// with `res = true` before ever falling to RM, so the residual arm is load-bearing for
 /// [`crate::recorder::Recorder::linear_add_native_at`], not just a parity convenience. `sg16`
@@ -577,8 +707,9 @@ pub(crate) fn native_mmv_kernel_name(dtype: infr_core::DType, res: bool) -> Opti
     native_mmv_spv(dtype, res).map(|(name, _)| name)
 }
 /// SPIR-V + cache name for the multi-warp int8 dp4a decode GEMV (`native_mmv_mw.comp`, warp-per-row
-/// subgroupAdd, `warps` rows/block). Gated by the adapter's `mmv_mw_choice` (default-on Intel,
-/// opt-in elsewhere). `warps` ∈ {4, 8}. `sg16` selects the `-DSG=16` twin (`caps.sg_pref == 16`).
+/// subgroupAdd, `warps` rows/block). No decode tier dispatches it (the adapter's `mmv_mw_choice`
+/// takes `native_mmv_mrow` at rows=1); its parity tests do. `warps` ∈ {4, 8}. `sg16` selects the
+/// `-DSG=16` twin (`caps.sg_pref == 16`).
 /// `None` for formats/warp counts without a build.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_mmv_mw_kernel_name(
@@ -678,7 +809,7 @@ pub(crate) fn native_mmv_mrow_q4k_meta_spv(
 /// (-DOUTS4), `m4` = the rows<=4 MR specialization (-DMRV=4), `res` = the fused-residual decode
 /// build (-DUSE_RES) — build-declared ONLY at `m4 = true` (the decode Linear+Add fusion always
 /// dispatches this shader at `rows = 1`; see [`crate::recorder::Recorder::linear_mmv_mrow`]'s
-/// doc) and NEVER for `Iq4Xs` (no `-DUSE_RES` build exists for that dtype in this family). Callers
+/// doc). Callers
 /// select through [`crate::recorder::mmv_mrow_variant`], which applies the layout knobs. `res =
 /// true` is load-bearing for [`crate::recorder::Recorder::linear_mmv_mrow_at`]'s residual
 /// path, not just a parity-test convenience.
@@ -718,6 +849,8 @@ pub(crate) fn native_mmv_mrow_variant_spv(
         (Iq4Xs, false, true, false) => v!("native_mmv_mrow_iq4xs_m4"),
         (Iq4Xs, true, false, false) => v!("native_mmv_mrow_iq4xs_o4"),
         (Iq4Xs, true, true, false) => v!("native_mmv_mrow_iq4xs_o4_m4"),
+        (Iq4Xs, false, true, true) => v!("native_mmv_mrow_iq4xs_m4_res"),
+        (Iq4Xs, true, true, true) => v!("native_mmv_mrow_iq4xs_o4_m4_res"),
         (Q2K, false, false, false) => v!("native_mmv_mrow_q2k"),
         (Q2K, false, true, false) => v!("native_mmv_mrow_q2k_m4"),
         (Q2K, true, false, false) => v!("native_mmv_mrow_q2k_o4"),
@@ -772,7 +905,42 @@ pub(crate) fn native_mmv_mrow_variant_spv(
         (Iq4Nl, true, true, false) => v!("native_mmv_mrow_iq4nl_o4_m4"),
         (Iq4Nl, false, true, true) => v!("native_mmv_mrow_iq4nl_m4_res"),
         (Iq4Nl, true, true, true) => v!("native_mmv_mrow_iq4nl_o4_m4_res"),
+        (Q2_0, false, false, false) => v!("native_mmv_mrow_q2_0"),
+        (Q2_0, false, true, false) => v!("native_mmv_mrow_q2_0_m4"),
+        (Q2_0, true, false, false) => v!("native_mmv_mrow_q2_0_o4"),
+        (Q2_0, true, true, false) => v!("native_mmv_mrow_q2_0_o4_m4"),
+        (Q2_0, false, true, true) => v!("native_mmv_mrow_q2_0_m4_res"),
+        (Q2_0, true, true, true) => v!("native_mmv_mrow_q2_0_o4_m4_res"),
         _ => None,
+    }
+}
+
+/// Packed-metadata twin of the Q4_K four-outputs builds: one aligned 16-byte header load per
+/// sub-block instead of the byte/half loads of `d`, `dmin` and the twelve packed scale/min bytes.
+/// `(m4, res)` selects the same row caps as [`native_mmv_mrow_variant_spv`]; `None` where that
+/// matrix has no such build (an OUTS4 residual without the rows<=4 specialization). Dots, lane
+/// layout and reduction tree are unchanged, so the output is bit-identical.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_mmv_mrow_q4k_meta_spv(
+    m4: bool,
+    res: bool,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! v {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            let s = S
+                .get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice();
+            Some(($name, s))
+        }};
+    }
+    match (m4, res) {
+        (false, false) => v!("native_mmv_mrow_q4k_o4_packed_meta"),
+        (true, false) => v!("native_mmv_mrow_q4k_o4_m4_packed_meta"),
+        (true, true) => v!("native_mmv_mrow_q4k_o4_m4_res_packed_meta"),
+        (false, true) => None,
     }
 }
 
@@ -841,14 +1009,14 @@ pub(crate) fn native_mmv_mrow_m16_spv(
         Q4_1 => v!("native_mmv_mrow_q4_1_m16"),
         Q5_1 => v!("native_mmv_mrow_q5_1_m16"),
         Iq4Nl => v!("native_mmv_mrow_iq4nl_m16"),
+        Q2_0 => v!("native_mmv_mrow_q2_0_m16"),
         _ => None,
     }
 }
 /// `-DSTREAMED` twin of [`native_mmv_mw_kernel_name`] (kernel-cache name + SPIR-V) — the multi-warp
 /// int8 dp4a decode GEMV. `res` mirrors [`native_mmv_mw_kernel_name`]'s residual arm, present at every
-/// `(dtype, warps, sg16)` combination the resident table has (Intel's default-on `mmv_mw_choice`
-/// route dispatches the residual arm for its decode Linear+Add fusion — see
-/// [`crate::recorder::Recorder::linear_mmv_mw`] — so the twin isn't just a parity-test convenience).
+/// `(dtype, warps, sg16)` combination the resident table has (see
+/// [`crate::recorder::Recorder::linear_mmv_mw`]).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_mmv_mw_spv(
     dtype: infr_core::DType,
@@ -1049,6 +1217,19 @@ pub fn bw_scan_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/bw_scan.spv"))))
 }
+/// SPIR-V for the probe-only checksum read kernel (`bw_check.comp`); see `uma_probe.rs`. Nothing
+/// in production dispatches it.
+#[cfg(test)]
+pub(crate) fn bw_check_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/bw_check.spv"))))
+}
+/// SPIR-V for the last-level cache sweep's read (`bw_check.comp` built with `-DSWEEP`); see
+/// `llc.rs`.
+pub(crate) fn bw_sweep_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/bw_sweep.spv"))))
+}
 /// SPIR-V (kernel-cache name + words) for [`native_gemm_fma_kernel_name`]'s pick; the sole weight
 /// build — production dispatches it via [`crate::recorder::Recorder::matmul_fma_at`] (the
 /// adapter's `nc_prefill_gemm`, resident or streamed); [`crate::recorder::Recorder::matmul_fma`]
@@ -1139,6 +1320,174 @@ pub(crate) fn native_gemv_kq_fma_mrow_spv(
 /// SPIR-V (kernel-cache name + words) for the fp32 K-quant prefill GEMM
 /// (`native_gemm_kq_fma.comp`), tiled `128 x bn`, weights dequantized in-shader; `None` for
 /// dtypes or tile widths without a build.
+/// SPIR-V (kernel-cache name + words) for the 1-warp fp32 K-quant decode GEMV
+/// (`native_gemv_kq_warp.comp`), with or without the fused residual add, at `nr` (2 or 4) rows per
+/// workgroup; `None` for dtypes or row counts without a build.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemv_kq_warp_spv(
+    dtype: infr_core::DType,
+    res: bool,
+    nr: usize,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! spv {
+        ($name:literal) => {{
+            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
+        }};
+    }
+    use infr_core::DType::*;
+    Some(match (dtype, res, nr) {
+        (Q4K, false, 2) => spv!("native_gemv_kq_warp_q4k"),
+        (Q4K, true, 2) => spv!("native_gemv_kq_warp_q4k_res"),
+        (Q6K, false, 2) => spv!("native_gemv_kq_warp_q6k"),
+        (Q6K, true, 2) => spv!("native_gemv_kq_warp_q6k_res"),
+        (Q4K, false, 4) => spv!("native_gemv_kq_warp_q4k_nr4"),
+        (Q4K, true, 4) => spv!("native_gemv_kq_warp_q4k_res_nr4"),
+        (Q6K, false, 4) => spv!("native_gemv_kq_warp_q6k_nr4"),
+        (Q6K, true, 4) => spv!("native_gemv_kq_warp_q6k_res_nr4"),
+        _ => return None,
+    })
+}
+/// SPIR-V (kernel-cache name + words) for the multi-row K-quant verify twin of
+/// [`native_gemv_kq_warp_spv`] (`native_gemv_kq_warp_mrow.comp`), MR=4 input rows per workgroup
+/// sharing each superblock's weight-word load, at `nr` (2 or 4) output columns per workgroup;
+/// `None` for dtypes or row counts without a build.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemv_kq_warp_mrow_spv(
+    dtype: infr_core::DType,
+    nr: usize,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! spv {
+        ($name:literal) => {{
+            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
+        }};
+    }
+    use infr_core::DType::*;
+    Some(match (dtype, nr) {
+        (Q4K, 2) => spv!("native_gemv_kq_warp_mrow_q4k"),
+        (Q6K, 2) => spv!("native_gemv_kq_warp_mrow_q6k"),
+        (Q4K, 4) => spv!("native_gemv_kq_warp_mrow_q4k_nr4"),
+        (Q6K, 4) => spv!("native_gemv_kq_warp_mrow_q6k_nr4"),
+        _ => return None,
+    })
+}
+
+/// Layout selection for the 1-warp int8 dp4a `Q2_0` decode GEMV and its bit-identical multi-row
+/// MTP-verify twin (`mmv_mw.q2_warp`, `native_mmv_q2_warp.comp` / `native_mmv_q2_warp_mrow.comp`):
+/// - `Off`: keep `native_mmv_mrow`
+/// - `Nr2`: 32 K-lanes/output, `NR=2` (2 outputs/workgroup)
+/// - `K16Nr1`: 2×16 K-lanes/output (`-DK16`), `NR=1` (2 outputs/workgroup)
+/// - `K16Nr2`: 2×16 K-lanes/output (`-DK16`), `NR=2` (4 outputs/workgroup)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Q2WarpMode {
+    #[default]
+    Off,
+    Nr2,
+    K16Nr1,
+    K16Nr2,
+}
+
+impl Q2WarpMode {
+    /// Every value with its spelling, in the order `infr tune list` prints them.
+    pub(crate) const ALL: [(&'static str, Q2WarpMode); 4] = [
+        ("off", Q2WarpMode::Off),
+        ("nr2", Q2WarpMode::Nr2),
+        ("k16_nr1", Q2WarpMode::K16Nr1),
+        ("k16_nr2", Q2WarpMode::K16Nr2),
+    ];
+    /// The spellings alone, for the parameter's declared range.
+    pub(crate) const NAMES: &'static [&'static str] = &["off", "nr2", "k16_nr1", "k16_nr2"];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, v)| *v == self)
+            .map(|(n, _)| *n)
+            .expect("every Q2WarpMode variant is listed")
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(n, _)| *n == s).map(|(_, v)| *v)
+    }
+
+    /// Output rows covered by one 32-lane workgroup, or `None` when `Off`.
+    pub const fn outputs_per_wg(self) -> Option<usize> {
+        match self {
+            Q2WarpMode::Off => None,
+            Q2WarpMode::Nr2 | Q2WarpMode::K16Nr1 => Some(2),
+            Q2WarpMode::K16Nr2 => Some(4),
+        }
+    }
+}
+
+/// SPIR-V (kernel-cache name + words) for the 1-warp int8 dp4a `Q2_0` decode GEMV
+/// (`native_mmv_q2_warp.comp`), with or without the fused residual add, for `mode`.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_mmv_q2_warp_spv(
+    mode: Q2WarpMode,
+    res: bool,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! spv {
+        ($name:literal) => {{
+            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
+        }};
+    }
+    Some(match (mode, res) {
+        (Q2WarpMode::Nr2, false) => spv!("native_mmv_q2_warp_nr2"),
+        (Q2WarpMode::Nr2, true) => spv!("native_mmv_q2_warp_nr2_res"),
+        (Q2WarpMode::K16Nr1, false) => spv!("native_mmv_q2_warp_k16_nr1"),
+        (Q2WarpMode::K16Nr1, true) => spv!("native_mmv_q2_warp_k16_nr1_res"),
+        (Q2WarpMode::K16Nr2, false) => spv!("native_mmv_q2_warp_k16_nr2"),
+        (Q2WarpMode::K16Nr2, true) => spv!("native_mmv_q2_warp_k16_nr2_res"),
+        (Q2WarpMode::Off, _) => return None,
+    })
+}
+
+/// SPIR-V (kernel-cache name + words) for the multi-row MTP-verify twin of
+/// [`native_mmv_q2_warp_spv`] (`native_mmv_q2_warp_mrow.comp`), MR=4 input rows per workgroup
+/// sharing each `Q2_0` half-block's load and unpack, for `mode`.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_mmv_q2_warp_mrow_spv(
+    mode: Q2WarpMode,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! spv {
+        ($name:literal) => {{
+            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
+        }};
+    }
+    Some(match mode {
+        Q2WarpMode::Nr2 => spv!("native_mmv_q2_warp_mrow_nr2"),
+        Q2WarpMode::K16Nr1 => spv!("native_mmv_q2_warp_mrow_k16_nr1"),
+        Q2WarpMode::K16Nr2 => spv!("native_mmv_q2_warp_mrow_k16_nr2"),
+        Q2WarpMode::Off => return None,
+    })
+}
+/// Output rows per workgroup of the fp32 K-quant prefill GEMM (`native_gemm_kq_fma.comp`'s `BM`):
+/// the grid's row tiles are counted in it.
+pub(crate) const KQ_FMA_BM: usize = 128;
+/// k elements that GEMM stages per pass (its `BK`).
+const KQ_FMA_BK: usize = 32;
+/// That GEMM's tile widths (its `-DBN` builds), narrowest first.
+pub(crate) const KQ_FMA_BN: [usize; 2] = [64, 128];
+
+/// Shared memory, in bytes, a `native_gemm_kq_fma` build of tile width `bn` declares: a `BK`-deep
+/// f32 tile of activations (`BM` wide) and one of dequantized weights (`bn` wide). A device whose
+/// `maxComputeSharedMemorySize` is below it cannot build that pipeline.
+/// `kq_fma_shared_matches_shader` reads the declarations back out of the shader.
+pub(crate) const fn native_gemm_kq_fma_shared_bytes(bn: usize) -> u32 {
+    (KQ_FMA_BK * (KQ_FMA_BM + bn) * std::mem::size_of::<f32>()) as u32
+}
+
+/// SPIR-V (kernel-cache name + words) for the fp32 K-quant prefill GEMM
+/// (`native_gemm_kq_fma.comp`), tiled [`KQ_FMA_BM`]` x bn`, weights dequantized in-shader; `None`
+/// for dtypes or tile widths without a build.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_gemm_kq_fma_spv(
     dtype: infr_core::DType,
@@ -1163,6 +1512,8 @@ pub(crate) fn native_gemm_kq_fma_spv(
     })
 }
 /// Whether `native_gemm_kq_fma` has a build for `dtype`.
+/// Whether `native_gemm_kq_fma` has a build for `dtype` at every tile width; linear.rs's
+/// `kernel_name_gate_matches_spv_source` holds it to [`native_gemm_kq_fma_spv`].
 pub(crate) fn native_gemm_kq_fma_supported(dtype: infr_core::DType) -> bool {
     matches!(
         dtype,
@@ -1189,6 +1540,19 @@ pub(crate) fn native_gemm_fma_kernel_name(dtype: infr_core::DType) -> Option<&'s
 pub(crate) fn attn_nc_fa_spv(
     hd: usize,
     sg64: bool,
+/// (adapter.rs `nc_fa_ok`). One build per head-dim ceiling, each in two P·V loop shapes:
+/// `pv_unroll8` (`attn_nc_fa.pv_unroll8`) takes the loop unrolled `PV_UNROLL` keys at a time, else
+/// the `-DPV_FULL_UNROLL` twin whose plain loop the driver may unroll whole. `gqa_heads` is the
+/// heads of one kv group a workgroup takes (`attn_nc_fa.gqa_heads`, already narrowed by
+/// [`attn_gqa_heads`]): 1 is the one-head build, 2 and 4 the `-DGQA_G` `_g2`/`_g4` twins.
+/// Returns the smallest head build that fits `hd` as `(kernel_cache_name, spv, BM row tile)`,
+/// where a workgroup covers BM / `gqa_heads` query rows of each of its heads; `None` for
+/// hd > 512 or a `gqa_heads` other than 1, 2 or 4.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn attn_nc_fa_spv(
+    hd: usize,
+    pv_unroll8: bool,
+    gqa_heads: usize,
 ) -> Option<(&'static str, &'static [u32], usize)> {
     macro_rules! spv {
         ($name:literal, $bm:literal) => {{
@@ -1204,16 +1568,68 @@ pub(crate) fn attn_nc_fa_spv(
         (129..=256, true) => spv!("attn_nc_fa_hd256_sg64", 32),
         (257..=512, false) => spv!("attn_nc_fa_hd512", 16),
         (257..=512, true) => spv!("attn_nc_fa_hd512_sg64", 16),
+    Some(match (hd, pv_unroll8, gqa_heads) {
+        (..=128, true, 1) => spv!("attn_nc_fa_hd128", 32),
+        (..=128, false, 1) => spv!("attn_nc_fa_hd128_pvfull", 32),
+        (..=256, true, 1) => spv!("attn_nc_fa_hd256", 32),
+        (..=256, false, 1) => spv!("attn_nc_fa_hd256_pvfull", 32),
+        (..=512, true, 1) => spv!("attn_nc_fa_hd512", 16),
+        (..=512, false, 1) => spv!("attn_nc_fa_hd512_pvfull", 16),
+        (..=128, true, 2) => spv!("attn_nc_fa_hd128_g2", 32),
+        (..=128, false, 2) => spv!("attn_nc_fa_hd128_pvfull_g2", 32),
+        (..=256, true, 2) => spv!("attn_nc_fa_hd256_g2", 32),
+        (..=256, false, 2) => spv!("attn_nc_fa_hd256_pvfull_g2", 32),
+        (..=512, true, 2) => spv!("attn_nc_fa_hd512_g2", 16),
+        (..=512, false, 2) => spv!("attn_nc_fa_hd512_pvfull_g2", 16),
+        (..=128, true, 4) => spv!("attn_nc_fa_hd128_g4", 32),
+        (..=128, false, 4) => spv!("attn_nc_fa_hd128_pvfull_g4", 32),
+        (..=256, true, 4) => spv!("attn_nc_fa_hd256_g4", 32),
+        (..=256, false, 4) => spv!("attn_nc_fa_hd256_pvfull_g4", 32),
+        (..=512, true, 4) => spv!("attn_nc_fa_hd512_g4", 16),
+        (..=512, false, 4) => spv!("attn_nc_fa_hd512_pvfull_g4", 16),
         _ => return None,
     })
 }
+/// The query heads an attention workgroup shares (`attn_nc_fa.gqa_heads` for [`attn_nc_fa_spv`],
+/// `attn_split.decode_gqa_heads` for [`attn_decode_kernel`]) for a layer of `nh` query heads over
+/// `nkv` kv heads when the parameter asks for `want`: the largest of 4, 2 and 1 that is at most
+/// `want` and divides the heads per kv head, so a workgroup's heads always read one kv head. MHA
+/// (`nh == nkv`) and an odd heads-per-kv count take 1.
+pub(crate) fn attn_gqa_heads(want: usize, nh: usize, nkv: usize) -> usize {
+    let hpk = nh.checked_div(nkv).unwrap_or(1).max(1);
+    [4, 2]
+        .into_iter()
+        .find(|&g| g <= want && hpk.is_multiple_of(g))
+        .unwrap_or(1)
+}
+/// `(kernel cache name, spv)` of one of the int8 coopmat GEMM builds named `$name`: the default
+/// build for [`I8cmLayout::Rdna3Interleaved`], its `_gfx12` twin (`-DI8CM_GFX12`, build.rs) for
+/// [`I8cmLayout::Gfx12Blocked`]. The two names differ, so the kernel cache never hands one
+/// layout's pipeline to the other.
+macro_rules! i8cm_spv {
+    ($layout:expr, $name:literal) => {{
+        match $layout {
+            I8cmLayout::Rdna3Interleaved => {
+                const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
+                static S: OnceLock<Vec<u32>> = OnceLock::new();
+                ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
+            }
+            I8cmLayout::Gfx12Blocked => {
+                const NAME: &str = concat!($name, "_gfx12");
+                const BYTES: &[u8] =
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "_gfx12.spv"));
+                static S: OnceLock<Vec<u32>> = OnceLock::new();
+                (NAME, S.get_or_init(|| spv_words(BYTES)).as_slice())
+            }
+        }
+    }};
+}
 /// SPIR-V for the int8 cooperative-matrix (WMMA) prefill GEMM, Q8_0 only — measurement kernel
-/// gated behind `INFR_I8_COOPMAT=1` (see `native_gemm_i8cm_q8_0.comp` for the design doc).
+/// gated behind `INFR_I8_COOPMAT=1` (see `native_gemm_i8cm_q8_0.comp` for the design doc), in
+/// the build that reads `layout`: `(kernel cache name, spv)`.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn native_gemm_i8cm_q8_0_spv() -> &'static [u32] {
-    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_i8cm_q8_0.spv"));
-    static S: OnceLock<Vec<u32>> = OnceLock::new();
-    S.get_or_init(|| spv_words(BYTES))
+pub(crate) fn native_gemm_i8cm_q8_0_spv(layout: I8cmLayout) -> (&'static str, &'static [u32]) {
+    i8cm_spv!(layout, "native_gemm_i8cm_q8_0")
 }
 /// `-DSTREAMED` twin of [`native_gemm_i8cm_q8_0_spv`]: the raw Q8_0 weight bytes read through an
 /// inline 64-bit buffer_reference into the resident arena instead of the bound binding-2 SSBO —
@@ -1221,13 +1637,33 @@ pub(crate) fn native_gemm_i8cm_q8_0_spv() -> &'static [u32] {
 /// `native_gemm_i8cm_q8_0_rowscale_streamed.spv` also compiles — same `rb()`/`NW()` seam, only the
 /// activation-scale binding differs — but isn't wired into Rust yet; covered by composition).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn native_gemm_i8cm_q8_0_streamed_spv() -> &'static [u32] {
-    const BYTES: &[u8] = include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/native_gemm_i8cm_q8_0_streamed.spv"
-    ));
-    static S: OnceLock<Vec<u32>> = OnceLock::new();
-    S.get_or_init(|| spv_words(BYTES))
+pub(crate) fn native_gemm_i8cm_q8_0_streamed_spv(
+    layout: I8cmLayout,
+) -> (&'static str, &'static [u32]) {
+    match layout {
+        I8cmLayout::Rdna3Interleaved => {
+            const BYTES: &[u8] = include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/native_gemm_i8cm_q8_0_streamed.spv"
+            ));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                "native_gemm_i8cm_q8_0_streamed",
+                S.get_or_init(|| spv_words(BYTES)),
+            )
+        }
+        I8cmLayout::Gfx12Blocked => {
+            const BYTES: &[u8] = include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/native_gemm_i8cm_q8_0_gfx12_streamed.spv"
+            ));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                "native_gemm_i8cm_q8_0_gfx12_streamed",
+                S.get_or_init(|| spv_words(BYTES)),
+            )
+        }
+    }
 }
 /// SPIR-V + cache name for the row-wise (whole-K) activation quant pass — int8-coopmat GEMM
 /// "Idea 2" measurement variant (see `quant_q8_row.comp`), gated behind `INFR_I8_ROW_SCALE=1`.
@@ -1245,7 +1681,7 @@ pub(crate) fn quant_q8_row_build_spv(sg16: bool) -> (&'static str, &'static [u32
     }
 }
 /// SPIR-V for the fp8 (E4M3) cooperative-matrix (WMMA) prefill GEMM, Q8_0 only, WIDE tile
-/// (BM=64xBN=256, same warptile shape as `native_gemm_warp`) — gated behind `INFR_F8_COOPMAT=1` +
+/// (BM=64xBN=256, same warptile shape as `native_gemm_warp`) — gated behind `gemm_f8cm.enabled=true` +
 /// `caps.f8_coopmat` (see `native_gemm_f8cm_q8_0.comp` for the design doc).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_gemm_f8cm_q8_0_spv() -> &'static [u32] {
@@ -1262,8 +1698,28 @@ pub(crate) fn native_gemm_f8cm_q8_0_n128_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(BYTES))
 }
+/// SPIR-V for the `-DUSE_CM2` (`VK_NV_cooperative_matrix2`) fp8-coopmat GEMM WIDE tile
+/// (`native_gemm_f8cm_q8_0.comp -DUSE_CM2`): descales each 16x16 accumulator fragment in-register
+/// with `coopMatPerElementNV` and stores full interior tiles directly via `coopMatStore`.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_f8cm_cm2_q8_0_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_f8cm_cm2_q8_0.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+/// SPIR-V for the `-DUSE_CM2` (`VK_NV_cooperative_matrix2`) fp8-coopmat GEMM NARROW_N tile
+/// (`native_gemm_f8cm_q8_0.comp -DUSE_CM2 -DNARROW_N`).
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_f8cm_cm2_q8_0_n128_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native_gemm_f8cm_cm2_q8_0_n128.spv"
+    ));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
 /// SPIR-V for the row-wise (whole-K) fp8 activation quant pass — the activation-scaling step for
-/// `native_gemm_f8cm_q8_0` (see `quant_f8_row.comp`), gated behind `INFR_F8_COOPMAT=1` +
+/// `native_gemm_f8cm_q8_0` (see `quant_f8_row.comp`), gated behind `gemm_f8cm.enabled=true` +
 /// `caps.f8_coopmat`.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn quant_f8_row_spv() -> &'static [u32] {
@@ -1274,7 +1730,7 @@ pub(crate) fn quant_f8_row_spv() -> &'static [u32] {
 /// SPIR-V for the `-DPREPACK` fp8-coopmat GEMM WIDE tile: reads a pre-packed E4M3 weight buffer
 /// directly (no in-shader Q8_0 dequant) — the measurement variant for whether removing the dqblk
 /// bottleneck lets fp8 beat f16 (see `native_gemm_f8cm_q8_0.comp` header + `repack_q8_to_f8.comp`).
-/// Gated behind `INFR_F8_COOPMAT=1` + `INFR_F8_PREPACK=1` + `caps.f8_coopmat`.
+/// Gated behind `gemm_f8cm.enabled=true` + `INFR_F8_PREPACK=1` + `caps.f8_coopmat`.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_gemm_f8cm_q8_0_prepack_spv() -> &'static [u32] {
     const BYTES: &[u8] = include_bytes!(concat!(
@@ -1297,8 +1753,8 @@ pub(crate) fn native_gemm_f8cm_q8_0_prepack_n128_spv() -> &'static [u32] {
 }
 /// SPIR-V for the NATIVE bf16 cooperative-matrix (WMMA) variant of the production
 /// `native_gemm_warp` kernel, WIDE tile (BM=64xBN=256) — `-DFMT_BF16 -DBF16CM`, gated behind
-/// `INFR_BF16_COOPMAT=1` + `caps.bf16_coopmat` (see `native_gemm_warp.comp`'s BF16CM doc). Same
-/// tuned warptile as `native_gemm_warp_bf16_spv`'s f16-clamped path, just bf16-typed coopmat
+/// `gemm_bf16cm.enabled=true` + `caps.bf16_coopmat` (see `native_gemm_warp.comp`'s BF16CM doc). Same
+/// tuned warptile as `native_gemm_warp_bf16_spv`'s f16-operand path, just bf16-typed coopmat
 /// operands — replaces the old standalone `native_gemm_bf16cm.comp` measurement kernel.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_gemm_warp_bf16cm_spv() -> &'static [u32] {
@@ -1319,7 +1775,7 @@ pub(crate) fn native_gemm_warp_bf16cm_n128_spv() -> &'static [u32] {
 }
 /// SPIR-V for `repack_q8_to_f8.comp`: bakes each Q8_0 32-block's scale into an E4M3 output
 /// (decode-once via `dqblk`), producing the pre-packed weight buffer the PREPACK GEMM variants
-/// above read directly. Gated behind `INFR_F8_COOPMAT=1` + `INFR_F8_PREPACK=1`.
+/// above read directly. Gated behind `gemm_f8cm.enabled=true` + `INFR_F8_PREPACK=1`.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn repack_q8_to_f8_spv() -> &'static [u32] {
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/repack_q8_to_f8.spv"));
@@ -1372,19 +1828,20 @@ impl I8cmTile {
     }
 }
 
-/// SPIR-V for the int8 cooperative-matrix K-quant prefill GEMM (`native_gemm_i8cm_kq.comp`):
-/// `(kernel cache name, spv)` for `dtype` at `tile`, `None` for a dtype it has no build for.
+/// SPIR-V for the int8 cooperative-matrix K-quant (`Q2_K`–`Q6_K`) / `Q2_0` / `IQ4_NL` / `IQ4_XS` /
+/// legacy (`Q8_0`, `Q4_0`, `Q4_1`) prefill GEMM (`native_gemm_i8cm_kq.comp`): `(kernel cache name,
+/// spv)` for `dtype` at `tile` in the build that reads `layout`, `None` for a dtype it has no
+/// build for.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_gemm_i8cm_kq_spv(
     dtype: infr_core::DType,
     tile: I8cmTile,
+    layout: I8cmLayout,
 ) -> Option<(&'static str, &'static [u32])> {
     macro_rules! spv {
-        ($name:literal) => {{
-            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
-            static S: OnceLock<Vec<u32>> = OnceLock::new();
-            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
-        }};
+        ($name:literal) => {
+            i8cm_spv!(layout, $name)
+        };
     }
     use infr_core::DType::*;
     Some(match (dtype, tile) {
@@ -1394,6 +1851,22 @@ pub(crate) fn native_gemm_i8cm_kq_spv(
         (Q5K, I8cmTile::M) => spv!("native_gemm_i8cm_q5k_m"),
         (Q6K, I8cmTile::L) => spv!("native_gemm_i8cm_q6k_l"),
         (Q6K, I8cmTile::M) => spv!("native_gemm_i8cm_q6k_m"),
+        (Q3K, I8cmTile::L) => spv!("native_gemm_i8cm_q3k_l"),
+        (Q3K, I8cmTile::M) => spv!("native_gemm_i8cm_q3k_m"),
+        (Q2K, I8cmTile::L) => spv!("native_gemm_i8cm_q2k_l"),
+        (Q2K, I8cmTile::M) => spv!("native_gemm_i8cm_q2k_m"),
+        (Q2_0, I8cmTile::L) => spv!("native_gemm_i8cm_q2_0_l"),
+        (Q2_0, I8cmTile::M) => spv!("native_gemm_i8cm_q2_0_m"),
+        (Q8_0, I8cmTile::L) => spv!("native_gemm_i8cm_q8_0_l"),
+        (Q8_0, I8cmTile::M) => spv!("native_gemm_i8cm_q8_0_m"),
+        (Q4_0, I8cmTile::L) => spv!("native_gemm_i8cm_q4_0_l"),
+        (Q4_0, I8cmTile::M) => spv!("native_gemm_i8cm_q4_0_m"),
+        (Q4_1, I8cmTile::L) => spv!("native_gemm_i8cm_q4_1_l"),
+        (Q4_1, I8cmTile::M) => spv!("native_gemm_i8cm_q4_1_m"),
+        (Iq4Nl, I8cmTile::L) => spv!("native_gemm_i8cm_iq4_nl_l"),
+        (Iq4Nl, I8cmTile::M) => spv!("native_gemm_i8cm_iq4_nl_m"),
+        (Iq4Xs, I8cmTile::L) => spv!("native_gemm_i8cm_iq4_xs_l"),
+        (Iq4Xs, I8cmTile::M) => spv!("native_gemm_i8cm_iq4_xs_m"),
         _ => return None,
     })
 }
@@ -1446,16 +1919,171 @@ pub(crate) fn native_gemm_dp4a_kq_spv(
     })
 }
 
-/// SPIR-V for the int8-coopmat GEMM's "Idea 2" whole-row-activation-scale measurement variant
-/// (see `native_gemm_i8cm_q8_0.comp` #ifdef ROW_SCALE), gated behind `INFR_I8_ROW_SCALE=1`.
+/// Shared memory, in bytes, of the dp4a K-quant GEMM's `-DACT_LO` build for `dtype` at
+/// [`DP4A_KQ_TILE`] (`kq_stage.glsl`'s arrays with the second code's): the adapter keeps a device
+/// whose limit is below it on the plain build, run once per code.
+pub(crate) fn dp4a_kq_lo_shared_bytes(dtype: infr_core::DType) -> usize {
+    let t = DP4A_KQ_TILE;
+    let qp = t.k_blocks * 8 + 4;
+    let q6k = dtype == infr_core::DType::Q6K;
+    let kscales = if q6k { 2 } else { 1 };
+    let words = 2 * t.tokens * qp // As, As2
+        + t.rows * qp // Bs
+        + t.k_blocks * t.tokens // Ad
+        + t.k_blocks * kscales * t.rows // Bd
+        + if q6k { 0 } else { 2 * t.k_blocks * t.tokens + t.k_blocks * t.rows }; // Asum, Asum2, Bmin
+    words * 4
+}
+
+/// [`native_gemm_dp4a_kq_spv`]'s `-DACT_LO` builds: the same GEMM reading both codes of the
+/// two-code activations (`quant_q8.comp`'s `-DLO`) in one dispatch.
+pub(crate) fn native_gemm_dp4a_kq_lo_spv(
+    dtype: infr_core::DType,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! spv {
+        ($name:literal) => {{
+            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
+        }};
+    }
+    use infr_core::DType::*;
+    Some(match dtype {
+        Q4K => spv!("native_gemm_dp4a_q4k_lo"),
+        Q5K => spv!("native_gemm_dp4a_q5k_lo"),
+        Q6K => spv!("native_gemm_dp4a_q6k_lo"),
+        _ => return None,
+    })
+}
+
+/// Tile width selection for the wide, low-register non-coopmat dp4a prefill MMQ GEMM
+/// (`gemm.mmq_wide`, `native_gemm_mmq_wide.comp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MmqWideTile {
+    #[default]
+    Off,
+    Tile128x64,
+    Tile128x128,
+}
+
+impl MmqWideTile {
+    /// Every value with its spelling, in the order `infr tune list` prints them.
+    pub(crate) const ALL: [(&'static str, MmqWideTile); 3] = [
+        ("off", MmqWideTile::Off),
+        ("128x64", MmqWideTile::Tile128x64),
+        ("128x128", MmqWideTile::Tile128x128),
+    ];
+    /// The spellings alone, for the parameter's declared range.
+    pub(crate) const NAMES: &'static [&'static str] = &["off", "128x64", "128x128"];
+
+    pub(crate) fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, v)| *v == self)
+            .map(|(n, _)| *n)
+            .expect("every MmqWideTile variant is listed")
+    }
+
+    pub(crate) fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(n, _)| *n == s).map(|(_, v)| *v)
+    }
+
+    pub(crate) const fn bm(self) -> Option<usize> {
+        match self {
+            MmqWideTile::Off => None,
+            MmqWideTile::Tile128x64 | MmqWideTile::Tile128x128 => Some(128),
+        }
+    }
+
+    pub(crate) const fn bn(self) -> Option<usize> {
+        match self {
+            MmqWideTile::Off => None,
+            MmqWideTile::Tile128x64 => Some(64),
+            MmqWideTile::Tile128x128 => Some(128),
+        }
+    }
+}
+
+/// SPIR-V for the wide non-coopmat dp4a prefill MMQ GEMM (`native_gemm_mmq_wide.comp`):
+/// `(kernel cache name, spv)` for `(dtype, tile, lo)`, or `None` when `tile == Off` or `dtype`
+/// has no wide build.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn native_gemm_i8cm_q8_0_rowscale_spv() -> &'static [u32] {
-    const BYTES: &[u8] = include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/native_gemm_i8cm_q8_0_rowscale.spv"
-    ));
-    static S: OnceLock<Vec<u32>> = OnceLock::new();
-    S.get_or_init(|| spv_words(BYTES))
+pub(crate) fn native_gemm_mmq_wide_spv(
+    dtype: infr_core::DType,
+    tile: MmqWideTile,
+    lo: bool,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! spv {
+        ($name:literal) => {{
+            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
+        }};
+    }
+    use infr_core::DType::*;
+    use MmqWideTile::*;
+    Some(match (dtype, tile, lo) {
+        (Q4K, Tile128x64, false) => spv!("native_gemm_mmq_wide_q4k_128x64"),
+        (Q4K, Tile128x64, true) => spv!("native_gemm_mmq_wide_q4k_128x64_lo"),
+        (Q4K, Tile128x128, false) => spv!("native_gemm_mmq_wide_q4k_128x128"),
+        (Q4K, Tile128x128, true) => spv!("native_gemm_mmq_wide_q4k_128x128_lo"),
+        (Q6K, Tile128x64, false) => spv!("native_gemm_mmq_wide_q6k_128x64"),
+        (Q6K, Tile128x64, true) => spv!("native_gemm_mmq_wide_q6k_128x64_lo"),
+        (Q6K, Tile128x128, false) => spv!("native_gemm_mmq_wide_q6k_128x128"),
+        (Q6K, Tile128x128, true) => spv!("native_gemm_mmq_wide_q6k_128x128_lo"),
+        (Q5_0, Tile128x64, false) => spv!("native_gemm_mmq_wide_q5_0_128x64"),
+        (Q5_0, Tile128x64, true) => spv!("native_gemm_mmq_wide_q5_0_128x64_lo"),
+        (Q5_0, Tile128x128, false) => spv!("native_gemm_mmq_wide_q5_0_128x128"),
+        (Q5_0, Tile128x128, true) => spv!("native_gemm_mmq_wide_q5_0_128x128_lo"),
+        (Q8_0, Tile128x64, false) => spv!("native_gemm_mmq_wide_q8_0_128x64"),
+        (Q8_0, Tile128x64, true) => spv!("native_gemm_mmq_wide_q8_0_128x64_lo"),
+        (Q8_0, Tile128x128, false) => spv!("native_gemm_mmq_wide_q8_0_128x128"),
+        (Q8_0, Tile128x128, true) => spv!("native_gemm_mmq_wide_q8_0_128x128_lo"),
+        (Q2_0, Tile128x64, false) => spv!("native_gemm_mmq_wide_q2_0_128x64"),
+        (Q2_0, Tile128x64, true) => spv!("native_gemm_mmq_wide_q2_0_128x64_lo"),
+        (Q2_0, Tile128x128, false) => spv!("native_gemm_mmq_wide_q2_0_128x128"),
+        (Q2_0, Tile128x128, true) => spv!("native_gemm_mmq_wide_q2_0_128x128_lo"),
+        _ => return None,
+    })
+}
+
+/// Shared memory, in bytes, of `native_gemm_mmq_wide.comp` for `(dtype, tile, lo)`. The adapter
+/// checks this against `caps.max_shared_memory_bytes` before routing to the wide tile.
+pub(crate) fn mmq_wide_shared_bytes(dtype: infr_core::DType, tile: MmqWideTile, lo: bool) -> usize {
+    let (Some(bm), Some(bn)) = (tile.bm(), tile.bn()) else {
+        return 0;
+    };
+    const BK_BLKS: usize = 2;
+    const ACT_WORDS_PER_ROW: usize = BK_BLKS * 8; // 4 uvec4s = 16 u32s, zero padding
+    let mut words = bm * ACT_WORDS_PER_ROW + 16 * bn + bm * BK_BLKS; // As4, Bs[16 * BN], Ad
+    if lo {
+        words += bm * ACT_WORDS_PER_ROW; // As2_4
+    }
+    match dtype {
+        infr_core::DType::Q4K => {
+            words += bm * BK_BLKS + 2 * bn * BK_BLKS; // Asum, Bdl, Bmm
+            if lo {
+                words += bm * BK_BLKS; // Alo
+            }
+        }
+        infr_core::DType::Q6K => {
+            words += 2 * bn * BK_BLKS; // Bdl[BK_BLKS * 2 * BN]
+        }
+        _ => {
+            words += bn * BK_BLKS; // Bdl[BK_BLKS * BN]
+        }
+    }
+    words * 4
+}
+
+/// SPIR-V for the int8-coopmat GEMM's "Idea 2" whole-row-activation-scale measurement variant
+/// (see `native_gemm_i8cm_q8_0.comp` #ifdef ROW_SCALE), gated behind `INFR_I8_ROW_SCALE=1`, in the
+/// build that reads `layout`: `(kernel cache name, spv)`.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_i8cm_q8_0_rowscale_spv(
+    layout: I8cmLayout,
+) -> (&'static str, &'static [u32]) {
+    i8cm_spv!(layout, "native_gemm_i8cm_q8_0_rowscale")
 }
 /// SPIR-V for the MoE weighted-accumulate (sum of selected experts' down outputs into hidden).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -1919,6 +2547,19 @@ pub(crate) fn splitk_reduce_spv() -> &'static [u32] {
     })
 }
 
+/// SPIR-V for the compensated split-K reduce (`splitk_reduce.comp -DKAHAN`): the same planes
+/// summed with Kahan compensation, for the fp32 K-quant tile's split-K path.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn splitk_reduce_kahan_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/splitk_reduce_kahan.spv"
+        )))
+    })
+}
+
 const GEMM_TILED_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_coopmat_tiled.spv"));
 const GEMM_WARP_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_warp.spv"));
@@ -1973,6 +2614,23 @@ const ATTN_FLASH_WARP_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_warp.spv"));
 const ATTN_FLASH_WARP_BM32_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_warp_bm32.spv"));
+// Plan 27 S1: loop-carried O, rescale through a per-subgroup scratch (no Os slab).
+const ATTN_FLASH_OWN_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_own.spv"));
+const ATTN_FLASH_OWN_BM32_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_own_bm32.spv"));
+const ATTN_FLASH_OWN_BM16_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_own_bm16.spv"));
+// Plan 27 S5: the GQA fold (a tile row is a (token, query head) pair) over the accumulator-O
+// build; off by default behind `attn_flash.gqa_fold`.
+const ATTN_FLASH_OWN_FOLD_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_own_fold.spv"));
+const ATTN_FLASH_OWN_FOLD_BM32_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_own_fold_bm32.spv"));
+const ATTN_FLASH_OWN_FOLD_BM16_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_own_fold_bm16.spv"));
+const ATTN_FLASH_SG_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_sg.spv"));
 // Lever 2 on the warp kernel: dequant-in-flash builds that keep the register-tiled warp path.
 const ATTN_FLASH_WARP_DEQ_Q4_0_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_warp_deq_q4_0.spv"));
@@ -2054,7 +2712,7 @@ const ROPE_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv
 const ROPE_FF_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope_ff.spv"));
 const ATTENTION_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv"));
 const ATTN_COMBINE_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.spv"));
-const ATTENTION_KV_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention_kv.spv"));
+const ATTN_KV_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn_kv.spv"));
 const QK_NORM_ROPE_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope.spv"));
 const QK_NORM_ROPE_FF_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope_ff.spv"));
@@ -2082,6 +2740,13 @@ static ATTN_FLASH_PARTIAL_DEQ_Q5_1_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_PARTIAL_DEQ_Q5_1_BM32_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_BM32_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+static ATTN_FLASH_OWN_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+static ATTN_FLASH_OWN_BM32_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+static ATTN_FLASH_OWN_BM16_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+static ATTN_FLASH_OWN_FOLD_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+static ATTN_FLASH_OWN_FOLD_BM32_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+static ATTN_FLASH_OWN_FOLD_BM16_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+static ATTN_FLASH_SG_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_DEQ_Q4_0_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_DEQ_Q4_0_BM32_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_DEQ_Q4_1_SPV: OnceLock<Vec<u32>> = OnceLock::new();
@@ -2162,7 +2827,7 @@ pub(crate) fn attn_qk_warp_spv() -> &'static [u32] {
 pub(crate) fn attn_flash_spv() -> &'static [u32] {
     ATTN_FLASH_SPV.get_or_init(|| spv_words(ATTN_FLASH_SPV_BYTES))
 }
-/// BM=32 build of the fused flash prefill (29056 B shared) for sub-64 KB shared devices.
+/// BM=32 build of the fused flash prefill (30080 B shared) for sub-64 KB shared devices.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn attn_flash_bm32_spv() -> &'static [u32] {
     ATTN_FLASH_BM32_SPV.get_or_init(|| spv_words(ATTN_FLASH_BM32_SPV_BYTES))
@@ -2172,7 +2837,7 @@ pub(crate) fn attn_flash_bm32_spv() -> &'static [u32] {
 pub(crate) fn attn_flash_partial_spv() -> &'static [u32] {
     ATTN_FLASH_PARTIAL_SPV.get_or_init(|| spv_words(ATTN_FLASH_PARTIAL_SPV_BYTES))
 }
-/// BM=32 build of the split-K flash partial (29056 B shared) for sub-64 KB shared devices.
+/// BM=32 build of the split-K flash partial (30080 B shared) for sub-64 KB shared devices.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn attn_flash_partial_bm32_spv() -> &'static [u32] {
     ATTN_FLASH_PARTIAL_BM32_SPV.get_or_init(|| spv_words(ATTN_FLASH_PARTIAL_BM32_SPV_BYTES))
@@ -2255,17 +2920,67 @@ pub(crate) fn attn_flash_partial_deq_spv(
 pub(crate) fn attn_flash_warp_spv() -> &'static [u32] {
     ATTN_FLASH_WARP_SPV.get_or_init(|| spv_words(ATTN_FLASH_WARP_SPV_BYTES))
 }
-/// BM=32 build of the flash partial (29056 B shared vs 58112 B): for devices whose
+/// BM=32 build of the flash partial (31104 B shared vs 62208 B): for devices whose
 /// maxComputeSharedMemorySize is under the 64 KB the default BM=64 tile needs (NVIDIA, MoltenVK).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn attn_flash_warp_bm32_spv() -> &'static [u32] {
     ATTN_FLASH_WARP_BM32_SPV.get_or_init(|| spv_words(ATTN_FLASH_WARP_BM32_SPV_BYTES))
 }
+/// Plan 27 S1: the warp flash partial with O in loop-carried accumulators (`attn_flash.row_own`).
+/// Same arithmetic and split boundaries as [`attn_flash_warp_spv`], so the output is
+/// bit-identical; it holds no `Os` slab. `bm` picks the 16-, 32- or 64-row build.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn attn_flash_own_spv(bm: u32) -> (&'static str, &'static [u32]) {
+    let (name, spv): (&'static str, &'static [u32]) = match bm {
+        16 => (
+            "attn_flash_own_bm16",
+            ATTN_FLASH_OWN_BM16_SPV.get_or_init(|| spv_words(ATTN_FLASH_OWN_BM16_SPV_BYTES)),
+        ),
+        32 => (
+            "attn_flash_own_bm32",
+            ATTN_FLASH_OWN_BM32_SPV.get_or_init(|| spv_words(ATTN_FLASH_OWN_BM32_SPV_BYTES)),
+        ),
+        _ => (
+            "attn_flash_own",
+            ATTN_FLASH_OWN_SPV.get_or_init(|| spv_words(ATTN_FLASH_OWN_SPV_BYTES)),
+        ),
+    };
+    (name, spv)
+}
+/// Plan 27 S5: the GQA-folded flash prefill (a tile row is a (token, query head) pair), selected
+/// by `attn_flash.gqa_fold`. Same kernel and split layout as [`attn_flash_own_spv`]; `bm` picks
+/// the 16-, 32- or 64-row build.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn attn_flash_own_fold_spv(bm: u32) -> (&'static str, &'static [u32]) {
+    let (name, spv): (&'static str, &'static [u32]) = match bm {
+        16 => (
+            "attn_flash_own_fold_bm16",
+            ATTN_FLASH_OWN_FOLD_BM16_SPV
+                .get_or_init(|| spv_words(ATTN_FLASH_OWN_FOLD_BM16_SPV_BYTES)),
+        ),
+        32 => (
+            "attn_flash_own_fold_bm32",
+            ATTN_FLASH_OWN_FOLD_BM32_SPV
+                .get_or_init(|| spv_words(ATTN_FLASH_OWN_FOLD_BM32_SPV_BYTES)),
+        ),
+        _ => (
+            "attn_flash_own_fold",
+            ATTN_FLASH_OWN_FOLD_SPV.get_or_init(|| spv_words(ATTN_FLASH_OWN_FOLD_SPV_BYTES)),
+        ),
+    };
+    (name, spv)
+}
+/// The flash partial in which each subgroup owns 16 query rows (hd=128, `attn_flash.sg_rows`):
+/// bit-identical to [`attn_flash_warp_spv`], with O in registers and no workgroup barrier.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn attn_flash_sg_spv() -> &'static [u32] {
+    ATTN_FLASH_SG_SPV.get_or_init(|| spv_words(ATTN_FLASH_SG_SPV_BYTES))
+}
 /// Lever 2 on the WARP kernel (INFR_FLASH_DEQUANT): dequant-in-flash build that KEEPS the fast
 /// register-tiled warp path — decodes the quantized GGUF block cache (Q4_0/Q4_1/Q5_0/Q5_1) to f16
 /// in the QK/PV stage (native_decode `dqblk`), skipping the dequant_kv_f16 prepass without dropping
 /// to the ~2x-slower `attn_flash_partial`. `None` for a format without a build. `bm32` picks the
-/// small-tile twin (small-m deep-kv split tiles / INFR_FLASH_BM=32 coverage).
+/// small-tile twin (small-m deep-kv split tiles / `attn_flash.force_bm32` coverage).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn attn_flash_warp_deq_spv(
     dt: infr_core::DType,
@@ -2322,7 +3037,7 @@ pub(crate) fn attn_flash_warp_deq_spv(
 pub(crate) fn attn_flash_reg_spv() -> &'static [u32] {
     ATTN_FLASH_REG_SPV.get_or_init(|| spv_words(ATTN_FLASH_REG_SPV_BYTES))
 }
-/// BR=64 build of the register-O flash partial (29440 B shared) for sub-64 KB shared devices.
+/// BR=64 build of the register-O flash partial (31488 B shared) for sub-64 KB shared devices.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn attn_flash_reg_br64_spv() -> &'static [u32] {
     ATTN_FLASH_REG_BR64_SPV.get_or_init(|| spv_words(ATTN_FLASH_REG_BR64_SPV_BYTES))
@@ -2443,8 +3158,8 @@ pub(crate) fn mla_kernel(sg: bool, ff: bool, bias: bool) -> (&'static str, &'sta
     }
 }
 /// SPIR-V for the int8 coopmat accumulator-layout known-answer probe (`coopmat_i8_layout.comp`) —
-/// dispatched once at init when the i8 coopmat tier is opted into, to check that this driver lays a
-/// 16x16 SINT32 accumulator fragment out the way `native_gemm_i8cm_q8_0.comp` reads it.
+/// dispatched once at init when an int8 coopmat tier could run, to find which layout this driver
+/// gives a 16x16 SINT32 accumulator fragment, and so which int8 coopmat GEMM build it gets.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn coopmat_i8_layout_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
@@ -3152,6 +3867,126 @@ pub(crate) fn quant_q8_gather_spv() -> &'static [u32] {
     S.get_or_init(|| spv_words(BYTES))
 }
 
+/// SPIR-V of the routed experts' outlier builds (`quant_q8.comp`'s `-DHI`, and the Q4_K/Q6_K
+/// expert GEMM tiles that read it, `-DACT_HI`).
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn quant_q8_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8_hi.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+/// The dense mmq tile that reads both codes of the two-code activations in one pass (`-DACT_LO`,
+/// weight by 64-bit address), for the dtypes that have one: every format whose GEMM reads the
+/// block sum (`infr_core::tensor::MOE_MMQ_SACT_DTYPES`) and the common symmetric ones. The other
+/// symmetric formats run their plain tile once per code.
+pub(crate) fn native_gemm_mmq_lo_spv(
+    dtype: infr_core::DType,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! spv {
+        ($name:literal) => {{
+            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
+        }};
+    }
+    Some(match dtype {
+        infr_core::DType::Q4K => spv!("native_gemm_mmq_q4k_lo"),
+        infr_core::DType::Q6K => spv!("native_gemm_mmq_q6k_lo"),
+        infr_core::DType::Q5_0 => spv!("native_gemm_mmq_q5_0_lo"),
+        infr_core::DType::Q8_0 => spv!("native_gemm_mmq_q8_0_lo"),
+        infr_core::DType::Q4_1 => spv!("native_gemm_mmq_q4_1_lo"),
+        infr_core::DType::Q5_1 => spv!("native_gemm_mmq_q5_1_lo"),
+        infr_core::DType::Q5K => spv!("native_gemm_mmq_q5k_lo"),
+        _ => return None,
+    })
+}
+
+/// SPIR-V of the two-code activation quantizer (`quant_q8.comp`'s `-DLO`).
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn quant_q8_lo_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8_lo.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn quant_q8_gather_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8_gather_hi.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_q4k_xp_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_q4k_xp_hi.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_q4k_xp128_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native_gemm_mmq_q4k_xp128_hi.spv"
+    ));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_q4k_xp32_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_q4k_xp32_hi.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_q4k_xp32w_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native_gemm_mmq_q4k_xp32w_hi.spv"
+    ));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_q6k_xp_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_q6k_xp_hi.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_q6k_xp128_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native_gemm_mmq_q6k_xp128_hi.spv"
+    ));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_q6k_xp32_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_q6k_xp32_hi.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_q6k_xp32w_hi_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native_gemm_mmq_q6k_xp32w_hi.spv"
+    ));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn moe_scatter_reduce_spv() -> &'static [u32] {
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_scatter_reduce.spv"));
@@ -3416,9 +4251,9 @@ pub(crate) fn attn_combine_spv() -> &'static [u32] {
 }
 /// SPIR-V for tiled online-softmax attention over an f16 KV cache.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn attention_kv_spv() -> &'static [u32] {
-    static ATTENTION_KV_SPV: OnceLock<Vec<u32>> = OnceLock::new();
-    ATTENTION_KV_SPV.get_or_init(|| spv_words(ATTENTION_KV_SPV_BYTES))
+pub(crate) fn attn_kv_spv() -> &'static [u32] {
+    static ATTN_KV_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+    ATTN_KV_SPV.get_or_init(|| spv_words(ATTN_KV_SPV_BYTES))
 }
 /// SPIR-V for fused per-head QK-norm + NEOX RoPE (f16 out).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -3455,7 +4290,7 @@ dyn_spv!(rope_f16_dyn_spv, "rope_f16_dyn");
 dyn_spv!(rope_f16_ff_spv, "rope_f16_ff");
 dyn_spv!(rope_f16_dyn_ff_spv, "rope_f16_dyn_ff");
 dyn_spv!(store_f16_dyn_spv, "store_f16_dyn");
-dyn_spv!(attention_kv_dyn_spv, "attention_kv_dyn");
+dyn_spv!(attn_kv_dyn_spv, "attn_kv_dyn");
 dyn_spv!(attn_partial_dyn_spv, "attn_partial_dyn");
 // A/B escape for the hd=256/512 attn_partial fast paths (INFR_NO_ATTN_HD=1): the same three f16
 // form-factors compiled with -DNO_HD_SPEC, so a regression on those shapes is diagnosable
@@ -3476,37 +4311,34 @@ pub(crate) fn attn_hd_spec_disabled(vk: &infr_core::config::VulkanCfg) -> bool {
 }
 // Coupled Q8_0 KV cache: scalar dequant-on-read attention (static + record-once) and the row
 // quantize-store kernels (f32 V + f16 K sources, each with a params/decode variant).
-dyn_spv!(attention_kv_q8_spv, "attention_kv_q8");
-dyn_spv!(attention_kv_kq8_spv, "attention_kv_kq8");
-dyn_spv!(attention_kv_vq8_spv, "attention_kv_vq8");
-dyn_spv!(attention_kv_dyn_q8_spv, "attention_kv_dyn_q8");
-// Per-head attention sinks (`attention_kv.comp`'s -DSINKS build, `Op::Attention::sinks`) — the one
+dyn_spv!(attn_kv_q8_spv, "attn_kv_q8");
+dyn_spv!(attn_kv_kq8_spv, "attn_kv_kq8");
+dyn_spv!(attn_kv_vq8_spv, "attn_kv_vq8");
+dyn_spv!(attn_kv_dyn_q8_spv, "attn_kv_dyn_q8");
+// Per-head attention sinks (`attn_kv.comp`'s -DSINKS build, `Op::Attention::sinks`) — the one
 // build that carries them; the adapter routes a sinks op onto this scalar f16 path.
-dyn_spv!(attention_kv_sinks_spv, "attention_kv_sinks");
+dyn_spv!(attn_kv_sinks_spv, "attn_kv_sinks");
 // `Op::Attention::key_bias` (deepseek4 CSA's top-k mask) — `-DBIAS`, and `-DSINKS -DBIAS` for CSA
 // layers which carry both at once; the adapter routes a key_bias op onto this scalar f16 path the
 // same way it does for sinks.
-dyn_spv!(attention_kv_bias_spv, "attention_kv_bias");
-dyn_spv!(attention_kv_sinks_bias_spv, "attention_kv_sinks_bias");
+dyn_spv!(attn_kv_bias_spv, "attn_kv_bias");
+dyn_spv!(attn_kv_sinks_bias_spv, "attn_kv_sinks_bias");
 // `Op::Attention::comp` (deepseek4's compressed key segment), with and without sinks and the
 // segment's own top-k bias — the adapter routes a comp op onto this scalar f16 path.
-dyn_spv!(attention_kv_comp_spv, "attention_kv_comp");
-dyn_spv!(attention_kv_comp_bias_spv, "attention_kv_comp_bias");
-dyn_spv!(attention_kv_comp_sinks_spv, "attention_kv_comp_sinks");
-dyn_spv!(
-    attention_kv_comp_sinks_bias_spv,
-    "attention_kv_comp_sinks_bias"
-);
-// KV-cache u64/BDA twins (#74, slice 1): the `-DKV_BDA` builds of the scalar attention_kv family —
+dyn_spv!(attn_kv_comp_spv, "attn_kv_comp");
+dyn_spv!(attn_kv_comp_bias_spv, "attn_kv_comp_bias");
+dyn_spv!(attn_kv_comp_sinks_spv, "attn_kv_comp_sinks");
+dyn_spv!(attn_kv_comp_sinks_bias_spv, "attn_kv_comp_sinks_bias");
+// KV-cache u64/BDA twins (#74, slice 1): the `-DKV_BDA` builds of the scalar attn_kv family —
 // K/V read by 64-bit device address (kv_addr.glsl) instead of bound SSBOs. Bound twins above stay
-// for kv_addr_parity.rs; production forks here via Recorder::attention_kv_at / attention_kv_dyn_at.
-dyn_spv!(attention_kv_bda_spv, "attention_kv_bda");
+// for kv_addr_parity.rs; production forks here via Recorder::attn_kv_at / attn_kv_dyn_at.
+dyn_spv!(attn_kv_bda_spv, "attn_kv_bda");
 dyn_spv!(linear_f32_mo_spv, "linear_f32_mo");
-dyn_spv!(attention_kv_dyn_bda_spv, "attention_kv_dyn_bda");
-dyn_spv!(attention_kv_q8_bda_spv, "attention_kv_q8_bda");
-dyn_spv!(attention_kv_kq8_bda_spv, "attention_kv_kq8_bda");
-dyn_spv!(attention_kv_vq8_bda_spv, "attention_kv_vq8_bda");
-dyn_spv!(attention_kv_dyn_q8_bda_spv, "attention_kv_dyn_q8_bda");
+dyn_spv!(attn_kv_dyn_bda_spv, "attn_kv_dyn_bda");
+dyn_spv!(attn_kv_q8_bda_spv, "attn_kv_q8_bda");
+dyn_spv!(attn_kv_kq8_bda_spv, "attn_kv_kq8_bda");
+dyn_spv!(attn_kv_vq8_bda_spv, "attn_kv_vq8_bda");
+dyn_spv!(attn_kv_dyn_q8_bda_spv, "attn_kv_dyn_q8_bda");
 dyn_spv!(store_q8_spv, "store_q8");
 dyn_spv!(store_q8_dyn_spv, "store_q8_dyn");
 dyn_spv!(store_q8_f16_spv, "store_q8_f16");
@@ -3663,7 +4495,7 @@ dyn_spv!(attn_partial_dynac_q8_spv, "attn_partial_dynac_q8");
 // KV-cache u64/BDA twins (#74, slice 2): the `-DKV_BDA` builds of the flash-decoding split-K
 // partial family — K/V read by 64-bit device address (kv_addr.glsl; wide KV2 b64 for the f16 vec4
 // loads, scalar kv_word for Q8) instead of bound SSBOs. Bound twins above stay for kv_addr_parity.rs;
-// production forks here via Recorder::attention_kv_split_at / _dyn_at / _dynac_at.
+// production forks here via Recorder::attn_kv_split_at / _dyn_at / _dynac_at.
 dyn_spv!(attn_partial_bda_spv, "attn_partial_bda");
 dyn_spv!(attn_partial_nohd_bda_spv, "attn_partial_nohd_bda");
 dyn_spv!(attn_partial_kq8_bda_spv, "attn_partial_kq8_bda");
@@ -3684,11 +4516,16 @@ dyn_spv!(
 // B7 slice 3a: DECODE-ONLY specialization of the split-K pass 1 (`attn_decode.comp`) — the same
 // hd=128 f16-BDA inner loop `attn_partial_bda` runs, with every non-decode arm deleted so it fits
 // 96 VGPRs instead of 120 and 2.75 KB of LDS instead of 4.75 KB. Bit-identical output (the
-// reduction stays a plain `subgroupAdd`). Selected in `Recorder::attention_kv_split_impl` /
-// `attention_kv_split_dynac_impl` when the shape qualifies; `INFR_NO_ATTN_DECODE=1`
+// reduction stays a plain `subgroupAdd`). Selected in `Recorder::attn_kv_split_impl` /
+// `attn_kv_split_dynac_impl` when the shape qualifies; `INFR_NO_ATTN_DECODE=1`
 // (`kernels.vulkan.attn_decode`) forces `attn_partial` back for the A/B.
 dyn_spv!(attn_decode_spv, "attn_decode");
 dyn_spv!(attn_decode_dynac_spv, "attn_decode_dynac");
+// `-DGQA_G=2|4`: a workgroup takes that many query heads of one kv head (`attn_split.decode_gqa_heads`).
+dyn_spv!(attn_decode_g2_spv, "attn_decode_g2");
+dyn_spv!(attn_decode_g2_dynac_spv, "attn_decode_g2_dynac");
+dyn_spv!(attn_decode_g4_spv, "attn_decode_g4");
+dyn_spv!(attn_decode_g4_dynac_spv, "attn_decode_g4_dynac");
 // B7 slice 3b: the same kernel, widened by build-time specialization to the two exclusions that
 // actually cost throughput — sliding-window layers (gemma3/gemma4 run SWA on most layers, and their
 // SWA caches are RINGS: position j at row j % (cap/(nkv*hd))) and hd 256/512 (gemma4's per-layer
@@ -3717,33 +4554,40 @@ pub(crate) fn attn_decode_disabled(vk: &infr_core::config::VulkanCfg) -> bool {
     !vk.attn_decode
 }
 
-/// The decode-only split-K pass-1 build for `(hd, swa, dynac)`, or `None` when no member of the
-/// family covers the shape (the caller then keeps its general `attn_partial` selection).
+/// The decode-only split-K pass-1 build for `(hd, swa, dynac)` with `gqa_heads` query heads per
+/// workgroup, or `None` when no member of the family covers the shape (the caller then keeps its
+/// general `attn_partial` selection).
 ///
 /// `swa` is `window > 0`: those builds carry BOTH the window mask floor and the ring-row modulo,
 /// so they are correct on a ring cache and on a full-context one. `hd` must be exactly 128, 256 or
-/// 512 — every other head dim keeps `attn_partial`'s runtime `hd4` loops.
+/// 512 — every other head dim keeps `attn_partial`'s runtime `hd4` loops. `gqa_heads` 2 and 4
+/// (the `-DGQA_G` builds, see [`attn_decode_gqa_heads`]) exist for hd 128 without a window only.
 pub(crate) fn attn_decode_kernel(
     hd: usize,
     swa: bool,
     dynac: bool,
+    gqa_heads: usize,
 ) -> Option<(&'static str, &'static [u32])> {
-    Some(match (hd, swa, dynac) {
-        (128, false, false) => ("attn_decode", attn_decode_spv()),
-        (128, false, true) => ("attn_decode_dynac", attn_decode_dynac_spv()),
-        (128, true, false) => ("attn_decode_swa", attn_decode_swa_spv()),
-        (128, true, true) => ("attn_decode_swa_dynac", attn_decode_swa_dynac_spv()),
-        (256, false, false) => ("attn_decode_hd256", attn_decode_hd256_spv()),
-        (256, false, true) => ("attn_decode_hd256_dynac", attn_decode_hd256_dynac_spv()),
-        (256, true, false) => ("attn_decode_hd256_swa", attn_decode_hd256_swa_spv()),
-        (256, true, true) => (
+    Some(match (hd, swa, dynac, gqa_heads) {
+        (128, false, false, 1) => ("attn_decode", attn_decode_spv()),
+        (128, false, true, 1) => ("attn_decode_dynac", attn_decode_dynac_spv()),
+        (128, false, false, 2) => ("attn_decode_g2", attn_decode_g2_spv()),
+        (128, false, true, 2) => ("attn_decode_g2_dynac", attn_decode_g2_dynac_spv()),
+        (128, false, false, 4) => ("attn_decode_g4", attn_decode_g4_spv()),
+        (128, false, true, 4) => ("attn_decode_g4_dynac", attn_decode_g4_dynac_spv()),
+        (128, true, false, 1) => ("attn_decode_swa", attn_decode_swa_spv()),
+        (128, true, true, 1) => ("attn_decode_swa_dynac", attn_decode_swa_dynac_spv()),
+        (256, false, false, 1) => ("attn_decode_hd256", attn_decode_hd256_spv()),
+        (256, false, true, 1) => ("attn_decode_hd256_dynac", attn_decode_hd256_dynac_spv()),
+        (256, true, false, 1) => ("attn_decode_hd256_swa", attn_decode_hd256_swa_spv()),
+        (256, true, true, 1) => (
             "attn_decode_hd256_swa_dynac",
             attn_decode_hd256_swa_dynac_spv(),
         ),
-        (512, false, false) => ("attn_decode_hd512", attn_decode_hd512_spv()),
-        (512, false, true) => ("attn_decode_hd512_dynac", attn_decode_hd512_dynac_spv()),
-        (512, true, false) => ("attn_decode_hd512_swa", attn_decode_hd512_swa_spv()),
-        (512, true, true) => (
+        (512, false, false, 1) => ("attn_decode_hd512", attn_decode_hd512_spv()),
+        (512, false, true, 1) => ("attn_decode_hd512_dynac", attn_decode_hd512_dynac_spv()),
+        (512, true, false, 1) => ("attn_decode_hd512_swa", attn_decode_hd512_swa_spv()),
+        (512, true, true, 1) => (
             "attn_decode_hd512_swa_dynac",
             attn_decode_hd512_swa_dynac_spv(),
         ),
@@ -3784,17 +4628,75 @@ pub(crate) fn attn_decode_gqa_kernel(
         (512, 8) => variants!(512, 8),
         _ => return None,
     })
+/// The query heads one `attn_decode` workgroup takes for a layer of `nh` heads over `nkv` kv heads
+/// when `attn_split.decode_gqa_heads` is `want`: its step for the layer's K/V size, [`attn_gqa_heads`]
+/// narrowing it to a count that divides the heads per kv head. Only hd 128 without a window has
+/// the `-DGQA_G` builds, so every other shape takes 1. `kv_bytes` is the layer's K and V together
+/// ([`decode_kv_bytes`]); `llc_bytes` is `device.llc_bytes`, 0 when it is not known — a fixed
+/// value still forces, but a ladder does not group against a figure that is not there.
+pub(crate) fn attn_decode_gqa_heads(
+    want: &Schedule,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    window: usize,
+    kv_bytes: u64,
+    llc_bytes: u64,
+) -> usize {
+    if hd != 128 || window != 0 {
+        return 1;
+    }
+    let heads = match want {
+        Schedule::Fixed(v) => *v,
+        _ if llc_bytes == 0 => 1,
+        _ => want.eval(&DECODE_GQA_LADDER, kv_bytes, llc_bytes),
+    };
+    attn_gqa_heads(usize::try_from(heads).unwrap_or(usize::MAX), nh, nkv)
+}
+
+/// The G=4 threshold of the built-in decode ladder, in multiples of `device.llc_bytes`. The
+/// 9060 XT's Qwen3-8B measurement is the deepest cell there at four caches' worth of K/V a
+/// layer, and four heads a workgroup wins it (plan 26 S2; `docs/perf/vulkan-long-context.md`).
+pub(crate) const DECODE_GQA_G4_AT_LLC: u64 = 4;
+
+/// The built-in ladder `attn_split.decode_gqa_heads = auto` runs: one query head a workgroup
+/// while a layer's K and V fit `device.llc_bytes`, two from one cache's worth, four from
+/// [`DECODE_GQA_G4_AT_LLC`]. A device's row can replace it with its own ladder.
+pub(crate) const DECODE_GQA_LADDER: Ladder =
+    Ladder::from_steps(&[(0, 1), (1000, 2), (DECODE_GQA_G4_AT_LLC * 1000, 4)]);
+
+/// The bytes a decode layer's K and V caches hold at `kv_len`: both tensors, `nkv * hd` elements
+/// a row at `element` bytes each (2 for f16, 1 for a Q8_0 cache; Q8's scales are ignored). The
+/// Q8 figure is unused until a grouped Q8 build exists: the grouped replay pass returns before
+/// it reaches this, so a Q8 cache never groups.
+pub(crate) fn decode_kv_bytes(kv_len: usize, nkv: usize, hd: usize, element: u8) -> u64 {
+    2 * (kv_len as u64) * (nkv as u64) * (hd as u64) * u64::from(element)
+}
+
+/// One decode attention's group decision as a replay tape recorded it, so the adapter can tell
+/// when the live depth has moved a layer into another ladder band and the tape must be recorded
+/// again ([`attn_decode_gqa_heads`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodeGqa {
+    pub nh: usize,
+    pub nkv: usize,
+    pub hd: usize,
+    pub window: usize,
+    /// Bytes an element of this layer's K/V cache takes (2 f16, 1 Q8).
+    pub element: u8,
+    /// The query heads a workgroup takes, as recorded.
+    pub heads: usize,
 }
 // PROBE (B7 slice 1): LDS-staged K-tile decode pass 1 — one whole 128-dim dot per THREAD out of
 // shared memory instead of attn_partial's per-key cross-lane `subgroupAdd`. Reachable ONLY from
-// `Recorder::attention_kv_split_ktile_at`, whose only caller is tests/attn_ktile_probe.rs.
+// `Recorder::attn_kv_split_ktile_at`, whose only caller is tests/attn_ktile_probe.rs.
 dyn_spv!(attn_ktile_w64_spv, "attn_ktile_w64");
 dyn_spv!(attn_ktile_w64_nopad_spv, "attn_ktile_w64_nopad");
 dyn_spv!(attn_ktile_w128_spv, "attn_ktile_w128");
 dyn_spv!(attn_ktile_w64_dw32_spv, "attn_ktile_w64_dw32");
 // PROBE (B7 slice 2): attn_partial's hd==128 QK loop with a build-time reduction WIDTH — w lanes
 // per key via `subgroupClusteredAdd(., w)`, 32/w keys in flight per wave. Reachable ONLY from
-// `Recorder::attention_kv_split_dsplit_at`, whose only caller is tests/attn_dsplit_probe.rs.
+// `Recorder::attn_kv_split_dsplit_at`, whose only caller is tests/attn_dsplit_probe.rs.
 dyn_spv!(attn_dsplit_w1_spv, "attn_dsplit_w1");
 dyn_spv!(attn_dsplit_w2_spv, "attn_dsplit_w2");
 dyn_spv!(attn_dsplit_w4_spv, "attn_dsplit_w4");
@@ -4102,6 +5004,170 @@ impl VulkanBackend {
 mod tests {
     use super::*;
 
+    /// `attn_nc_fa.gqa_heads` narrows to a head count dividing the heads per kv head, so a GQA
+    /// tile never spans two kv heads, and every count it can return has a build at every head
+    /// dim, with the same row tile as the one-head build.
+    #[test]
+    fn attn_gqa_heads_divides_the_kv_group() {
+        // (want, nh, nkv, taken)
+        for (want, nh, nkv, g) in [
+            (1, 32, 8, 1),
+            (2, 32, 8, 2),
+            (4, 32, 8, 4),
+            (4, 16, 8, 2),
+            (2, 16, 8, 2),
+            (4, 16, 16, 1),
+            (2, 40, 8, 1),
+            (4, 48, 8, 2),
+            (4, 16, 1, 4),
+            (4, 4, 8, 1),
+            (4, 4, 0, 1),
+        ] {
+            assert_eq!(
+                attn_gqa_heads(want, nh, nkv),
+                g,
+                "want {want}, nh {nh}, nkv {nkv}"
+            );
+        }
+        for hd in [64, 128, 256, 512] {
+            for pv in [true, false] {
+                let one = attn_nc_fa_spv(hd, pv, 1).expect("one-head build").2;
+                for g in [2, 4] {
+                    let (name, _, bm) = attn_nc_fa_spv(hd, pv, g).expect("GQA build");
+                    assert!(name.ends_with(&format!("_g{g}")), "{name}");
+                    assert_eq!(bm, one, "{name}: row tile");
+                }
+            }
+            assert!(attn_nc_fa_spv(hd, true, 3).is_none());
+        }
+    }
+
+    /// `attn_split.decode_gqa_heads` narrows like `attn_nc_fa.gqa_heads`, but only where the
+    /// `-DGQA_G` decode builds exist (hd 128 without a window), and every count it returns there
+    /// has a build in both form factors.
+    #[test]
+    fn attn_decode_gqa_heads_takes_only_built_shapes() {
+        // (want, nh, nkv, hd, window, taken)
+        for (want, nh, nkv, hd, window, g) in [
+            (4, 32, 8, 128, 0, 4),
+            (2, 32, 8, 128, 0, 2),
+            (1, 32, 8, 128, 0, 1),
+            (4, 16, 8, 128, 0, 2),
+            (4, 8, 8, 128, 0, 1),
+            (4, 32, 8, 128, 512, 1),
+            (4, 32, 8, 256, 0, 1),
+            (4, 32, 8, 64, 0, 1),
+        ] {
+            let taken = attn_decode_gqa_heads(&Schedule::Fixed(want), nh, nkv, hd, window, 10, 0);
+            assert_eq!(
+                taken, g,
+                "want {want}, nh {nh}, nkv {nkv}, hd {hd}, window {window}"
+            );
+            for dynac in [false, true] {
+                if [128, 256, 512].contains(&hd) {
+                    let (name, _) = attn_decode_kernel(hd, window > 0, dynac, taken)
+                        .expect("a build for every narrowed count");
+                    assert_eq!(name.contains(&format!("_g{taken}")), taken > 1, "{name}");
+                }
+            }
+        }
+        assert!(attn_decode_kernel(128, true, false, 2).is_none());
+        assert!(attn_decode_kernel(256, false, true, 4).is_none());
+    }
+
+    /// The built-in ladder groups a layer by how far its K and V together have outgrown the
+    /// device's last-level cache, and never past one step of the heads per kv head.
+    #[test]
+    fn the_auto_ladder_groups_by_how_far_the_kv_outgrows_the_cache() {
+        let llc = 1_000_000u64;
+        assert_eq!(
+            DECODE_GQA_G4_AT_LLC, 4,
+            "the documented G=4 threshold (4x the cache)"
+        );
+        let gqa = |schedule: &Schedule, nh, nkv, hd, window, bytes| {
+            attn_decode_gqa_heads(schedule, nh, nkv, hd, window, bytes, llc)
+        };
+        // Four query heads a kv head (Qwen3-8B's 32 over 8): one head while the K/V fits, then
+        // two from one cache's worth and four from four.
+        for (bytes, want) in [
+            (0, 1),
+            (llc - 1, 1),
+            (llc, 2),
+            (4 * llc - 1, 2),
+            (4 * llc, 4),
+            (100 * llc, 4),
+        ] {
+            assert_eq!(
+                gqa(&Schedule::Auto, 32, 8, 128, 0, bytes),
+                want,
+                "K/V {bytes} against {llc}: heads"
+            );
+        }
+        // Two query heads a kv head (Qwen3-1.7B's 16 over 8): the G=4 step is clamped to 2.
+        assert_eq!(gqa(&Schedule::Auto, 16, 8, 128, 0, llc - 1), 1);
+        assert_eq!(gqa(&Schedule::Auto, 16, 8, 128, 0, llc), 2);
+        assert_eq!(gqa(&Schedule::Auto, 16, 8, 128, 0, 100 * llc), 2);
+        // One head a kv head, and a ratio no step divides: one.
+        assert_eq!(gqa(&Schedule::Auto, 8, 8, 128, 0, 100 * llc), 1);
+        assert_eq!(gqa(&Schedule::Auto, 9, 3, 128, 0, 100 * llc), 1);
+        // The gate: only hd 128 without a window has the grouped builds.
+        assert_eq!(gqa(&Schedule::Auto, 32, 8, 256, 0, 100 * llc), 1);
+        assert_eq!(gqa(&Schedule::Auto, 32, 8, 128, 512, 100 * llc), 1);
+    }
+
+    /// A fixed value forces at every depth, with no cache figure at all; a ladder needs the figure,
+    /// so an unknown cache keeps one head. A row's own ladder replaces the built-in one.
+    #[test]
+    fn a_schedule_overrides_the_auto_ladder() {
+        let llc = 1_000_000u64;
+        for want in [1usize, 2, 4] {
+            let fixed = Schedule::Fixed(want as u64);
+            assert_eq!(
+                attn_decode_gqa_heads(&fixed, 32, 8, 128, 0, 0, 0),
+                want,
+                "a fixed {want} at an unknown cache"
+            );
+            assert_eq!(
+                attn_decode_gqa_heads(&fixed, 32, 8, 128, 0, 0, 1),
+                want,
+                "a fixed {want} at a shallow depth"
+            );
+            assert_eq!(
+                attn_decode_gqa_heads(&fixed, 32, 8, 128, 0, 100 * llc, llc),
+                want,
+                "a fixed {want} at depth"
+            );
+        }
+        assert_eq!(
+            attn_decode_gqa_heads(&Schedule::Auto, 32, 8, 128, 0, 1 << 30, 0),
+            1,
+            "auto grouped against an unknown cache"
+        );
+        assert_eq!(
+            attn_decode_gqa_heads(
+                &Schedule::parse("1@0;4@2").unwrap(),
+                32,
+                8,
+                128,
+                0,
+                100 * llc,
+                0,
+            ),
+            1,
+            "a user ladder at an unknown cache"
+        );
+        let row = Schedule::parse("1@0;2@2").unwrap();
+        assert_eq!(
+            attn_decode_gqa_heads(&row, 32, 8, 128, 0, 1, 1_000_000),
+            1,
+            "the row's ladder, not the built-in one"
+        );
+        assert_eq!(
+            attn_decode_gqa_heads(&row, 32, 8, 128, 0, 2_000_000, 1_000_000),
+            2,
+        );
+    }
+
     /// Every name the `gemv.variant` tuning parameter accepts has a build, and no build is
     /// missing from the list (a name probed over every dtype the family covers).
     #[test]
@@ -4130,9 +5196,23 @@ mod tests {
             (infr_core::DType::Q4K, "Q4K"),
             (infr_core::DType::Q5K, "Q5K"),
             (infr_core::DType::Q6K, "Q6K"),
+            (infr_core::DType::Q3K, "Q3K"),
+            (infr_core::DType::Q2K, "Q2K"),
+            (infr_core::DType::Q2_0, "Q2_0"),
+            (infr_core::DType::Q8_0, "Q8_0"),
+            (infr_core::DType::Q4_0, "Q4_0"),
+            (infr_core::DType::Q4_1, "Q4_1"),
+            (infr_core::DType::Iq4Nl, "IQ4_NL"),
+            (infr_core::DType::Iq4Xs, "IQ4_XS"),
         ] {
             for tile in [I8cmTile::L, I8cmTile::M] {
-                let (name, _) = native_gemm_i8cm_kq_spv(dtype, tile).expect("i8cm build");
+                let (name, _) = native_gemm_i8cm_kq_spv(dtype, tile, I8cmLayout::Rdna3Interleaved)
+                    .expect("i8cm build");
+                // The gfx12 build is the same entry with `-DI8CM_GFX12` added (build.rs's twin
+                // expansion), so it shares these defines.
+                let (gfx12, _) = native_gemm_i8cm_kq_spv(dtype, tile, I8cmLayout::Gfx12Blocked)
+                    .expect("i8cm gfx12 build");
+                assert_eq!(gfx12, format!("{name}_gfx12"));
                 let at = build
                     .find(&format!("\"{name}\""))
                     .unwrap_or_else(|| panic!("{name} not in build.rs"));
@@ -4146,6 +5226,197 @@ mod tests {
                     assert!(entry.contains(&want), "{name}: {entry} lacks {want}");
                 }
             }
+        }
+    }
+
+    /// Each int8 coopmat GEMM has a distinct build per accumulator layout, under its own kernel
+    /// name: a gfx12 lookup that fell back to the RDNA3 SPIR-V (a define that never reached the
+    /// shader, a twin wired to the wrong file) would read the wrong rows on RDNA4.
+    #[test]
+    fn i8cm_layout_builds_are_distinct() {
+        use infr_core::DType::{Iq4Nl, Iq4Xs, Q2K, Q2_0, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
+        let (r, g) = (I8cmLayout::Rdna3Interleaved, I8cmLayout::Gfx12Blocked);
+        let mut pairs = vec![
+            (native_gemm_i8cm_q8_0_spv(r), native_gemm_i8cm_q8_0_spv(g)),
+            (
+                native_gemm_i8cm_q8_0_streamed_spv(r),
+                native_gemm_i8cm_q8_0_streamed_spv(g),
+            ),
+            (
+                native_gemm_i8cm_q8_0_rowscale_spv(r),
+                native_gemm_i8cm_q8_0_rowscale_spv(g),
+            ),
+        ];
+        for dt in [
+            Q4K, Q5K, Q6K, Q3K, Q2K, Q2_0, Q8_0, Q4_0, Q4_1, Iq4Nl, Iq4Xs,
+        ] {
+            for tile in [I8cmTile::L, I8cmTile::M] {
+                pairs.push((
+                    native_gemm_i8cm_kq_spv(dt, tile, r).expect("build"),
+                    native_gemm_i8cm_kq_spv(dt, tile, g).expect("build"),
+                ));
+            }
+        }
+        for ((rn, rs), (gn, gs)) in pairs {
+            assert_ne!(rn, gn, "one kernel cache name for both layouts");
+            assert!(gn.contains("_gfx12"), "{gn}");
+            assert_ne!(rs, gs, "{rn} and {gn} are the same SPIR-V");
+        }
+    }
+
+    /// [`dp4a_kq_lo_shared_bytes`] is what decides whether a device can take a two-code dp4a
+    /// K-quant GEMM; kq_stage.glsl declares the arrays. Its row pitch, its shared declarations
+    /// (and the GEMM's own: none), and the `-DACT_LO` builds' tile must be the ones the Rust side
+    /// counts.
+    #[test]
+    fn dp4a_kq_lo_shared_matches_shader() {
+        let stage = include_str!("../shaders/kq_stage.glsl");
+        let decls = [
+            "const uint QP = BK_STEP * 8u + 4u;",
+            "shared uint As[BT * QP];",
+            "shared uint Bs[BW * QP];",
+            "shared float Ad[BK_STEP * BT];",
+            "shared float Bd[BK_STEP * KSCALES * BW];",
+            "shared float Asum[BK_STEP * KSCALES * BT];",
+            "shared float Bmin[BK_STEP * KSCALES * BW];",
+            "shared uint As2[BT * QP];",
+            "shared float Asum2[BK_STEP * BT];",
+        ];
+        for want in decls {
+            assert!(stage.contains(want), "kq_stage.glsl lacks `{want}`");
+        }
+        let shared = |src: &str| {
+            src.lines()
+                .filter(|l| l.trim_start().starts_with("shared "))
+                .count()
+        };
+        assert_eq!(
+            shared(stage),
+            decls.len() - 1,
+            "kq_stage.glsl declares other shared memory"
+        );
+        assert_eq!(
+            shared(include_str!("../shaders/native_gemm_dp4a_kq.comp")),
+            0,
+            "native_gemm_dp4a_kq.comp declares shared memory of its own"
+        );
+        // The Rust count, word by word, at the tile every build uses: Q6_K has two weight scales
+        // per block and no sums or mins.
+        let t = DP4A_KQ_TILE;
+        let qp = t.k_blocks * 8 + 4;
+        let common = 2 * t.tokens * qp + t.rows * qp + t.k_blocks * t.tokens;
+        assert_eq!(
+            dp4a_kq_lo_shared_bytes(infr_core::DType::Q6K),
+            4 * (common + 2 * t.k_blocks * t.rows)
+        );
+        for dt in [infr_core::DType::Q4K, infr_core::DType::Q5K] {
+            assert_eq!(
+                dp4a_kq_lo_shared_bytes(dt),
+                4 * (common
+                    + t.k_blocks * t.rows
+                    + 2 * t.k_blocks * t.tokens
+                    + t.k_blocks * t.rows)
+            );
+        }
+    }
+
+    /// [`mmq_wide_shared_bytes`] is what decides whether a device can take `native_gemm_mmq_wide`;
+    /// verify its array list, sizes, and that every build stays strictly under 32 KB (the common
+    /// desktop/mobile floor; `mmq_wide_ok` gates smaller devices against
+    /// `maxComputeSharedMemorySize` at runtime).
+    #[test]
+    fn mmq_wide_shared_matches_shader() {
+        let src = include_str!("../shaders/native_gemm_mmq_wide.comp");
+        let decls = [
+            "shared uvec4 As4[BM * (BK_BLKS * 2u)];",
+            "shared uvec4 As2_4[BM * (BK_BLKS * 2u)];",
+            "shared uint Bs[16u * BN];",
+            "shared float Ad[BK_BLKS * BM];",
+            "shared float Asum[BK_BLKS * BM];",
+            "shared float Alo[BK_BLKS * BM];",
+            "shared float Bdl[BK_BLKS * BN];",
+            "shared float Bmm[BK_BLKS * BN];",
+            "shared float Bdl[BK_BLKS * 2u * BN];",
+        ];
+        for want in decls {
+            assert!(
+                src.contains(want),
+                "native_gemm_mmq_wide.comp lacks `{want}`"
+            );
+        }
+        // `Bdl[BK_BLKS * BN]` appears in both FMT_Q4K and the Q5_0/Q8_0/Q2_0 `#else` arm.
+        let shared_lines = src
+            .lines()
+            .filter(|l| l.trim_start().starts_with("shared "))
+            .count();
+        assert_eq!(
+            shared_lines,
+            decls.len() + 1,
+            "native_gemm_mmq_wide.comp declares unexpected shared memory"
+        );
+        use infr_core::DType::{Q2_0, Q4K, Q5_0, Q6K, Q8_0};
+        for dt in [Q4K, Q6K, Q5_0, Q8_0, Q2_0] {
+            assert_eq!(mmq_wide_shared_bytes(dt, MmqWideTile::Off, false), 0);
+            for tile in [MmqWideTile::Tile128x64, MmqWideTile::Tile128x128] {
+                for lo in [false, true] {
+                    assert!(native_gemm_mmq_wide_spv(dt, tile, lo).is_some());
+                    let bytes = mmq_wide_shared_bytes(dt, tile, lo);
+                    assert!(
+                        bytes > 0 && bytes < 32 * 1024,
+                        "{dt:?} {tile:?} lo={lo}: {bytes} B exceeds 32 KB"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            mmq_wide_shared_bytes(Q4K, MmqWideTile::Tile128x64, false),
+            15_360
+        );
+        assert_eq!(
+            mmq_wide_shared_bytes(Q4K, MmqWideTile::Tile128x64, true),
+            24_576
+        );
+        assert_eq!(
+            mmq_wide_shared_bytes(Q4K, MmqWideTile::Tile128x128, false),
+            20_480
+        );
+        assert_eq!(
+            mmq_wide_shared_bytes(Q4K, MmqWideTile::Tile128x128, true),
+            29_696
+        );
+        assert_eq!(
+            mmq_wide_shared_bytes(Q6K, MmqWideTile::Tile128x64, false),
+            14_336
+        );
+        assert_eq!(
+            mmq_wide_shared_bytes(Q6K, MmqWideTile::Tile128x64, true),
+            22_528
+        );
+        assert_eq!(
+            mmq_wide_shared_bytes(Q6K, MmqWideTile::Tile128x128, false),
+            19_456
+        );
+        assert_eq!(
+            mmq_wide_shared_bytes(Q6K, MmqWideTile::Tile128x128, true),
+            27_648
+        );
+        for dt in [Q5_0, Q8_0, Q2_0] {
+            assert_eq!(
+                mmq_wide_shared_bytes(dt, MmqWideTile::Tile128x64, false),
+                13_824
+            );
+            assert_eq!(
+                mmq_wide_shared_bytes(dt, MmqWideTile::Tile128x64, true),
+                22_016
+            );
+            assert_eq!(
+                mmq_wide_shared_bytes(dt, MmqWideTile::Tile128x128, false),
+                18_432
+            );
+            assert_eq!(
+                mmq_wide_shared_bytes(dt, MmqWideTile::Tile128x128, true),
+                26_624
+            );
         }
     }
 
@@ -4166,19 +5437,72 @@ mod tests {
             (infr_core::DType::Q5K, "Q5K"),
             (infr_core::DType::Q6K, "Q6K"),
         ] {
-            let (name, _) = native_gemm_dp4a_kq_spv(dtype).expect("dp4a build");
-            let at = build
-                .find(&format!("\"{name}\""))
-                .unwrap_or_else(|| panic!("{name} not in build.rs"));
-            let entry = &build[at..at + build[at..].find(')').expect("entry end")];
-            for want in [
-                format!("\"-DFMT_{fmt}\""),
-                format!("\"-DTILE_BT={}u\"", t.tokens),
-                format!("\"-DTILE_BW={}u\"", t.rows),
-                format!("\"-DTILE_BKS={}u\"", t.k_blocks),
-                format!("\"-DTILE_TT={}u\"", t.thread_tokens),
-                format!("\"-DTILE_TW={}u\"", t.thread_rows),
-            ] {
+            let (plain, _) = native_gemm_dp4a_kq_spv(dtype).expect("dp4a build");
+            let (lo, _) = native_gemm_dp4a_kq_lo_spv(dtype).expect("dp4a two-code build");
+            for name in [plain, lo] {
+                let at = build
+                    .find(&format!("\"{name}\""))
+                    .unwrap_or_else(|| panic!("{name} not in build.rs"));
+                let entry = &build[at..at + build[at..].find(')').expect("entry end")];
+                if name == lo {
+                    assert!(
+                        entry.contains("\"-DACT_LO\""),
+                        "{name}: {entry} lacks -DACT_LO"
+                    );
+                }
+                for want in [
+                    format!("\"-DFMT_{fmt}\""),
+                    format!("\"-DTILE_BT={}u\"", t.tokens),
+                    format!("\"-DTILE_BW={}u\"", t.rows),
+                    format!("\"-DTILE_BKS={}u\"", t.k_blocks),
+                    format!("\"-DTILE_TT={}u\"", t.thread_tokens),
+                    format!("\"-DTILE_TW={}u\"", t.thread_rows),
+                ] {
+                    assert!(entry.contains(&want), "{name}: {entry} lacks {want}");
+                }
+            }
+        }
+    }
+
+    /// [`native_gemm_kq_fma_shared_bytes`] is what decides whether a device can take the fp32
+    /// K-quant prefill GEMM at a tile width; the shader declares the arrays. Its tile constants,
+    /// its shared declarations (and no others), and the `-DBN` of each build must be the ones the
+    /// Rust side counts.
+    #[test]
+    fn kq_fma_shared_matches_shader() {
+        let src = include_str!("../shaders/native_gemm_kq_fma.comp");
+        for want in [
+            format!("const uint BM = {KQ_FMA_BM}u;"),
+            format!("const uint BK = {KQ_FMA_BK}u;"),
+            "shared vec4 As[BK][BM / 4u];".to_string(),
+            "shared vec4 Ws[BK][uint(BN) / 4u];".to_string(),
+        ] {
+            assert!(
+                src.contains(&want),
+                "native_gemm_kq_fma.comp lacks `{want}`"
+            );
+        }
+        let shared = src
+            .lines()
+            .filter(|l| l.trim_start().starts_with("shared "))
+            .count();
+        assert_eq!(
+            shared, 2,
+            "native_gemm_kq_fma.comp declares other shared memory"
+        );
+        let build = include_str!("../build.rs");
+        for dtype in [
+            infr_core::DType::Q4_0,
+            infr_core::DType::Q4K,
+            infr_core::DType::Q6K,
+        ] {
+            for bn in KQ_FMA_BN {
+                let (name, _) = native_gemm_kq_fma_spv(dtype, bn).expect("kq_fma build");
+                let at = build
+                    .find(&format!("\"{name}\""))
+                    .unwrap_or_else(|| panic!("{name} not in build.rs"));
+                let entry = &build[at..at + build[at..].find(')').expect("entry end")];
+                let want = format!("\"-DBN={bn}\"");
                 assert!(entry.contains(&want), "{name}: {entry} lacks {want}");
             }
         }
@@ -4222,11 +5546,16 @@ mod tests {
         for hd in [128usize, 256, 512] {
             for swa in [false, true] {
                 for dynac in [false, true] {
-                    family.push(attn_decode_kernel(hd, swa, dynac).expect("family member"));
+                    family.push(attn_decode_kernel(hd, swa, dynac, 1).expect("family member"));
                 }
             }
         }
-        assert_eq!(family.len(), 12, "the attn_decode family lost a member");
+        for gqa in [2, 4] {
+            for dynac in [false, true] {
+                family.push(attn_decode_kernel(128, false, dynac, gqa).expect("GQA member"));
+            }
+        }
+        assert_eq!(family.len(), 16, "the attn_decode family lost a member");
         // The kernels being matched, so the invariant is pinned to a real reference rather
         // than to a remembered fact about them.
         family.push(("attn_partial_bda", attn_partial_bda_spv()));
@@ -4246,6 +5575,170 @@ mod tests {
                  3 = ClusteredReduce, which changes the reduction tree and breaks bit-identity"
             );
         }
+    }
+
+    #[test]
+    fn bf16_gemv_variant_respects_caps_and_precedence() {
+        let mut caps = infr_core::backend::Capabilities::default();
+        let mut tuning = crate::tuning::Tuning::default();
+
+        // Off by default even when all caps are present.
+        caps.f16 = true;
+        caps.bf16 = true;
+        caps.bf16_dot = true;
+        caps.subgroup_rotate = true;
+        assert_eq!(bf16_gemv_variant(&caps, &tuning), Bf16GemvVariant::Default);
+
+        // gemv.subgroup_rotate alone.
+        tuning.gemv_subgroup_rotate = true;
+        assert_eq!(
+            bf16_gemv_variant(&caps, &tuning),
+            Bf16GemvVariant::SubgroupRotate
+        );
+
+        // gemv.bf16_dot takes precedence over gemv.subgroup_rotate when both are enabled.
+        tuning.gemv_bf16_dot = true;
+        assert_eq!(bf16_gemv_variant(&caps, &tuning), Bf16GemvVariant::Bf16Dot);
+
+        // Missing caps.bf16 falls back to SubgroupRotate (since sgrot is also enabled).
+        caps.bf16 = false;
+        assert_eq!(
+            bf16_gemv_variant(&caps, &tuning),
+            Bf16GemvVariant::SubgroupRotate
+        );
+
+        // Missing caps.subgroup_rotate as well falls back to Default.
+        caps.subgroup_rotate = false;
+        assert_eq!(bf16_gemv_variant(&caps, &tuning), Bf16GemvVariant::Default);
+
+        // Missing caps.f16 also gates bf16_dot off.
+        caps.bf16 = true;
+        caps.f16 = false;
+        assert_eq!(bf16_gemv_variant(&caps, &tuning), Bf16GemvVariant::Default);
+
+        // Missing caps.bf16_dot itself gates bf16_dot off even when f16 and bf16 are present.
+        caps.f16 = true;
+        caps.bf16_dot = false;
+        assert_eq!(bf16_gemv_variant(&caps, &tuning), Bf16GemvVariant::Default);
+
+        // Verify SPIR-V getters resolve each variant's compiled module name.
+        assert_eq!(
+            native_bf16_build_spv(Bf16GemvVariant::Default, false).0,
+            "native_bf16"
+        );
+        assert_eq!(
+            native_bf16_build_spv(Bf16GemvVariant::Default, true).0,
+            "native_bf16_res"
+        );
+        assert_eq!(
+            native_bf16_build_spv(Bf16GemvVariant::Bf16Dot, false).0,
+            "native_bf16_dot"
+        );
+        assert_eq!(
+            native_bf16_build_spv(Bf16GemvVariant::Bf16Dot, true).0,
+            "native_bf16_dot_res"
+        );
+        assert_eq!(
+            native_bf16_build_spv(Bf16GemvVariant::SubgroupRotate, false).0,
+            "native_bf16_sgrot"
+        );
+        assert_eq!(
+            native_bf16_build_spv(Bf16GemvVariant::SubgroupRotate, true).0,
+            "native_bf16_sgrot_res"
+        );
+        assert_eq!(
+            native_mrow_bf16_spv(Bf16GemvVariant::Default).0,
+            "native_mrow_bf16"
+        );
+        assert_eq!(
+            native_mrow_bf16_spv(Bf16GemvVariant::Bf16Dot).0,
+            "native_mrow_bf16_dot"
+        );
+        assert_eq!(
+            native_mrow_bf16_spv(Bf16GemvVariant::SubgroupRotate).0,
+            "native_mrow_bf16_sgrot"
+        );
+    }
+
+    #[test]
+    fn f8cm_coopmat2_gate_requires_caps_and_both_tuning_flags() {
+        let mut caps = infr_core::backend::Capabilities::default();
+        let mut tuning = crate::tuning::Tuning::default();
+
+        // Off by default even when hardware reports both f8_coopmat and coopmat2.
+        caps.coopmat_f8 = Some(infr_core::backend::COOPMAT_TILE_16);
+        caps.coopmat2 = true;
+        assert!(!f8cm_coopmat2_ok(&caps, &tuning));
+
+        // gemm_f8cm.enabled alone does not turn on coopmat2.
+        tuning.gemm_f8cm_enabled = true;
+        assert!(!f8cm_coopmat2_ok(&caps, &tuning));
+
+        // Both tuning flags and both capabilities enable coopmat2.
+        tuning.gemm_f8cm_coopmat2 = true;
+        assert!(f8cm_coopmat2_ok(&caps, &tuning));
+
+        // Disabling gemm_f8cm.enabled disables coopmat2 even if gemm_f8cm.coopmat2 is true.
+        tuning.gemm_f8cm_enabled = false;
+        assert!(!f8cm_coopmat2_ok(&caps, &tuning));
+        tuning.gemm_f8cm_enabled = true;
+
+        // Missing caps.coopmat2 gates off.
+        caps.coopmat2 = false;
+        assert!(!f8cm_coopmat2_ok(&caps, &tuning));
+        caps.coopmat2 = true;
+
+        // Missing caps.f8_coopmat() gates off.
+        caps.coopmat_f8 = None;
+        assert!(!f8cm_coopmat2_ok(&caps, &tuning));
+
+        // Verify both SPIR-V modules are embedded and non-empty.
+        assert!(!native_gemm_f8cm_cm2_q8_0_spv().is_empty());
+        assert!(!native_gemm_f8cm_cm2_q8_0_n128_spv().is_empty());
+    }
+
+    #[test]
+    fn f16_coopvec_gemv_gate_checks_caps_tuning_shape_and_alignment() {
+        let mut caps = infr_core::backend::Capabilities::default();
+        let mut tuning = crate::tuning::Tuning::default();
+
+        // Off by default even when caps and shape qualify.
+        caps.f16 = true;
+        caps.coopvec = true;
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 64, 64, 0x1000));
+
+        // Enabled with valid decode shape and 64-byte aligned address.
+        tuning.gemv_coopvec = true;
+        assert!(f16_coopvec_gemv_ok(&caps, &tuning, 1, 64, 64, 0x1000));
+        assert!(f16_coopvec_gemv_ok(&caps, &tuning, 1, 32, 16, 64));
+
+        // Capability guards.
+        caps.coopvec = false;
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 64, 64, 0x1000));
+        caps.coopvec = true;
+        caps.f16 = false;
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 64, 64, 0x1000));
+        caps.f16 = true;
+
+        // Shape and alignment guards fall through cleanly (in_f % 32 == 0, out_f % 16 == 0,
+        // arena_addr % 64 == 0 per VUID-RuntimeSpirv-OpCooperativeVectorMatrixMulNV-10097).
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 2, 64, 64, 0x1000));
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 0, 64, 64, 0x1000));
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 0, 64, 0x1000));
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 64, 0, 0x1000));
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 16, 64, 0x1000));
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 24, 64, 0x1000));
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 64, 24, 0x1000));
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 64, 64, 32));
+        assert!(!f16_coopvec_gemv_ok(&caps, &tuning, 1, 64, 64, 0x1001));
+
+        // Verify both SPIR-V modules resolve with expected names and non-empty words.
+        let (name, spv) = native_f16_coopvec_spv(false);
+        assert_eq!(name, "native_f16_coopvec");
+        assert!(!spv.is_empty());
+        let (name_res, spv_res) = native_f16_coopvec_spv(true);
+        assert_eq!(name_res, "native_f16_coopvec_res");
+        assert!(!spv_res.is_empty());
     }
 
     fn cpu(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {

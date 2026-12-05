@@ -23,6 +23,1698 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`infr_llama::Config` gains `attn_temp_scale` and `attn_temp_floor_scale`**
   (Mistral-Large-3's attention temperature), so a struct literal of it must set
   them or use `..Default::default()`.
+=======
+- **`infr_core::backend::Capabilities` has a new public `bool` field,
+  `f4_coopmat`** (with a matching `f4_coopmat(&self) -> bool` accessor): reports
+  hardware-accelerated FP4 (`E2M1`) cooperative-matrix support
+  (`VK_KHR_cooperative_matrix`, `VK_EXT_shader_ocp_microscaling_types`'s
+  `shaderFloat4`, and an enumerated `VK_COMPONENT_TYPE_FLOAT4_E2M1_EXT` A/B
+  coopmat config). `Default` gives `false`, so a struct literal that names every
+  field no longer compiles.
+- **Removed legacy `kernels.vulkan.bf16_coopmat` (`INFR_BF16_COOPMAT`) and
+  `kernels.vulkan.f8_coopmat` (`INFR_F8_COOPMAT`) config keys / environment
+  variables**: migrated into the Vulkan tuning table as `gemm_bf16cm.enabled`
+  and `gemm_f8cm.enabled` (both `bool`, default `false`, gated on
+  `caps.bf16_coopmat()` and `caps.f8_coopmat()` respectively). Set them via
+  `INFR_TUNE=gemm_bf16cm.enabled=true` / `INFR_TUNE=gemm_f8cm.enabled=true` or
+  `[kernels.vulkan.tune]`. The old keys are now unknown keys and the old
+  environment variables are no longer read.
+- **`infr_core::backend::Capabilities` has four new public `bool` fields**:
+  `bf16_dot` (`VK_KHR_shader_bfloat16`'s `shaderBFloat16DotProduct`), `coopmat2`
+  (`VK_NV_cooperative_matrix2` passing the full feature and flexible-dimensions
+  gate), `coopvec` (`VK_NV_cooperative_vector`'s `cooperativeVector`), and
+  `subgroup_rotate` (`VK_KHR_shader_subgroup_rotate`'s `shaderSubgroupRotate`,
+  core in Vulkan 1.4). `Default` gives `false` for each, so a struct literal
+  that names every field no longer compiles.
+- **`infr_core::backend::Capabilities` has a new public field,
+  `default_ubatch: Option<usize>`** (the backend's default prefill chunk height;
+  `Default` gives `None`), so a struct literal that names every field no longer
+  compiles.
+- **`infr_vulkan::Recorder::attn_kv*` and compiled `attn_kv*` SPIR-V kernel
+  names**: renamed all `Recorder::attention_kv*` methods (including
+  `attention_kv_split*`, `_at`, `_dyn`, `_dynac`, `_sinks`, `_bias`, `_comp`)
+  and compiled Vulkan `attention_kv*` kernel variant names to `attn_kv*` so
+  shader source filenames (`attn_kv.comp`), SPIR-V names, logs, and Rust
+  `Recorder` methods follow the `attn_` convention consistently.
+- **`infr_vulkan::DeviceInfo` has a new public field, `llc`**, of the new public
+  type `infr_vulkan::LlcFigure` (the device's last-level cache figure as a
+  listing knows it, see Added), so a struct literal that names every field no
+  longer compiles.
+- **`infr_vulkan::Recorder::attn_live_prologue`'s `nh` parameter is now
+  `wg_per_chunk`**, the pass-1 workgroups per chunk: the query heads divided by
+  the new `Recorder::attn_split_replay_gqa_heads` for the same shape. A caller
+  pairing it with `attn_kv_split_dynac_at` on a device where
+  `attn_split.decode_gqa_heads` is above 1 (see Added) must pass `nh / gqa`, or
+  the grid launches the wrong number of workgroups.
+  `attn_split_replay_gqa_heads` and `attn_kv_split_dynac`/`_at` also take a
+  `kv_len` argument ahead of `nh`, the layer's live depth for a ladder-valued
+  `decode_gqa_heads`; pass 0 when the count is unknown, which keeps one head.
+- **`SeamModel::bench`, `SeamModel::bench_vulkan` and `SeamModel::bench_metal`
+  take a `&infr_llama::BenchWorkload`** (new; see Added) ahead of their shape
+  arguments, saying what the run feeds. `BenchWorkload::LlamaBench` is the old
+  prompt with the decode on random ids (see Changed).
+- **The GPU tolerance gate's run results carry an op-math report**: new public
+  fields `op_math` on `infr_llama::seam::ForcedLogits` (`Option`, `None` on the
+  CPU), `infr_llama::seam::GreedyTail`,
+  `infr_llama::tolerance::gate::RunOutcome` (`Option`) and
+  `infr_llama::tolerance::greedy::GreedyRun`, of the new type
+  `infr_core::op_math::OpMathReport` (see Added), so a struct literal that names
+  every field no longer compiles.
+- **`infr_llama::seam::PrefillHead` has a new variant, `From(usize)`**: a
+  teacher-forced run that scores the prompt rows from a position on, the head
+  running over only those rows of each prefill chunk. A `match` that names every
+  variant no longer compiles. **`infr_llama::tolerance::gate::Case` has a new
+  public field, `tail`** (the deep case's scored tail; `None` for every case
+  before it), so a struct literal that names every field no longer compiles.
+  **`infr_llama::seam::ForcedLogits` has a new public field, `chunk_starts`**
+  (where each batched-prefill chunk began), which the reference cache stores
+  too. With the `mutations` feature, `infr_llama::mutation::Planted` has a new
+  variant, `FullAttentionWindow(usize)`.
+- **`infr_core::config::CpuCfg` has a new public field, `packed_tile`**, of the
+  new public type `infr_core::config::PackedTile` (see Added), so a struct
+  literal that names every field no longer compiles.
+- **`infr_vulkan::FLASH_SHARED_PER_ROW` is 972 (was 908) and
+  `infr_vulkan::FLASH_REG_SHARED_PER_ROW` 492 (was 460)**: the flash prefill
+  tiles hold a shared-memory slot per subgroup for the masked V tiles (see
+  Fixed), so a 64-row flash tile needs 62208 B and a 128-row register-O tile
+  62976 B.
+- **`infr_core::config::CpuCfg` has two new public fields**, `moe_blocking` and
+  `moe_largest_first` (see Added), so a struct literal that names every field no
+  longer compiles.
+- **`kernels.vulkan.mmv_mw` (`INFR_MMV_MW`) is removed**, with
+  `infr_core::config::VulkanCfg::mmv_mw`, and replaced by the Vulkan tuning
+  parameter **`mmv_mw.decode_int8@<format>`** (`q4_k`, `q6_k`, `q2_k`, `q3_k`,
+  `q5_k`, `q8_0`, `q4_0`, `q5_0`, `q4_1`, `q5_1`, `iq4_nl`): whether a one-row
+  `Linear` of that weight format takes the int8 decode GEMV, and an MTP verify
+  batch the int8 multi-row GEMV. Its default is the old unset set (on for Q2_K,
+  Q4_K, Q6_K, Q4_0, Q5_0, Q5_1 and IQ4_NL). The old `INFR_MMV_MW=0` /
+  `kernels.vulkan.mmv_mw=false` is `INFR_TUNE=mmv_mw.decode_int8=false` (or
+  `--set kernels.vulkan.tune.mmv_mw.decode_int8=false`), which sets every
+  format; `INFR_MMV_MW=1` is `mmv_mw.decode_int8=true`; one format is
+  `mmv_mw.decode_int8@q4_k=false`. The tolerance gate's Float class and the
+  `gpu-dense-decode-float` configuration pin it off and build the kernels they
+  built before. The old key is an unknown key and the old variable is not read.
+- **The Vulkan tuning parameter `mmv_mw.warps@<format>` is removed**: it reached
+  no dispatch, since every decode takes `native_mmv_mrow` at one row. A setting
+  of it is now an unknown parameter and refuses the device. The adapter's dead
+  `linear_mmv_mw` decode arms and `unified_mmv_row1` go with it; the recorder's
+  `linear_mmv_mw` stays for its parity tests. Every tuning hash and snapshot
+  changes once: each loses the `mmv_mw.warps` lines and gains the
+  `mmv_mw.decode_int8` ones.
+
+### Added
+
+- **Exposed 13 Vulkan kernel-shape and dispatch-threshold tuning parameters
+  (`B-TUNABLE-KERNEL-SHAPES`, Slice 1)**:
+  - `gemm_warp.{bm32_max_m, bm16_max_m, wide_min_grid, wide_tile, direct_a}`
+    (defaults `24`, `16`, `128`, `false`, `false`), honoring existing
+    `VulkanCfg` escape hatches (`small_bm`, `bm16`, `gemm_wide_tile`,
+    `gemm_direct_a`).
+  - `gemm.dp4a_kq_min_rows` (`1..=4096`, default `64`).
+  - `mmv_mrow.{narrow_max_m, max_m}` (`1..=16` default `4`, `2..=16` default
+    `16`).
+  - `moe_mmq.{bm32_max_avg_rows, wide_bn_max_k, wide_bn_small_tile}` (defaults
+    `24`, `1024`, `true`).
+  - `split_k.{min_k, max_splits}` (`128..=65536` default `1024`, `1..=32`
+    default `8`).
+  - All defaults match the prior hardcoded constants verbatim so existing GPU
+    behavior is unchanged unless overridden via `table.toml`, config, or
+    `INFR_TUNE`.
+- **1-warp int8 `dp4a` `Q2_0` decode GEMV + MTP-verify twin (`mmv_mw.q2_warp`)
+  and branchless `NW`/`NW2` + `ARM_NO_MIN` `native_mmv_mrow` optimization**:
+  - Upgraded `native_mmv_mrow.comp` with branchless aligned `NW`/`NW2` loads in
+    `FMT_Q2_0::wdec` and `ARM_NO_MIN` (skipping dead `sact` global loads and
+    `- 0.0 * sa` math for the 6 symmetric `ARM_SINGLE_DP` formats: `Q8_0`,
+    `Q4_0`, `Q5_0`, `IQ4_NL`, `IQ4_XS`, `Q2_0`), lifting Intel Xe1 `Q2_0`
+    `native_mmv_mrow` baseline decode (`B17 tg128` 27.0 → 29.8 t/s, +10.4%;
+    `B4 tg128` 13.7 → 14.9 t/s, +8.8%).
+  - Added `native_mmv_q2_warp.comp` and its bit-identical MR=4 MTP-verify twin
+    `native_mmv_q2_warp_mrow.comp` (gated by `mmv_mw.q2_warp` = `off` | `nr2` |
+    `k16_nr1` | `k16_nr2`, default `off`, sharing one decode/verify choice
+    predicate and `Q2_0` `in_f % 64 == 0 && w_base % 64 == 0` contract):
+    branchless hoisted `NW`/`NW2` weight loads, on-the-fly SWAR 2-bit unpack
+    into `dotPacked4x8EXT`, no `sact` binding, and zero-barrier subgroup
+    reduction (`subgroupAdd` for 32-K-lane `nr2`,
+    `subgroupClusteredAdd(..., 16)` for 2×16-K-lane `k16_nr1`/`k16_nr2`).
+  - Built-in verified rows (3-round ABBAAB, `--config` empty, f16 KV, under
+    `agent-lock perf`; `mmv_q2_warp_and_mrow_parity` PASS with Khronos
+    validation on both GPUs):
+    - `intel-xe-lp-anv-integrated-mmv-q2-warp` (`nr2` on integrated Intel Xe1
+      under Mesa ANV 26.3.1): `Ternary-Bonsai-1.7B` `Q2_0_g64` `tg128` 29.8 →
+      36.3 t/s (+21.9%, +34.4% vs 27.0 baseline, surpassing `llama.cpp` 35.12),
+      `tg64@d4096` 18.1 → 20.6 t/s (+13.8%, surpassing `llama.cpp` 20.22);
+      `Ternary-Bonsai-4B` `tg128` 14.9 → 16.8 t/s (+12.5%, +11.0% over
+      `llama.cpp` 15.10); `Ternary-Bonsai-8B` `tg128` 8.8 → 9.3 t/s (+5.7%,
+      +26.4% over `llama.cpp` 7.36); `Ternary-Bonsai-2.5-27B` `tg32` 2.4 → 2.5
+      t/s (+4.2%, +33.0% over `llama.cpp` 1.88); 5-prompt greedy outputs
+      identical to `off`.
+    - `nvidia-mx550-mmv-q2-warp` (`k16_nr1` on NVIDIA MX550 driver 620.73.04):
+      `Ternary-Bonsai-1.7B` `Q2_0_g64` `tg128` 106.7 → 122.4 t/s (+14.8%, +16.6%
+      vs 105.0 baseline), `tg64@d2048` 83.4 → 93.8 t/s (+12.4%), `tg256@d2048`
+      82.8 → 91.8 t/s (+10.8%).
+- **Vulkan native FP4 (`E2M1`) cooperative-matrix capability probe and NVIDIA
+  post-Turing `DeviceArch` bucketing**:
+  - Added `ShaderOcpMicroscalingFeatures`
+    (`VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT`) to
+    `crates/infr-vulkan/src/vkext.rs`, `CT_E2M1`
+    (`VK_COMPONENT_TYPE_FLOAT4_E2M1_EXT = 1000672002`) and
+    `select_coopmat_f4_shape` to `crates/infr-vulkan/src/caps.rs`, wired
+    `Capabilities::f4_coopmat` across `infr-core`, `infr-cpu`, `infr-metal`, and
+    `infr-vulkan` (enabling `VK_EXT_shader_ocp_microscaling_types` +
+    `shaderFloat4` on `VkDevice` only when
+    `has_coop_matrix && has_ocp_ext && post_ash.f4 && coopmat_f4.is_some()`),
+    and surfaced `f4cm:y/n` in the Vulkan startup banner.
+  - Separated NVIDIA post-Turing GPUs in `crates/infr-vulkan/src/caps.rs` and
+    `crates/infr-vulkan/src/tuning/mod.rs` into `NvidiaAmpere`
+    (GA100/102/104/106/107), `NvidiaAda` (AD102..AD107), and `NvidiaBlackwell`
+    (GB100/GB20x) by PCI device ID range while keeping `!has_coopmat_ext` →
+    `NvidiaPreTuring` (preserving MX550) and Turing (`warps_per_sm == 32` or
+    Turing PCI IDs) → `NvidiaTuring`, so `table.toml` rows can target individual
+    NVIDIA generations via `match.arch`.
+- **Vulkan tuning parameters `mmv_mrow.wide_out_f_max` and
+  `mmv_mrow.m16_wide_out_f_max` with verified Intel Xe1 and NVIDIA MX550 rows**:
+  exposes `MROW_BANDS`'s previously hardcoded `wide_out_f_max = 8192` ceilings
+  separately for `MROW_BAND` (`m = 5..=8`, `mmv_mrow.wide_out_f_max`, default
+  `8192`) and `MROW16_BAND` (`m = 9..=16`, `mmv_mrow.m16_wide_out_f_max`,
+  default `8192`) so non-coopmat GPUs can keep wide fused `gate+up` projections
+  (`out_f = 12288` on `Bonsai-1.7B`/`Qwen3-1.7B`, `out_f = 13824` on
+  `gemma-3-1b-it`) on `native_mmv_mrow` instead of falling onto 64×64
+  `native_gemm_mmq` at short-turn `pp8`/`pp16` while keeping `8192` as the safe
+  default for untested GPUs. Built-in rows (3-round ABBAAB `8192` → `65536`,
+  `--config` empty, f16 KV, under `agent-lock perf`; `infr tune check` PASS with
+  0 greedy token misses on `gemma-3-1b-it` and `Qwen3-0.6B` on both GPUs):
+  - `intel-xe-lp-anv-integrated-mrow-wide-out-f` (`wide_out_f_max = 65536`,
+    `m16_wide_out_f_max = 65536` on integrated Intel Xe1 under Mesa ANV 26.3.1):
+    15/15 wins across `pp8` and `pp16` — `Ternary-Bonsai-1.7B` `Q2_0_g64` `pp8`
+    47.33 → 95.20 t/s (+101.1%), `pp16` 92.86 → 169.90 t/s (+83.0%), `pp8@8k`
+    25.37 → 34.79 t/s (+37.1%), `pp16@8k` 49.91 → 66.49 t/s (+33.2%);
+    `Ternary-Bonsai-4B` `Q2_0_g64` `pp8` 18.99 → 37.31 t/s (+96.5%), `pp16`
+    37.26 → 69.99 t/s (+87.9%); `Qwen3-1.7B` `Q4_K_M` `pp8` 57.57 → 91.40 t/s
+    (+58.8%), `pp16` 111.26 → 156.57 t/s (+40.7%), `pp8@8k` 28.23 → 34.40 t/s
+    (+21.8%), `pp16@8k` 55.36 → 64.76 t/s (+17.0%); `gemma-3-1b-it` `Q4_K_M`
+    `pp8` 108.96 → 139.15 t/s (+27.7%), `pp16` 220.40 → 268.25 t/s (+21.7%),
+    `pp8@8k` 61.00 → 69.54 t/s (+14.0%), `pp16@8k` 122.75 → 136.02 t/s (+10.8%),
+    `pp8@16k` 45.95 → 50.50 t/s (+9.9%).
+  - `nvidia-mx550-mrow-wide-out-f` (`wide_out_f_max = 65536`, keeping
+    `m16_wide_out_f_max = 8192` on NVIDIA MX550 driver 620.73.04): 5/5 wins on
+    `pp8` — `Ternary-Bonsai-1.7B` `Q2_0_g64` `pp8` 203.26 → 366.06 t/s (+80.1%),
+    `pp8@2k` 162.85 → 258.76 t/s (+58.9%); `gemma-3-1b-it` `Q4_K_M` `pp8` 329.02
+    → 504.77 t/s (+53.4%), `pp8@8k` 158.19 → 188.35 t/s (+19.1%), `pp8@16k`
+    118.93 → 135.06 t/s (+13.6%); `m16_wide_out_f_max` stays at `8192` because
+    `gemma-3-1b-it` regressed at `pp16` (514.05 → 427.58 t/s, -16.8%) and
+    `pp16@8k` (282.56 → 260.51 t/s, -7.8%).
+- **Opt-in `VK_NV_cooperative_matrix2` (`gemm_f8cm.coopmat2`) and
+  `VK_NV_cooperative_vector` (`gemv.coopvec`) Vulkan kernels**:
+  - Added `-DUSE_CM2` builds of `native_gemm_f8cm_q8_0.comp`
+    (`native_gemm_f8cm_cm2_q8_0`, `native_gemm_f8cm_cm2_q8_0_n128`) using
+    `GL_NV_cooperative_matrix2` (`coopMatPerElementNV`) to descale each 16×16
+    accumulator fragment in-register by `srow[rowOff + row]` and `coopMatStore`
+    full interior tiles directly to `c[]` (falling back to `tile16` with
+    subgroup barriers only for partial tail tiles), gated behind
+    `gemm_f8cm.coopmat2` (default `false`) and
+    `caps.f8_coopmat() && caps.coopmat2 && gemm_f8cm.enabled`.
+  - Added `native_gemv_f16_coopvec.comp` (`native_f16_coopvec` and `-DUSE_RES`
+    twin `native_f16_coopvec_res`) using `GL_NV_cooperative_vector`
+    (`coopVecMatMulNV`, `M = 16, K = 32`) for `m = 1` F16 decode GEMV (16
+    outputs per invocation, 64-byte aligned resident-BDA weight addressing),
+    gated behind `gemv.coopvec` (default `false`) and `caps.f16 && caps.coopvec`
+    plus `rows == 1 && in_f % 32 == 0 && out_f % 16 == 0` and 64-byte BDA
+    alignment (unsupported shapes fall through cleanly to `linear_f16` /
+    `linear_res`).
+  - Both kernels are compile-checked with `glslc --target-env=vulkan1.3`,
+    validated with `spirv-val --target-env vulkan1.3`, and ready for testing on
+    NVIDIA Ada/Blackwell hardware.
+- **Opt-in next-gen Vulkan BF16 decode/mrow GEMV variants (`gemv.bf16_dot` and
+  `gemv.subgroup_rotate`) and tuning-table migration for `gemm_bf16cm.enabled` /
+  `gemm_f8cm.enabled`**:
+  - Added `-DUSE_BF16_DOT` builds of `native_gemv_bf16.comp` (`native_bf16_dot`,
+    `native_bf16_dot_res`, `native_mrow_bf16_dot`) using `GL_EXT_bfloat16`
+    native `bf16vec4` BDA loads and `dot(bf16vec4, bf16vec4)` accumulating into
+    `float`, gated behind `gemv.bf16_dot` (default `false`) and
+    `caps.f16 && caps.bf16 && caps.bf16_dot`.
+  - Added `-DUSE_SGROT` builds of `native_gemv_bf16.comp` (`native_bf16_sgrot`,
+    `native_bf16_sgrot_res`, `native_mrow_bf16_sgrot`) replacing `subgroupAdd`
+    with a width-agnostic `GL_KHR_shader_subgroup_rotate` (`subgroupRotate`)
+    butterfly reduction over `gl_SubgroupSize` (8/16/32/64), gated behind
+    `gemv.subgroup_rotate` (default `false`) and `caps.subgroup_rotate`
+    (`gemv.bf16_dot` takes precedence when both are enabled).
+  - Migrated `gemm_bf16cm.enabled` and `gemm_f8cm.enabled` into
+    `crates/infr-vulkan/src/tuning/families.rs` and updated all tuning
+    snapshots.
+- **Vulkan `Q2_0` wide non-coopmat `dp4a` prefill MMQ GEMM (`FMT_Q2_0` in
+  `native_gemm_mmq_wide.comp`)**: adds the 4 `native_gemm_mmq_wide_q2_0_*`
+  (`128x64` / `128x128` × plain / `-DACT_LO`) SPIR-V builds for Bonsai ternary
+  `Q2_0` (18-byte, 64-element blocks with borrow-free SWAR 2-bit unpack), wired
+  into `mmq_wide_ok` (64-element weight offset alignment) and
+  `Recorder::matmul_mmq_wide_at` / `matmul_mmq_wide_lo_at` so non-coopmat GPUs
+  with `gemm.mmq_wide` enabled accelerate `Q2_0` prefill — including fused
+  single-pass `-DACT_LO` when `gemm.mmq_lo` is on (eliminating the two-pass
+  `native_gemm_mmq_q2_0` + `add_scaled` path; 100% bitwise plain parity with
+  64×64 `native_gemm_mmq_q2_0` and `<= 8.57e-8` `-DACT_LO` f64 decomposition
+  error across all 20 builds on both GPUs). Three-round ABBAAB (`gemm.mmq_wide`
+  `off` → `128x64`, `--config` empty, f16 KV, under `agent-lock perf`): NVIDIA
+  MX550 (driver 620.73.04) `Ternary-Bonsai-1.7B` `Q2_0_g64` `pp512` (`r=3`)
+  911.11 → 1,318.80 t/s (+44.7%), `load@2k` (`r=1`) 757.34 → 1,032.94 t/s
+  (+36.4%); Intel Xe1 (Mesa ANV 26.3.1, `gemm.mmq_lo = true`)
+  `Ternary-Bonsai-1.7B` `Q2_0_g64` `pp512` (`r=3`) 226.66 → 407.12 t/s (+79.6%),
+  `load@8k` (`r=1`) 143.34 → 199.21 t/s (+39.0%), `Ternary-Bonsai-4B` `Q2_0_g64`
+  `pp512` (`r=2`) 89.03 → 162.79 t/s (+82.9%), `Ternary-Bonsai-8B` `Q2_0_g64`
+  `pp512` (`r=1`) 49.77 → 91.38 t/s (+83.6%), `Ternary-Bonsai-2.5-27B`
+  `Q2_0_g64` `pp128` (`r=1`) 14.43 → 26.79 t/s (+85.7%), `pp512` (`r=1`) 14.42 →
+  26.28 t/s (+82.3%).
+- **Next-gen Vulkan hardware capability probes (`infr_core::Capabilities` +
+  `infr-vulkan` `vkext.rs` / `lib.rs`)**: probes and enables on `VkDevice` when
+  supported (never chaining unrecognized structs) `shaderBFloat16DotProduct`
+  (`Capabilities::bf16_dot`), `VK_NV_cooperative_matrix2`
+  (`Capabilities::coopmat2`, gated by `check_coopmat2_support` and
+  `has_coop_matrix`), `VK_NV_cooperative_vector` (`Capabilities::coopvec`,
+  enabling `cooperativeVector` only), and `VK_KHR_shader_subgroup_rotate`
+  (`Capabilities::subgroup_rotate`, enabling `shaderSubgroupRotate` only).
+  Surfaces all four in the Vulkan startup banner (`bf16dot:y/n`, `cm2:y/n`,
+  `cvec:y/n`, `sgrot:y/n`).
+- **Vulkan `Q3_K` and `Q2_K` int8 cooperative-matrix prefill GEMM (`FMT_Q3K`,
+  `FMT_Q2K` in `kq_stage.glsl` / `native_gemm_i8cm_kq.comp`)**: adds the 8
+  `native_gemm_i8cm_{q3k,q2k}_{l,m}{,_gfx12}` SPIR-V builds (`Q3_K` 110-byte
+  2-byte-aligned symmetric 256-element superblocks with 6-bit per-16-element
+  scales via `read8` + `join8` + `arena_word4`; `Q2_K` 84-byte word-aligned
+  asymmetric 256-element superblocks with 4-bit per-16-element scales/mins and
+  exact SWAR per-16-element int8 activation sums in `Asum`), wired into
+  `i8cm_kq_choice` (256-element alignment) and `Recorder::matmul_i8cm_kq` (RX
+  7900 XTX, AMD Windows 2.0.353, 3-round ABBAAB on `unsloth/Qwen3-1.7B-GGUF`:
+  `Q3_K_M` `pp512@d0` 6,831.3 → 10,506.8 t/s, +53.8%, `pp512@16k` 2,381.0 →
+  2,707.9 t/s, +13.7%; `Q2_K` `pp512@d0` 6,781.6 → 9,605.1 t/s, +41.6%,
+  `pp512@16k` 2,385.2 → 2,668.2 t/s, +11.9%; both greedy identical).
+- **Vulkan `IQ4_NL` and `IQ4_XS` int8 cooperative-matrix prefill GEMM
+  (`FMT_IQ4_NL`, `FMT_IQ4_XS` in `kq_stage.glsl` / `native_gemm_i8cm_kq.comp`)
+  and `mmv_mw.decode_int8@iq4_xs` (default `true`)**: adds the 8
+  `native_gemm_i8cm_{iq4_nl,iq4_xs}_{l,m}{,_gfx12}` SPIR-V builds using the
+  byte-packed signed int8 LUT `KV_IQ4NL_W` (`IQ4_NL` 18-byte 2-byte-aligned
+  32-element blocks via `read8` + `join8` + `half16`; `IQ4_XS` 136-byte
+  word-aligned 256-element superblocks with 6-bit per-sub-block scales), wired
+  into `i8cm_kq_choice` (32-element alignment for `IQ4_NL`, 256-element for
+  `IQ4_XS`) and `Recorder::matmul_i8cm_kq`; also adds the fused-residual decode
+  builds (`native_mmv_mrow_iq4xs_{m4,o4_m4}_res`) and promotes `iq4_xs` into
+  `mmv_mw.decode_int8` (all 13 formats on by default) so `IQ4_XS` decode and
+  MTP-verify share the unified int8 `native_mmv_mrow` path (RX 7900 XTX, AMD
+  Windows 2.0.353, 3-round ABBAAB on `unsloth/Qwen3-1.7B-GGUF`: `IQ4_NL`
+  `pp512@d0` 6,942.7 → 11,044.8 t/s, +59.1%, `pp512@16k` 2,394.3 → 2,740.1 t/s,
+  +14.4%; `IQ4_XS` `pp512@d0` 6,899.7 → 11,024.4 t/s, +59.8%, `pp512@16k`
+  2,401.0 → 2,742.0 t/s, +14.2%, `tg128@d0` 272.4 → 359.2 t/s, +31.8%,
+  `tg64@16k` 172.3 → 203.1 t/s, +17.9%; `IQ4_XS` greedy identical).
+- **Vulkan `Q8_0`, `Q4_0`, and `Q4_1` int8 cooperative-matrix prefill GEMM
+  (`FMT_Q8_0`, `FMT_Q4_0`, `FMT_Q4_1` in `kq_stage.glsl` /
+  `native_gemm_i8cm_kq.comp`)**: adds the 12
+  `native_gemm_i8cm_{q8_0,q4_0,q4_1}_{l,m}{,_gfx12}` SPIR-V builds (`Q8_0`
+  34-byte and `Q4_0` 18-byte symmetric 2-byte-aligned blocks via `read8` +
+  `join8` + `half16`, with carry-free SWAR `(q - 8)` for `Q4_0`; `Q4_1` 20-byte
+  word-aligned asymmetric blocks with `+m` in `Bmin`); wired into
+  `i8cm_kq_choice` (32-element block alignment with `_l` fallback on odd
+  64-multiples of `k`) and `Recorder::matmul_i8cm_kq` (RX 7900 XTX, AMD Windows
+  2.0.353, 3-round ABBAAB on `unsloth/Qwen3-1.7B-GGUF`: `Q8_0` `pp512@d0`
+  7,364.1 → 12,352.3 t/s, +67.7%, `pp512@16k` 2,436.7 → 2,801.5 t/s, +15.0%;
+  `Q4_0` `pp512@d0` 7,199.8 → 11,883.9 t/s, +65.1%, `pp512@16k` 2,429.7 →
+  2,783.9 t/s, +14.6%; `Q4_1` `pp512@d0` 6,360.4 → 11,285.9 t/s, +77.4%,
+  `pp512@16k` 2,308.4 → 2,760.7 t/s, +19.6%).
+- **Verified integrated AMD RDNA2 (AMD Windows) short-turn Vulkan tuning rows
+  (`amd-proprietary-rdna2-integrated-mrow-int8-small` and
+  `amd-proprietary-rdna2-integrated-attn-depth-short`)**: enables
+  `mmv_mrow.min_elems = 0`, `mmv_mrow.min_m = 2`, `attn_mrows.min_rows = 4`,
+  `attn_mrows.min_kv = 2048`, `attn_flash.min_kv_deep = 1024`, and
+  `attn_nc_fa.gqa_heads = 2` for integrated AMD RDNA2 GPUs under
+  `AMD_PROPRIETARY` (Ryzen 9 9950X3D iGPU, Raphael, 2 CUs, 64 GB DDR5-6000, AMD
+  Windows driver `2.0.353`, 3-round ABBAAB on `unsloth/Qwen3-1.7B-GGUF:Q4_K_M`):
+  `mrow-int8-small` improves `pp2@d0` 11.59 → 73.14 t/s (+531%), `pp4@d0` 35.70
+  → 103.21 t/s (+189%), and `pp8@d0` 23.86 → 42.77 t/s (+79%);
+  `attn-depth-short` on top of `mrow-int8-small` improves `pp4@d4096` 31.80 →
+  47.20 t/s (+48.4%).
+- **Programmatic Vulkan tuning-table audit (`infr tune audit` and
+  `infr_vulkan::tuning::audit_builtin_table`)**: adds `TableAudit`,
+  `RedundantDefault`, `DefaultAuditCandidate`, and `audit_builtin_table()` in
+  `infr-vulkan` to check `table.toml` against the built-in device fixtures for
+  (1) redundant row entries whose removal leaves every matching device with the
+  same resolved value (enforced to be empty in unit tests while preserving
+  legitimate overrides of broader rows), and (2) non-default `(param, value)`
+  pairs set by two or more rows (ignoring per-card measured facts like
+  `device.llc_bytes`) with cross-tier integrated + discrete span detection.
+  Exposed offline via `infr tune audit` (no GPU required).
+- **Vulkan tuning parameter `submit.ubatch_rows` (`16..=4096`) and Intel Xe1 row
+  (`intel-xe-lp-anv-integrated-submit-ubatch-rows`)**: exposes the backend's
+  default prefill chunk height through `crates/infr-vulkan/src/tuning/` via
+  `Capabilities::default_ubatch` (conservatively merged across multi-GPU ranks
+  in `multi::merge_conservative`; explicit `device.ubatch` / `INFR_UBATCH` /
+  `--ubatch` and adaptive VRAM placement clamps still apply on top). Generic
+  defaults keep `1024` on discrete GPUs and
+  `infr_core::integrated_ubatch_rows(compute_units)` (`128` at `<= 2` CU or
+  unknown) on integrated GPUs. Verified row
+  `intel-xe-lp-anv-integrated-submit-ubatch-rows` sets `256` on integrated Intel
+  Xe1 under Mesa ANV (3 alternated rounds, round 2 flipped, `--config <empty>`,
+  `u=128` → `u=256`): `Qwen3-0.6B-Q4_K_M` `pp512` 802.2 → 928.8 t/s (+15.8%),
+  `pp8192` 261.3 → 274.2 t/s (+4.9%); `Qwen3-1.7B-Q4_K_M` `pp512` 353.1 → 364.2
+  t/s (+3.1%), `pp4096` 248.4 → 256.1 t/s (+3.1%); `gemma-3-1b-it-Q4_K_M`
+  `pp512` 606.2 → 679.5 t/s (+12.1%), `pp8192` 481.1 → 573.4 t/s (+19.2%).
+- **Wide non-coopmat `dp4a` prefill MMQ GEMM (`native_gemm_mmq_wide.comp`,
+  tuning parameters `gemm.mmq_wide` and `gemm.mmq_wide_min_m`)**: adds 16
+  register-cached, bank-conflict-free, resident-BDA SPIR-V builds (`Q4_K`,
+  `Q6_K`, `Q5_0`, `Q8_0` × `128x64` / `128x128` × plain / `-DACT_LO`, using
+  non-saturating `dotPacked4x8EXT`, transposed `Bs[16 * BN]`, `uvec4` activation
+  streaming, and 100% bitwise parity with the 64×64 MMQ kernels across all 16
+  builds). Enabled at `128x64` (`gemm.mmq_wide_min_m = 65`) via verified rows on
+  NVIDIA MX550 (`nvidia-mx550-gemm-mmq-wide`) and integrated Intel Xe1 under
+  Mesa ANV (`intel-xe-lp-anv-integrated-gemm-mmq-wide`). Three alternated rounds
+  each (`off` → `128x64`): MX550 `Qwen3-0.6B` `pp128` 1,480.2 → 2,882.2 t/s
+  (+94.7%), `pp512` 1,393.0 → 2,730.9 t/s (+96.0%, surpassing `llama.cpp`'s
+  2,634 t/s), `pp4096` 547.4 → 599.7 t/s (+9.6%), `gemma-3-1b-it` `pp512`
+  1,025.1 → 1,945.5 t/s (+89.8%, surpassing `llama.cpp`'s 1,865 t/s), `pp8192`
+  (`INFR_SUBMIT_DISPATCHES=128`) 924.8 → 1,228.7 t/s (+32.9%); Intel Xe1
+  (`gemm.mmq_lo = true`) `Qwen3-0.6B` `pp128` 878.6 → 895.5 t/s (+1.9%), `pp512`
+  789.8 → 802.9 t/s (+1.7%), `pp8192` 259.7 → 260.9 t/s (+0.5%), `Qwen3-1.7B`
+  `pp512` 304.4 → 352.9 t/s (+15.9%), `pp4096` 223.0 → 248.3 t/s (+11.3%),
+  `gemma-3-1b-it` `pp512` 576.1 → 603.0 t/s (+4.7%), `pp8192` 461.7 → 480.9 t/s
+  (+4.2%); `infr tune check` passes every configuration and greedy check on both
+  GPUs (4/4 runs, 0 token misses).
+- **Vulkan 1-warp fp32 K-quant decode GEMV (`native_gemv_kq_warp.comp`,
+  `native_gemv_kq_warp_mrow.comp`, tuning parameters `gemv.kq_warp` and
+  `gemv.kq_warp_rows`)**: adds a 32-lane, zero-barrier (at 1 subgroup per
+  workgroup, with SIMD8/SIMD16 fallback), low-register fp32 `Q4_K`/`Q6_K` decode
+  GEMV (with hoisted multi-row weight loads, branchless `NW2` `Q6_K` loads, and
+  explicit `fma()` under `precise`) and its bit-identical multi-row MTP-verify
+  twin (`NR` ∈ {2, 4}, default 2), enabled via verified rows on NVIDIA MX550
+  (`nvidia-mx550-gemv-kq-warp`) and integrated Intel Xe1 under Mesa ANV
+  (`intel-xe-lp-anv-integrated-gemv-kq-warp`). Three alternated rounds each
+  (`gemv.kq_warp` false → true): MX550 `Qwen3-0.6B` `tg128` 107.5 → 131.8 t/s
+  (+22.6%), `tg64@d4096` 69.2 → 78.7 t/s (+13.8%), `gemma-3-1b-it` `tg128` 76.8
+  → 81.8 t/s (+6.6%), `tg64@d4096` 73.3 → 77.6 t/s (+5.8%), `tg256@d8192` 71.7 →
+  75.8 t/s (+5.7%); Intel Xe1 `Qwen3-0.6B` `tg128` 35.0 → 43.5 t/s (+24.3%),
+  `tg64@d4096` 19.4 → 22.5 t/s (+15.6%), `tg256@d8192` 13.2 → 14.8 t/s (+12.1%),
+  `Qwen3-1.7B` `tg128` 15.3 → 16.6 t/s (+8.5%), `tg64@d4096` 11.3 → 12.1 t/s
+  (+7.4%), `gemma-3-1b-it` `tg128` 20.3 → 21.2 t/s (+4.4%); `infr tune check`
+  passes every configuration and greedy check on both GPUs (0 token misses).
+- **Vulkan `Q2_0` int8 cooperative-matrix prefill GEMM (`FMT_Q2_0` in
+  `kq_stage.glsl` / `native_gemm_i8cm_kq.comp`)**: adds the 4
+  `native_gemm_i8cm_q2_0_{l,m}{,_gfx12}` SPIR-V builds using 2-byte-aligned word
+  loads (`arena_word` + `half16`) for 18-byte 64-element Bonsai ternary blocks,
+  carry-free SWAR `(q - 1)` signed int8 unpack, and symmetric (no-`Asum`/`Bmin`)
+  scale accumulation; wired into `i8cm_kq_choice` (64-element block alignment
+  with `_l` fallback on odd 64-multiples of `k`) and `Recorder::matmul_i8cm_kq`
+  (RX 7900 XTX, AMD Windows, 3-round ABBAAB: Bonsai 1.7B `pp512@d0` 6,661.2 →
+  12,424.5 t/s, +87%, `pp512@16k` 2,341.3 → 2,802.2 t/s, +20%; Bonsai 8B
+  `pp512@d0` 1,954.4 → 3,431.7 t/s, +76%, `pp512@16k` 797.1 → 997.5 t/s, +25%;
+  Bonsai 2.5-27B `pp512@d0` 556.7 → 966.2 t/s, +74%, `pp512@16k` 463.5 → 729.8
+  t/s, +57%; greedy output identical).
+- **Vulkan `Q2_0` int8 `dp4a` decode & multi-row GEMV (`FMT_Q2_0` in
+  `native_mmv_mrow.comp`, tuning qualifier `mmv_mw.decode_int8@q2_0`)**: adds
+  the 7 `native_mmv_mrow_q2_0*` SPIR-V builds (`base`, `_m4`, `_o4`, `_o4_m4`,
+  `_m4_res`, `_o4_m4_res`, `_m16`) using unaligned `ru32u` loads for the 18-byte
+  64-element Bonsai ternary blocks and borrow-free SWAR `(q - 1)` int8 unpack
+  into `dp4a`, wired into `mmv_mrow` / `mmv_mw_choice` with
+  `mmv_mw.decode_int8@q2_0` enabled by default on devices with packed int8 dot
+  (RX 7900 XTX, AMD Windows, 3-round ABBAAB: Bonsai 1.7B `tg128` 365.6 → 575.9
+  t/s, +58%, `tg64@16k` 205.6 → 257.6 t/s, +25%; Bonsai 8B `tg128` 99.0 → 239.0
+  t/s, +141%, `tg64@16k` 76.1 → 138.6 t/s, +82%; Bonsai 2.5-27B `tg128` 27.9 →
+  69.6 t/s, +150%; greedy output identical).
+- **GQA-folded coopmat flash prefill (`attn_flash_own_fold{,_bm32,_bm16}`,
+  tuning parameter `attn_flash.gqa_fold`)**: on flash-admitted small-m GQA
+  prefill calls at depth (`rows * nkv >= 64` per `FLASH_MIN_HEAD_ROWS`,
+  `rows < 64`, `kv_len >= 8192`, bound f16 `hd == 128` with warp enabled), folds
+  the `g = nh/nkv` query heads of each KV head into consecutive tile rows so a
+  handful of tokens fill a 16-, 32- or 64-row tile, raises the split-K count up
+  to 32 (`FLASH_FOLD_MAX_SPLITS`) to refill the shrunken grid across the
+  device's compute units, and sizes the `flash_po` / `flash_pm` / `flash_pl`
+  partials scratch for the resolved split count. Shapes below
+  `FLASH_MIN_HEAD_ROWS` stay on `attn_partial`. Takes precedence over
+  `attn_flash.sg_rows` and `attn_flash.row_own` where the fold activates while
+  keeping unfolded prefill on those builds; also wires `bm16` selection into
+  `flash_bm` for small (`n <= 16`) `attn_flash_own` prefills. Enabled by default
+  for discrete AMD RDNA3 under AMD Windows via
+  **`amd-proprietary-rdna3-flash-gqa-fold`** (RX 7900 XTX, driver `2.0.353`,
+  3-round ABBAAB medians over `attn_flash_sg`: Qwen3-0.6B pp8/pp16@d16k 219.3 →
+  658.8 / 414.6 → 712.9 t/s, +200.4% / +72.0%; pp8/pp16@d32k 115.5 → 418.3 /
+  229.2 → 418.7, +262.2% / +82.7%; Qwen3-1.7B pp8/pp16@d16k 198.9 → 550.8 /
+  381.1 → 687.9, +176.9% / +80.5%; pp8/pp16@d32k 109.3 → 373.8 / 213.2 → 402.6,
+  +242.0% / +88.8%; Qwen3-8B pp8/pp16@d32k 67.7 → 131.7 / 132.2 → 206.9, +94.5%
+  / +56.5%; pp32000 910.9 → 912.0, +0.1%; Qwen3-30B-A3B pp16@d16k 170.3 → 234.3,
+  +37.6%).
+- **Subgroup-owned coopmat flash prefill (`attn_flash_sg`, tuning parameter
+  `attn_flash.sg_rows`)** and shared softmax include
+  **`attn_flash_softmax.glsl`**: each of a workgroup's four subgroups owns 16
+  query rows outright (O in loop-carried accumulators, a 4 KB per-subgroup S/P
+  slab, 16 KB shared memory, no workgroup barrier in the key loop). Takes
+  precedence over `attn_flash.row_own` and `attn_flash_warp` on the bound f16
+  `hd == 128` path when enabled; devices without compute subgroup shuffle and
+  vote keep it off and note why in the tuning report. All coopmat flash prefill
+  kernels (`attn_flash`, `attn_flash_partial`, `attn_flash_warp`,
+  `attn_flash_own`, `attn_flash_reg`, `attn_flash_sg`, `attn_flash_combine`) now
+  share `attn_flash_softmax.glsl`, with `precise float fs_s` (`NoContraction`)
+  so compilers do not contract `raw * scale - fs_rmax` differently between
+  register-held and shared-memory scores; `attn_flash_sg_matches_warp_bitwise`
+  verifies bit identity against `attn_flash_warp`, `attn_flash_warp_bm32` and
+  `attn_flash_own`. Enabled by default via two built-in rows:
+  - `radv-rdna4-flash-sg-rows` (AMD RDNA4 under RADV, RX 9060 XT Mesa 25.3.5,
+    `attn_flash_warp_bm32` → `attn_flash_sg`, 3-round means): Qwen3-1.7B Q4_K_M
+    pp512 6160.2 → 6388.0 t/s at d0 (+3.7%), 3958.7 → 5562.7 at d8192 (+40.5%),
+    1531.9 → 2214.3 at d32768 (+44.5%); Qwen3-8B Q4_K_M pp512 1894.4 → 1921.1 at
+    d0 (+1.4%), 1128.1 → 1451.3 at d8192 (+28.7%), 530.8 → 775.3 at d32768
+    (+46.0%).
+  - `amd-proprietary-rdna3-flash-sg-rows` (discrete AMD RDNA3 under AMD Windows
+    driver 2.0.353, RX 7900 XTX, `attn_flash_own_bm32` → `attn_flash_sg`,
+    3-round ABBAAB means): Qwen3-1.7B Q4_K_M pp512 11176.71 → 10681.30 t/s at d0
+    (-4.4% shallow trade-off), 2346.64 → 2733.86 at d16384 (+16.5%), 1288.10 →
+    1521.10 at d32768 (+18.1%), pp8@d32768 108.42 → 111.88 (+3.2%), pp16@d32768
+    212.87 → 212.62 (-0.1%); Qwen3-8B Q6_K pp512 2710.82 → 2701.02 at d0
+    (-0.4%), 835.84 → 919.09 at d16384 (+10.0%), 500.29 → 541.98 at d32768
+    (+8.3%), pp32000 888.49 → 913.75 (+2.8%), pp8@d32768 53.36 → 67.60 (+26.7%),
+    pp16@d32768 105.44 → 132.10 (+25.3%); per-op Qwen3-1.7B pp512@d32768 flash
+    time 12.9 → 10.7 ms/dispatch (361.4 → 299.3 ms over 28, -17.2%).
+- **`infr_vulkan::VulkanBackend::promote_moe_layer`** moves one paged MoE
+  layer's expert banks into resident `Weights` buffers and aliases the layer's
+  placeholder bindings to them, so the resident `MoeFfn` arm runs for a layer
+  the pager had been serving. It is atomic with respect to the pager: every bank
+  is allocated and filled before any alias is installed or registration removed,
+  so a refused allocation leaves the layer registered and paged exactly as
+  before. A promoted run is bit-identical to a resident one, and decode replay
+  is refused once any alias exists (a recording bakes the bound handles, which
+  do not move). **Nothing calls it yet** — plan 14's policy slice is what
+  promotes: until then it is the mechanism, exercised by its own test.
+- **Ladder-valued tuning parameters**: a parameter may now be `auto` (its
+  built-in ladder), a fixed number, or a ladder written
+  `value@threshold;value@threshold;…` (a threshold is a multiple of the
+  parameter's unit, up to three decimals; the first threshold is 0 and they
+  ascend). A ladder is a string value, so a tuning-table row, the tuning file,
+  config, `INFR_TUNE` and `--set` carry it, it parses to one canonical spelling,
+  and the tuning hash covers that spelling. The generic mechanism is
+  `tuning::ladder` (`Schedule`, `Ty::Schedule`), documented in `docs/config.md`
+  ("Ladder values") and `docs/plan/10-tunable-kernels.md` §3.7.
+  `attn_split.decode_gqa_heads` is the first adopter (see Changed).
+- **Tuning parameter `device.llc_bytes`: the GPU's last-level cache size**, in
+  bytes (0 = not known), for the Vulkan choices that size their work by it (plan
+  26; S2's decode grouping below reads it). A setting
+  (`INFR_TUNE=device.llc_bytes=<bytes>`) wins; else a device row with the card's
+  published figure, under the AMD Windows driver and RADV: the RX 7900 XTX's 96
+  MiB and the RX 9060 XT's 32 MiB (`amd-proprietary-rx7900xtx-llc`,
+  `radv-rx7900xtx-llc`, `amd-proprietary-rx9060xt-llc`, `radv-rx9060xt-llc`);
+  else a measurement: a read-bandwidth sweep over buffers from 64 KiB to 1 GiB,
+  which takes the size where the rate falls halfway from the last cache level's
+  to the memory's. A setting or row resolves at device open; the measurement is
+  settled the first time the figure is read (`VulkanBackend::llc`, new), so an
+  open never sweeps, and, when the sweep found a positive drop and read up to
+  its fixed size limits (not cut short by the memory free at the time), is kept
+  beside the pipeline cache (`vk-llc-<vendor>-<device>-<name-hash>.bin` in the
+  infr cache directory; delete it to measure again;
+  `kernels.vulkan.pipeline_cache_disk = false` turns it off too). With the rows
+  bypassed, under the AMD Windows driver, it found 98.7 to 100.5 MiB on the RX
+  7900 XTX over five runs (about 3,330 GB/s in cache and 845 GB/s from memory,
+  0.08 to 0.47 s a sweep) and 0.33 to 0.41 MiB on the Raphael iGPU over six (192
+  and 63 GB/s, about 1 s). `infr tune show` settles the figure, measuring it if
+  needed (`VulkanBackend::tuning_report_measured`, new), and prints it with its
+  source. The tuning hash leaves a measured figure out, so it changes only on
+  the devices whose rows give the figure (the RX 7900 XTX and RX 9060 XT).
+- **`infr devices` prints each device's last-level cache figure** and where it
+  came from (a setting, a row or the kept measurement), without opening the
+  device; a device with none reads `not measured yet`.
+
+- **Tuning parameter `attn_split.decode_gqa_heads` (1, 2 or 4)**: one Vulkan
+  decode split-K attention workgroup takes that many query heads of one KV head
+  (the new `attn_decode_g2` and `attn_decode_g4` builds, and their replay
+  twins), so each K and V row it loads serves them all instead of being loaded
+  once per query head. Head dim 128 without a sliding window; the output is
+  bit-identical to 1. Default: 1, and 2 under the AMD Windows driver on discrete
+  AMD RDNA3 and integrated RDNA2 (table rows
+  `amd-proprietary-rdna3-decode-gqa2`,
+  `amd-proprietary-rdna2-integrated-decode-gqa2`): on the RX 7900 XTX, Qwen3-8B
+  Q6_K tg64 at depth 32768 goes from 47.4 to 58.9 t/s (`attn_decode` 353 to 234
+  µs a layer), level at depth 8192 and within 1% at depth 0; Qwen3-1.7B is level
+  at depth and about 1% slower at depth 0. On the Raphael integrated GPU
+  Qwen3-1.7B at depth 8192 goes from 11.5 to 12.3 t/s. Also 2 on an integrated
+  Intel Xe1 GPU under Mesa ANV and on the NVIDIA MX550 (table rows
+  `intel-xe-lp-anv-integrated-decode-gqa2`, `nvidia-mx550-decode-gqa2`). On the
+  Xe1, Qwen3-0.6B Q4_K_M tg64 goes from 3.6 to 5.1 t/s at depth 32768 and from
+  8.2 to 9.1 at depth 16384, and Qwen3-1.7B from 6.6 to 7.1 at depth 16384. The
+  cost is shallow: 2.7% (Qwen3-0.6B) and 1.9% (Qwen3-1.7B) slower at depth 0,
+  1.7% at depth 4096. On the MX550, Qwen3-0.6B goes from 67.1 to 69.4 t/s at
+  depth 4096, the deepest that card holds, and is 1.1% slower at depth 0
+  (`docs/perf/vulkan-long-context.md`). `Recorder::attn_split_replay_gqa_heads`
+  gives the heads per workgroup a replay pass takes.
+- **`infr bench --workload text` and `--workload text:FILE`**: prefill, and fill
+  the depth, from real text, and decode the model's own greedy tokens, as a real
+  session does, for MoE figures that route like real use. `text` is a built-in
+  text, the GPU tolerance gate's frozen deep-context prompt
+  (`crates/infr-llama/tests/fixtures/deep_context.txt`, infr's own docs and
+  code, embedded as `infr_llama::BENCH_TEXT_BUILTIN`). A text shorter than the
+  run feeds is refused with its token count, never repeated. In the library:
+  `infr_llama::BenchWorkload` and `SeamModel::bench_text`.
+- **Tuning parameter `gemm.kq_fma_split_k`**: whether the Vulkan fp32 K-quant
+  prefill GEMM (`gemm.kq_fma`) may split its k range across workgroups. Default:
+  on for every device, so nothing changes unless it is set. Off, every shape
+  runs one slice, which changes the last bits. On the NVIDIA MX550 with
+  Qwen3-0.6B, one slice measured about 8% faster at pp512, took longer to reach
+  the card's slow mode at pp2048 (B-MX550-SLOW-MODE), and kept every
+  `infr tune check` row passing (`docs/config.md`).
+- **The op-math report** (`docs/gpu-tolerance.md`, "The op-math report"): for
+  every Vulkan run the tolerance gate scores, which data type each phase's
+  Linear and attention dispatches computed in (F32, F16 operand, BF16 operand,
+  Int8 with its activation quantizer, FP8), the KV cache formats read and
+  written, the phase's effective class (the coarsest it ran) and whether its
+  Linears mixed classes. The Vulkan backend marks each dispatch where it chooses
+  the kernel, with its data type or as doing no arithmetic, and reports a
+  dispatch carrying neither as untagged rather than as one without arithmetic.
+  New: `infr_core::op_math`, `VulkanBackend::record_op_math` and
+  `VulkanBackend::op_math`, and `Backend::op_phase` (a provided method, a no-op
+  by default), which the runner calls before the batched prefill and before the
+  per-token forwards. The gate logs each run's report, and `infr tune check`
+  prints an `op math` line per phase under each configuration and adds an
+  `op_math` object per configuration to `--json`. Report only: no bound, row or
+  verdict changes.
+
+- **A deep-context tolerance check**: the `gpu_deep_tolerance_*` tests (ignored,
+  opt-in, outside the GPU gate's `test(gpu_seam)` filter; select them with
+  `-E 'test(gpu_deep_tolerance)'`) score Qwen3-0.6B, gemma-3-1b and Qwen3.5-0.8B
+  on a prompt `DEEP_DEPTH` tokens deep against the CPU reference: the last
+  `DEEP_TAIL` prefill rows and the decode after them, where attention reads a
+  cache that deep, held to new rows (`infr_llama::tolerance::DEEP_TABLE`,
+  `lookup_in`, `gate::deep_runs_for`) without touching the short prompts' rows.
+  The prompt is a frozen in-tree text, `tests/fixtures/deep_context.txt`. Before
+  computing a reference it skips, saying why, a model the host cannot hold at
+  that depth or one whose runs the device grants less KV context than the depth
+  asks for (`SeamModel::forced_ctx_vulkan`, `infr_llama::seam::forced_want_ctx`,
+  `gate::capacity_verdict`). A change to the attention kernels, the KV formats
+  or paths, or the chunked prefill runs them on the devices it reaches
+  (`docs/gpu-tolerance.md`, "At depth"). `measure_gpu_tolerance` measures at any
+  depth with `INFR_TOL_DEPTH`. The reference cache's key now holds a prompt and
+  the tokens forced along it as a length and a SHA-256 of their ids, not the ids
+  themselves, so a deep prompt's entry fits the envelope's key limit; existing
+  entries go cold once.
+- **`kernels.cpu.packed_tile`** (no env twin; `4`, `6` or `8`, any other value a
+  config error at load): the token tile of the packed AVX-512 VNNI GEMM (Q4_K,
+  Q5_K, Q6_K prefill `Op::Linear`, MoE expert GEMMs and router), how many tokens
+  one pass over a packed 8-row weight group feeds. Unset it is eight (see
+  Changed). Every width gives the same bits. `RUST_LOG=infr_cpu=debug`'s
+  `cpu prefill blocks:` line now names the tile.
+- **Tuning parameter `attn_nc_fa.gqa_heads`: GQA-shared tiles in the Vulkan
+  non-coopmat flash prefill attention.** At 2 or 4, one `attn_nc_fa` workgroup
+  takes 16 or 8 query rows (8 or 4 at head dim 512) of each of 2 or 4 heads that
+  share a KV head (the new `_g2` and `_g4` builds of `attn_nc_fa_hd128`,
+  `_hd256`, `_hd512` and their `_pvfull` twins), so each K/V block it stages
+  serves that many heads instead of one. The output is bit-identical to the
+  one-head tiles. A layer whose heads per KV head the value does not divide
+  takes the largest of 2 and 1 that does. Default 1 on every device; no table
+  row turns it on. It measured no gain at a shallow, an 8K and a 32K context
+  (`attention_prefill_nc_fa_bench`): within about 1% of 1 on the Raphael iGPU
+  and within about 4% on the RX 9060 XT, both under RADV (3 and 6 alternated
+  runs per value), nor end to end on an Intel Xe1 or an NVIDIA MX550
+  (`infr bench` pp512 and tg64, 2 against 1; `docs/backlog.md`
+  B-LONG-CONTEXT-AUDIT).
+- **A microbenchmark of the Vulkan non-coopmat flash prefill attention.** The
+  ignored test `attention_prefill_nc_fa_bench` (`crates/infr-vulkan`) times
+  `attn_nc_fa` on Qwen3-1.7B-, Qwen3-8B- and windowed Gemma-shaped heads at a
+  shallow, an 8K and a 32K context, and prints the milliseconds per dispatch
+  (recording, submit and the fence wait included), GFLOP/s over all keys and
+  over the live keys, and the live rate as a fraction of an estimated fp32 peak
+  (compute units × 64 lanes × 2 × the highest shader clock amdgpu lists; "peak
+  unknown" where that cannot be read).
+- **`kernels.cpu.moe_blocking` and `kernels.cpu.moe_largest_first`**, both off
+  by default (no env twins). With `moe_blocking` the prefill `Op::MoeFfn` expert
+  GEMMs take the prefill cache blocking (`prefill_rows`, `prefill_tokens`) per
+  bucket of tokens routed to one expert, on the packed AVX-512 VNNI GEMM, the
+  cached Q4_K pack and the decode-once kernels; with `moe_largest_first` their
+  tasks are claimed largest bucket first instead of in expert order. Both give
+  the same bits. On a Ryzen 9 9950X3D the blocking gained up to +3.5% on
+  `infr bench`'s old prompt, which sent nearly every token to one expert (see
+  Changed), with AVX2 forced, but stayed within ±1% on real-text prefill of
+  Qwen3-30B-A3B and ERNIE-4.5-21B-A3B, and largest-first lost about 3% on real
+  text against at most +1.2% on the old bench prompt, so both are off and kept
+  for other CPUs to try (`docs/perf/cpu.md`, "MoE expert GEMMs").
+  `CpuBackend::moe_blocked_tasks` counts the tasks that ran blocked.
+  `infr_core::config::CpuCfg` gains the two public fields (see Breaking).
+- **Two tuning fixtures and a `tested` field.** `raphael-igpu-radv` (the Ryzen
+  RDNA2 iGPU under Mesa RADV) and `rx9060xt-amdwin` (the RX 9060 XT under the
+  AMD Windows driver) are measured fixtures with snapshots, and every fixture in
+  `fixtures.toml` now says whether its class is `tested` (`maintainer`,
+  `contributor` or `no`).
+
+### Changed
+
+- **Optimized `FMT_IQ4XS` and `FMT_IQ4NL` in `native_mmv_mrow.comp` with an LDS
+  codebook LUT and fused header loads**:
+  - Staged the 16-entry `KV_IQ4NL` codebook once per workgroup into
+    `shared uint iq4_lut[16]` (16 distinct 4-byte LDS slots, avoiding bank
+    conflicts) before any early return, replacing 32× per-sub-block 4-way
+    register-select + `bitfieldExtract` cascades with direct LDS table gathers.
+  - Replaced `FMT_IQ4XS`'s 3 scalar BDA header loads (`ru16(bd)`,
+    `ru16(bd + 2u)`, `rb(...)`) with a single aligned 64-bit `NW2(bd >> 2u)`
+    load, and replaced `FMT_IQ4NL`'s `ru16(bd)` with a single `NW(bd >> 2u)`
+    halfword extract. Output is bit-identical to the prior decoder.
+  - Measured on RX 7900 XTX (`Vulkan0`, `AMD_PROPRIETARY`, `r=3`, empty config):
+    `Qwen3-1.7B-IQ4_XS` `tg128` 358.2 → 460.7 t/s (+28.6%), `pp4@d4096` 796.0 →
+    900.2 t/s (+13.1%); `Qwen3-1.7B-IQ4_NL` `tg128` 361.0 → 429.4 t/s (+18.9%),
+    `pp4@d4096` 815.0 → 879.4 t/s (+7.9%).
+
+- **Eliminated the dedicated `Qs` shared-memory slab in GQA-folded
+  `attn_flash_own` (`attn_flash_own_fold{,_bm32,_bm16}`) and aligned
+  `AttnSplit::fold_count` to `compute_units`**:
+  - `attn_flash_own.comp` (`-DGQA_FOLD`) now stages `Q` in `BN`-column (64-col)
+    passes through `Ps[BM * BN]` before the KV loop instead of allocating
+    `shared float16_t Qs[BM * HD]`, lowering `FLASH_OWN_FOLD_SHARED_PER_ROW`
+    from `844` to `588` bytes/row (matching the unfolded `attn_flash_own` build:
+    `BM=64` 54,016 → 37,632 B, `BM=32` 27,008 → 18,816 B, `BM=16` 13,504 → 9,408
+    B). Output is bit-identical to the prior folded staging (all 6 ignored
+    flash/fold GPU parity tests pass on RX 7900 XTX under
+    `VK_LAYER_KHRONOS_validation`).
+  - `AttnSplit::fold_count` now caps at `max(2, 2 * compute_units / base_wg)`
+    and snaps down to a whole CU-wave multiple
+    (`compute_units / gcd(base_wg, compute_units)`) when one fits, eliminating
+    33% partial tail waves and excess `attn_flash_combine` traffic (e.g., on
+    96-CU RDNA3: `base_wg = 8` selects 24 splits = 192 WGs instead of 32 splits
+    = 256 WGs; `base_wg = 16` selects 12 splits = 192 WGs).
+  - Measured on RX 7900 XTX (`Vulkan0`, `AMD_PROPRIETARY`, `Qwen3-1.7B-Q4_K_M`,
+    `--ctx 34000 -r 2`): `pp16@32k` 596.9 t/s (592.0–601.7), `pp8@32k` 356.8 t/s
+    (356.8–356.9), `pp16@16k` 918.6 t/s (912.3–924.9), `pp32768` (`load@32k`)
+    2,794.7 t/s (2,791.2–2,798.1).
+
+- **`mmv_mrow.wide_out_f_max` and `mmv_mrow.m16_wide_out_f_max` now default to
+  `65536` across all Vulkan devices, and `gemm.mmq_wide = "128x64"` enabled on
+  integrated AMD RDNA2 under `AMD_PROPRIETARY`**:
+  - `mmv_mrow.wide_out_f_max = 65536`: wins across all 4 measured hardware
+    classes — RX 7900 XTX (`Qwen3-1.7B Q4_K_M` `pp8` 1,597.3 → 1,908.5 t/s,
+    +19.5%), Ryzen 9 9950X3D Raphael iGPU (`Qwen3-1.7B Q4_K_M` `pp8` 42.8 →
+    126.4 t/s, +195.3%; `Ternary-Bonsai-1.7B Q2_0_g64` `pp8` 38.8 → 133.8 t/s,
+    +244.8%), Intel Xe1 ANV (+27.7% to +101.1%), and NVIDIA MX550 (+53.4% to
+    +80.1%).
+  - `mmv_mrow.m16_wide_out_f_max = 65536`: wins across 3 of 4 measured hardware
+    classes — RX 7900 XTX (`Qwen3-1.7B Q4_K_M` `pp16` 2,201.5 → 2,640.8 t/s,
+    +20.0%; `pp16@32k` flat within spread 409.0 → 400.4 t/s), Raphael iGPU
+    (`Qwen3-1.7B Q4_K_M` `pp16` 70.2 → 112.0 t/s, +59.5%), and Intel Xe1 ANV
+    (+21.7% to +87.9%). Removes the now-redundant
+    `intel-xe-lp-anv-integrated-mrow-wide-out-f` row from `table.toml`, and
+    updates `nvidia-mx550-mrow-wide-out-f` to drop `"mmv_mrow.wide_out_f_max"`
+    (now default) and explicitly opt out `"mmv_mrow.m16_wide_out_f_max" = 8192`
+    where `gemma-3-1b-it` `pp16` regressed -16.8% / `pp16@8k` -7.8% on MX550.
+  - `amd-proprietary-rdna2-integrated-mmq-wide` (`gemm.mmq_wide = "128x64"` on
+    integrated AMD RDNA2 under `AMD_PROPRIETARY`):
+    `Ternary-Bonsai-1.7B Q2_0_g64` `pp512` 154.7 → 226.0 t/s (+46.1%),
+    `Qwen3-1.7B Q4_K_M` `pp512` 211.5 → 211.3 t/s (-0.1%, flat).
+- **`mmv_mrow.q4k_packed_meta` now defaults to `true` and `attn_nc_fa.gqa_heads`
+  now defaults to `2` across all Vulkan devices** (promoted from per-device rows
+  in `crates/infr-vulkan/src/tuning/families.rs` after proving bit-identical
+  across all tested hardware tiers):
+  - `mmv_mrow.q4k_packed_meta = true`: bit-identical
+    (`packed_metadata_matches_scalar_exact` passes on RX 7900 XTX, Raphael iGPU,
+    and NVIDIA MX550; 100% bit-identical packed vs scalar on Intel Xe1), with
+    wins on Raphael iGPU (+5.7% to +20.7% AMD Windows, +14.4% to +24.8% RADV)
+    and 3-round ABBAAB wins on Intel Xe1 (`Qwen3-0.6B` `pp2` 90.04 → 93.99 t/s
+    +4.39%, `pp4` 156.57 → 168.10 +7.36%, `pp8` 193.55 → 200.65 +3.67%, `pp4@4k`
+    45.47 → 46.27 +1.76%, `Qwen3-1.7B` `pp4` 66.71 → 71.13 +6.63%, `0.6B`
+    `tg128` `kq_warp=false` 35.14 → 35.36 +0.63%) and NVIDIA MX550 (`Qwen3-0.6B`
+    `pp2` 298.87 → 314.75 +5.31%, `pp8` 736.55 → 774.74 +5.18%, flat on `pp4` /
+    `pp4@4k` / `tg128`), and flat on RX 7900 XTX. Removes the two now-redundant
+    rows `amd-proprietary-rdna2-integrated-q4k-packed-meta` and
+    `radv-rdna2-integrated-q4k-packed-meta` from `table.toml`.
+  - `attn_nc_fa.gqa_heads = 2`: bit-identical
+    (`attention_prefill_nc_fa_gqa_is_bit_identical`), proven across all three
+    measured non-coopmat hardware classes (Intel Xe1 ANV, AMD Raphael iGPU AMD
+    Windows, and NVIDIA MX550). Removes the redundant
+    `"attn_nc_fa.gqa_heads" = 2` entries from
+    `intel-xe-lp-anv-integrated-attn-depth-short`,
+    `amd-proprietary-rdna2-integrated-attn-depth-short`, and
+    `nvidia-mx550-attn-depth-short` in `table.toml`.
+- **Coalesced `uvec4` Vulkan BF16 decode and multi-row GEMV (`native_bf16`,
+  `native_bf16_res`, `native_mrow_bf16`, `linear_bf16`) and vectorized
+  `FMT_BF16` decode**: replaces the generic `native_gemv`/`native_gemv_mrow`
+  BF16 builds (whose `FMT_BF16::dqblk` issued 32 `ru16` calls = 64 scalar BDA
+  `NW` loads per 32-element sub-block with a 64-byte per-lane stride, and whose
+  `native_gemv` used a 6-barrier shared-memory reduction tree while
+  `native_gemv_mrow` already used subgroup reduction) with a dedicated coalesced
+  16-byte `uvec4` (8 BF16 elements per load) 2x-unrolled subgroup-reduced shader
+  (`crates/infr-vulkan/shaders/native_gemv_bf16.comp`), upgrades
+  `linear_bf16.comp` with the same coalesced `uvec4` fast path for
+  `in_f % 8 == 0` (keeping its scalar fallback for `in_f % 8 != 0`), and
+  vectorizes `FMT_BF16` in `native_decode.glsl` (`dq` -> single `NW()` load,
+  `dqblk` -> 4 `rw4()` `global_load_b128` loads). On RX 7900 XTX (`Vulkan0`),
+  `float_gemv_bw` `per_layer_model_proj` (`2560x10752`) improves from 482 to 874
+  GB/s (+81%), Qwen3-1.7B BF16 shapes reach 584–904 GB/s (`lm_head`
+  `2048x151936` at 895–904 GB/s, `qo_proj` `2048x2048` at 878–885 GB/s,
+  `gate_up` `2048x6144` at 754–778 GB/s, `down_proj` `6144x2048` at 705–721
+  GB/s), and end-to-end `Qwen3-1.7B-GGUF:BF16` jumps to `tg128` 113 → 213 t/s
+  (+88.5%, +14% vs `llama-bench` 186), `tg64@d4096` 106 → 193 t/s (+82.1%, +25%
+  vs `llama-bench` 155), `pp4@d4096` 171 → 595 t/s (+248%, +173% vs
+  `llama-bench` 218), `pp512` 7,041 → 7,587 t/s (+56% vs `llama-bench` 4,852),
+  and `tg64@16k` 147.2 t/s.
+- **Vulkan `Capabilities::i8_dot` now requires hardware-accelerated 4x8 signed
+  packed int8 dot**: `has_i8_dot` in `crates/infr-vulkan/src/lib.rs` (via
+  `caps::i8_dot_available`) now requires
+  `VkPhysicalDeviceShaderIntegerDotProductProperties::integerDotProduct4x8BitPackedSignedAccelerated`
+  in addition to `VK_KHR_shader_integer_dot_product` and
+  `shaderIntegerDotProduct`, so GPUs whose driver emulates integer dot product
+  in software no longer enable the extension or dispatch dp4a kernels.
+- **`mmv_mw.decode_int8` now defaults to `true` for all 12 formats (`q8_0`,
+  `q5_k`, `q4_1`, and `q3_k` promoted)**: flips `decode_int8_default` in
+  `crates/infr-vulkan/src/tuning/families.rs` to `true` for `Q8_0` (cross-tier
+  win across all four hardware classes: RX 7900 XTX 276.0 → 303.6 t/s +10.0%,
+  Raphael iGPU 7.76 → 20.29 t/s +161.5%, Intel Xe1 +12.3% to +14.4%, NVIDIA
+  MX550 +121.2% to +127.1%), `Q5_K` (RX 7900 XTX `Qwen3-1.7B Q5_K_M` `tg128`
+  331.8 → 394.9 t/s +19.0%), `Q4_1` (RX 7900 XTX `Qwen3-1.7B Q4_1` `tg128` 299.1
+  → 440.5 t/s +47.3%), and `Q3_K` (RX 7900 XTX `Qwen3-1.7B Q3_K_M` `tg128` 349.6
+  → 401.7 t/s +14.9%), and removes the two now-redundant `q8_0` opt-in rows
+  (`intel-xe-lp-anv-integrated-decode-int8-q8-0` and
+  `nvidia-mx550-decode-int8-q8-0`) from `table.toml`.
+  `radv-rdna4-q4k-decode-float` continues to turn `q4_k` off on AMD RDNA4 under
+  RADV.
+- **`attn_split.decode_gqa_heads` now defaults to `2` across all Vulkan
+  devices** (promoted from `auto` after proving a bit-identical cross-tier win
+  on all four measured hardware classes: RX 7900 XTX +24.3% on Qwen3-8B at
+  d32768, Raphael iGPU +7.0% on Qwen3-1.7B at d8192, Intel Xe1 +11% to +43% on
+  Qwen3-0.6B at d16384–d32768, and NVIDIA MX550 +3.5% on Qwen3-0.6B at d4096).
+  The four now-redundant per-device/class rows
+  (`amd-proprietary-rdna3-decode-gqa2`,
+  `amd-proprietary-rdna2-integrated-decode-gqa2`,
+  `intel-xe-lp-anv-integrated-decode-gqa2`, `nvidia-mx550-decode-gqa2`) are
+  removed from `table.toml`; `auto` (the cache-aware `1@0;2@1;4@4` ladder), `1`,
+  `4`, or a custom ladder can still be selected via config, `INFR_TUNE`, or
+  `--set`.
+- **Non-saturating `dotPacked4x8EXT` across all remaining int8 `dp4a` Vulkan
+  compute shaders**: replaced every `dotPacked4x8AccSatEXT(a, b, acc)`
+  (`OpSDotAccSatKHR`) call across the 22 remaining int8 MMQ/GEMM and MMV/GEMV
+  shaders (`native_gemm_mmq_*.comp`, `native_gemm_dp4a_kq.comp`,
+  `native_mmv*.comp`) with `acc += dotPacked4x8EXT(a, b)` (`OpSDotKHR`), guarded
+  against regression by the new `no_shader_calls_dot_packed_4x8_acc_sat` test in
+  `shader_builtin_lint.rs`. Every `int` block accumulator sums at most 32 signed
+  `int8 × int8` products (`|acc| <= 524,288 << i32::MAX`), so overflow is
+  impossible and outputs are 100% bitwise identical while avoiding software
+  saturating-accumulate emulation on GPUs without hardware AccSat. Three
+  alternated rounds against `afafc120` on NVIDIA MX550 (`--config <empty>`):
+  `Qwen3-0.6B` `pp16` 512.2 → 610.4 t/s (+19.2%), `pp32` 746.3 → 1,020.2 t/s
+  (+36.7%), `pp64` 1,401.0 → 1,946.0 t/s (+38.9%); `gemma-3-1b-it` `pp16` 393.2
+  → 503.8 t/s (+28.1%), `pp32` 502.7 → 731.3 t/s (+45.5%), `pp64` 934.8 →
+  1,343.3 t/s (+43.7%), `tg128` 81.9 → 82.5 t/s (+0.7%).
+- **`gemm.kq_fma` is only selected into a prefill that is f32 throughout.**
+  Mixing its fp32 K-quant GEMM with int8 activation arms in one prefill measured
+  further from the CPU reference than either path alone (gemma-3-1b prefill KL
+  0.7447 against the row's 0.52 bound, with the fp32 tile beside the int8 `mmq`
+  tile), so the choice now refuses that graph: the tile is picked only when no
+  prefill `Linear` takes an int8 arm and no `Op::MoeFfn` past `moe.small_m` can
+  run the batched int8 experts (`prefill_is_f32_only`, with the multi-row
+  decision behind one shared `mrow_arm` predicate). Decode rows do not count.
+  The parameter stays off by default on every device — no class has a measured
+  row yet — and forcing it now simply has no effect on an int8 prefill instead
+  of making it less accurate.
+- **The GPU quantizers round and divide as the CPU does, so a quantized value is
+  the same on every driver (plan 24 S4).** `math.glsl` gained `math_round` (ties
+  away from zero, built from the exponent and significand bits) and `math_exp2`
+  (exact for integer exponents, the NVFP4 scale decode's `powi(2.0, n)`), and
+  the int8 activation quantizers, the Q8_0 KV writer and the fused quantizer in
+  `native_mmv_mrow` now use `math_round` where they used the driver's `round`,
+  whose tie direction Vulkan leaves implementation-defined. Every block scale in
+  `quant_q8`, `quant_q8_row`, `store_q8`, `quant_kv`, `quant_f8_row`,
+  `quant_turbo` and `native_mmv_mrow` moved from the hardware division to the
+  correctly rounded `math_div`, and the NVFP4 decode's `/ 8` became the exact
+  `* 0.125` with `math_exp2` in place of the driver's. On a driver whose `round`
+  already went away from zero the codes are unchanged; where it did not, they
+  now match the CPU's.
+- **The int8 activation quantizers round ties to even, not away from zero.**
+  `math_round_even` joins `math.glsl` and replaces `math_round` in `quant_q8`,
+  `quant_q8_row`, `store_q8` and `native_mmv_mrow`'s fused quantizer. With the
+  correctly rounded scale and reciprocal (above), exact ties became common, and
+  rounding each away from zero biased the block: gemma-3-1b's Int8 prefill row
+  went from KL 0.41 to 0.52 worst and 2.03e-2 to 6.38e-2 mean, 2.4× over its
+  bound. Ties-to-even is deterministic (the point of the change), returns that
+  row to 0.14 worst and 2.31e-2 mean — measured on the same cell with the scale
+  division kept — and is what the hardware's own `round` does on RADV. The
+  built-in lint's allowlist drops from 87 entries / 157 calls to 81 / 148, with
+  `round` and `exp2` fully banned outside `math.glsl`.
+- **`attn_split.decode_gqa_heads` now defaults to `auto`**, the ladder
+  `1@0;2@1;4@4` over a layer's K and V bytes together against
+  `device.llc_bytes`: one query head a decode workgroup while the K/V fits the
+  cache, two from one cache's worth, four from four. A 2:1 head ratio clamps the
+  top step to 2, only head dim 128 without a sliding window groups, and an
+  unknown cache figure keeps 1. A fixed 1, 2 or 4 in a row, the tuning file,
+  config, `INFR_TUNE` or `--set` still forces, and a row may carry its own
+  ladder; the rows that force 2 are unchanged. Where grouped decode pays, it
+  pays as before: on the RX 7900 XTX Qwen3-8B decode at depth 32768 is 23.5%
+  faster than at 1 (58.4 against 47.3 t/s), depth 0 and Qwen3-1.7B are level,
+  and the output is bit-identical. A record-once decode tape now keeps its group
+  decisions and is recorded again when the live depth moves a layer into another
+  ladder band, so the choice follows the live count rather than a figure frozen
+  when the tape was built (`docs/perf/vulkan-long-context.md`).
+
+- **The coopmat flash prefill skips its O rescale for a key block where no row's
+  max moved.** `attn_flash`, `attn_flash_partial` and `attn_flash_warp` (every
+  tile, `_bda`, `-DSTAGE` and dequant build) multiplied the whole shared-memory
+  O tile by each row's softmax correction after every 64-key block, behind a
+  workgroup barrier. A row whose max held has a correction of exactly 1.0, so
+  each subgroup now reduces the tile's corrections and the workgroup skips the
+  pass and its barrier when all are 1.0. Same bits: every build's output was
+  compared with `main`'s shaders on the same inputs (causal, key counts off the
+  64-key block, 1 to 4 splits, a late key far above the rest, NaN in a Q row,
+  NaN and infinity in V rows, and non-finite K and V rows past the keys) and
+  matched byte for byte on the RX 9060 XT, and `gpu_deep_tolerance_qwen3`
+  (reference cache `on`) reads the same figures. The new test
+  `attention_prefill_flash_rescale_skip_matches_cpu` plants a key far above the
+  rest (blocks that rescale, then blocks that skip) and holds every finite row
+  to the CPU reference. It also plants a `+inf` key, which runs the
+  NaN-correction path but cannot tell its skip from its rescale (those rows are
+  NaN either way); it checks that the NaN stays confined to that KV head's query
+  heads. On the RX 9060 XT under RADV, three alternated rounds, pp512 on
+  Qwen3-1.7B Q4_K_M moved +4.8% at d8192 and +10.6% at d32768 (d0 within its
+  run-to-run spread), and Qwen3-8B Q4_K_M +11.6% at d32768;
+  `attn_flash_warp_bm32` went from 11.2 to 9.9 ms a dispatch at d32768
+  (`docs/perf/vulkan-long-context.md`). Bit identity and speed were shown on the
+  RX 9060 XT under RADV. The 8 ignored flash tests also pass on the RX 7900 XTX
+  under the AMD Windows driver (tested, not timed). NVIDIA and Intel, which also
+  run these kernels, are not yet verified. `attn_flash_reg` keeps O in registers
+  and rescales it in a register loop with no barrier, and `attn_nc_fa` folds the
+  rescale into its O update, so neither has a pass to skip and both are
+  unchanged.
+- **`infr bench` feeds `llama-bench`'s workload by default: random token ids for
+  the prefill, the depth fill and every decode step** (`--workload llama-bench`,
+  see Added for the alternative). The ids are seeded random ids across the
+  model's whole vocabulary (every row of `token_embd.weight`), where the prompt
+  was ids 0 to 99 repeating and the decode fed the model's own tokens. An MoE
+  model routes by token, so both gave a load of their own and not the one
+  `llama-bench` measures; a decode step's input now never depends on the model's
+  output. The ids are drawn as `llama-bench` draws them, not the same ids: a
+  fixed-seed xorshift where `llama-bench` runs its C library's `rand()`, the
+  embedding rows where it takes the tokenizer's count, no BOS where
+  `llama-bench` starts each prefill and its decode with one, and no `RAND_MAX`
+  bound (32767 under MSVC keeps a Windows `llama-bench` to ids below 32768).
+  Special ids are not excluded. Every arm takes it: CPU, Vulkan and Metal. On a
+  GPU this workload decodes one step per submit, since a chained decode feeds
+  each step the id the device sampled, which costs the dense figures too: tg64
+  on the RX 7900 XTX reads 2.6% lower on Qwen3-1.7B and 1.6% lower on Qwen3-8B
+  than the chained decode (`infr bench --workload text` keeps the chain). **MoE
+  bench figures change once and are not comparable with earlier ones**: on
+  Qwen3-30B-A3B Q4_K_M (CPU, Ryzen 9 9950X3D) a median layer now routes the
+  prompt to 91 of 128 experts instead of 57, and pp2048 moved −1.1% (239.2
+  against 241.8 t/s, three alternated rounds); on the RX 7900 XTX its tg64 reads
+  165.0 t/s against 168.5 decoding its own tokens (`docs/perf/benchmarking.md`,
+  "The workloads on an MoE"). Random ids are still not real text: the hottest
+  expert takes more than 900 of 1024 prompt tokens in 39 of 48 layers, where
+  real text's takes 330 to 834 (`docs/perf/cpu.md`, "The bench prompt's routing,
+  before and after"). Dense models do the same arithmetic.
+  `SeamModel::bench_prompt` returns the ids.
+- **Every `infr bench` result names its workload**: a text line ends with
+  `[workload llama-bench]` (or `text`, `text:FILE`; a diffusion-gemma run
+  reports `sentence`, as does the MTP segment of a line, `mtp_workload` in
+  JSON), and the `--json` object has a `"workload"` field after `reps_ts`.
+- **The packed AVX-512 VNNI GEMM runs eight tokens a pass over a weight group
+  instead of four**, and a call's last few tokens as one narrower pass instead
+  of one pass each; its automatic token blocks are whole numbers of the tile.
+  Same bits. On a Ryzen 9 9950X3D, six alternated rounds on Qwen3-1.7B,
+  SmolLM3-3B and Qwen3-8B Q4_K_M: +2.5 to +4.8% at pp2048, +2.3 to +7.6% at
+  pp512, and +0.2 to +2.8% on real-text prefill (Qwen3-30B-A3B included).
+  `kernels.cpu.packed_tile = 4` runs four-token tiles again (`docs/perf/cpu.md`,
+  "Packed GEMM token tiles").
+- **The NVIDIA MX550 runs Q4_K and Q6_K decode on the fp32 GEMVs.** A device
+  row, `nvidia-mx550-gemv-kq-fma` (vendor `nvidia`, driver `NVIDIA_PROPRIETARY`,
+  device id 0x1f9f), sets `gemv.kq_fma = true` there; prefill is unchanged.
+  Measured on the MX550 (driver 620.73.04), `infr bench -p 0 -n 64 -r 3` at
+  depth 0 and 4096, three alternated rounds, means: Qwen3-0.6B Q4_K_M tg64 93.77
+  to 112.87 t/s (+20.4%) at d0 and 57.77 to 66.17 (+14.5%) at d4096;
+  gemma-3-1b-it Q4_K_M 26.07 to 26.90 (+3.2%) and 24.87 to 25.60 (+2.9%); pp512
+  within noise. `infr tune check` passes every row with it on six models
+  (Qwen3-0.6B, gemma-3-1b-it, Llama-3.2-1B, Qwen3.5-0.8B and ERNIE-4.5-0.3B at
+  Q4_K_M, and ERNIE-4.5-0.3B at F16), and only decode checks move. Checks that
+  moved away from the CPU reference, with their bounds: on `gpu`, Qwen3-0.6B
+  decode `kl_max` 0.003585 to 0.004248 (0.045) and gemma-3 decode `kl_mean`
+  0.009955 to 0.01121 (0.027); gemma-3's `gpu-ub32` decode on all four, `kl_max`
+  0.07575 to 0.0822 (0.52), `kl_mean` 0.008155 to 0.01121 (0.027),
+  `topk_cos_min` 0.9618 to 0.946 (at least 0.7106), `logit_dev_max` 0.05826 to
+  0.06922 (0.15); Llama-3.2-1B's `gpu-kv-q8-float` decode on all four, `kl_max`
+  0.002822 to 0.002852 (0.012), `kl_mean` 0.000562 to 0.0006105 (0.0014),
+  `topk_cos_min` 0.9982 to 0.9977 (at least 0.9915), `logit_dev_max` 0.009066 to
+  0.01068 (0.023); Qwen3-0.6B's `gpu-kv-q8-float` decode `kl_mean` 0.0008096 to
+  0.0008192 (0.0025); on the float `-static` configurations, Qwen3-0.6B decode
+  `kl_max` 1.095e-05 to 1.332e-05 (8.5e-05) and `kl_mean` 1.186e-06 to 1.557e-06
+  (7.3e-06), and gemma-3 decode `kl_max` 3.073e-04 to 3.463e-04 (0.0018 without
+  coopmat); the other float configurations by less, both ways. On `gpu`,
+  Llama-3.2-1B, Qwen3.5-0.8B and ERNIE Q4 decode are closer on every changed
+  check.
+- **AMD RDNA4 under RADV decodes Q4_K on the float GEMV.** The new table row
+  `radv-rdna4-q4k-decode-float` (vendor `amd`, arch `AmdRdna4`, driver
+  `MESA_RADV`) sets `mmv_mw.decode_int8@q4_k = false`, so a Q4_K one-row
+  `Linear` takes `native_q4k_rm2_reg` / `_res` instead of the int8
+  `native_mmv_mrow_q4k_m4` / `_res`; Q6_K and the other formats keep int8
+  decode, and the AMD Windows driver is not matched. Measured on an RX 9060 XT
+  (`Vulkan0`), Mesa RADV 25.3.5, Linux, with
+  `infr bench <model> -p 0 -n 256 -d D -r 3`, A = `main` at `5ac0d13f` (int8
+  Q4_K decode) against B = the same commit with Q4_K out of the default int8
+  decode set (float Q4_K decode, Q6_K still int8, profile-confirmed), A B B A A
+  B B A per cell, 32 runs, all exit 0. Before each run the script waited until
+  the junction read below 50 °C, then sampled it: 45 to 50 °C (one reading of 50
+  °C). The 1-minute load average was 0.99 before the first run and fell to 0.00,
+  no other jobs ran, and sclk was sampled after each run. tg256 in t/s, the mean
+  of four runs (their range):
+
+  | model               | depth | A int8              | B float             | B/A   | sclk after, mean (range), A / B, MHz |
+  | ------------------- | ----- | ------------------- | ------------------- | ----- | ------------------------------------ |
+  | Qwen3-1.7B Q4_K_M   | 0     | 203.2 (202.4–203.7) | 213.2 (212.4–214.5) | +5.0% | 3022 (2970–3053) / 2953 (2921–2983)  |
+  | Qwen3-1.7B Q4_K_M   | 4096  | 155.8 (155.6–155.9) | 161.5 (161.3–161.7) | +3.7% | 3088 (3062–3117) / 3044 (3024–3063)  |
+  | Llama-3.2-1B Q4_K_M | 0     | 267.1 (265.6–267.6) | 277.2 (276.8–277.4) | +3.8% | 3005 (2669–3120) / 3001 (2861–3057)  |
+  | Llama-3.2-1B Q4_K_M | 4096  | 192.8 (192.7–192.9) | 197.5 (197.4–197.5) | +2.4% | 3229 (3213–3260) / 3176 (3172–3179)  |
+
+  The throughput ranges never overlap. The clocks were comparable: B's mean sclk
+  was lower in three cells and level in the fourth (Llama-3.2-1B at depth 0,
+  about 3005 against 3001 MHz, where B's lowest reading is above A's). Float
+  Q4_K decode is not bit-identical to int8: it no longer quantizes the
+  activations to int8, so it is held to the tolerance gate, not a bit-identity
+  check. On the same card (reference cache on, `INFR_TOL_REFCACHE` unset):
+
+  - `gpu_seam_tolerance` with the row on: 14 tests run, 14 passed, 13 skipped.
+  - The gate's Float class (`forced::vulkan_float`) builds a byte-identical
+    kernel list before (`main` at `dfbd289d`) and after this change, on
+    Qwen3-0.6B in `gpu_seam_tolerance_float_runs_build_no_int8_kernel`; the
+    `gpu-dense-decode-float` list is identical too.
+  - Decode KL against the CPU reference for the shipped `gpu` (Int8-class)
+    configuration, on the five Q4_K models of the gate and prompts 0 to 2. The
+    before run is `ba02b816` (int8 Q4_K decode, with the `radv-rdna4-flash-bm32`
+    row of the flash-tile branch, which `main` does not have); the after run is
+    this change (float Q4_K decode). The two compare because nothing else moved
+    between their logs: every `first:` and `prefill:` block of the 15 `gpu`
+    cells is identical, as are all 102 printed decode blocks (99 cells) of the
+    Float, FloatNoCoopmat and KvQ8 classes; what changed is the Int8 decode
+    blocks of `gpu` and `gpu-ub32`, and the prefill blocks of two `gpu-ub32`
+    cells (Qwen3-0.6B and Qwen3.5-0.8B prompt 1: the last prompt token goes to
+    the decode loop, so their 33 prefilled rows split into 32 and a one-row
+    chunk, which takes the decode GEMV; a true two-row chunk takes the float
+    multi-row GEMV and does not move, as LFM3 prompt 1 shows). The mean KL is
+    lower in 14 of 15 cells, often by 2 to 5 times (LFM3 prompt 1 5.39e-4 to
+    1.56e-4, Qwen3-0.6B prompt 2 1.09e-3 to 1.71e-4), and slightly higher in
+    one, gemma-3-1b prompt 0 (3.13e-4 to 3.48e-4). The worst-position KL is
+    lower in 13 of 15 and higher in ERNIE-0.3B prompt 0 (5.94e-3 to 1.095e-2,
+    while its mean fell from 1.05e-3 to 7.71e-4) and gemma-3-1b prompt 0
+    (1.02e-3 to 1.65e-3). Both worst positions are decode positions, past
+    `FIRST_ROWS`, so the Int8 rows' steady `kl_max` bounds them: ERNIE-0.3B's
+    4.9e-2, from 12.1% to 22.3% of it, and gemma-3-1b's 5.2e-1, from 0.20% to
+    0.32%. The top-1 token agreed at every scored position in every cell, before
+    and after. Among the near-tie positions, which top-1 does not score, those
+    where the GPU's top token is not the reference's went from 5 to 6 in all:
+    ERNIE-0.3B prompt 0 from 0 to 2 of 32 (reference top-1 rank worst 1, mean
+    6.25e-2), prompt 2 from 2 to 1, the other three unchanged at 1.
+  - The Float class itself (`gpu-float`, every decode GEMV float) stays far
+    below both: Qwen3-0.6B's worst decode KL is 2.6e-6 to 2.2e-5.
+
+  Not measured: any other RDNA4 card, any other model, prefill (which does not
+  read the parameter), an MTP verify batch (the speculative path is parked).
+
+- **The Vulkan dense-streaming refusals name how the device prices a KV
+  buffer.** "context N does not fit this device" and "context N cannot be served
+  on this device" now carry the backend's measured allocation cost
+  (`KvAllocCost`: the rounding step of each size class and the overhead per
+  buffer), so a cache priced far past its rows shows that the allocation probe's
+  figure, not the context, is what refused it.
+
+### Changed
+
+- **A 8-row prefill of a model with few KV heads takes the rows-batched
+  attention tier.** The tier started at 12 rows, which left Qwen3-30B-A3B's
+  8-row suffix (4 KV heads: 32 row-head tiles, below the flash prefill's floor)
+  on the per-row split-K grid that re-reads the whole span once a row. It is now
+  admitted at 8 rows where that is exactly why flash refuses, so the MoE's pp8
+  at d=32000 is 113.8 → 140.0 t/s (+22.8%) and at d=16000 183.8 → 212.1. Shapes
+  flash takes, and 2/4-row shapes, are unchanged.
+- **The coopmat flash prefill keeps its output in loop-carried accumulators**
+  (new `attn_flash.row_own`, `attn_flash_own.comp`): the 32 KB shared `Os` slab,
+  its per-block reload and its whole-tile rescale pass are gone, and a tile
+  needs 37,632 B of shared at 64 rows instead of 62,208. Output is bit-identical
+  to `attn_flash_warp` at the same split boundaries (checked on five shapes,
+  including 33k keys and a masked-V tile). On the RX 7900 XTX under RADV,
+  Qwen3-8B Q6_K pp32000 is 1495.4/1487.3/1486.5 → 1546.9/1543.0/1542.6 t/s
+  (+3.7%) and pp8@d32000 116.8/116.3/116.1 → 123.7/122.5/122.9 (+5.7%); the row
+  `radv-rdna3-flash-row-own` turns it on for discrete RDNA3 under RADV (and
+  `amd-proprietary-rdna3-flash-row-own` under the AMD Windows driver, below),
+  and it is off elsewhere until measured there.
+- **The coopmat flash prefill stages its Q in coopmat A fragments once per
+  tile** instead of reloading each row's Q from global memory before every
+  64-key block. On the RX 7900 XTX under RADV, Qwen3-8B Q6_K's 32k context load
+  is 1,547 → 1,580 t/s, 0.94× of llama.cpp.
+- **The accumulator-O flash prefill is on for discrete RDNA3 under the AMD
+  Windows driver too**: the new row `amd-proprietary-rdna3-flash-row-own` sets
+  `attn_flash.row_own = true` there. On the RX 7900 XTX (driver 2.0.353, its
+  32-row tile), means of three alternated rounds: Qwen3-1.7B Q4_K_M pp512 at
+  d32768 926.5 → 1288.8 t/s (+39.1%), at d16384 1749.6 → 2353.0 (+34.5%), at d0
+  10794.0 → 11252.6 (+4.2%), and pp8@d32768 68.8 → 108.5 (+57.7%); Qwen3-8B Q6_K
+  pp512 at d32768 359.2 → 500.3 (+39.3%) and pp32000 666.6 → 885.6 (+32.8%).
+  Output is bit-identical. The integrated RDNA2 part and RDNA4 under that driver
+  stay off until measured.
+- **Built-in Vulkan tuning rows for NVIDIA MX550 (TU117, proprietary driver
+  620.73.04) and integrated Intel Xe1 (RPL-U, Mesa 26.3.1 ANV)** in
+  `crates/infr-vulkan/src/tuning/table.toml` (all measured over 3 alternated
+  rounds with round 2 flipped under `agent-lock perf`, release build of
+  `d48e9b9c`, f16 KV):
+  - `nvidia-mx550-no-dp4a-kq` (`gemm.dp4a_kq = false`): routes K-quant prefill
+    off `native_gemm_dp4a_kq` onto `native_gemm_mmq_*`. Means: `Qwen3-0.6B`
+    `Q4_K_M` `pp512` `894.1` → `1406.2 t/s` (`+57.3%`), `pp4096` `415.9` →
+    `675.7 t/s` (`+62.5%`); `gemma-3-1b-it` `Q4_K_M` `pp512` `613.9` →
+    `834.5 t/s` (`+35.9%`), `pp8192` `562.5` → `742.1 t/s` (`+31.9%`).
+  - `nvidia-mx550-decode-int8-q8-0` (`mmv_mw.decode_int8@q8_0 = true`): routes
+    Q8_0 decode (notably `gemma-3-1b-it`'s `[262144, 1152]` tied `lm_head`,
+    previously 24.0 ms/tok or 66.6% of GPU time on `native_q8_0`) onto
+    `native_mmv_mrow_q8_0_o4_m4`. Means on `gemma-3-1b-it` `Q4_K_M`: `tg128`
+    `26.39` → `59.95 t/s` (`+127.1%`), `tg64@d4096` `25.83` → `57.95 t/s`
+    (`+124.4%`), `tg256@d8192` `25.68` → `56.79 t/s` (`+121.2%`). Combined
+    `infr tune check --dev Vulkan1` (`INFR_TOL_REFCACHE=on`) passes every
+    configuration and greedy check on `Qwen3-0.6B` and `gemma-3-1b-it` (0 token
+    misses; max movements away from CPU reference: `Qwen3-0.6B` `gpu` prefill
+    `kl_mean` `0.001621` → `0.001905` vs `0.0041`, `logit_dev_max` `0.02070` →
+    `0.02312` vs `0.049`, `topk_cos_min` `0.9905` → `0.9891` vs `0.9687`,
+    `rank_max` `1` → `2` vs `5`; `gemma-3-1b-it` `gpu` `first kl_mean` `0.5271`
+    → `0.7113` vs `1.200`, `first topk_cos_min` `0.4747` → `0.4623` vs `0.010`,
+    prefill `rank_max` `1` → `2` vs `5`, and on both `gpu` and `gpu-ub32`
+    identically: decode `kl_mean` `0.01346` → `0.01349` vs `0.027` while decode
+    `kl_max` improved `0.08913` → `0.08577` vs `0.52`).
+  - `intel-xe-lp-anv-integrated-decode-int8-q8-0`
+    (`mmv_mw.decode_int8@q8_0 = true`): means on `gemma-3-1b-it` `Q4_K_M`
+    (`Vulkan0`): `tg128` `17.62` → `20.05 t/s` (`+13.8%`), `tg64@d4096` `17.58`
+    → `20.01 t/s` (`+13.8%`), `tg256@d8192` `17.38` → `19.51 t/s` (`+12.3%`),
+    `tg256@d16384` `16.74` → `19.14 t/s` (`+14.4%`).
+    `infr tune check --dev Vulkan0` (`INFR_TOL_REFCACHE=on`) passes every
+    configuration and greedy check on `gemma-3-1b-it` (0 token misses;
+    `gpu`/`gpu-ub32` decode `kl_max` `0.04417` → `0.04868` vs `0.52`, `kl_mean`
+    `0.005525` → `0.005973` vs `0.027`, `logit_dev_max` `0.04116` → `0.04153` vs
+    `0.15`, `topk_cos_min` `0.9462` → `0.9411` vs `0.7106`).
+- **Tunable int8 multi-row GEMV thresholds (`mmv_mrow.min_elems`,
+  `mmv_mrow.min_m`, `mmv_mrow.max_out_f`) and built-in rows for integrated Intel
+  Xe1 (Mesa 26.3.1 ANV) and NVIDIA MX550 (proprietary driver 620.73.04)** in
+  `crates/infr-vulkan/src/tuning/table.toml`. The three thresholds that gate
+  `mrow_arm` into `native_mmv_mrow_*` are now Vulkan tuning parameters with
+  exact prior defaults (`8388608`, `3`, `65536`; zero behavior change on other
+  GPUs; all tuning snapshots updated). Two new built-in rows lower
+  `mmv_mrow.min_elems` to `0` and `mmv_mrow.min_m` to `2` (keeping
+  `mmv_mrow.max_out_f` at `65536`), measured over 3 alternated rounds with round
+  2 flipped under `agent-lock perf`, release build of `5879322a` plus these
+  parameters, f16 KV:
+  - `intel-xe-lp-anv-integrated-mrow-int8-small` (`Vulkan0`, means of 3 rounds):
+    `Qwen3-0.6B` `Q4_K_M` `pp2` `43.2` → `88.0 t/s` (`+103.9%`), `pp4` `50.6` →
+    `156.5 t/s` (`+209.1%`), `pp8` `55.0` → `195.0 t/s` (`+254.9%`), `pp16`
+    `194.1` → `376.6 t/s` (`+94.0%`), `pp4@d4096` `23.2` → `33.5 t/s`
+    (`+44.5%`), `pp8@d4096` `24.4` → `35.8 t/s` (`+46.9%`); `Qwen3-1.7B`
+    `Q4_K_M` `pp2` `16.1` → `42.7 t/s` (`+165.7%`), `pp4` `39.8` → `66.7 t/s`
+    (`+67.5%`), `pp8` `36.0` → `57.3 t/s` (`+59.1%`), `pp16` `94.4` →
+    `112.9 t/s` (`+19.6%`); `gemma-3-1b-it` `Q4_K_M` `pp2` `21.2` → `56.8 t/s`
+    (`+167.6%`), `pp4` `50.1` → `86.7 t/s` (`+73.2%`), `pp8` `41.2` → `62.7 t/s`
+    (`+52.2%`), `pp16` `87.3` → `127.5 t/s` (`+46.0%`), `pp4@d8192` `43.4` →
+    `64.1 t/s` (`+47.8%`). `infr tune check --dev Vulkan0`
+    (`INFR_TOL_REFCACHE=on`) passes every configuration and greedy check on
+    `Qwen3-0.6B` and `gemma-3-1b-it` (0 token misses; movements away from CPU
+    reference within Int8 bounds from moving `m <= 16` short prompts off
+    two-code `mmq_lo` onto one-code `native_mmv_mrow`: `Qwen3-0.6B`
+    `gpu`/`gpu-ub32` `first kl_max` `1.665e-6` → `0.03510` vs `0.070`,
+    `first kl_mean` `1.158e-6` → `0.01832` vs `0.039`, `first logit_dev_max`
+    `2.558e-4` → `0.03423` vs `0.052`, `first rank_max` `0` → `1` vs `5`,
+    `first topk_cos_min` `1.0` → `0.9958` vs `0.9687`, `prefill kl_max`
+    `6.034e-6`/`1.047e-5` → `0.005552` vs `0.045`, `prefill kl_mean`
+    `1.084e-6`/`1.123e-6` → `0.001670` vs `0.0041`, `prefill logit_dev_max`
+    `4.971e-4`/`0.006006` → `0.01187` vs `0.049`, `prefill topk_cos_min` `1.0` →
+    `0.9956` vs `0.9687`, `gpu` `decode logit_dev_max` `0.01474` → `0.01668` vs
+    `0.049`, `decode rank_max` `0` → `1` vs `5`; `gemma-3-1b-it`
+    `gpu`/`gpu-ub32` `first kl_max` `4.391e-5` → `0.006297` vs `1.800`,
+    `first kl_mean` `4.026e-5` → `0.003222` vs `1.200`, `first logit_dev_max`
+    `9.659e-4` → `0.02722` vs `0.190`, `first topk_cos_min` `0.999958` →
+    `0.999650` vs `>= 0.010`, `prefill kl_max` `9.298e-4` → `0.03688` vs
+    `0.520`, `prefill kl_mean` `4.239e-5` → `0.006090` vs `0.027`,
+    `prefill logit_dev_max` `0.002796` → `0.02405` vs `0.150`,
+    `prefill rank_max` `0` → `1` vs `5`, `prefill topk_cos_min` `0.9989` →
+    `0.9566` vs `0.7106`; `docs/perf/devices/xe1-anv.md`).
+  - `nvidia-mx550-mrow-int8-small` (`Vulkan1`, means of 3 rounds): `Qwen3-0.6B`
+    `Q4_K_M` `pp2` `83.9` → `324.3 t/s` (`+286.6%`), `pp4` `102.4` → `506.4 t/s`
+    (`+394.6%`), `pp8` `105.2` → `635.7 t/s` (`+504.2%`), `pp16` `416.1` →
+    `538.9 t/s` (`+29.5%`), `pp4@d4096` `58.2` → `125.3 t/s` (`+115.4%`),
+    `pp8@d4096` `60.2` → `131.3 t/s` (`+118.2%`); `gemma-3-1b-it` `Q4_K_M` `pp2`
+    `53.1` → `201.6 t/s` (`+279.6%`), `pp4` `113.2` → `327.5 t/s` (`+189.3%`),
+    `pp8` `86.7` → `176.2 t/s` (`+103.1%`), `pp16` `210.9` → `297.2 t/s`
+    (`+40.9%`), `pp4@d4096` `91.9` → `248.7 t/s` (`+170.7%`), `pp4@d8192` `91.7`
+    → `234.1 t/s` (`+155.4%`). `infr tune check --dev Vulkan1`
+    (`INFR_TOL_REFCACHE=on`) passes every configuration and greedy check on
+    `Qwen3-0.6B` and `gemma-3-1b-it` (0 token misses; `Qwen3-0.6B`
+    `gpu`/`gpu-ub32` `first logit_dev_max` `0.03424` → `0.03442` vs `0.052`
+    while `first kl_max` improved `0.03353` → `0.03337` and
+    `decode logit_dev_max` improved `0.01119` → `0.01062`; `gemma-3-1b-it` had
+    zero regressions with `gpu`/`gpu-ub32` `prefill kl_mean` improving
+    `0.009445` → `0.008699` vs `0.027`; `docs/perf/devices/mx550.md`).
+- **4-block K-tiled vectorized staging in `native_gemm_mmq_q5_0.comp` and
+  `native_gemm_mmq_q8_0.comp`.** Both shaders now stage 4 K-blocks
+  (`BK_BLKS = 4`, 128 elements, `SP = 33`, under 32 KB shared memory with and
+  without `ACT_LO`) per barrier with 128-bit `uvec4` activation loads
+  (`qa4`/`qlo4`) and word-level block weight loads
+  (`arena_word4`/`arena_word2`/`arena_word`, one block per thread per iteration
+  with SWAR Q5_0 unpacking, handling any `k % 32 == 0` and both `bd % 4 == 0` /
+  `bd % 4 == 2` block alignments) while keeping the exact bit-identical inner
+  dp4a and scale-accumulation order. Verified against exact host f64
+  decompositions across plain, `-DACT_LO`, and `EXPERT_GRID` (`BM = 64` and
+  `BM = 32`) builds at `k = 96, 160, 1152` and `w_base = 0, 32` on both
+  `Vulkan0` and `Vulkan1`
+  (`kq_gemm_tests::tests::q5_0_and_q8_0_mmq_match_decomposition_across_k_tilings_and_alignments`),
+  and 100% bit-identical on `infr tune check` (`INFR_TOL_REFCACHE=on`, `0`
+  metric differences across all 164 metrics on each GPU, `PASS`, `0` greedy
+  token misses). Means of 3 alternated rounds with round 2 flipped under
+  `agent-lock perf` against `0aa27fb7` on `gemma-3-1b-it` `Q4_K_M` (f16 KV):
+  - NVIDIA MX550 (`Vulkan1`, driver `620.73.04`): `pp512` `865.7` → `1067.7 t/s`
+    (`+23.3%`), `pp8192` `691.5` → `863.9 t/s` (`+24.9%`), `pp16384` `708.4` →
+    `866.2 t/s` (`+22.3%`; `docs/perf/devices/mx550.md`).
+  - Intel Xe1 (`Vulkan0`, Mesa ANV `26.3.1`): `pp512` `371.8` → `577.5 t/s`
+    (`+55.3%`), `pp8192` `320.2` → `462.7 t/s` (`+44.5%`), `pp16384` `288.3` →
+    `398.6 t/s` (`+38.3%`; `docs/perf/devices/xe1-anv.md`).
+- **Clustered subgroup reduction in `native_mmv_mrow.comp` (`OUTS4`), tunable
+  `mmv_mw.min_elems`, and three decode tuning rows for integrated Intel Xe1
+  (Mesa 26.3.1 ANV) and NVIDIA MX550 (proprietary driver 620.73.04)** in
+  `crates/infr-vulkan/src/tuning/table.toml`. `native_mmv_mrow.comp`'s `OUTS4`
+  build replaces its 5-barrier shared-memory reduction tree
+  (`part4[4 * MR * 16]`) with `subgroupClusteredAdd(acc[r], 16u)` directly in
+  registers (zero barriers and zero shared memory traffic when
+  `gl_SubgroupSize >= 16`, plus a single-barrier 8-wide subgroup fallback in
+  `part4[4 * MR * 2]`), keeping per-row reduction independent of `pc.rows` and
+  passing `ops::tests::subgroup_kernels_are_wave64_safe`. On the MX550
+  (`Vulkan1`), `OUTS4` clustered reduction lifts `Qwen3-0.6B` `Q4_K_M` `pp8`
+  from `592.5` → `756.7 t/s` (`+27.7%`; `gemma-3-1b-it` `pp4` `354.3` →
+  `343.0 t/s`, `-3.2%` within thermal spread). The one-row int8 decode size
+  floor in `mmv_mw_choice` is now exposed as **`mmv_mw.min_elems`** (default
+  `2097152`, preserving prior behavior on every other GPU; all 12 tuning
+  snapshots updated), with three new built-in rows measured over 3 alternated
+  rounds with round 2 flipped under `agent-lock perf` (release build of
+  `530f02b0` plus Slice 4A, f16 KV):
+  - `intel-xe-lp-anv-integrated-mmv-mw-min-elems` (`Vulkan0`,
+    `mmv_mw.min_elems = 0`, means of 3 rounds): `gemma-3-1b-it` `Q4_K_M` `tg128`
+    `20.2` → `21.5 t/s` (`+6.3%`), `tg64@d4096` `19.8` → `20.9 t/s` (`+5.2%`),
+    `tg256@d8192` `19.5` → `20.5 t/s` (`+5.3%`); `Qwen3-0.6B` `Q4_K_M` `tg128`
+    `37.1` → `40.6 t/s` (`+9.4%`; `docs/perf/devices/xe1-anv.md`).
+  - `intel-xe-lp-anv-integrated-gemv-kq-fma` (`Vulkan0`, `gemv.kq_fma = true`
+    over `mmv_mw.min_elems = 0`, means of 3 rounds): `Qwen3-0.6B` `Q4_K_M`
+    `tg128` `40.5` → `43.4 t/s` (`+7.1%`), `tg64@d4096` `21.7` → `22.8 t/s`
+    (`+4.8%`), `tg256@d8192` `14.4` → `14.8 t/s` (`+2.8%`); `Qwen3-1.7B`
+    `Q4_K_M` `tg128` `17.2` → `17.8 t/s` (`+3.7%`), `tg64@d4096` `12.4` →
+    `12.8 t/s` (`+3.2%`); `gemma-3-1b-it` `Q4_K_M` `tg128` `21.5` → `21.6 t/s`
+    (`+0.3%`). Combined with `mmv_mw.min_elems = 0`,
+    `infr tune check --dev Vulkan0` passes every configuration and greedy check
+    on `Qwen3-0.6B` and `gemma-3-1b-it` (0 token misses; tolerance movements
+    recorded in `table.toml` and `docs/perf/devices/xe1-anv.md`).
+  - `nvidia-mx550-mmv-mw-min-elems` (`Vulkan1`, `mmv_mw.min_elems = 0`, means of
+    3 rounds): `gemma-3-1b-it` `Q4_K_M` `tg128` `60.9` → `77.1 t/s` (`+26.7%`),
+    `tg64@d4096` `58.1` → `73.7 t/s` (`+27.0%`), `tg256@d8192` `57.1` →
+    `71.9 t/s` (`+25.9%`), routing `< 2M`-element `Q5_0`/`Q8_0` `q`/`k`/`v`/`o`
+    projections onto `native_mmv_mrow_*_o4_m4`. `infr tune check --dev Vulkan1`
+    passes every configuration and greedy check on `Qwen3-0.6B` (bit-identical,
+    0 metric changes) and `gemma-3-1b-it` (0 token misses; movements within
+    bounds in `table.toml` and `docs/perf/devices/mx550.md`).
+- **Tunable small-m / deep-KV attention thresholds (`attn_flash.min_head_rows`,
+  `attn_flash.min_kv_deep`, `attn_mrows.enabled`, `attn_mrows.min_rows`,
+  `attn_mrows.min_kv`) and two verified tuning rows for integrated Intel Xe1
+  (Mesa 26.3.1 ANV) and NVIDIA MX550 (proprietary driver 620.73.04)** in
+  `crates/infr-vulkan/src/tuning/table.toml`. The hardcoded
+  `FLASH_MIN_HEAD_ROWS` (`64`), deep-KV flash floor (`8192` in
+  `flash_prefill_covers`, `nc_fa_ok`, and `flash_fold_plan`), and
+  `batched_attn_ok` heuristic (`enabled = true`, `rows >= 12`, `kv_len >= 8192`,
+  with `kernels.vulkan.mrows_attn` remaining the explicit `Some(false)` /
+  `Some(true)` escape) are now Vulkan tuning parameters with identical generic
+  defaults (zero behavior change on other GPUs; all 12 tuning snapshots
+  updated). Two new built-in rows (measured over 3 alternated rounds with round
+  2 flipped under `agent-lock perf`, release build of `fe731f7f` plus these
+  parameters, f16 KV; all 4 GPU attention parity tests —
+  `attention_prefill_nc_fa_gqa_is_bit_identical`,
+  `attention_prefill_nc_fa_matches_cpu`,
+  `attn_kv_split_mrows_masked_nonfinite_v`,
+  `attn_partial_mrows_bda_matches_bound` — pass on both GPUs):
+  - `intel-xe-lp-anv-integrated-attn-depth-short` (`Vulkan0`,
+    `attn_mrows.min_rows = 4`, `attn_mrows.min_kv = 2048`,
+    `attn_flash.min_kv_deep = 1024`, `attn_nc_fa.gqa_heads = 2`, means of 3
+    rounds): `Qwen3-0.6B` `Q4_K_M` `pp4@d4096` `33.8` → `45.5 t/s` (`+34.6%`),
+    `pp8@d4096` `36.3` → `69.8 t/s` (`+92.3%`), `pp16@d4096` `40.3` →
+    `138.2 t/s` (`+243.3%`), `pp4@d8192` `18.0` → `26.7 t/s` (`+47.9%`),
+    `pp8@d8192` `24.4` → `42.9 t/s` (`+76.0%`), `pp16@d8192` `48.6` → `84.5 t/s`
+    (`+73.8%`); `Qwen3-1.7B` `Q4_K_M` `pp4@d8192` `15.7` → `21.7 t/s`
+    (`+38.5%`), `pp8@d8192` `18.8` → `28.2 t/s` (`+49.7%`), `pp16@d8192` `37.5`
+    → `55.6 t/s` (`+48.2%`); `gemma-3-1b-it` `Q4_K_M` (5:1 SWA, 1 KV head) stays
+    flat within noise (`pp4@d8192` `65.2` → `64.6 t/s`, `-1.0%`; `pp8@d8192`
+    `61.6` → `61.6 t/s`, `+0.0%`; `pp16@d8192` `124.5` → `124.1 t/s`, `-0.3%`;
+    `load@8k` `462.6` → `461.6 t/s`, `-0.2%`; `docs/perf/devices/xe1-anv.md`).
+  - `nvidia-mx550-attn-depth-short` (`Vulkan1`, `attn_mrows.min_rows = 2`,
+    `attn_mrows.min_kv = 1024`, `attn_nc_fa.gqa_heads = 2`, keeping
+    `attn_flash.min_kv_deep = 8192` because `attn_mrows` beat `attn_nc_fa` at
+    `d4096`, means of 3 rounds): `Qwen3-0.6B` `Q4_K_M` `pp2@d4096` `111.4` →
+    `131.0 t/s` (`+17.6%`), `pp4@d4096` `130.8` → `235.2 t/s` (`+79.8%`),
+    `pp8@d4096` `138.1` → `277.3 t/s` (`+100.7%`), `pp16@d4096` `126.8` →
+    `247.0 t/s` (`+94.8%`), `load@4k` `584.4` → `586.3 t/s` (`+0.3%`);
+    `gemma-3-1b-it` `Q4_K_M` `load@8k` `831.8` → `859.8 t/s` (`+3.4%`),
+    `pp4@d8192` `256.5` → `254.8 t/s` (`-0.6%`; `docs/perf/devices/mx550.md`).
+
+### Fixed
+
+- **Vulkan `VK_KHR_shader_bfloat16` / `VK_EXT_shader_float8` device enablement
+  and E4M3-only `coopmat_f8` selection (`infr-vulkan`)**: decoupled
+  `VK_KHR_shader_bfloat16` and `VK_EXT_shader_float8` extension + feature-struct
+  enablement on `VkDevice` from `coopmat_bf16.is_some()` /
+  `coopmat_f8.is_some()` so scalar/dot `bf16` (`caps.bf16`, `caps.bf16_dot`) and
+  `f8` (`caps.f8`) capabilities are genuinely enabled on the logical device
+  without requesting `shader*CooperativeMatrix` when cooperative matrix is
+  masked off; tightened `coopmat_f8` (`caps::select_coopmat_f8_shape`) to
+  require `VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT` on both A and B operands (matching
+  `native_gemm_f8cm_q8_0.comp`'s `floate4m3_t`) instead of accepting E5M2-only
+  or mixed configs.
+- **Vulkan decode split-K attention no longer overruns `attn_decode.comp`'s
+  `sc[GQA_G * 512]` shared-memory slab past 16k context (`kv_len >= 16416`,
+  clearing `B-MX550-GEMMA3-16K-LOST`).** Raising the split-K ceiling from 512 to
+  1024 for short-turn prefill also raised `SELF_CHUNK` in `attn_live.comp`,
+  `attn_decode.comp`, and `attn_partial.comp` to `1024u` while
+  `attn_decode.comp` kept `#define SC_MAX 512u` for 16-wave occupancy, causing
+  `chunkv = span / 32` to exceed 512 at `span >= 16416` (`VK_ERROR_DEVICE_LOST`
+  / NVRM Xid 13 on NVIDIA MX550 and silent shared-memory clobbering on other
+  GPUs). Decode split-K now pins its ceiling to `ATTN_DECODE_MAX_CHUNK = 512`
+  across `attn_chunk::decode_split`, `Recorder`'s `attn_decode` host gates, and
+  all three replay shaders' `SELF_CHUNK` arms (held in sync with
+  `#define SC_MAX 512u` by unit tests and >16k GPU parity cases in
+  `attn_decode_parity`), while prefill split-K retains
+  `ATTN_PARTIAL_MAX_CHUNK = 1024`.
+- **Near-ceiling Vulkan loads now account for pre-load arena-tail/driver memory
+  overhead (`PRELOAD_WEIGHT_OVERHEAD_DIV = 50`, 2%) and the Windows WDDM
+  discrete heap budget ceiling (85%) so MoE models page experts instead of
+  over-committing resident and clamping 32k context.** `resident_load_held`,
+  `paged_load_held`, `dense_stream_load_held`, `moe_expert_budget`,
+  `dense_stream_budget_at`, and `dense_stream_spill_budget_at` now include a
+  proportional 2% pre-load allowance (`with_preload_weight_overhead` /
+  `net_of_preload_weight_overhead`) for BDA first-fit fragmentation tails past
+  `weight_arena_floor` and Vulkan driver overhead during weight/arena
+  allocation. On Windows WDDM discrete GPUs, `VulkanBackend` also installs an
+  85% (`17/20`) per-heap `budget_ceiling` on device-local heaps
+  (`wddm_discrete_budget_ceiling`) so pre-load placement, pager sizing, and
+  post-load re-clamp do not budget against idle WDDM `heapBudget` (~97% of
+  physical VRAM) that dynamically contracts to ~85% under heavy allocation.
+  Small models and models with ample headroom remain 100% resident, while
+  near-ceiling runs like Qwen3-30B-A3B Q4_K_M at 32k context on a 24 GiB card
+  page experts cleanly instead of loading all 48 layers resident and getting
+  clamped below 32k by `reclamp_ctx_to_live_room`.
+- **An 8–23-row prefill at deep context runs up to 2.2× faster on the coopmat
+  flash tier.** Two gates kept those rows on the split-K partial, which profiled
+  at 84–92% of a short suffix prefill's device time. Vulkan never aligned its KV
+  rows to its own attention tiles, so a 32000-token cache (32024 rows) refused
+  the flash tier's padded 32064-row read that Metal's caches already admitted;
+  `Backend::kv_row_align` now rounds Vulkan caches to the largest attention
+  tile. The flash row floor (`attn_flash.min_rows`) drops from 24 to 8, paired
+  with a `rows × KV heads ≥ 64` term, because the fixed per-chunk cost is
+  amortized over those tiles. Measured on the RX 7900 XTX under RADV at d=32000,
+  pp8 and pp16: Qwen3-0.6B 313.2/294.7 → 341.9/636.0 t/s, Qwen3-1.7B 289.4/288.5
+  → 311.3/594.4, Qwen3-8B Q6_K 108.4/137.8 → 116.8/246.3; Qwen3-30B-A3B's 16
+  rows 142.7 → 158.4 and its 8 rows stay on the partial (4 KV heads, below the
+  floor). The row `radv-igpu-flash-min-rows` holds integrated AMD RADV at 24,
+  where flash is 23–28% slower.
+- **A 2–8-row prefill at deep context runs up to 90% faster.** The split-K
+  attention chunk was capped at 512 keys while the kernel stages 1024, so past a
+  16k-token span the chunk stopped growing and the partial count grew instead: a
+  short suffix prefill at 32k spent 92% of its device time in `attn_partial_bda`
+  (1.49 ms per layer against 82 µs at 4k). The ceiling is now the kernel's own
+  stage bound, so the chunk keeps growing with depth. Measured on the RX 7900
+  XTX under RADV at d=32000: Qwen3-0.6B pp2/pp4/pp8 179/184/186 → 270/328/317
+  t/s, Qwen3-1.7B 164/178/179 → 253/301/290, Qwen3-8B Q6_K 53/60/67 →
+  82/112/108, with shallow prefill, decode and the integrated GPU unchanged.
+  Rows ≥ 16 take the rows-batched `attn_partial_mrows` tier with its own fixed
+  chunk and are unaffected — that row is still 0.37–0.59× of llama.cpp.
+- **Metal's flash prefill no longer turns a row into NaN from a masked key's
+  V.** The f16 flash kernels (`attnflash_f16kv`, `attnflash2_f16kv_*`, the C=128
+  build) and the q8_0 one multiplied every key of their KV block by P, including
+  keys no query row of the tile can read, so a non-finite V there (`0 × inf`)
+  poisoned the whole row where the CPU reference never reads it. Those keys now
+  stage a V of zero (`flash_v_frag` in `attention.metal`; the staging loop of
+  `attnflash2_q8kv_t` in `kv_cache.metal`), and live keys keep their exact f16
+  bits, so live rows are unchanged. The rows past the newest key must still
+  exist — the K loads read them before any mask applies — but they need not be
+  finite. A macOS-only test plants `inf`/`NaN` at those keys (a non-finite block
+  scale for q8_0) and asserts a finite result matching the CPU reference, then
+  that two different finite values there leave the output bit-identical. Two
+  cases stay open and are recorded in the backlog: a key the diagonal masks for
+  part of a tile, and the `attnvec_*` decode family.
+- **The default-context fit and the placement that follows it now price the same
+  prefill chunk, and a spill is priced from the footprint the retake actually
+  holds.** The fit accepted a context if any height on the prefill ladder
+  fitted, while placement prices the chunk it runs, so a model whose activation
+  or sliding window differs by hundreds of MiB between chunks could have a grant
+  below the pager's floors. The paged fit now prices exactly the placement's
+  chunk, the streamed fit pins the tallest height its admitted window fits at,
+  and the streaming sweep may only lower that pin. Separately, the `Spill` rung
+  under `INFR_KV_OVERFLOW` was priced with every expert bank (or every dense
+  tensor) resident, refusing a paged or streamed model whose own footprint would
+  host the spill; it is now priced from the retake's footprint, with the
+  layer-major prefill in its reserve exactly when the dense pager runs.
+- **A paged MoE run now promotes layers back into VRAM when room frees.** A run
+  that had to page its experts because another process held VRAM pages for its
+  whole life, even after that memory returns: measured on the RX 7900 XTX with
+  all 48 layers of Qwen3-30B-A3B paged, decode runs at 88.4 t/s against 217.9
+  resident (prefill 3793.3 against 3929.2), because a paged layer cannot use the
+  decode replay. At the end of a generate call (inside the serve step gate) and
+  once between the bench warm-up and its timed reps, the run now checks the room
+  freed since it loaded, and promotes the next layer whose banks that room holds
+  beside the observed activation peak and a 64 MiB slack — confirmed by a second
+  reading 25 ms later, one layer at a time, backing off 5 s after a refused
+  allocation and never demoting. It is disarmed on unified memory, without a
+  live budget, and under an explicit `INFR_CACHE` (which pins paging). Unlike
+  the earlier paged-expert placement, the bench label now reads the live paged
+  set, so a partly promoted run says so. When the last paged layer is promoted
+  the pager session is dropped entirely and decode replay returns: a recording
+  is stamped with the alias map's revision and only the live revision replays,
+  so a tape made before a promotion is discarded and the next execute records
+  one that is then replayed. Verified end to end on the RX 7900 XTX under Mesa
+  RADV 26.3.1: a ballast allocation forces the pager, is dropped, and the next
+  call promotes a layer and decodes the same ids as the all-resident run; with
+  every layer promoted the session is gone, `decode_replay_ready` is true again,
+  and the promoted run replays.
+- **A MoE run started right after another infr process exits no longer pages its
+  experts for its whole life (or is refused).** The device's free VRAM is
+  `heapBudget - heapUsage`, which keeps counting a process that has just exited
+  until the driver releases its buffers, so a run reaching the first-load
+  placement decision within about 150 ms of another exiting could read the old
+  process's 16.7 GB as in use and page every expert layer (848–2999 t/s prefill
+  against 4050–4500, 21.7–36.2 t/s decode against 217.5 on Qwen3-30B-A3B, RX
+  7900 XTX under RADV), or refuse the run on a smaller card. When — and only
+  when — the first reading would page or refuse, placement now re-reads the live
+  figure for at most a second and decides on the settled reading; a reading that
+  already keeps the experts resident costs no extra read, and a device that
+  stays short pages or refuses exactly as before, with a line saying so.
+  Verified with twelve back-to-back `pp512` runs on the RX 7900 XTX under Mesa
+  RADV 26.3.1: none paged (3910–3944 t/s), one logged the rescue
+  (`10.19 GB → 24.88 GB allocatable after 75 ms`); at `INFR_VRAM_LIMIT=10g` the
+  wait expires, warns, pages 48/48 and runs at 965.6 t/s as it did before.
+- **The bench line and its JSON report the expert placement.** A run now says
+  `experts paged N/M` (and `experts_paged`/`expert_layers` in `--json` for a MoE
+  model), read off the live pager session, so a paged run labels itself instead
+  of looking like a slow resident one.
+- **A dense model larger than `INFR_VRAM_LIMIT` now streams its layer weights at
+  its default context instead of being refused.** The refusal retake only knew
+  the paged-expert fit, which prices expert banks a dense model does not have,
+  so a dense model that did not fit resident was refused even though an explicit
+  `--ctx` streamed it. The fit now also prices a streamed dense load: the
+  tensors no streamable group covers at their arena floor, the streaming arenas'
+  slot floor and their upload ring, the upload staging and the post-load
+  reserve; a context placement can stream at is served instead. Placement's
+  dense streaming budget was aligned to the same terms (arena floor, staging,
+  reserve, and the ring `DensePagerSession::new` allocates,
+  `max(ring_bytes, 2 · max_slot)`), and a refusal now says whether expert banks
+  were paged or layer weights streamed. Measured under Mesa RADV 26.3.1,
+  `Qwen3-8B-Q6_K`, `INFR_VRAM_LIMIT=3g`, no `--ctx`: RX 7900 XTX opens 4144
+  tokens, the Raphael iGPU 3592, both streaming and decoding.
+- **A default context just past the VRAM limit is no longer accepted and then
+  refused after the whole weight load.** The paged default-context fit held back
+  the resident weights, the pager's arena floor and upload ring, the upload
+  staging and the post-load reserve, but placement's pager budget took
+  everything left after the dense weights, the KV cache and the activations — so
+  the pager arena also spent the staging and reserve the fit had kept for the
+  re-clamp, and the room the re-clamp measured came up short by them.
+  Placement's budget now holds back the same bytes the fit does (the resident
+  weights at the arena floor they commit, the upload staging and the post-load
+  reserve), and the fit also holds the pager's upload ring, so the pager gets
+  the arena floor the fit priced and the re-clamp keeps the window the clamp
+  accepted. Measured on the RX 7900 XTX at `INFR_VRAM_LIMIT=10g` on
+  Qwen3-30B-A3B Q4_K_M: the pager budget is 2.80 GB (3.18 GB before), and the
+  served window is the 40960 placement want.
+- **Vulkan host reads, staged weight uploads and mapped memory follow the
+  specification's rules (plan 25 S1).** Every command buffer whose writes the
+  host reads now ends with a dependency that makes the GPU's writes available to
+  the host (destination stage `HOST`, access `HOST_READ`), which the
+  specification requires before the host reads what the device wrote:
+  `download`'s staging copy, the logits and ids the runner reads through a
+  mapping, and the paged MoE router ids. Each staging-ring copy of a weight load
+  ends with a barrier to later compute and copies, and opening a recorder waits
+  for the ring's copies still in flight, so nothing recorded inside a
+  weight-load scope can read a weight before it lands. A host-accessed
+  allocation on memory that is not host-coherent is refused with an error naming
+  its flags, and a device-local buffer whose memory is mapped but not coherent
+  is filled and read through a staging copy, since nothing flushes or
+  invalidates a mapping. Buffers the GPU writes and only the host reads moved
+  from `BufferUsage::Staging` to `BufferUsage::Readback`: the speculative-verify
+  logits and hidden state, the decode hidden-state tap, the batched prefill's
+  logits, the diffusion denoise logits on the CPU and Metal. They now sit in
+  host-cached system memory instead of device-local host-visible memory (the BAR
+  window on a discrete card, the 256 MiB heap on the Raphael iGPU). Every other
+  buffer's placement is unchanged, the paged MoE router ids included (the GPU
+  reads them too). The AMD drivers measured worked without these rules; others
+  are unmeasured, and one that needs them would have read stale or partial data.
+- **An MoE model's default context is sized the way its placement prices it.**
+  Before the load, the Vulkan context fit held back a flat
+  `max(total / 12, 1 GiB)` for an MoE model, while its placement held back the
+  model's activation reserve. On a model whose reserve grows with the context,
+  the fit could admit a window at which the placement then paged every expert
+  layer. The fit now prices an MoE model as it prices a dense one: the weights
+  as the arena commits them, the upload staging, the post-KV reserve and the
+  activation reserve on the same chunk ladder (a forced layer-major prefill's
+  residual stream included, for dense models too). What users see is the default
+  MoE context changing. It is smaller where the reserve grows with the context
+  and VRAM is moderate (a gemma-4 MoE, ERNIE-4.5-21B on 16 GB), and larger on
+  big cards for head-dim-128 MoE models (Qwen3-MoE, Llama 4 Scout), whose
+  reserve is below the old flat share.
+- **An MoE model's experts stay resident wherever its own activations leave them
+  room.** The Vulkan placement held back a fixed 2 GiB beside an MoE model's
+  dense weights and KV cache before keeping its experts resident. That left a 2
+  GiB card no room for any expert: the NVIDIA MX550 paged even a few-MB model,
+  which then never replays its decode. It now holds back the model's own
+  activation reserve at the session's context and prefill chunk, the reserve the
+  dense placement charges, expert scratch included. Where the session's chunk
+  would page the experts, it takes the tallest shorter chunk that keeps them
+  resident, as the dense placement does. At a 1024-row chunk the reserve is
+  about 1.51 GB for Llama 4 Scout's shape and 1.03 GB for ERNIE-4.5-21B-A3B's at
+  a 32K context. Neither model was re-run on hardware.
+- **Gemma models no longer turn NaN on the AMD Windows driver's Raphael
+  integrated GPU** when a GELU gate is large. That driver's `tanh` returns NaN
+  for a large argument (a gemma-3-1b gate value of 16.8 on real text was
+  enough), and one NaN in an early position's K/V spread to every later row.
+  Every Vulkan shader that takes a `tanh` (the fused and strided GeGLU and the
+  E2B per-layer gate; the logit softcap takes the same clamp) now clamps its
+  argument to where `tanh` is already exactly ±1, which changes no value on a
+  correct driver.
+- **A Vulkan decode no longer changes its bits with the path that ran it.** A
+  decode the record-once replay could serve, run on the static per-token path
+  instead (`kernels.vulkan.no_replay`, or a paged MoE model, which never
+  replays), now takes the replay's own lowering, its E2B gate fusion included.
+  Before, its RoPE, KV write and attention kernels were only
+  reassociation-equivalent to the replay's, so a paged MoE model's output moved
+  with the device's VRAM headroom. Against the static path's own kernels before
+  this, Qwen3-0.6B tg64 on that path measured +2.3% at d0 and −1.5% at d4096 on
+  the Intel Xe1, and within the noise at d0 and −0.8% at d4096 on the NVIDIA
+  MX550; on the RX 7900 XTX +18% at d0 and level at d4096, on the Raphael iGPU
+  +8% at d0 and −0.6% at d4096 (both under the AMD Windows driver, three
+  alternated rounds). A paged MoE model's decode was not measured. The replayed
+  path, the default, is unchanged.
+- **A Gemma-4 E2B file whose `per_layer_token_embd.weight` has fewer rows than
+  `token_embd.weight` is refused at load**, naming both counts. Every token id
+  is gathered from that table, so a short one (llama.cpp's gemma4 loader
+  requires `n_vocab` rows) would be read past its end, and the host gather
+  panicked on such an id. The host gather also checks each row and errors
+  instead of panicking.
+- **Multi-GPU runs no longer share memory between GPUs on different drivers.**
+  The pipeline, tensor-parallel and expert-parallel transports moved data
+  between two GPUs by importing one's dma-buf on the other whenever both offered
+  the extensions. Between the NVIDIA proprietary driver and Intel's ANV, the
+  import succeeded but using it lost the Intel GPU in one direction and read
+  wrong bytes in the other, so a run on such a pair crashed or could compute
+  from corrupt data. `p2p_import` now refuses memory from a device on another
+  driver, or from one that reports no driver, and each transport stages through
+  host RAM instead, as it already did when an import was rejected.
+- **A masked key's non-finite V no longer turns a prefill attention row into
+  NaN.** A key the causal, window or `kv_len` mask removes gets probability
+  exactly 0, but the Vulkan prefill kernels still added `0 · V` for it, and
+  `0 · inf` and `0 · NaN` are NaN, so a non-finite V there poisoned rows the CPU
+  reference computes finite (it never reads that V). Fixed in full for
+  `attn_nc_fa` (every build, `_pvfull` and `_g2`/`_g4` included) and the
+  rows-batched split-K pass `attn_partial_mrows` (opt-in `INFR_MROWS_ATTN=1`): a
+  row's P·V sum that comes out non-finite is summed again with 0 in place of its
+  masked keys' V. Fixed for keys masked for a whole tile in the other coopmat
+  prefill kernels, which no longer read V past `kv_len`:
+  - the flash direct-read arms (`attn_flash`, `attn_flash_warp`,
+    `attn_flash_partial`, `attn_flash_reg`, with their `_bm32`, `_br64` and
+    `_bda` builds) stage the 16-key V tile that straddles the end of a
+    subgroup's live keys through shared memory with zeros, and skip the tiles
+    past it: keys at or past `kv_len` (rows a rewind or an earlier, longer
+    sequence left) and keys past the causal end of all 16 rows of the subgroup;
+  - the flash `-DSTAGE` builds (`attn_flash_partial_stage*`,
+    `attn_flash_partial_deq_*`, `attn_flash_warp_deq_*`) zero the keys past the
+    last row of the tile;
+  - the non-FA P·V (`attn_pv`, `attn_pv_warp`) stages zeros for, and skips the
+    blocks of, keys past `kv_len`, past the causal end of all 64 rows of its
+    tile, or below their window base.
+
+  The output is bit-identical wherever V is finite (on the flash path up to the
+  sign of an exact zero, see `attn_flash_vtile.glsl`). Left open: a key masked
+  for some rows of a tile and live for others (a flash subgroup's 16 rows, a
+  `-DSTAGE` or `attn_pv` tile's) still multiplies its V by P = 0
+  (docs/backlog.md B-MASKED-V-NAN).
+
+- **`Caches::share` no longer counts more users of a cache than there are
+  workers.** An instance shared by more processors than the affinity allows was
+  divided by its whole sharing count: two workers on two processors of a 16-way
+  L3 were each given a sixteenth of it, not half. For prefill, which reads
+  `Caches::per_thread`, that share is the L2's: a process allowed one SMT
+  sibling of a core had its L2 share halved, now whole, and one allowed two
+  E-cores of a four-core cluster had that cluster's share quartered, now halved
+  (a hybrid part still takes its smallest share across core types), so prefill
+  blocks could be sized for less cache than the process had. `Caches::detect`
+  also holds each instance's sharing count to the processors it reports, so a VM
+  guest that reports its host's wider cluster no longer overcounts.
+- **The Vulkan KV allocation-cost probe measures beside a held allocation.** It
+  measured each allocation as the only one in its heap, freeing it before the
+  next round, so memory a driver sets up for a heap's first allocation was
+  priced into every KV buffer. On the RX 7900 XTX (AMD Windows driver) the probe
+  measured about 18 MiB for every allocation while eight live 16-byte KV buffers
+  committed 32 KiB, so a cache of small buffers was priced far past what it
+  commits and contexts that fit were refused. The probe now holds a warm-up
+  allocation of the same size and type while it measures, counts an attempt only
+  when its rounds agree and none lies more than `KV_COST_PROBE_MAX_OVER` past
+  the allocation's size, and takes the largest of them. Inside one GPU test on
+  the same card it had measured 3.85 GiB per buffer, which priced a 2015-token
+  cache at 305.94 GB; agreeing rounds can carry such a figure, so the cap, not
+  the agreement, refuses it. The cost it derives also no longer reads a driver's
+  coarser page for larger allocations as a cost per allocation: the size classes
+  split just past a probe a word past 32 KiB where that probe was measured,
+  committed less than 64 KiB, and the split prices the probes lower, and the
+  overhead is the least any probe committed past its size, which a cost every
+  allocation pays can never exceed. That last change is not yet run on the XTX.
+
+## [0.4.0] - 2026-11-30
+
+### Breaking
+
+- **Five public items changed shape.** `infr_llama::grammar::constrained_step`
+  is no longer public (`pub(crate)`); `infr_core::initial_submit_dispatch_cap`
+  takes `(integrated, slow)` instead of `(integrated)`;
+  `infr_vulkan::Recorder::lightning_indexer` takes a trailing
+  `block_ratio: u32`; `infr_vulkan::pager::DensePoolSpec` gains a public `dtype`
+  field, so a struct literal of it must set it; and
+  `infr_core::pager::shapes::Zipf::new` takes its exponent as `u32` instead of
+  `f64`.
+- **`VulkanN` numbers the Vulkan GPUs only**, so an existing `INFR_DEV` /
+  `--dev VulkanN` can name a different GPU than before on a box with a CPU
+  device. CPU devices (llvmpipe, lavapipe) are left out of `infr devices`,
+  `--dev`/`INFR_DEV`, the discrete-default rule and `VulkanBackend::new_on`, as
+  llama.cpp leaves them out; every one seen here (subgroup range 8 to 8) was
+  refused by the backend anyway. On a box with a CPU device listed before a GPU,
+  that GPU's index drops by one.
+- **A `VulkanN` index names the same GPU for the whole process.** The first
+  backend creation or `enumerate_devices` takes a snapshot of the GPU list by
+  `deviceUUID`, and every later `INFR_DEV=VulkanN`, `new_on(N)` and the discrete
+  default resolve through it: the device is found again wherever it now
+  enumerates, or the backend fails with "the selected Vulkan device … is no
+  longer enumerated". Before, a GPU dropping out of the enumeration mid-run (the
+  NVIDIA driver (620.73.04) stops listing its GPU after 21 VkInstance lifetimes
+  in one process, which the shared instance under Fixed now avoids) silently
+  moved its index, and every index after it, onto another device, llvmpipe
+  included. `infr devices` keeps the snapshot's indices and leaves out a GPU
+  that has gone, and `infr multi` finds a `MODEL@VulkanN` device by that index.
+  A device that reports no UUID keeps its position, and only while the same
+  UUID-less device (class and name) is still there; otherwise it is the same
+  error.
+- **`infr_core::config`'s structs gain public fields**, so a struct literal of
+  one must set them or use `..Default::default()`: `CpuCfg` gains
+  `prefill_rows`, `prefill_tokens` and `prefill_span` (the prefill `Op::Linear`
+  cache-blocking knobs, under Added), `max_tier` and `core_spread`; `DeviceCfg`
+  gains `gpu_wait_timeout_ms`; `PagingCfg` gains `early_submit`,
+  `layer_major_rows` and `release_uploaded`; `VulkanCfg` gains `force_wave64`,
+  `tune`, `tuning` (the new `TuningCfg`) and `vram_limit`; `DebugCfg` gains
+  `cpu_op_hash`; and `ServeCfg` gains `allowed_hosts`, `max_body_bytes` and
+  `sse_keepalive_secs`. Each is described with its key under Added, except
+  `core_spread` (under Changed) and `gpu_wait_timeout_ms` (under Fixed).
+- **`infr_llama::GenStats` gains `n_chained` and `decode_chain_allowed`**: the
+  tokens that came back from chained decode submits, and the longest chain the
+  backend allowed where the runner clamped one (`Backend::max_decode_chain`, the
+  smallest it reported over the generation; `None` where no chain was reached).
+  A struct literal of it must set them or use `..Default::default()`.
+- **The config keys and variables that were aliases of Vulkan tuning parameters
+  are removed**, with the fields that held them (`DeviceCfg::subgroup_pref`, and
+  `VulkanCfg`'s `canvas_chunk_n`, `flash_bm32`, `flash_min_rows`,
+  `flash_splits`, `moe_small_m` and `pv_splits`); set the parameter instead
+  (`INFR_TUNE=<param>=<value>`, `[kernels.vulkan.tune]` or
+  `--set kernels.vulkan.tune.<param>=<value>`). The old keys are unknown keys
+  and the old variables are not read:
+  - `device.subgroup_pref` (`INFR_SG`): `device.sg_pref`.
+  - The `[kernels.vulkan.gemv]` group, and with it `infr_core::config::GemvCfg`
+    and `VulkanCfg::gemv`: `no_rm` (`INFR_NO_GEMV_RM`) is
+    `gemv_rm.enabled=false`, `rm` (`INFR_GEMV_RM`) `gemv_rm.rows`, `rm_maxout` /
+    `rm_minout` (`INFR_GEMV_RM_MAXOUT` / `_MINOUT`) `gemv_rm.max_out` /
+    `min_out`, `no_sg` (`INFR_NO_GEMV_SG`) `gemv_sg.enabled=false`, `no_id_sg`
+    (`INFR_NO_GEMV_ID_SG`) `gemv_id_sg.enabled=false`, `sg_minout` / `sg_maxout`
+    / `sg_nr` (`INFR_GEMV_SG_MINOUT` / `_MAXOUT` / `INFR_GEMV_SG_NR`)
+    `gemv_sg.min_out` / `max_out` / `rows`, and `variant` (`INFR_GEMV_VARIANT`,
+    `INFR_NO_GEMV_REG`) `gemv.variant` (`none` for the RM path), which refuses a
+    name with no build where the old knob fell back to the RM path.
+  - `kernels.vulkan.moe_small_m` (`INFR_MOE_SMALL_M`): `moe.small_m`, which
+    refuses a value past 64 where the old knob clamped it.
+  - `kernels.vulkan.canvas_chunk_n` (`INFR_CANVAS_CHUNK_N`):
+    `attn_canvas.chunks`, which refuses 0 where the old knob floored it at 1.
+  - `kernels.vulkan.flash_splits` (`INFR_FLASH_SPLITS`): `attn_flash.splits`.
+  - `kernels.vulkan.flash_bm32` (`INFR_FLASH_BM=32`): `attn_flash.force_bm32`.
+  - `kernels.vulkan.flash_min_rows` (`INFR_FLASH_MIN_ROWS`):
+    `attn_flash.min_rows`.
+  - `kernels.vulkan.pv_splits` (`INFR_PV_SPLITS`): `attn_pv.splits`.
+  - `kernels.vulkan.mmv_mw_warps` (`INFR_MMV_MW_WARPS`), with
+    `VulkanCfg::mmv_mw_warps`: `mmv_mw.warps` (or `mmv_mw.warps@<format>`),
+    which no dispatch reads today: the decode always takes the unified rows=1
+    kernel.
+
+  `infr_core::config::manifest::Grammar` loses `PresenceClears`, which only
+  `INFR_NO_GEMV_REG` used.
+
+- **`kv.force_q8` (`INFR_KV_Q8`) is removed**, with
+  `infr_core::config::KvCfg::force_q8`. It made q8_0 the fallback of each KV
+  side that named no format; set `q8_0` with `kv.type_k` / `kv.type_v` (or
+  `INFR_KV_TYPE_K` / `INFR_KV_TYPE_V`) on each side you had not named instead. A
+  named turbo2/3/4 side whose rows cannot hold it but can hold q8_0 now falls
+  back to f16, where `force_q8` made it q8_0. The old key is an unknown key and
+  the old variable is not read.
+- **A tuning row's `match.arch = "AmdRdna3"` no longer matches an RDNA4 card.**
+  RDNA4 parts now resolve as the new architecture name `AmdRdna4` (below), so a
+  user row written for `AmdRdna3` stops applying to them; a row meant for both
+  leaves `arch` out or is written once per name. `infr tune show` prints
+  `AmdRdna4` for them in its `device:` and `match:` lines and in the
+  `device.arch` field of `--json`. No built-in row matches `AmdRdna3`; two match
+  `AmdRdna4`: `amd-proprietary-rdna4-i8cm-kq-off` (under Added) and
+  `radv-rdna4-flash-bm32` (under Changed).
+- **`Delta` gains `Logprob`** (defined in `infr_chat`, re-exported as
+  `infr_engine::Delta`), so an exhaustive match on it must handle the variant.
+  It carries one answer token's log probability, emitted ahead of the `Content`
+  delta that carries the token's text; reasoning, marker and parsed tool-call
+  tokens get none.
+- **`infr_server`'s request and sampling types gain public fields.**
+  `ChatRequest` gains `min_p`, `logit_bias` (a `LogitBiasArg`), `n`, `logprobs`,
+  `top_logprobs` and `response_format`; its `n` and `top_logprobs` are raw JSON
+  values validated by `GenParams::from_request`. It does not implement
+  `Default`, so a struct literal of it must set every one. `GenParams` gains
+  `min_p`, `logit_bias`, `logprobs`, `top_logprobs` and `response_format`, and
+  `infr_llama::sampling::RequestSampling` gains `min_p`, `logit_bias` and
+  `logprobs`, so a struct literal of either must set them or use
+  `..Default::default()`. `infr_llama::sampling::Sampler` gains `min_p`, which a
+  struct literal of it must set or take from `..Default::default()`.
+- **`infr_server`'s `CompletionChoice` and `ChunkChoice` gain a public
+  `logprobs` field**, so a struct literal of them must set it.
+- **`infr_server::ChatGenerator::vocab_size`** is a new required method: the
+  length of the logits row a `logit_bias` is applied to. The server checks a
+  request's `logit_bias` ids against it before generation, so a streaming
+  request gets the `400` too; it asks only when the request carries a bias.
+- **`infr_llama::ChatModel::generate_constrained`'s default now fails with the
+  typed `grammar::ConstraintUnsupported`**, and `ConstraintEnv::constraint`
+  fails with `grammar::GrammarRejected` for a schema the grammar engine refuses.
+- **The rotary `infr_vulkan::Recorder` methods take a `freqs` buffer** after
+  `theta`: `rope`, `rope_f16`, `rope_f16_dyn`, `rope_f16_at`, `rope_f16_dyn_at`,
+  every `qk_norm_rope` form and `mla`. Pass the new
+  `VulkanBackend::rope_freq_table(theta, rope_dim)` (`qk_rope_dim` for `mla`):
+  the device buffer of the CPU reference's per-pair RoPE frequencies
+  (`rope_freqs`), built once per (theta, rope width) and kept for the backend's
+  life, which the kernels now read instead of deriving them.
+- **`infr_core::graph::Op` gains `AttnTemp`, `GatherRows`, `HeadGate`,
+  `ShortConv` and `MoeRoute`**, so an exhaustive match on `Op` must handle them.
+  The first four are described under Added. `MoeRoute` is the selection half of
+  `Op::MoeFfn` on its own, for the tolerance harness's teacher-forced runs; no
+  generation path emits it.
+- **`Op::Attention` gains `comp` and `Op::LightningIndexer` gains
+  `block_ratio`**, so a literal of either variant must set them: `comp: None`
+  and `block_ratio: 1` build the graph 0.3.0 built, with the same bits (DeepSeek
+  V4's compressed segment, under Added). `Op::Attention::key_bias` and
+  `Op::Mla::key_bias` must now be exactly `[rows, kv_len]` f32
+  (`infr_core::graph::check_score_bias`): a longer one was read at the wrong row
+  offset. `Op::LightningIndexer` and `Op::TopkMask` refuse `kv_len` or
+  `top_k` 0.
+- **`infr_llama::Config` gains public fields**, so a struct literal of it must
+  set them or use `..Default::default()`: `attn_temp_scale` and
+  `attn_temp_floor_scale` (Mistral-Large-3's attention temperature); `lfm3`,
+  `shortconv_layers`, `shortconv_l_cache`, `swa_layers` (a per-layer window
+  pattern `is_swa_layer` answers from) and `sandwich_norm`, with the new methods
+  `is_shortconv_layer`, `is_recurrent_layer`, `has_recurrent_state` and
+  `recurrent_state_elems` (LFM3); and `optional_router_bias`, whether the arch's
+  reference loads `blk.N.exp_probs_b.bias` as optional on its MoE layers
+  (deepseek2 and ernie4_5-moe).
+- **`infr_core::budget::reserve_bytes` takes only the override.** It returns
+  `kv.overflow_reserve_mb` in bytes, `0` when unset, where it took the device's
+  total memory and defaulted to max(12% of it, 2 GiB).
 - **`infr serve` checks the `Host` header on a keyless loopback server.** A
   request whose `Host` is not a loopback name (`localhost`, `*.localhost`,
   `127.0.0.1`, `[::1]`, or the bind host, on any port) now gets a `403` naming
@@ -37,13 +1729,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `infr_llama::ChatModel::generate_constrained`'s default now fails with the
   typed `grammar::ConstraintUnsupported`, and `ConstraintEnv::constraint` fails
   with `grammar::GrammarRejected` for a schema the grammar engine refuses.
+- **`infr serve` answers `n > 1` with a `400`** saying it is not supported,
+  instead of returning one choice as if the request had been honoured. `n: 1`
+  and `null` are accepted, and a whole-number float (`n: 1.0`) reads as that
+  integer; any other non-integer `n` or `top_logprobs` is a `400` naming the
+  parameter.
+- **`strftime_now` in chat templates is formatted by the C library, and accepts
+  fewer conversions.** The date a template stamps (Llama 3.x and SmolLM3 write
+  `Today Date:` with it) now comes from the C library's local-time conversion
+  and `strftime`, as llama.cpp's does; the `chrono` crate, flagged unmaintained
+  by RUSTSEC-2026-0543, is no longer a dependency. Accepted: literal text, `%%`,
+  the C99 conversions
+  `%a %A %b %B %c %C %d %D %e %F %g %G %h %H %I %j %m %M %n %p %r %R %S %t %T %u %U %V %w %W %x %X %y %Y %z %Z`,
+  and `%-` (no padding) before a numeric one. Those render as before, in English
+  whatever the system locale, except `%Z`, which is now the zone's name as the C
+  library gives it (`PST`, or `Pacific Standard Time` on Windows) where it used
+  to be the UTC offset (`-08:00`); on Windows a localized zone name that is not
+  UTF-8 in the system's ANSI code page makes `%Z` a template error. No longer
+  accepted, and a template error as any unknown conversion already was: `%q`,
+  `%v`, `%k`, `%l`, `%P`, `%s`, `%+`, the fractional seconds (`%f`, `%.f`,
+  `%.3f`, `%3f` and the like), `%:z` and its longer forms, `%#z`, and the
+  padding flags `%_` and `%0`. A format longer than 1024 bytes is also a
+  template error. The error message now names the conversion at fault.
+
 - **Host paging API.** `infr_cpu::paged::plan_pools` takes the model's weights
   as `Pageable`s (size and read pattern, an expert bank's with its layer)
   instead of `TensorInfo`s; `PoolPlan` gains a public `experts` field, so struct
   literals of it must set one; `PagedWeights::pool_stats` returns `PoolReport`s;
-  `infr_core::hostmem::cpu_arena_plan` takes the run's `committed` host bytes;
-  `HostPagerStats` gains `read_ns`. New: `PagedWeights::register_experts` /
-  `pin_expert`, `CpuBackend::paged_experts_weight`,
+  `infr_core::hostmem::cpu_arena_plan` takes the run's `committed` host bytes,
+  and `infr_core::hostmem::streaming_arena_plan` takes them between `unified`
+  and `pageable`, which an automatic arena is sized after (a Vulkan session's KV
+  cache spilled to system RAM); `HostPagerStats` gains `read_ns`, `rereads` and
+  `reread_ns`, so struct literals of it must set them;
+  `infr_core::pager::trace::Call` gains a `Demote` variant (trace op `d`), so an
+  exhaustive match on it must handle one. New: `PagedWeights::register_experts`
+  / `pin_expert`, `CpuBackend::paged_experts_weight`,
   `infr_cpu::q4k_expert_repack_available`, `infr_core::blockio::IO_FANOUT` and
   `HANDLES_PER_FILE` are public.
 
@@ -196,6 +1916,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (Vulkan, CPU, reference Metal); diffusion and speculative-Metal answer `400`.
   The EOS token is not included, and a grammar-forced tool-call span produces no
   entries because the model did not sample it.
+
 - **`infr_vulkan::VramInfo` gains `limited_from`** and **`DeviceInfo` gains
   `vram_limit`**, both public, so struct literals of either must set them (both
   structs have only public fields, so callers can build them).
@@ -220,6 +1941,221 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Weight-residency hints and demotion in the host pager.** New:
+  `infr_cpu::paged::expert_insert`, which takes the graph's
+  `infr_core::graph::WeightReuse`; `Graph::weight_reuse`, `Graph::touched`,
+  `Pager::demote`, `HostPager::demote`,
+  `PagedWeights::{pin_as, demote, demote_experts, streams, done_keep_share}`,
+  `paged::{whole_insert, done_keep, DONE_KEEP_EXPERTS}`, `Backend::host_streams`
+  (default `false`) and `sim::Policy::demote` (default no-op). A cloned `Graph`
+  does not carry its memoized handle sets, `Graph::push` resets them, and a
+  query after the public `ops` changed length panics.
+- **`infr_server::ContextLengthExceeded::prompt_too_long` and
+  `reply_too_long`**, which word a context overflow caused by the prompt or by
+  the reply budget, naming the request field (`"messages"` or `"prompt"`).
+
+- **`INFR_PROF_OPS` says when it timed nothing.** Vulkan decode replays a
+  recording that carries no timestamps, so a decode run printed no profile and
+  no reason. Now the first replayed forward under `prof.ops` logs one warning
+  naming `INFR_SEAM_NO_REPLAY=1`, which times decode. With `prof.ops` on, the
+  exit report of a command that runs a model (`run`, `serve`, `multi`, `bench`,
+  `tune check`, and `compare` for a diffusion-gemma model, the one it measures
+  in its own process) prints `== per-op device report: empty. …` with the reason
+  when it has no rows, on every backend (also on Metal without
+  `prof.metal_device_time`, which used to print nothing), and a line under its
+  table counting the replayed forwards it is missing when it has some: decode
+  steps and MTP draft-head forwards. The `INFR_PROF_OUT` JSON gains an
+  `untimed_replays` count, and is now written for a profiled run that timed
+  nothing. New public functions carry it: `infr_core::prof::note_untimed_replay`
+  and, in `infr_prof_rt`, `arm_device_report` and `note_untimed_replay`.
+- **The int8 cooperative-matrix GEMMs have a build for RDNA4's accumulator
+  layout.** The init-time layout probe (`coopmat_i8_layout.comp`) now writes
+  every lane's raw accumulator components, and the host decodes them and names
+  the layout: RDNA3's, where component `i` of lane `l` is row `2*i + (l>>4)`, or
+  gfx12's, where it is row `8*(l>>4) + i` (the column is `l&15` in both). The RX
+  9060 XT's readback under Mesa RADV 25.3.5 is the gfx12 layout, and the AMD
+  Windows driver 2.0.416 refused the old probe at the same element. Each int8
+  coopmat GEMM (`native_gemm_i8cm_q8_0` with its row-scale and arena-addressed
+  builds, and the six `native_gemm_i8cm_q4k/q5k/q6k_l/_m`) gains a `_gfx12`
+  build (`-DI8CM_GFX12`), which the recorder dispatches when the probe found
+  that layout; the startup log names the layout it verified. Any other layout
+  still refuses the tier. The RDNA3 SPIR-V is byte-identical to before. RDNA4
+  does not take these GEMMs by default: the Q8_0 one stays behind
+  `INFR_I8_COOPMAT=1`, the K-quant one's `gemm_i8cm_kq.enabled` stays off under
+  RADV, and a new built-in row, `amd-proprietary-rdna4-i8cm-kq-off`, keeps it
+  off under the AMD proprietary driver, whose driver-wide
+  `amd-proprietary-i8cm-kq` row was measured on RDNA3 only.
+  `INFR_TUNE=gemm_i8cm_kq.enabled=true` opts in. One exception: an RDNA4 card
+  whose driver predates `VK_EXT_shader_float8` classifies as `AmdRdna3`, so
+  under the AMD proprietary driver `amd-proprietary-i8cm-kq` turns the K-quant
+  GEMM on there, in the gfx12 build. Its numbers are right, since the probe
+  picks the build, but its speed is unmeasured. New
+  `VulkanBackend::int8_coopmat_gfx12` says which build a backend dispatches, for
+  tests that assert the kernel a Linear took.
+- **`infr_plat::cache`: the host's data caches.** `Caches::detect` reads each
+  cache level's size and the logical processors sharing each instance from the
+  OS (`GetLogicalProcessorInformationEx` on Windows, `/sys/devices/system/cpu`
+  on Linux, `sysctlbyname` on macOS, per performance level on Apple silicon),
+  then from CPUID leaf 4 / `0x8000001D` on x86, then falls back to a stated 32
+  KiB L1d and 256 KiB L2 per processor; `Caches::source` says which answered.
+  `Caches::share` gives the bytes of a level one of _n_ worker threads gets: an
+  instance is divided among the workers spread over it (both SMT siblings
+  working halve a core's L1d and L2), and a hybrid part answers with its smaller
+  core type's share. `infr_plat::cpu::allowed_logical` counts the processors
+  inside the process affinity, which `std::thread::available_parallelism` does
+  not read on Windows.
+- **`kernels.cpu.prefill_rows`, `prefill_tokens` and `prefill_span`**
+  (`INFR_CPU_PREFILL_ROWS`, `INFR_CPU_PREFILL_TOKENS`, `INFR_CPU_PREFILL_SPAN`)
+  force the CPU prefill `Op::Linear` cache blocking (below, under Changed): the
+  weight rows a task holds, the tokens it runs over them at a time, and the
+  tokens one pass over the whole weight takes. Unset, each is sized from the
+  caches. They change speed only.
+- **Tuning parameter `attn_nc_fa.pv_unroll8`: the P·V loop shape of the Vulkan
+  non-coopmat flash prefill attention.** On, the default on every device,
+  `attn_nc_fa_hd128`, `_hd256` and `_hd512` unroll the P·V loop `PV_UNROLL` keys
+  at a time inside a loop the driver must not unroll (below, under Changed).
+  Off, they take `_pvfull` twins built with `-DPV_FULL_UNROLL`, which run the
+  plain loop over a block's keys that the driver may unroll whole, as before
+  PR 123. `INFR_TUNE=attn_nc_fa.pv_unroll8=false` (or
+  `--set kernels.vulkan.tune.attn_nc_fa.pv_unroll8=false`) turns it off; no
+  table row sets it.
+- **Tuning parameter `gemm.dp4a_kq`: the dp4a K-quant prefill GEMM, per device
+  class.** It decides whether the non-coopmat tier's Q4_K, Q5_K and Q6_K prefill
+  GEMMs above the dp4a tile's row floor (`DP4A_KQ_MIN_ROWS`) take the
+  register-blocked `native_gemm_dp4a_kq.comp` or the per-dtype
+  `native_gemm_mmq_*` tile, on one int8 code or two (`gemm.mmq_lo`) alike, so a
+  tuning-table row can turn it off for a device class. On by default, as before,
+  except on integrated Intel Xe1 under Mesa ANV, where a row turns it off (see
+  Changed). `INFR_TUNE=gemm.dp4a_kq=false` turns it off.
+- **Tuning parameter `mmv_mrow.q4k_packed_meta`: packed Q4_K header loads in the
+  four-output int8 decode GEMV.** It selects a twin of `native_mmv_mrow_q4k_o4`,
+  `_o4_m4` and `_o4_m4_res` that reads each super-block header with one 16-byte
+  load instead of six or eight byte reads (two each for `d` and `dmin`, then two
+  or four scale bytes, by sub-block); the output is bit-identical. On by default
+  on AMD RDNA2 integrated GPUs under the AMD Windows driver and RADV, through
+  two tuning-table rows; the generic default is off. It reaches the four-output
+  builds only, which a discrete GPU takes below `mmv_mrow.o4_max_in_f` and an
+  integrated GPU at every width. On the Ryzen integrated GPU under the AMD
+  Windows driver it makes Qwen3 Q4_K_M decode 5.7% to 20.7% faster; on an RX
+  7900 XTX and an RX 580 it changes decode by at most 0.4%.
+  `INFR_TUNE=mmv_mrow.q4k_packed_meta=true|false` sets it either way. Figures in
+  `docs/perf/vulkan-q4k-packed-meta.md`.
+- **Tuning parameter `gemm.mmq_lo`: two int8 codes per activation in the Vulkan
+  non-coopmat tier's prefill GEMMs.** On a device without cooperative matrices
+  but with a packed int8 dot, every quantized `Linear` of a prefill chunk runs
+  its `mmq` or dp4a K-quant GEMM on one 8-bit code per activation, which puts
+  gemma-3's int8 runs outside their tolerance rows on some devices. With the
+  parameter on, the quantizer also writes a second code for what the first
+  leaves, and the GEMMs dot both against each staged weight tile: about 16-bit
+  activation precision. The quantizer rounds each block sum to f16 on its bits,
+  so the part of the sum the f16 store loses still reaches the GEMMs on a driver
+  that folds an f16 round trip back to f32 (Mesa's, on Intel). The prefill cost
+  is measured in `docs/gpu-tolerance.md` ("Two int8 codes per activation"). Off
+  by default, except on integrated Intel Xe1 under Mesa ANV, where the class row
+  `intel-xe-lp-anv-integrated-mmq-lo` turns it on because one code was measured
+  outside the bounds there (see Changed); `INFR_TUNE=gemm.mmq_lo=true` or
+  `--set kernels.vulkan.tune.gemm.mmq_lo=true` turns it on. Cooperative-matrix
+  devices and the decode GEMVs are unchanged either way.
+- **`infr_plat::mem::total`**, the host's physical memory (`MemTotal` on Linux,
+  `ullTotalPhys` on Windows, `hw.memsize` on macOS, `None` elsewhere). The GPU
+  model tests on an integrated GPU use it to size the host memory they leave
+  free: the smaller of the fixed margin and a quarter of total memory, so a 16
+  GB laptop runs them on small models instead of skipping every one.
+- **The GPU tolerance gate caches its CPU reference on disk**
+  (`infr_llama::tolerance::oracle`, `docs/gpu-tolerance.md` "The reference
+  cache"). The `gpu_seam_tolerance_*` cases read it through the new
+  `gate::check_cached`; `INFR_TOL_REFCACHE` (`on` by default, `off`, `verify`,
+  `refresh`, `clear`) picks what a lookup does, and it is off when `CI` is set.
+  A cache that cannot be opened (a read-only or full cache directory) is
+  reported in one line and the gate runs without it. Entries live under
+  `~/.cache/infr/tolerance-reference`, one directory per build-time fingerprint
+  of the CPU reference's crates and build settings, each keyed by a hash of
+  every model shard, the run's inputs and the engine configuration; a served
+  reference is recomputed once per case and compared bit for bit. Each gate
+  case, and `infr tune check`, now logs the seconds the reference spent hashing
+  the weights, computing and reading. The envelope
+  `infr_core::kernel_cache::KernelCache` writes is now also public: `seal`,
+  `unseal` (refusing with the new `Rejected`), `sealed_header`, `sealed_parts`,
+  `write_sealed`, and the constants `FORMAT_VERSION` and `HEADER_LEN`, with
+  `KernelCache`'s file format unchanged.
+- **`POST /v1/completions`**, the legacy OpenAI text-completion endpoint: a raw
+  prompt continued without a chat template, which is what FIM
+  (`<|fim_prefix|>…`) and autocompletion clients speak. It takes `prompt` as a
+  string or a one-element array, and supports `stream`, `stop`, `echo`,
+  `stream_options.include_usage`, the usual sampling fields and request-level
+  `logit_bias`; `-1` for `max_tokens` or `seed` means unset, as on the chat
+  route, and `user` is accepted and ignored. It shares the chat route's
+  validation, typed `400` bodies, preparation bound, queue accounting, deadline
+  and client-hangup cancellation; `usage.prompt_tokens` counts the whole prompt,
+  KV-cache hits included. A prompt that is no tokens at all, and one longer than
+  the model's context, answer `400` naming `prompt`, before the request queues
+  when the backend can count the prompt (the second with
+  `context_length_exceeded`, the limit and the prompt's token count). A
+  generator signals an empty prompt with the new
+  `infr_server::ParamError::empty_prompt`, the same `400`. `suffix`, token-array
+  prompts, `n > 1` and `best_of > 1` answer `400`. The route is always
+  registered — it cannot be switched off in the configuration. A generator
+  serves it through the new defaulted `infr_server::ChatGenerator::complete`
+  (default: a `400` naming `model`) and `prepare_completion`, which counts the
+  prompt before a slot is taken.
+- **OpenAI `logprobs` and `top_logprobs` on both generation endpoints**, in the
+  chat response shape (`logprobs.content[]`, on `/v1/completions` too rather
+  than the legacy `tokens`/`token_logprobs` arrays) and streaming: each returned
+  token's log probability and its most likely alternatives, the log-softmax of
+  the model's logits row after `logit_bias` and the penalties, before
+  temperature and the truncating samplers (llama.cpp's server reports from the
+  raw logits instead, without bias or penalties). `top_logprobs` defaults to 20
+  when absent, as in llama.cpp, and `top_logprobs: 0` returns entries with no
+  alternatives; on `/v1/completions` the legacy integer spelling
+  (`"logprobs": 5`) is accepted as that count, `0` included. The entries cover
+  exactly the returned text: a stop sequence's tokens get none, a token a stop
+  sequence cut keeps its whole-token entry, reasoning and parsed tool calls are
+  not in `content` and get none (prose around a call keeps its tokens' entries),
+  nor does a special token the reply leaves out; echoed prompt text has none
+  either. A value with no finite logarithm is reported as the lowest finite
+  float, as llama.cpp does, never as `null`. A request that asks for them reads
+  the full logits row back each token and takes the host sampling path, with GPU
+  sampling and MTP off: it is slower, greedy output is the same, and a sampled
+  request draws from the same distribution but, on a backend that samples on the
+  GPU or runs MTP, may not reproduce the tokens a seed gives without `logprobs`.
+  A backend that cannot report them (the Metal backends served on macOS,
+  diffusion) answers `400` naming `logprobs`, as does a grammar-constrained
+  request (`tool_choice` or `response_format`), whose constrained decode has no
+  tap. New public API: `infr_engine::{TokenLogprob, TokenLogprobAlt}`,
+  `ChatStream::push_with_logprobs`,
+  `infr_server::{ChatLogprobs, ChatTokenLogprob, ChatTokenLogprobAlt, LogprobStops, TokenText}`,
+  the `ChatGenerator` methods `supports_logprobs` and `complete_with_logprobs`
+  (both with defaults), `RequestCtx::{push_logprob, take_logprobs}` and
+  `OaiRenderer::{token_text, token_is_hidden}`.
+- **The Vulkan tuning parameter `quant_q8.experts_hi`** (on by default, see
+  Changed). With it on, a MoE model's batched prefill quantizes the routed
+  experts' activations with an outlier-aware int8 quantizer: a 32-element block
+  whose largest value stands over 16 times above the rest is quantized on the
+  scale of the rest, and that value's remainder is carried in f32 and added back
+  in the expert GEMM. Q4_K and Q6_K expert weights only, resident (not paged)
+  experts only; another format keeps the shipped quantizer for its stage. A
+  block that splits is marked by the sign bit of its f16 scale, so the expert
+  GEMMs read a remainder only for those blocks; decode is unchanged. What it
+  buys in accuracy and costs in prefill is under Changed
+  (`docs/gpu-tolerance.md`, "The routed experts' outlier quantizer").
+  `Recorder::quant_q8_with`, `quant_q8_gather_with` and
+  `matmul_mmq_experts_with` take the carried remainders as an `Option`.
+- **The Vulkan tuning parameter `mmv_mw.moe_float`** (on by default, see
+  Changed). With it on, a model with routed experts runs every one-row `Linear`
+  (attention, shared expert, LM head) on the dequantizing float GEMVs instead of
+  the int8 ones, exactly as `kernels.vulkan.mmv_mw = false` does for every
+  model; a dense model is unchanged. It brings a MoE model's decode closer to
+  the CPU reference (`docs/gpu-tolerance.md`, "(d) The dense decode GEMVs on
+  float"); its decode cost is under Changed.
+- **The Vulkan tuning parameter `device.i8_dot`** (on by default). Off, the
+  device takes none of the packed int8 dot kernels (the dp4a decode GEMVs and
+  prefill GEMMs, and every other arm gated on `caps.i8_dot`) and runs what a
+  device without the dot runs. It is ANDed with `kernels.vulkan.i8_dot`
+  (`INFR_NO_I8DOT`), which keeps working: either one off is enough. Unlike that
+  switch it leaves `VK_KHR_shader_integer_dot_product` enabled on the device,
+  and the `dot_accelerated` device fact still reports the driver's answer. Set
+  it with `INFR_TUNE=device.i8_dot=true` or
+  `--set kernels.vulkan.tune.device.i8_dot=true`.
 - **`Op::AttnTemp`** on the CPU, Vulkan and Metal backends: llama.cpp's
   position-dependent attention temperature (`llm_graph_input_attn_temp`), which
   scales each row by `ln(floor((pos + offset) / floor_scale) + 1) * scale + 1`.
@@ -274,18 +2210,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   tests run, for a changed tuning parameter or a new driver, without the test
   suite. The report also says which of your settings a configuration ran without
   (each configuration sets the ones it is about), what the verdict does not
-  cover on the device (an integrated GPU has no chained decode to compare), and
-  which row it matched: rows are found by the GGUF's file name alone, so a
-  renamed or re-quantized file is scored against another file's rows, and only a
-  float file under a quantized model's name (or the reverse) is refused.
-  `--json` prints one document; the exit status is 0 within tolerance, 3 outside
-  it, 1 when the check could not run (a model with no row is an error, never a
-  pass, and is refused before any download when the reference names its file)
-  and 2 on a usage error. `--against cpu-reference` is the default and the only
-  reference. See `docs/gpu-tolerance.md`, "The command". For developers, the
-  evaluation is public as `infr_llama::tolerance::gate` and
-  `infr_llama::tolerance::greedy`, with `SeamModel::engine_config`,
-  `tolerance::lookup` and `tolerance::{Check, Limit}`.
+  cover on the device (a run whose backend allowed no chain has no chained
+  decode to compare), and which row it matched: rows are found by the GGUF's
+  file name alone, so a renamed or re-quantized file is scored against another
+  file's rows, and only a float file under a quantized model's name (or the
+  reverse) is refused. `--json` prints one document; the exit status is 0 within
+  tolerance, 3 outside it, 1 when the check could not run (a model with no row
+  is an error, never a pass, and is refused before any download when the
+  reference names its file) and 2 on a usage error. `--against cpu-reference` is
+  the default and the only reference. A `gpu` or `gpu-ub32` run on a device that
+  uses no packed int8 dot adds a `not_exercised` line, since its Int8 row was
+  met by the float kernels; the diagnosis configurations (`DIAGNOSIS_CONFIGS`),
+  which split the int8 kernels, set `device.i8_dot` on over any lower layer. See
+  `docs/gpu-tolerance.md`, "The command". For developers, the evaluation is
+  public as `infr_llama::tolerance::gate` and `infr_llama::tolerance::greedy`,
+  with `SeamModel::engine_config`, `tolerance::lookup` and
+  `tolerance::{Check, Limit}`.
 - **`response_format` is enforced by `infr serve`.** `{"type":"json_object"}`
   constrains the reply to a JSON object and
   `{"type":"json_schema","json_schema":{"schema":…}}` to that schema, streamed
@@ -350,14 +2290,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the environment (`INFR_TUNE=queue.family=graphics`) or on the command line
   (`--set kernels.vulkan.tune.queue.family=graphics`, on `infr run`, `bench`,
   `serve` and `tune show`); any other word is an error that lists the three.
-  `kernels.vulkan.gfx_queue = true` (`INFR_GFX_QUEUE`) is an alias of
-  `graphics`. `infr tune show` prints the value, where it came from and the
-  family picked, and the startup log says the same. A COMPUTE-only family that
-  writes no timestamps is passed over for the universal one, with a warning,
-  since the submit splitter, the work bound, the dropped-work check and
-  `INFR_PROF_OPS` read timestamps from the submit queue; it is taken only where
-  no other family can compute. The generation golden and the tolerance tests run
-  on both devices pass unchanged on the compute-only family.
+  `infr tune show` prints the value, where it came from and the family picked,
+  and the startup log says the same. A COMPUTE-only family that writes no
+  timestamps is passed over for the universal one, with a warning, since the
+  submit splitter, the work bound, the dropped-work check and `INFR_PROF_OPS`
+  read timestamps from the submit queue; it is taken only where no other family
+  can compute. The generation golden and the tolerance tests run on both devices
+  pass unchanged on the compute-only family.
 
 - **Tuning parameter `gemv.kq_fma`: fp32 decode GEMVs for GPUs without an
   accelerated int8 dot.** Three decode (one-row) kernels, on by default where
@@ -371,8 +2310,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Qwen2.5-Coder-3B from 55.4 to 62.9 t/s and of Gemma 4 E4B at depth 4096 from
   30.9 to 36.8 t/s (the contributor's figures, PR 107). Devices with an
   accelerated dot keep the kernels they were tuned with, so their output is
-  unchanged; `INFR_TUNE=gemv.kq_fma=true|false` sets it either way,
-  `kernels.vulkan.kq_fma_gemv` (`INFR_KQ_FMA_GEMV=0|1`) is an alias, and
+  unchanged; `INFR_TUNE=gemv.kq_fma=true|false` sets it either way, and
   `infr tune show` says which a device runs. A verify batch takes the multi-row
   twin wherever the decode row takes the fp32 kernel, at any output width, so a
   verify row is bit-identical to its decode row; the Q4_K and Q6_K kernels' dot
@@ -380,6 +2318,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   differently (the AMD Windows driver on RDNA3 did, by one ulp).
   `linear_f32_mo`'s grid splits past 65535 workgroups, which a 262144-wide f32
   output reaches.
+
+- **Tuning parameter `gemm.kq_fma`: an opt-in fp32 K-quant prefill GEMM for GPUs
+  without cooperative matrices.** `native_gemm_kq_fma` dequantizes Q4_0, Q4_K
+  and Q6_K weights into shared memory and multiplies them against the f32
+  activations, in place of the activation quantize plus the dp4a GEMM, which a
+  device with an emulated int8 dot runs in ALU, or of the per-row f32 GEMV on a
+  device with no int8 dot; a grid too small to fill the device is cut along k
+  within the one dispatch. On an RX 580 it took pp512 of Qwen2.5-Coder-3B Q4_K_M
+  from 123.6 to 628.5 t/s and pp2048 from 122.8 to 560.3 t/s, tg128 unchanged
+  (the contributor's figures, PR 112, taken before the compensated summation
+  below was added; no speed figure exists for the tile as shipped). It is off by
+  default on every device, for accuracy. Where int8 arms run, only the
+  Q4_0/Q4_K/Q6_K Linears move to f32 while the rest of the prefill stays int8,
+  and that mix measured further from the CPU reference than all-int8: on
+  gemma-3-1b Q4_K_M (forced onto that tier on an RX 7900 XTX,
+  `INFR_NO_COOPMAT=1`) the worst prefill KL of a prompt went from 0.31 to 0.74,
+  past its tolerance of 0.52. The tile sums each output in 32-element partials
+  that it adds into the running sum with Kahan compensation, and its split-K
+  path sums the k slices with a compensated reduce (`splitk_reduce_kahan`, a
+  build of `splitk_reduce.comp` the cooperative-matrix split-K GEMM does not
+  use); a sum that overflows f32 comes out NaN. On every Linear of gemma-3-1b
+  and Qwen3-0.6B Q4_K_M that takes it (one prompt each, the integrated GPU under
+  RADV), directly and at each k-slice count its plan can pick for them, it is at
+  least as close to an f64 host reference as the per-row GEMV it replaces; that
+  is a measurement on those two models, not a bound. Where no int8 arm runs,
+  gemma-3-1b's worst KL against its tightest float row (bound 1.8e-3) is, under
+  RADV, 3.4e-4 on the integrated GPU and 1.5e-4 on the RX 7900 XTX, where the
+  GEMV gives 7.1e-4 on both; under the AMD Windows driver, 7.8e-4 on the
+  integrated GPU (GEMV 1.6e-3) and 4.8e-4 on the RX 7900 XTX (GEMV 3.0e-4),
+  where the tile is the further of the two from the reference, inside the bound.
+  The GCN tier itself could not be measured here. `INFR_TUNE=gemm.kq_fma=true`
+  turns it on and `infr tune show` reports it; a device whose shared memory
+  cannot hold the kernel's tile, a shape whose tile grid would pass the device's
+  `maxComputeWorkGroupCount[0]` even without splitting k, or a weight past the
+  2³² addressing cap keeps the kernels it ran without it. The split-k sum pass,
+  one thread per output, splits its grid in two dimensions past 65,535
+  workgroups, Vulkan's guaranteed minimum, on every device, whatever limit the
+  device reports.
 
 - **Tuning parameter `attn_split.decode_min_chunk`: the chunk floor of decode
   split-K attention.** Decode attention cuts each head's keys into chunks of
@@ -405,7 +2381,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `seam::{ForcedOn, ForcedLogits, PrefillHead}`: drive a prompt and forced
   tokens through the CPU reference, CPU or Vulkan backend and read the logits at
   every position. The ignored `gpu_seam_tolerance_*` tests use them; see
-  `docs/gpu-tolerance.md`. Nothing on the inference path changes.
+  `docs/gpu-tolerance.md`. Nothing on the inference path changes. The table's
+  rows cover, among others, Llama-3.2-1B-Instruct Q4_K_M and Qwen3-1.7B Q4_K_M
+  (Float, Int8 and KvQ8 each), set from `measure_gpu_tolerance` on the RX 7900
+  XTX (at its defaults and with `INFR_NO_COOPMAT=1`), the Ryzen integrated GPU
+  under the AMD Windows driver and the Intel Raptor Lake-U integrated GPU under
+  Mesa ANV. With them comes `gpu_planted_llama32`, the planted-bug demonstration
+  for the llama architecture (`--features mutations`, ignored: needs the model
+  and a GPU).
 
 - **`kernels.cpu.max_tier` (`INFR_CPU_MAX_TIER`): a ceiling on the CPU's SIMD
   tier**, `scalar`, `avx2`, `avx512` or `avx512vnni`, and on aarch64 `dotprod`
@@ -427,11 +2410,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before (a compile-time constant on a native build). It is process-wide: each
   CPU backend applies its value when built, unset meaning no ceiling, so the
   last backend built decides. A misspelt tier is a config error at load in the
-  file, `--set` and the environment alike. It replaces the unreleased
-  `kernels.cpu.math_tier` / `INFR_CPU_MATH_TIER` (and `math::set_tier`), which
-  forced only the math slices: one ceiling covers both, and the old key is no
-  longer read. New: `infr_core::simd` (`SimdTier`, `active`, `allows`, `capped`,
-  `set_max`); `infr_cpu::turbo::QK` is public.
+  file, `--set` and the environment alike. New: `infr_core::simd` (`SimdTier`,
+  `active`, `allows`, `capped`, `set_max`); `infr_cpu::turbo::QK` is public.
 
 - **`CpuBackend::pool_threads`**: the size of the backend's thread pool once a
   graph has built it. `crates/infr-cpu/tests/op_hashes.rs` uses it: every `Op`
@@ -480,14 +2460,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the level it came from; `infr tune list [family]` prints every parameter's
   range, default rule and value on the device; the device banner carries a short
   hash of the set (`tune:…`). A value you set that is unknown or out of range
-  refuses the device naming its source. **No default changed on any device**:
-  the defaults are the previous rules verbatim (the kernel set dispatched for
-  prefill and decode is identical on the RX 7900 XTX and the Raphael iGPU), and
-  the older knobs — `INFR_SG`, `INFR_FLASH_SPLITS`, `INFR_PV_SPLITS`,
-  `INFR_FLASH_MIN_ROWS`, `INFR_FLASH_BM`, `INFR_MMV_MW_WARPS`,
-  `INFR_MOE_SMALL_M`, `INFR_CANVAS_CHUNK_N`, `INFR_NO_I8CM_KQ` and the
-  `INFR_GEMV_*` group with their config paths — keep working as aliases with
-  their old meanings.
+  refuses the device naming its source. Bringing in the table changed no
+  default: it started from the previous rules verbatim (the kernel set
+  dispatched for prefill and decode was identical on the RX 7900 XTX and the
+  Raphael iGPU); the defaults this release moves are listed with each parameter.
+  The older knobs these parameters replace are removed (see Breaking). Code that
+  builds a config pins a parameter with `infr_core::config::TuneMap::pin`, which
+  wins over every config layer and shows as `code pin <key>`.
 
 - **`infr_core::math`**: binary32 `exp`, `ln`, `ln_1p`, `tanh`, `sin`, `cos` and
   `sin_cos`, correctly rounded on every input (each checked on all 2^32 against
@@ -501,32 +2480,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Built from IEEE basic operations only (no FMA, no C runtime), so the bits do
   not depend on the C library, unlike the `f32` methods, which differ in the
   last bit between UCRT and glibc: the grid hashes are identical on Windows
-  (native and baseline x86-64 builds) and Linux under WSL; aarch64 has been
-  compiled, and CI's macOS job is the first run there. See `docs/math.md`. The
-  slice functions run at the widest SIMD tier the CPU has, chosen at run time
-  (baseline, AVX2 or AVX-512 on x86-64), so a baseline x86-64 build still runs
-  them four or eight binary64 lanes wide (`math::Tier`, `math::slice_fns`;
-  `kernels.cpu.max_tier` caps them, below). Also `rope_freqs` and
-  `rope_sin_cos`, the RoPE angles every CPU RoPE variant now shares. A new lint,
-  `crates/infr-core/tests/no_platform_libm.rs`, fails on any platform math call
-  in production code.
+  (native and baseline x86-64 builds) and Linux under WSL, and aarch64 runs in
+  CI's macOS job. See `docs/math.md`. The slice functions run at the widest SIMD
+  tier the CPU has, chosen at run time (baseline, AVX2 or AVX-512 on x86-64), so
+  a baseline x86-64 build still runs them four or eight binary64 lanes wide
+  (`math::Tier`, `math::slice_fns`; `kernels.cpu.max_tier` caps them, above).
+  Also `rope_freqs` and `rope_sin_cos`, the RoPE angles every CPU RoPE variant
+  now shares. A new lint, `crates/infr-core/tests/no_platform_libm.rs`, fails on
+  any platform math call in production code.
 
 - **Wave64-only AMD GPUs (GCN: Polaris, Vega) run on the Vulkan backend** (issue
   #94), ported from korewaChino's KessokuNet fork. A device that cannot pin a
   32-wide subgroup but can pin 64 used to be refused at startup; it now runs the
-  same kernels on 64-lane subgroups (`shaders/wave64.glsl`, behind a
-  specialization constant: a workgroup of up to 32 invocations is one subgroup,
-  a larger one is split into 32-lane halves), with the cooperative-matrix tiers
-  off, after a startup known-answer dispatch confirms the driver lays small
-  workgroups out the way that needs. A device must now report the clustered
-  subgroup operations (both AMD drivers on this project's RDNA GPUs do).
-  Verified on this project's hardware only through the new
+  same kernels on 64-lane subgroups (`crates/infr-vulkan/shaders/wave64.glsl`,
+  behind a specialization constant: a workgroup of up to 32 invocations is one
+  subgroup, a larger one is split into 32-lane halves), with the
+  cooperative-matrix tiers off, after a startup known-answer dispatch confirms
+  the driver lays small workgroups out the way that needs. A device must now
+  report the clustered subgroup operations (both AMD drivers on this project's
+  RDNA GPUs do). Verified on this project's hardware only through the new
   `kernels.vulkan.force_wave64` testing knob (`INFR_FORCE_WAVE64`), which runs
-  the same path on an RDNA GPU. GCN itself has not run this version: the fork's
-  author tested the fork's original commit on an RX 580 (RADV), before the
-  changes made here. Wave32 devices run the same kernels as before, but the
-  SPIR-V of every shader that uses subgroups changed, so the on-disk pipeline
-  cache is rebuilt once.
+  the same path on an RDNA GPU. The maintainers have no GCN card; GCN has run
+  only on contributors' RX 580s under RADV (figures in the `queue.family`,
+  `gemv.kq_fma`, `gemm.kq_fma`, `attn_split.decode_min_chunk` and P·V-unroll
+  entries). Wave32 devices run the same kernels as before, but the SPIR-V of
+  every shader that uses subgroups changed, so the on-disk pipeline cache is
+  rebuilt once.
 
 - **DeepSeek V4 with compressed layers generates on the CPU backend.** Every
   `deepseek4` layer tier now runs: a ratio-128 (HCA) layer pools every completed
@@ -550,9 +2529,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   which rotates those rows before quantizing them. Such a session cannot rewind:
   a prompt that does not extend the previous one exactly re-prefills from the
   start, as on qwen35. A compressed V4 layer on Vulkan or Metal is refused by
-  name, and V4's prefill runs one token per step. Its compressed caches and
-  compressor state are counted in the KV footprint, the context fit and the
-  `--ctx` clamp.
+  name, and the GPU backends prefill V4 one position per graph (the CPU prefills
+  it in chunks; see Changed). Its compressed caches and compressor state are
+  counted in the KV footprint, the context fit and the `--ctx` clamp.
+  `Op::Attention` attends only the compressed blocks the top-k keeps, skipping a
+  masked one before its dot as llama.cpp does, and converts only the cache rows
+  it reads. Measured op-level on synthetic caches at V4-Flash's geometry, one
+  decode row, 32 threads on a Ryzen 9 9950X3D: a ratio-4 (CSA) layer costs 1.15
+  / 1.05 ms per token at a 64k context (indexer 0.39 ms, attention 0.77 ms) and
+  0.77 / 0.76 ms at 8k. On the shipped file a decode token is nearly all expert
+  reads from disk (figures under Changed).
 
 - **`Op::GatherRows` — DeepSeek V4's compressor source gather — on CPU and
   Vulkan, with a Metal kernel.** Gathers f32 rows by i32 index, a column window
@@ -578,11 +2564,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   eligible iff `j < (p + 1) / block_ratio`, so it scores V4's LID blocks; 1 is
   V3.2's per-token rule. Every existing graph passes `comp: None` and
   `block_ratio: 1` and computes the same bits. V4's compressed layers emit
-  `comp`, and its CSA layers the indexer at `block_ratio` 4.
-  `Op::Attention::key_bias` and `Op::Mla::key_bias` must now be exactly
-  `[rows, kv_len]` f32 (`infr_core::graph::check_score_bias`): a longer one was
-  read at the wrong row offset. `Op::LightningIndexer` and `Op::TopkMask` refuse
-  `kv_len` or `top_k` 0.
+  `comp`, and its CSA layers the indexer at `block_ratio` 4. The new fields and
+  the `key_bias` shape rule are under Breaking.
 
 - **`infr serve` honours `logit_bias` and `min_p`.** `logit_bias` (OpenAI: token
   id to a bias in -100..=100) is added to the logits before the penalties, as
@@ -603,7 +2586,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with a `400` naming it (`UnsupportedSampling`, which serve maps to
   `infr_server::ParamError`; a generator returning a `ParamError` is now
   answered `400`, or a terminal error frame naming the parameter when
-  streaming). `infr run` has no `--min-p`.
+  streaming). `infr run` has no `--min-p`. A request carrying a `logit_bias`
+  skips the MTP draft-verify loop, which applies no bias, and runs the ordinary
+  decode (on the CPU, Vulkan and Metal backends).
 
 - **`paging.release_uploaded`** (config only, default on): once a resident
   weight is uploaded to a discrete GPU, its mapped file pages are released from
@@ -637,15 +2622,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   other turn starts it from zero, as for qwen35. A file declaring the non-causal
   variant (`attention.causal = false`) is refused, and so, as in llama.cpp, is a
   file without `attention.layer_norm_rms_epsilon` or, when it has a
-  full-attention layer, without `rope_freqs.weight`. The Metal backend has the
-  two new ops too; that path has not been run on Apple hardware.
+  full-attention layer, without `rope_freqs.weight`. On the CPU its
+  `Op::ShortConv` forms `B ⊙ X` as it reads it and shares the transposed-kernel
+  convolution with qwen35's `Op::Conv1dSilu` (see Changed): 389.8-435.3 us per
+  layer on a 512-token chunk (`INFR_PROF_OPS`, 16 threads, warm reps). The Metal
+  backend has the two new ops too; that path has not been run on Apple hardware.
 - **`Op::ShortConv` and `Op::HeadGate`** (`infr_core::graph`): LFM's gated short
   convolution and a per-head sigmoid output gate, on the CPU, Vulkan and Metal
   backends.
-- **`infr_llama::Config`**: `lfm3`, `shortconv_layers`, `shortconv_l_cache`,
-  `swa_layers` (a per-layer window pattern `is_swa_layer` answers from) and
-  `sandwich_norm`, with `is_shortconv_layer`, `is_recurrent_layer`,
-  `has_recurrent_state` and `recurrent_state_elems`.
 - **`infr_llama::seam::window_ring_rows`**: the rows a session's shortest
   sliding-window ring holds at a given context and prefill chunk.
 - **`paging.early_submit`** (config only, default 8; `0` = off): on Vulkan, a
@@ -670,7 +2654,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   text as llama.cpp's, CPU against CPU and Vulkan against Vulkan. A file missing
   a tensor this layout needs, or carrying one it does not use, is refused naming
   it. The Metal backend applies the router bias too, on the same rule; that path
-  has not been run on Apple hardware.
+  has not been run on Apple hardware. For it, Vulkan MoE routing
+  (`moe_topk.comp`) now ranks the full-row softmax probabilities, as llama.cpp
+  does, when a router bias or expert groups take part, where it ranked a
+  softmax-gated router by raw logit before adding the bias and scored expert
+  groups by summing logits. No file infr ran before reaches the changed rule:
+  the bias-carrying `deepseek2` / `deepseek32` / `deepseek4` files are sigmoid
+  or sqrt-softplus gated, and softmax routing without a bias or groups is
+  unchanged. A softmax-gated `deepseek2` file with `expert_group_count` > 1
+  would have routed differently on Vulkan; none was run. Expert-parallel calls
+  the same kernel, by reading the code, but was not run.
 - **`infr_gguf::dequant::{factor_block, expand_factored, has_factored_form}`**:
   one affine quant block decoded into its factored parts, and their expansion to
   f32 — the two halves `dequant_factored` and `dequant_block` are now built
@@ -685,9 +2678,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `infr_vulkan::pager::FILL_AHEAD_BYTES`), with
   `VulkanBackend::moe_pager_totals`, and with `segment_cuts` and
   `moe_pager_totals` on `infr_llama`'s `DenseVulkanSession`.
-- **`infr_llama::Config::optional_router_bias`**: whether the arch's reference
-  loads `blk.N.exp_probs_b.bias` as optional on its MoE layers (deepseek2 and
-  ernie4_5-moe).
 - **`VulkanBackend::dense_pager_totals`** (and `dense_pager_totals` on
   `infr_llama`'s `DenseVulkanSession`): the dense streaming cache's VRAM
   counters, the blocks its host tier read off the model file, and how many
@@ -705,6 +2695,246 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The Vulkan loader's environment is read once per process.** Every Vulkan
+  backend and device listing now shares one `VkInstance` (see Fixed), so what
+  the loader reads at instance creation (`VK_LOADER_LAYERS_ENABLE`,
+  `VK_INSTANCE_LAYERS`, `VK_DRIVER_FILES` and the like) is read when the first
+  backend or listing in the process creates it. Changing it later in the process
+  no longer changes the layers or drivers the next backend gets; set it before
+  the first Vulkan call.
+
+- **RDNA4 under Mesa RADV takes the 32-row flash attention tile by default.** A
+  new tuning row, `radv-rdna4-flash-bm32` (vendor `amd`, arch `AmdRdna4`, driver
+  `MESA_RADV`), sets `attn_flash.force_bm32 = true`, so coopmat flash prefill
+  runs `attn_flash_warp_bm32` where it ran the 64-row `attn_flash_warp` whenever
+  shared memory allowed. The row moves the opt-in flash paths to their 32-row
+  builds too: `INFR_KV_COOPMAT_BDA` to `attn_flash_warp_bm32_bda`,
+  `INFR_FLASH_DEQUANT` to `attn_flash_warp_deq_*_bm32`, `INFR_FLASH_STAGE` to
+  `attn_flash_partial_stage_bm32` and `INFR_NO_FLASH_WARP` to
+  `attn_flash_partial_bm32` (or the fused `attn_flash_bm32` at one split); none
+  of those was measured. Measured on an RX 9060 XT (Vulkan0), Mesa RADV 25.3.5,
+  Linux, release at `main` 14549709, with
+  `INFR_DEV=Vulkan0 INFR_PROF_OPS=1 infr bench Qwen3-1.7B-Q4_K_M.gguf -p 512 -n 0 -d D -r 2`,
+  the default (A) against `INFR_TUNE=attn_flash.force_bm32=true` (B), alternated
+  A B A B A B at each depth, 12 runs, all exit 0, each run's per-op report
+  confirming its kernel (56 dispatches each):
+
+  | depth | pair | A bm64 pp512 t/s | B bm32 pp512 t/s | A flash ms | B flash ms |
+  | ----- | ---- | ---------------- | ---------------- | ---------- | ---------- |
+  | 8192  | 1    | 3487.2           | 3704.4           | 183.5      | 165.3      |
+  | 8192  | 2    | 3460.7           | 3692.1           | 184.9      | 166.5      |
+  | 8192  | 3    | 3454.1           | 3679.3           | 185.2      | 167.2      |
+  | 32768 | 1    | 1245.1           | 1368.7           | 706.0      | 631.7      |
+  | 32768 | 2    | 1246.0           | 1369.1           | 705.2      | 632.0      |
+  | 32768 | 3    | 1245.1           | 1368.4           | 705.6      | 632.7      |
+
+  The flash columns are each run's total over its 56 dispatches, about 3.30 ms
+  -> 2.97 ms a dispatch at d8192 and 12.60 -> 11.29 ms at d32768. On the means,
+  pp512 is +6.5% at d8192 and +9.9% at d32768, and the flash kernel's time is
+  9.9% and 10.4% shorter. Conditions, read between runs as point samples: the
+  1-minute load average fell from 1.89 before the first run to 0.01 after the
+  last, with no other jobs; sclk read 2954 to 3420 MHz, apart from an idle 0 MHz
+  before the first run. The junction read 36 °C before the first run and 67 °C
+  after it; the other d8192 runs started at 63 to 74 °C, and the d8192 runs
+  ended at 67 to 85 °C. At d32768 every run started at 75 to 79 °C and ended at
+  90 or 91 °C, the card's thermal limit, so both tiles ran into it there; no
+  reading was taken during a run.
+
+  Accuracy. `attention_prefill_flash_matches_cpu` holds the 32-row warp kernel
+  to the CPU, but at 200 and 2000 keys, below `attn_flash.min_kv` (4096), so at
+  one split; on this card, where the row now sets the tile, its cases with four
+  forced splits (`attn_flash.splits`) run the 32-row kernel too.
+  `attn_flash_warp_dequant_parity`, `attn_flash_stage_dequant_parity` and
+  `attn_flash_coopmat_bda_parity` compare kernels with each other, not with the
+  CPU: the first the warp dequant-in-flash build with the warp kernel on the
+  dequant prepass, the second the staged and dequant partial builds with the
+  direct partial, the third each `_bda` build with its bound twin, where only
+  its forced-bm32 case runs a 32-row build on every device. The new ignored test
+  `attn_flash_warp_bm32_matches_bm64_bitwise` compares the two tiles byte for
+  byte on one device at Qwen3-1.7B's prefill shapes (512 query rows, 16 heads
+  over 8 KV heads, hd 128, a non-zero position offset), at 2, 4 and 8 splits,
+  bound and BDA: on the RX 9060 XT under RADV 25.3.5 it passes, the two tiles
+  byte-identical at all four cases (q 512 kv 4608, 2 splits; q 512 kv 8704 and q
+  500 kv 8692, 4 splits; q 512 kv 33280, 8 splits), and it was seen to fail with
+  the 32-row build's softmax scale nudged by 5e-7. Not covered at the model
+  level: the tolerance gate's prompts, at most 185 tokens, stay far below 4096
+  keys, so no gate run takes the split-K flash prefill (`docs/backlog.md`
+  B-TOL-FLASH-SPLITK).
+
+  One model on one card; RDNA4 under the AMD proprietary driver already took the
+  32-row tile, since that driver reports 32 KiB of shared memory. Why RADV's
+  flash dispatch is still slower than that driver's on the same source is open
+  (`docs/backlog.md` B-RADV-RDNA4-FLASH).
+
+- **The CPU prefill `Op::Linear` is cache-blocked for the CPU it runs on, on the
+  packed AVX-512 VNNI GEMM (Q4_K, Q5_K, Q6_K) and on new decode-once per-row
+  kernels for Q6_K and Q5_0 (x86-64, AVX2 and up) and Q8_0 and Q4_K (x86-64,
+  AVX2 below AVX-512).** With AVX-512, Q4_K keeps its 8- and 2-row tiles and
+  Q8_0 its batch kernel on the fixed schedule (below). A packed task holds
+  several 8-row groups and runs them over the tokens a block at a time, so the
+  block's activations are read from L2 once per group; a decode-once task
+  decodes its eight rows once per span and runs the token blocks over them,
+  where the batch kernels decoded a row on every call. The tokens go through the
+  whole weight in spans sized to the smallest last-level cache instance. The
+  sizes come from `infr_plat::cache` (above, under Added) for the compute pool's
+  thread count, and `kernels.cpu.prefill_*` force them;
+  `RUST_LOG=infr_cpu=debug` logs each route's chosen sizes once per route,
+  format and weight shape (`cpu prefill blocks: …`). The other per-row kernels
+  keep their schedule unless forced. Output is bit-identical under every
+  blocking. Six alternated rounds each: on a Ryzen 9 9950X3D Qwen3-1.7B Q4_K_M
+  pp2048 went from 643.3 to 656.0 t/s, about 2%, as in two earlier runs (+1.6%,
+  +2.0%; pp512 read 1081.9 to 1131.1, but the old build's rounds spread wide
+  there and the earlier runs gave +0.5% and +2.0%), and gemma-3-1b-it Q4_K_M
+  from 593.8 to 644.8 t/s at pp512 and 517.7 to 589.3 at pp2048 (+8.6%, +13.8%;
+  its Q5_0 projections); on a Ryzen 5 7600 gemma-3-1b-it from 212.4 to 228.1 and
+  200.8 to 215.6 (+7.4%, +7.3%); on an AVX2-only Intel i7-1355U gemma-3-1b-it
+  from 79.23 to 84.63 and 74.35 to 80.78 (+6.8%, +8.7%) and Qwen3-1.7B from
+  46.35 to 47.32 and 34.35 to 35.72 (+2.1%, +4.0%). Q8_0 below AVX-512 trades a
+  small loss on short prompts for a larger gain on long ones, which is where
+  prefill speed matters more: Llama-3.2-1B-Instruct Q8_0 on the i7-1355U went
+  from 78.25 to 77.74 t/s at pp512 (−0.65%) and 61.05 to 64.04 at pp2048
+  (+4.9%), and on the 9950X3D held to AVX2 (`INFR_CPU_MAX_TIER=avx2`) from 395.6
+  to 410.9 and 334.6 to 356.2 (+3.9%, +6.5%). At AVX-512 the route lost at both
+  sizes on the 7600 (pp512 118.2 to 114.9, pp2048 104.1 to 102.1), so Q8_0 keeps
+  the batch kernel's fixed schedule there, with the same kernels and bits as
+  before.
+- **AMD RDNA4 cards resolve as their own architecture, `AmdRdna4`**, instead of
+  `AmdRdna3`. The bucket is told apart by `VK_EXT_shader_float8` in the device's
+  extension list, checked before the mixed-signedness packed-dot bit RDNA4
+  shares with RDNA3, as llama.cpp's `get_device_architecture` does; a user mask
+  such as `INFR_NO_*` cannot move it. The RX 9060 XT (GFX1200) advertises the
+  extension, with `shaderFloat8` true, under Mesa RADV 25.3.5 and under the AMD
+  Windows driver 2.0.416. A driver too old to advertise it still classifies an
+  RDNA4 card as `AmdRdna3`, as upstream does. What a user row and
+  `infr tune show` see changes (see Breaking). The cooperative-matrix trust rule
+  for the AMD proprietary and AMDVLK drivers believes RDNA4 as it believes
+  RDNA3, so their coopmat tiers stay live. No built-in row names `AmdRdna3`, but
+  two driver-wide rows, `amd-proprietary-split-k` and `amd-proprietary-i8cm-kq`,
+  match on vendor and driver only: measured on an RDNA3 RX 7900 XTX, the first
+  still applies to RDNA4 cards under the AMD proprietary driver (Windows and
+  amdgpu-pro) until it is measured there, and
+  `amd-proprietary-rdna4-i8cm-kq-off` overrides the second (above, under Added).
+  A new tuning fixture, `rx9060xt-radv`, is the RX 9060 XT's
+  `infr tune show --json` dump under Mesa RADV 25.3.5.
+- **The non-coopmat flash prefill attention unrolls P·V in 8-key groups** by
+  default, instead of leaving its loop over all 64 keys of a block for the
+  driver to unroll whole (`attn_nc_fa.comp`, contributed in PR 123), which stops
+  the register spill that the full unroll causes on RADV GCN. It is the default
+  of the new tuning parameter `attn_nc_fa.pv_unroll8` (above) on every device
+  that takes this path, so a table row can turn the full unroll back on where it
+  measures faster; no row does yet. The two loops sum the same products in the
+  same order, and the two builds gave bit-identical output on the Ryzen RDNA2
+  integrated GPU, on an RX 7900 XTX under the AMD Windows driver and on a Raptor
+  Lake-U integrated GPU under Mesa 26.3.1 ANV
+  (`attention_prefill_nc_fa_pv_unroll_is_bit_identical`). Measured on an RX 580
+  (RADV POLARIS10, Mesa 26.2.7): Qwen2.5-Coder-3B Q4_K_M pp512 124.0 to 124.4
+  t/s over three alternated runs and pp2048 122.85 to 124.3 over two (the
+  contributor's figures). Under the AMD Windows driver 2.0.353, the full unroll
+  against the 8-key loop, with
+  `infr --config <empty> bench --dev <dev> unsloth/Qwen3-1.7B-GGUF:Q4_K_M -p {512,2048} -n 0 -r 3`
+  over six rounds, the build order alternated each round, under
+  `agent-lock perf` at a total CPU load of 1.2–9.5%: on the Ryzen RDNA2
+  integrated GPU pp512 229.88 to 231.38 t/s (+0.65%) and pp2048 176.55 to 179.78
+  (+1.83%); on an RX 7900 XTX with `INFR_NO_COOPMAT=1`, which sends it to this
+  path, pp512 9536.52 to 9421.52 (−1.21%) and pp2048 8997.90 to 8711.75
+  (−3.18%). On a Raptor Lake-U integrated GPU (Intel Xe1, Mesa 26.3.1-arch1.3
+  ANV on the i915 kernel driver), the tree with the pre-PR `attn_nc_fa.comp`
+  against this one, with no config file and no `INFR_*` tuning set, so at the
+  built-in table (which on that class turns on `gemm.mmq_lo` through the
+  `intel-xe-lp-anv-integrated-mmq-lo` row), with
+  `infr bench --dev Vulkan0 -p {512,2048} -n 0 -r 3 unsloth/Qwen3-1.7B-GGUF:Q4_K_M`
+  over three alternated rounds under `agent-lock perf` (load average 0.1–3.3):
+  pp512 80.26 to 80.48 t/s (+0.28%) and pp2048 76.60 to 77.22 (+0.81%), means of
+  the three rounds.
+- **A MoE model's prefill chunk on a Vulkan device that uses no packed int8 dot
+  is capped at `infr_core::tensor::MOE_SMALL_M_CHUNK_CAP` rows**, as a model
+  whose expert widths the batched expert GEMMs cannot cover now is (see Fixed).
+  Without the dot (`kernels.vulkan.i8_dot`, `device.i8_dot`, or a device that
+  lacks it) every chunk takes the small-m expert path, which was measured only
+  up to that height and can hang the GPU above it; the chunk used to stay at the
+  device's default (128 rows on the Raptor Lake-U iGPU). A multi-device world
+  caps it when any rank lacks the dot.
+- **The device banner shows `i8dot:y(off)`** where the device has the packed
+  int8 dot and a switch keeps the backend from using it.
+- **On an integrated Intel Xe1 GPU (Xe-LP and Xe-LPG) under Mesa ANV the
+  non-coopmat K-quant prefill GEMMs run the per-dtype `mmq` tiles on two int8
+  codes per activation by default**, through two table rows:
+  `intel-xe-lp-anv-integrated-mmq-lo` sets `gemm.mmq_lo = true`, because one
+  code fails gemma-3's tolerance rows there that the float kernels pass, and
+  `intel-xe-lp-anv-integrated-no-dp4a-kq` sets `gemm.dp4a_kq = false`, because
+  the dp4a tile took 98% of Qwen3-1.7B's pp512 device time there. The rows match
+  every integrated part the backend classes as `IntelXe1` (Meteor Lake and Arrow
+  Lake too, which run the same dp4a kernels); they were measured on the Raptor
+  Lake-U iGPU (PCI 0xa721, Mesa 26.3.1 ANV, driverVersion 0x6803001) only. There
+  `infr tune check` passes gemma-3-1b, Qwen3-0.6B and LFM3-1.7B Q4_K_M in every
+  configuration with both rows, where one code fails gemma-3-1b (the `gpu` run's
+  prefill mean KL 5.69e-2 against a bound of 2.7e-2). No MoE model was checked:
+  the routed experts' GEMMs keep one code. With both rows, `infr bench -r 3`,
+  two rounds alternated under `agent-lock perf`, all Q4_K_M: pp512 on Qwen3-1.7B
+  306.73/306.43 t/s, Llama-3.2-1B 442.48/442.10, gemma-3-1b 371.42/370.79; tg128
+  16.00/16.50, 21.78/21.79 and 17.01/16.94. 0.3.0 was not measured on this
+  device. Every other device, the discrete Arc A770 under the same driver
+  included, is unchanged. `INFR_TUNE=gemm.mmq_lo=false` /
+  `INFR_TUNE=gemm.dp4a_kq=true`, or `kernels.vulkan.tuning.rows = false`, turns
+  them off.
+- **A context whose RoPE angles would pass 2^24 rad is refused at session
+  sizing**, on every backend, where it used to be accepted. The largest angle is
+  the last position over the smallest rope frequency divisor
+  (`rope_freqs.weight` or the YaRN ramp), so the limit is 2^24 tokens plus one,
+  lowered in proportion when a divisor is below 1. Past it a binary32 position
+  is no longer an exact integer, so neither the CPU reference nor the Vulkan
+  rotary shaders compute the rotation faithfully; the session used to open and
+  rotate silently wrong. The error names the limit; open the session with a
+  smaller `--ctx` / `INFR_CTX`. The limit is the new
+  `infr_core::math::ROPE_ANGLE_MAX`, which the shaders read too.
+- **A MoE model on Vulkan runs closer to the CPU reference by default: the
+  tuning parameters `quant_q8.experts_hi` and `mmv_mw.moe_float` are now on** on
+  every device, integrated GPUs included (see Added). Both reach only a model
+  with routed experts; a dense model builds the same kernels and gets the same
+  logits as before. With both on, the tolerance harness's forced runs (the
+  reference's tokens and expert selections, three prompts) measure against the
+  CPU reference, before and after: Qwen3-30B-A3B's first two positions from KL
+  3.8e-2 to 2.5e-4 on the RX 7900 XTX and to 1.3e-3 on the integrated GPU; its
+  decode rows from a worst KL of 2.2e-3 to 1.0e-4 (RX 7900 XTX) and 1.9e-3 to
+  4.3e-4 (integrated GPU); ERNIE-4.5-21B-A3B's decode rows from 1.0e-3 to 1.1e-4
+  and its prefill rows from 3.6e-3 to 8.8e-4 (RX 7900 XTX). Expert selections
+  that differ from the reference's fall from 339 to 262 of 15312 (Qwen3-30B-A3B)
+  and 242 to 126 of 8802 (ERNIE) on the RX 7900 XTX, 564 to 467 and 425 to 405
+  on the integrated GPU. Where the defaults measure worse (all figures in
+  `docs/gpu-tolerance.md`, "On by default"): forced, ERNIE's first two positions
+  on the integrated GPU (worst 1.7e-3 to 2.3e-3, mean 1.3e-3 to 1.4e-3; its int8
+  dense prefill GEMM sets them), Qwen3-30B-A3B's widest margin of a differing
+  selection on the RX 7900 XTX (6.0e-4 to 1.7e-3) and top-1 agreement on the RX
+  7900 XTX (319 to 318 on Qwen3-30B-A3B, 323 to 321 on ERNIE); unforced, where a
+  run takes the reference's tokens but its own routers' selections, so a router
+  near a tie carries a different expert into every later position, Qwen3-30B-A3B
+  on the RX 7900 XTX (selections differing 974 to 1075, top-1 318 to 314, decode
+  worst KL 4.75e-3 to 1.06e-2) and smaller moves on both models and GPUs listed
+  in that section. The known cost, from the earlier measurement in
+  `docs/gpu-tolerance.md` ("Speed"): 1.1% (Qwen3-30B-A3B) and 1.4% (ERNIE) of
+  pp512 on the RX 7900 XTX for `quant_q8.experts_hi`, measured before the Q4_K
+  `mmq` staging rewrite of PR 111 (below), re-measurement owed (not timed on the
+  integrated GPU), and for `mmv_mw.moe_float` 3.3% of ERNIE-4.5-21B-A3B's tg128
+  on the RX 7900 XTX and 18.4% on the integrated GPU (Qwen3-30B-A3B's tg128
+  unchanged on the RX 7900 XTX, not timed on the integrated GPU). Turn either
+  off with `--set kernels.vulkan.tune.quant_q8.experts_hi=false` /
+  `INFR_TUNE=quant_q8.experts_hi=false`, or
+  `--set kernels.vulkan.tune.mmv_mw.moe_float=false` /
+  `INFR_TUNE=mmv_mw.moe_float=false`. Not run on Windows, NVIDIA or Intel, where
+  both switch on as well. The tolerance harness's diagnosis configurations now
+  hold the off side (`gpu-no-experts-hi`, `gpu-ub32-no-experts-hi`,
+  `gpu-moe-decode-int8`, `gpu-moe-switches-off`) in place of `gpu-experts-hi`,
+  `gpu-ub32-experts-hi`, `gpu-experts-hi-dense-decode-float` and
+  `gpu-moe-decode-float`.
+- **Faster Q4_K prefill on the int8 `mmq` kernels** (`native_gemm_mmq_q4k`, the
+  dense tier without matrix units and every batched MoE expert GEMM). A block's
+  activations, scales and weight nibbles are staged with 16-byte loads instead
+  of byte by byte, and the next block's loads are issued before the current
+  block's dot products so they overlap (contributed in PR 111). On an RX 7900
+  XTX under RADV, pp512 of Qwen3-30B-A3B Q4_K_M went from 4080 to 4340 t/s
+  (means of three alternated runs, load average 1.5 to 2.6); the logits are
+  unchanged (every line of the tolerance harness's ERNIE run is identical). Not
+  measured on NVIDIA, Intel or Windows.
 - **Mistral-Large-3's context is no longer capped at its
   `attention.temperature_length`.** infr now applies the model's attention
   temperature (`deepseek2.attention.temperature_scale`) the way llama.cpp does,
@@ -734,16 +2964,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   trained window and fail at load with a "below the streaming floor" error
   (Qwen3-0.6B Q4_K_M under `INFR_VRAM_LIMIT` with 1880 MiB of room now opens at
   6 174 tokens on the integrated GPU and 6 956 on the RX 7900 XTX). Below the
-  1024-token minimum a q8_0 cache that holds it is tried first, and when neither
-  format does the session opens at the minimum with its cache spilled to system
-  RAM. A context you set is never cut: q8_0 is tried first, then it is kept as
-  asked with its cache spilled. A spilled cache now runs, where on a dense model
-  it failed at weight placement or at the first allocation after the cache:
-  placement keeps the weights resident when they fit without the cache, and
-  streams them with the whole cache in system RAM when they do not and the cache
-  would leave the streaming arenas less than their floor; the cache takes only
-  the device memory the rest of the run is priced to need after it leaves free
-  (the activation reserve, the driver's own later allocations and
+  1024-token minimum (see Fixed) the session opens at the minimum with its cache
+  spilled to system RAM when neither f16 nor q8_0 holds it. A context you set is
+  never cut: q8_0 is tried first, then it is kept as asked with its cache
+  spilled. A spilled cache now runs, where on a dense model it failed at weight
+  placement or at the first allocation after the cache: placement keeps the
+  weights resident when they fit without the cache, and streams them with the
+  whole cache in system RAM when they do not and the cache would leave the
+  streaming arenas less than their floor, pricing that cache in system RAM
+  before the weights' host tier: an automatic tier (`paging.dram` unset) takes
+  what the cache leaves of the host memory a run may take, an explicit
+  `paging.dram` / `INFR_DRAM_CACHE` keeps its size and a cache that does not fit
+  beside it is refused naming both, and the check after the upload does not
+  refuse again the part placement already priced; the cache takes only the
+  device memory the rest of the run is priced to need after it leaves free (the
+  activation reserve, the driver's own later allocations and
   `kv.overflow_reserve_mb`), and runs at the shortest prefill chunk unless
   `INFR_UBATCH` pins one. On the RX 7900 XTX, Qwen3-0.6B's 40960-token trained
   window at 1880 MiB of room ran with 755 MB of its f16 cache in VRAM and 3.94
@@ -764,11 +2999,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   frees nothing, nor on a driver without `VK_EXT_memory_budget`, where the free
   memory measured after the load does not see what infr has allocated. Without
   `kv.overflow` nothing changes.
-- **`kv.overflow_reserve_mb` (`INFR_KV_OVERFLOW_RESERVE_MB`) is read.** It is
-  the device memory, in MiB, a cache `kv.overflow` spills leaves free on top of
-  what the run is priced to need after it; unset adds nothing, and a cache that
-  fits is sized without it. Nothing read the key before, so the documented
-  default of max(12% of VRAM, 2 GiB) was never applied.
 - **An `INFR_CACHE` (`paging.cache`) percentage is of the allocatable VRAM.**
   `INFR_CACHE=80%` now means 80% of what the Vulkan allocator can still hand out
   when placement runs (free VRAM less the allocation guard's 256 MiB headroom),
@@ -776,23 +3006,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the free figure, so `INFR_CACHE=100%` no longer asks for memory the guard
   refuses. Each percentage now yields 256 MiB times the percentage less than
   before. An absolute size (`INFR_CACHE=8g`) is unchanged.
-- **`strftime_now` in chat templates is formatted by the C library, and accepts
-  fewer conversions.** The date a template stamps (Llama 3.x and SmolLM3 write
-  `Today Date:` with it) now comes from the C library's local-time conversion
-  and `strftime`, as llama.cpp's does; the `chrono` crate, flagged unmaintained
-  by RUSTSEC-2026-0543, is no longer a dependency. Accepted: literal text, `%%`,
-  the C99 conversions
-  `%a %A %b %B %c %C %d %D %e %F %g %G %h %H %I %j %m %M %n %p %r %R %S %t %T %u %U %V %w %W %x %X %y %Y %z %Z`,
-  and `%-` (no padding) before a numeric one. Those render as before, in English
-  whatever the system locale, except `%Z`, which is now the zone's name as the C
-  library gives it (`PST`, or `Pacific Standard Time` on Windows) where it used
-  to be the UTC offset (`-08:00`); on Windows a localized zone name that is not
-  UTF-8 in the system's ANSI code page makes `%Z` a template error. No longer
-  accepted, and a template error as any unknown conversion already was: `%q`,
-  `%v`, `%k`, `%l`, `%P`, `%s`, `%+`, the fractional seconds (`%f`, `%.f`,
-  `%.3f`, `%3f` and the like), `%:z` and its longer forms, `%#z`, and the
-  padding flags `%_` and `%0`. A format longer than 1024 bytes is also a
-  template error. The error message now names the conversion at fault.
 - **An over-long prompt is a real `400` on a stream.** `infr serve` counts the
   prompt before it queues the request, so a streamed request whose prompt does
   not fit gets `400 context_length_exceeded` where it used to get a `200`
@@ -835,10 +3048,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (Fixed, below) Qwen3-30B-A3B's first token, run as a one-row graph, is at KL
   9e-4 and 9e-3 from the reference on two prompts; with the old quantizer it was
   0.16 and 1.21. Decode is about 2% faster (tg64 medians +2.0% on Qwen3-30B-A3B,
-  +1.9% on ERNIE-4.5-21B-A3B, ten paired rounds on a quiet machine, measured
-  across this change and the activation split together). **Upgrade note:** MoE
-  models' CPU decode output changes once (`cpu_golden_qwen3moe` re-blessed, the
-  same on Windows and Linux under WSL; CI does not run the MoE goldens).
+  ten paired rounds on a quiet machine, measured across this change and the
+  activation split together). **Upgrade note:** MoE models' CPU decode output
+  changes once (`cpu_golden_qwen3moe` re-blessed, the same on Windows and Linux
+  under WSL; CI does not run the MoE goldens).
 
 - **The Vulkan backend cuts a forward by the estimated GPU time of its heavy
   dispatches and of its submits (issue 94, plan 12 S2).** A driver's watchdog
@@ -869,24 +3082,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   every run before, completed five runs of five (5.1 t/s: the per-row GEMV's own
   speed), `-u 2048 -p 2048` five of five, and `-u 2048` with the int8 kernels
   off, whose heaviest dispatch is about 6 s whole, completed its one run; no
-  engine reset was logged. Those runs were of the first build; the final one ran
-  `-u 2048 -p 2048` three more times and `-u 512` with `INFR_NO_I8DOT=1` once,
-  all completing. **Upgrade notes:** the tuning hash in the device banner
-  changes on every device (two new parameters). On an integrated GPU a prefill
+  engine reset was logged. **Upgrade note:** on an integrated GPU a prefill
   forward is now cut by work where the dispatch cap cut it, as many times
-  (Qwen3-1.7B, `pp512`: four a forward). Throughput against `main`, interleaved,
-  two file copies of each binary, the first copy rotating every round, on
-  2026-11-22. With the final build: on an RX 7900 XTX, Qwen3-1.7B Q4_K_M at
+  (Qwen3-1.7B, `pp512`: four a forward). Throughput against the build without
+  the budget, interleaved, two file copies of each binary, the first copy
+  rotating every round, on 2026-11-22: on an RX 7900 XTX, Qwen3-1.7B Q4_K_M at
   default settings takes no cut and reads pp512 11669.40 against 11662.84 t/s
   (+0.06%, eight rounds, the copies of one binary 0.3% apart); SmolLM3-3B at
   `-u 4096`, a forward of about 850 ms of GPU time, takes two cuts a forward and
   reads pp4096 4557.78 against 4556.24 (+0.03%, six rounds); on the integrated
-  GPU Qwen3-1.7B pp512 reads 230.98 against 231.09 (-0.05%, six rounds). With
-  the build before the default budget went from 1000 to 500 ms, for runs that
-  change did not touch (decode is never cut, and the MoE forward is estimated
-  far under either budget): tg128 469.33 against 469.24 on the RX 7900 XTX
-  (twelve rounds) and 27.04 against 27.06 on the integrated GPU (six), and
-  Qwen3-30B-A3B pp1024 3565.74 against 3563.74 (six).
+  GPU Qwen3-1.7B pp512 reads 230.98 against 231.09 (-0.05%, six rounds).
   `device.submit_dispatches = 0` still means one submit per forward and turns
   this off as well. `RUST_LOG=infr_vulkan=debug` prints one line per forward
   with its dispatches, GPU time and estimated work, the splitter's cut counts
@@ -902,11 +3107,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   from the new device facts `matrix_units` and `dot_accelerated` (also in
   `infr tune show --json`). Default devices are unchanged: 0 on the RX 7900 XTX,
   128 on the integrated GPU. A discrete device reporting neither fact starts at
-  64 as well. Because the parameter is new, the tuning hash in the device banner
-  changes on every device. A cap set by a tuning row, a tuning file or the user
+  64 as well. A cap set by a tuning row, a tuning file or the user
   (`INFR_TUNE=submit.initial_dispatches=N`) applies to decode too, like
-  `device.submit_dispatches`. This does not bound the work per submit, only the
-  dispatch count (plan 12, S2).
+  `device.submit_dispatches`. Work per submit is bounded separately
+  (`submit.budget_ms`, above).
 
 - **Baseline x86-64 builds (the released binaries) run the f32 dots on FMA.**
   `mul_add` compiled to a call to the C runtime's `fmaf` per element on a build
@@ -967,17 +3171,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   to 40-41 µs and tg64 from 56.2-56.9 to 64.7-65.3 t/s (four interleaved rounds
   against `main` before the math migration).
 
-- **A GPU session with no room left for any context fails with the numbers.**
-  When the device's free memory after the weights cannot hold even a one-token
-  context (another application took the room, or the model is too large), the
-  session now refuses at load with the allocatable memory measured and what a
-  one-token context needs, instead of failing each request with "prompt N + gen
-  M exceeds the session KV capacity 0".
-
-- **The CPU backend pages MoE expert banks per expert, and DeepSeek V4-Flash
-  decodes about 100 times faster from disk.** With a host weight arena
-  (`paging.dram`, or the automatic one when a model does not fit memory) an
-  expert bank is one block per expert, and `Op::MoeFfn` pins only the experts
+- **The CPU backend pages MoE expert banks per expert.** With a host weight
+  arena (`paging.dram`, or the automatic one when a model does not fit memory)
+  an expert bank is one block per expert, and `Op::MoeFfn` pins only the experts
   its router picked, all banks' reads in flight at once on threads of their own.
   A bank used to be one block, so a routed expert read the whole bank. The arena
   now goes first to the weights every token reads (attention, shared experts,
@@ -987,55 +3183,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   inserted at the cold end instead, so a long prompt's chunks keep the resident
   set rather than each evicting what the next needs (synthetic: 0 hits a chunk
   before, about 135 of 576 after). On Windows each model file is opened once per
-  concurrent read, because Windows runs a handle's reads one at a time. Measured
-  on `ggml-org/DeepSeek-V4-Flash-0731-GGUF:Q2_K_S` (98.6 GB, CPU, 12 GB arena,
-  "Hi", 64 GB Windows box): prefill of 5 tokens 147.1 s → 16.2 s, decode 123.3 s
-  → 1.28 s a token; tokens unchanged.
+  concurrent read, because Windows runs a handle's reads one at a time. On
+  `ggml-org/DeepSeek-V4-Flash-0731-GGUF:Q2_K_S` (98.6 GB, CPU, 12 GB arena, a 64
+  GB Windows box) a 5-token prompt prefills in 16.2 s and decodes at 1.28 s a
+  token.
 
 - **DeepSeek V4 prefills in chunks on the CPU backend.** A `deepseek4` prompt
-  used to prefill one position per graph, walking every layer's weights (and on
-  the real model every routed expert a token picks) once per prompt token; it
-  now prefills like every other model, in chunks of `INFR_UBATCH` rows, through
-  every layer tier (the sliding window, the HCA and CSA compressors, the
-  lightning indexer), hash- and bias-routed layers and the hyper-connection
-  streams. Output is bit-identical to one position per graph on the synthetic V4
-  files at every chunk height tried (logits, every indexer selection, every
-  compressed cache and ring, and the decode after), and the llama.cpp
-  comparisons are unchanged. `INFR_UBATCH=1` keeps one position per graph; the
-  GPU backends still prefill V4 that way. On a file whose expert banks take the
-  CPU's int8-activation path (Q4_K, Q5_K, Q6_K, Q8_0) chunked prefill differs
-  from one position per graph by that rounding, as on every MoE model (1.7e-4 on
-  a synthetic Q8_0-bank file); the shipped file's banks are Q2_K, which do not.
-  The chunk shrinks as the context grows on a file with ratio-4 layers, so each
-  of a layer's two `rows × blocks` buffers stays within 64 MiB (1008 rows at
-  64k, 408 at 160k, 63 at 1M). Measured on a Ryzen 9 9950X3D (32 threads): the
-  synthetic file's 512-token prefill went from 1589 / 1620 ms to 27.9 / 27.5 ms
-  (per-graph overhead, nearly all of it), and one V4-Flash routed-expert layer
-  with Q2_K banks costs 0.62-0.63 ms per position in a 1024-row chunk, the
-  default height, against 5.7 ms one position at a time. On the shipped file a
-  5-token prompt prefills in 16.2 s at a 12 GB host arena, most of it the first
-  read of every dense weight; a long prompt's gain there was not measured.
-  `infr_cpu::indexer_tap::IndexerRow` gains `op`, the ordinal of the indexer op
-  that scored the row; the new `infr_cpu::op_tap` records each graph's attention
-  row counts and embedding gathers for tests, and
-  `infr_testkit::gguf::Fill::Quant` writes a quantized tensor into a synthetic
-  GGUF.
+  used to prefill one position per graph (0.3.0 ran only ratio-0 V4 files; the
+  compressed layers are new in this release, so for them this is the only
+  prefill there has been), walking every layer's weights (and on the real model
+  every routed expert a token picks) once per prompt token; it now prefills like
+  every other model, in chunks of `INFR_UBATCH` rows, through every layer tier
+  (the sliding window, the HCA and CSA compressors, the lightning indexer),
+  hash- and bias-routed layers and the hyper-connection streams. Output is
+  bit-identical to one position per graph on the synthetic V4 files at every
+  chunk height tried (logits, every indexer selection, every compressed cache
+  and ring, and the decode after), and the llama.cpp comparisons are unchanged.
+  `INFR_UBATCH=1` keeps one position per graph; the GPU backends still prefill
+  V4 that way. On a file whose expert banks take the CPU's int8-activation path
+  (Q4_K, Q5_K, Q6_K, Q8_0) chunked prefill differs from one position per graph
+  by that rounding, as on every MoE model (1.7e-4 on a synthetic Q8_0-bank
+  file); the shipped file's banks are Q2_K, which do not. The chunk shrinks as
+  the context grows on a file with ratio-4 layers, so each of a layer's two
+  `rows × blocks` buffers stays within 64 MiB (1008 rows at 64k, 408 at 160k, 63
+  at 1M). Measured on a Ryzen 9 9950X3D (32 threads): the synthetic file's
+  512-token prefill went from 1589 / 1620 ms to 27.9 / 27.5 ms (per-graph
+  overhead, nearly all of it), and one V4-Flash routed-expert layer with Q2_K
+  banks costs 0.62-0.63 ms per position in a 1024-row chunk, the default height,
+  against 5.7 ms one position at a time. On the shipped file a 5-token prompt
+  prefills in 16.2 s at a 12 GB host arena, most of it the first read of every
+  dense weight; a long prompt's gain there was not measured. The new
+  `infr_cpu::indexer_tap` records what each lightning-indexer row scored and
+  kept, for tests; the new `infr_cpu::op_tap` records each graph's attention row
+  counts and embedding gathers for tests, and `infr_testkit::gguf::Fill::Quant`
+  writes a quantized tensor into a synthetic GGUF.
 
-- **DeepSeek V4's compressed layers cost the CPU what they use.**
-  `Op::Attention` attends only the compressed blocks the top-k keeps, skipping a
-  masked one before its dot as llama.cpp does, and converts only the cache rows
-  it reads instead of the whole committed prefix; `Op::LightningIndexer` scores
-  a decode row's blocks across every core and keeps its top-k by a partial
-  selection instead of a linear scan per slot. Output is bit-identical (the
-  synthetic V4 file's logits keep their digest). Measured op-level on synthetic
-  caches at V4-Flash's geometry, one decode row, 32 threads on a Ryzen 9
-  9950X3D: a ratio-4 (CSA) layer at a 64k context went from 57.5 / 57.2 ms to
-  1.15 / 1.05 ms per token (indexer 38.8 → 0.39 ms, attention 18.8 → 0.77 ms),
-  and at 8k from 7.3 / 7.1 to 0.77 / 0.76 ms; ratio-128 layers and the synthetic
-  file end to end are unchanged within noise. On the shipped file a decode token
-  costs 1.28 s with a 12 GB host arena, nearly all of it expert reads from disk.
-  DeepSeek V3.2 emits the same indexer op over whole batches, so its prefill and
-  decode take the new scoring and selection too; no V3.2 model was timed.
+- **DeepSeek V3.2's lightning indexer scores a decode row across every core**
+  and keeps its top-k by a partial selection instead of a linear scan per slot,
+  over whole batches in prefill too. Output is bit-identical; no V3.2 model was
+  timed.
 
 - **DeepSeek V4 (`deepseek4`) stores its attention row once.** V4's attention
   reads the same row as K and V (`build_attn_mha(q, k_all, k_all, …)`), and the
@@ -1046,13 +3232,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `INFR_KV_TYPE_V` no longer applies to deepseek4: its one cache takes
   `INFR_KV_TYPE_K`'s format, and a V setting no longer blocks the SWA ring, the
   Metal mixed-format clamp or auto-q8 for it.
-
-- **`infr serve` answers `n > 1`, `logprobs: true` and `top_logprobs > 0` with a
-  `400`** saying the feature is not supported, instead of returning one choice
-  and no log probabilities as if the request had been honoured. `n: 1`,
-  `logprobs: false`, `top_logprobs: 0` and `null` are accepted as before, and a
-  whole-number float (`n: 1.0`) reads as that integer; any other non-integer `n`
-  or `top_logprobs` is a `400` naming the parameter.
 
 - **A streamed dense model whose cache holds every block decodes through the
   record-once replay and the decode chain** (Vulkan), as a resident one does,
@@ -1117,42 +3296,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   backend's derived-weight caches (and the fused-MoE repack cache, up to
   `kernels.cpu.repack_mb`) and the paged arena last as long as the model. With
   `INFR_DRAM_CACHE` set, warm-request time to first token went from 245.3-289.7
-  to 79.6-88.0 ms on Qwen3-1.7B Q4_K_M (2 GB arena) and from 2253.9-2398.7 to
-  242.8-258.9 ms on ERNIE-4.5-21B-A3B Q4_K_M (16 GB), 16 threads, two
-  interleaved rounds of five warm requests with 2-6% of the box busy elsewhere;
-  without paging nothing measurable changed (ERNIE warm prefill 202.4 ms before,
-  203.5 ms after, averaged over 24 requests each). Every generation's tokens are
-  unchanged. The spin pool is still built per generation: kept, it prefilled
-  ERNIE about 10% slower (new `CpuBackend::release_pool`, called after each
-  generation). A second generation running while another holds the model's
-  backend gets one of its own, as before, and drops it at the end: it never
-  replaces the model's. Weights the loader rewrote into owned memory, the
-  backend's caches and the paged arena are now held while the model is idle.
-  `paging.stats` now counts since the model's first CPU generation.
+  to 79.6-88.0 ms on Qwen3-1.7B Q4_K_M (2 GB arena), 16 threads, two interleaved
+  rounds of five warm requests with 2-6% of the box busy elsewhere; without
+  paging nothing measurable changed. Every generation's tokens are unchanged.
+  The spin pool is still built per generation: kept, it prefilled ERNIE about
+  10% slower (new `CpuBackend::release_pool`, called after each generation). A
+  second generation running while another holds the model's backend gets one of
+  its own, as before, and drops it at the end: it never replaces the model's.
+  Weights the loader rewrote into owned memory, the backend's caches and the
+  paged arena are now held while the model is idle. `paging.stats` now counts
+  since the model's first CPU generation.
 - **`infr bench --ngl 0` warms up with a whole timed rep.** The warmup used to
-  be shorter than a rep for tg (one generated token) and pg (`p` prompt tokens
-  and one generated); pp already prefilled the timed prompt. A MoE model's first
-  tg rep no longer reads experts the warmup never routed to: Qwen3-30B-A3B
-  Q4_K_M tg64 reps 3.68, 26.24, 25.24 before, 26.53, 27.02, 27.20 after. With
-  `paging.dram` set, every rep now runs on the arena the warmup already filled,
-  where each rep used to fill its own, so CPU bench numbers under paging (such
-  as those in `docs/perf/results.md`) do not compare with earlier ones.
+  be shorter than a rep: a pp run's warmup ran no forward, so its first rep paid
+  the weight page-in (Qwen3-1.7B pp512 first reps of 156.74 and 140.11 t/s
+  against 628.43-733.11 warm), a tg run's generated one token and a pg run's
+  took `p` prompt tokens and one generated. A MoE model's first tg rep no longer
+  reads experts the warmup never routed to: Qwen3-30B-A3B Q4_K_M tg64 reps 3.68,
+  26.24, 25.24 before, 26.53, 27.02, 27.20 after. With `paging.dram` set, every
+  rep now runs on the arena the warmup already filled, where each rep used to
+  fill its own, so CPU bench numbers under paging (such as those in
+  `docs/perf/results.md`) do not compare with earlier ones.
 - **CPU prefill of dense K-quant models is level with llama.cpp's CPU on
   Windows, and decode within about 6%** (Ryzen 9 9950X3D, 16 threads; two
   interleaved rounds of four reps against the previous build and
-  `llama-bench -ngl 0 -t 16` on the same files, taken with an intermediate
-  version that pinned each pool thread to a core of its own; the placement that
-  shipped matched it within noise, see below). pp512 warm reps: Qwen3-1.7B
-  Q4_K_M 692.96-709.05 and 628.43-733.11 t/s to 1078.38-1111.61 and
-  1026.68-1143.06 (llama.cpp 1128.14-1141.88 and 1120.53-1151.13); LFM3-1.7B
-  Q4_K_M 828.63-858.74 and 876.27-877.32 to 1226.86-1251.96 and 1069.51-1206.10
-  (llama.cpp 1135.79-1193.56 and 1112.89-1159.61). tg128: Qwen3-1.7B 51.11 and
-  51.12 to 56.83 and 56.72 (llama.cpp 59.88-60.24); LFM3-1.7B 52.62 and 52.43 to
-  59.36 and 59.62 (llama.cpp 53.95-61.40). Every result is bit-identical to
-  before; the CPU goldens are unchanged. Also measured, one run each: SmolLM3-3B
-  Q4_K_M pp512 warm reps 435.77-436.57 to 654.70-680.70, tg64 30.71 to 33.06;
-  Qwen3-30B-A3B Q4_K_M pp512 warm reps 285.90-288.06 to 414.52-418.84, tg64 warm
-  reps 24.03-24.07 to 27.81-27.95. What changed:
+  `llama-bench -ngl 0 -t 16` on the same files, taken with each pool thread
+  pinned to a core of its own, which the CPU-set placement below matched within
+  noise). pp512 warm reps: Qwen3-1.7B Q4_K_M 692.96-709.05 and 628.43-733.11 t/s
+  to 1078.38-1111.61 and 1026.68-1143.06 (llama.cpp 1128.14-1141.88 and
+  1120.53-1151.13); LFM3-1.7B Q4_K_M (new in this release) 1226.86-1251.96 and
+  1069.51-1206.10 (llama.cpp 1135.79-1193.56 and 1112.89-1159.61). tg128:
+  Qwen3-1.7B 51.11 and 51.12 to 56.83 and 56.72 (llama.cpp 59.88-60.24);
+  LFM3-1.7B 59.36 and 59.62 (llama.cpp 53.95-61.40). Every result is
+  bit-identical to before; the CPU goldens are unchanged. Also measured, one run
+  each: SmolLM3-3B Q4_K_M pp512 warm reps 435.77-436.57 to 654.70-680.70, tg64
+  30.71 to 33.06; Qwen3-30B-A3B Q4_K_M pp512 warm reps 285.90-288.06 to
+  414.52-418.84, tg64 warm reps 24.03-24.07 to 27.81-27.95. What changed:
   - **Pool threads keep off each other's SMT siblings on Windows.** Left to the
     OS, the spin pool's 16 threads ended up on SMT siblings of each other: a
     process restricted to one logical processor per core ran Qwen3-1.7B pp512 at
@@ -1170,15 +3348,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     after that is not picked up by it. Several processes or sessions share the
     whole set, so they do not stack: two concurrent `infr bench --ngl 0 -t 4`
     runs of Qwen3-1.7B pp512 measured 399.21-413.06 t/s each, against
-    230.22-240.99 left to the OS (and 218.77-225.92, in an earlier window, with
-    one fixed core per thread, an intermediate version of this change). Single
-    process, two interleaved rounds against `kernels.cpu.core_spread = false`:
-    Qwen3-1.7B pp512 1109.62-1135.26 against 743.41-753.98, LFM3-1.7B
-    1217.95-1270.19 against 862.84-891.19; three rounds of tg128: Qwen3-1.7B
-    55.60, 55.81 and 55.82 against 53.95, 54.02 and 54.07, LFM3-1.7B 56.93-58.02
-    against 52.47-53.79; `-t 32` pp512 1025.83-1055.54 against 1027.26-1062.36
-    (no placement either way). In an earlier window, fixed per-core pins
-    measured the same as the CPU-set placement within noise.
+    230.22-240.99 left to the OS. Single process, two interleaved rounds against
+    `kernels.cpu.core_spread = false`: Qwen3-1.7B pp512 1109.62-1135.26 against
+    743.41-753.98, LFM3-1.7B 1217.95-1270.19 against 862.84-891.19; three rounds
+    of tg128: Qwen3-1.7B 55.60, 55.81 and 55.82 against 53.95, 54.02 and 54.07,
+    LFM3-1.7B 56.93-58.02 against 52.47-53.79; `-t 32` pp512 1025.83-1055.54
+    against 1027.26-1062.36 (no placement either way).
     `kernels.cpu.core_spread = false` turns it off. The default thread count
     (one per physical core) now counts only the cores inside the process's
     affinity, of every efficiency class. Platforms other than Windows have no
@@ -1204,19 +3379,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and ahead of llama.cpp on the integrated GPU measured** (RDNA2 iGPU, AMD
   Windows driver; two interleaved runs of three reps each against the previous
   build): Qwen3-1.7B Q4_K_M pp512 126.2 and 126.2 t/s to 231.9 and 232.0, tg128
-  23.8 and 23.8 to 27.5 and 27.4; LFM3-1.7B Q4_K_M pp512 138.2 and 138.3 to
-  236.7 and 236.8, tg128 23.7 and 23.6 to 26.7 and 26.7 (llama.cpp on the same
-  files and device: 187.04 / 25.46 and 195.95 / 25.27). What changed:
-  - **K-quant prefill GEMM.** Q4_K, Q5_K and Q6_K Linears past 64 rows take a
-    new register-blocked int8-dot GEMM (`native_gemm_dp4a_kq.comp`: 128 tokens
-    by 64 weight rows per workgroup, 8 by 8 outputs per thread, two 32-element k
-    blocks per barrier pair, on the int8 coopmat GEMM's staging) where the
-    per-dtype `native_gemm_mmq_*` tile computed 4 by 4 outputs per thread and
-    synchronized every k block. The integer sums are the old kernel's; only the
-    float association of the per-block scaling moved. Per call on Qwen3-1.7B
-    pp512: the fused gate/up 13.6 to 8.0 ms, the Q6_K `ffn_down` 8.0 to 4.1 ms,
-    the 2048-wide projections 2.3 to 1.3 ms. Turn it off with
-    `INFR_NO_DP4A_KQ=1` (`kernels.vulkan.dp4a_kq = false`).
+  23.8 and 23.8 to 27.5 and 27.4; LFM3-1.7B Q4_K_M (new in this release) pp512
+  236.7 and 236.8, tg128 26.7 and 26.7 (llama.cpp on the same files and device:
+  187.04 / 25.46 and 195.95 / 25.27). What changed:
+  - **K-quant prefill GEMM.** Q4_K, Q5_K and Q6_K Linears past 64 rows (except
+    on Intel Xe1 under ANV, row above) take a new register-blocked int8-dot GEMM
+    (`native_gemm_dp4a_kq.comp`: 128 tokens by 64 weight rows per workgroup, 8
+    by 8 outputs per thread, two 32-element k blocks per barrier pair, on the
+    int8 coopmat GEMM's staging) where the per-dtype `native_gemm_mmq_*` tile
+    computed 4 by 4 outputs per thread and synchronized every k block. The
+    integer sums are the old kernel's; only the float association of the
+    per-block scaling moved. Per call on Qwen3-1.7B pp512: the fused gate/up
+    13.6 to 8.0 ms, the Q6_K `ffn_down` 8.0 to 4.1 ms, the 2048-wide projections
+    2.3 to 1.3 ms. Turn it off with `INFR_TUNE=gemm.dp4a_kq=false`.
   - **Non-coopmat prefill attention (`attn_nc_fa.comp`)** register-blocks the
     score and output tiles, runs the softmax on every thread and keeps the
     output accumulator in registers: 6.5 to 2.3 ms per call on Qwen3-1.7B pp512.
@@ -1224,8 +3399,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     it used to ask for 37632 (hd 128), 54016 (hd 256) and 47616 (hd 512).
   - **The int8 decode GEMV on an integrated GPU** computes four outputs per
     workgroup at every width (a discrete GPU keeps that below 2048 wide): on
-    LFM3-1.7B the fused gate/up 628.6 to 544.4 us, `ffn_down` 403.6 to 363.1 us,
-    the lm_head 8.7 to 7.6 ms per token.
+    LFM3-1.7B (new in this release) the fused gate/up runs 544.4 us, `ffn_down`
+    363.1 us and the lm_head 7.6 ms per token.
   - **Sibling Linears share one quantized input** on the non-coopmat GEMMs and
     on the m=1 int8 GEMV, and the Q6_K int8 GEMV reads a block's `d` and its two
     scales with one load each. On the RX 7900 XTX this is the only change that
@@ -1240,42 +3415,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cooperative-matrix GEMM (`native_gemm_i8cm_kq.comp`) reads the weight blocks
   raw, where the f16 coopmat GEMM rounded activations to f16 and dequantized
   every weight. The device must also pass the int8 accumulator-layout check at
-  init, which now runs by default there. RADV and every other device keep their
-  GEMMs. Turn it off with `INFR_NO_I8CM_KQ=1`
-  (`kernels.vulkan.i8cm_kq = false`). pp512 on the RX 7900 XTX, two interleaved
-  runs of three reps each against the previous build: Qwen3-1.7B Q4_K_M 7580.6
-  and 7504.5 t/s to 11901.5 and 11869.9; LFM3-1.7B Q4_K_M 7165.3 and 7045.8 to
-  12098.1 and 12075.9; SmolLM3-3B Q4_K_M 4000.9 and 3994.2 to 6258.9 and 6253.3
-  (llama.cpp on the same files: 9612.77, 10172.32, 5437.08). Per call on LFM3
-  the fused gate/up went from 1.1 ms to 576.2 us and `ffn_down` from 794.7 /
-  820.5 us (Q4_K / Q6_K) to 397.6 / 457.4 us. Decode and the integrated GPU are
-  unchanged (Qwen3-1.7B there: 126.2 t/s pp512 before and after). **What it
-  costs in accuracy**, over 1530 positions of wikitext-2 against the f32 CPU
-  reference: next-token top-1 agreement falls from 0.9987 to 0.9765 (Qwen3-1.7B)
-  and from 0.9987 to 0.9863 (SmolLM3-3B), mean KL divergence rises from 0.000003
-  to 0.001722 and from 0.000002 to 0.000730, and perplexity from 16.3126 to
-  16.3407 (+0.17%) and from 8.2475 to 8.2575 (+0.12%). llama.cpp's Vulkan
-  backend on the same tokens: top-1 0.9824 and 0.9863, KL divergence 0.001792
-  and 0.000328 as scored from its `--kl-divergence-base` dump, whose 16-nat
-  floor biases that score low; infr's logits scored through the same encoding
-  give 0.001479 and 0.000335. Details in `docs/backlog.md` B192.
+  init, which now runs by default there. RDNA4 under that driver is excepted
+  (`amd-proprietary-rdna4-i8cm-kq-off`, see Added). RADV and every other device
+  keep their GEMMs. Turn it off with `INFR_TUNE=gemm_i8cm_kq.enabled=false`.
+  pp512 on the RX 7900 XTX, two interleaved runs of three reps each against the
+  previous build: Qwen3-1.7B Q4_K_M 7580.6 and 7504.5 t/s to 11901.5 and
+  11869.9; LFM3-1.7B Q4_K_M (new in this release) 12098.1 and 12075.9;
+  SmolLM3-3B Q4_K_M 4000.9 and 3994.2 to 6258.9 and 6253.3 (llama.cpp on the
+  same files: 9612.77, 10172.32, 5437.08). Per call on LFM3 the fused gate/up
+  runs 576.2 us and `ffn_down` 397.6 / 457.4 us (Q4_K / Q6_K). Decode and the
+  integrated GPU are unchanged (Qwen3-1.7B there: 126.2 t/s pp512 before and
+  after). **What it costs in accuracy**, over 1530 positions of wikitext-2
+  against the f32 CPU reference: next-token top-1 agreement falls from 0.9987 to
+  0.9765 (Qwen3-1.7B) and from 0.9987 to 0.9863 (SmolLM3-3B), mean KL divergence
+  rises from 0.000003 to 0.001722 and from 0.000002 to 0.000730, and perplexity
+  from 16.3126 to 16.3407 (+0.17%) and from 8.2475 to 8.2575 (+0.12%).
+  llama.cpp's Vulkan backend on the same tokens: top-1 0.9824 and 0.9863, KL
+  divergence 0.001792 and 0.000328 as scored from its `--kl-divergence-base`
+  dump, whose 16-nat floor biases that score low; infr's logits scored through
+  the same encoding give 0.001479 and 0.000335. Details in `docs/backlog.md`
+  B192.
 - **`quant_q8` quantizes eight blocks per workgroup** instead of one, with the
   same per-block arithmetic, so its results are unchanged. On a Qwen3-1.7B pp512
   forward on the RX 7900 XTX the quant passes took 3.35 ms over six per layer
   and now take 1.5 ms over four (the two repeats on the K and V inputs reuse the
   Q projection's).
-- **CPU prefill of the causal convolutions is several times faster.** qwen35's
-  `Op::Conv1dSilu` and LFM3's `Op::ShortConv` now share one convolution that
-  runs each tap across a whole row against a transposed kernel, and the short
-  convolution forms `B ⊙ X` as it reads it instead of in a serial pass of its
-  own; the results are bit-identical to before. Per layer on a 512-token chunk
-  (`INFR_PROF_OPS`, 16 threads, warm reps): `Conv1dSilu` 4137.6-4237.1 us to
-  690.4-698.2 us on Qwen3.5-0.8B, `ShortConv` 4130.8-4279.0 us to 389.8-435.3 us
-  on LFM3-1.7B. pp512 on the Windows box, two interleaved runs of four reps
-  each: Qwen3.5-0.8B Q4_K_M 913.6 and 882.6 t/s to 1052.8 and 1022.6; LFM3-1.7B
-  Q4_K_M 610.0 and 620.9 to 680.6 and 672.1 (the LFM3 means include a cold first
-  rep near 160 t/s; the warm reps reached 774.2 and 790.4 before, 863.5 and
-  865.5 after). Decode is unchanged.
+- **CPU prefill of qwen35's causal convolution is several times faster.**
+  `Op::Conv1dSilu` runs each tap across a whole row against a transposed kernel
+  (a convolution LFM3's `Op::ShortConv` shares); the results are bit-identical
+  to before. Per layer on a 512-token chunk (`INFR_PROF_OPS`, 16 threads, warm
+  reps): 4137.6-4237.1 us to 690.4-698.2 us on Qwen3.5-0.8B. pp512 on the
+  Windows box, two interleaved runs of four reps each: Qwen3.5-0.8B Q4_K_M 913.6
+  and 882.6 t/s to 1052.8 and 1022.6. Decode is unchanged.
 - **The KV-cache estimate is the allocation, and auto-sized Qwen3.5 / Qwen3.6
   contexts are about 3.4 to 3.5 times larger.** The context fit, the placement
   sweeps and the MoE expert budget used to price a model of the cache: every
@@ -1311,46 +3482,46 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   session with a warning instead of failing the decode; only a token that routes
   to that expert fails, as before. On the RX 7900 XTX at `paging.cache=20g` with
   no prefill, interleaved runs: tg2048 Qwen3-30B-A3B 123.7, 123.8 to 167.6,
-  168.6 t/s, ERNIE-4.5-21B-A3B 141.1, 140.6 to 174.4, 174.5 (the bench's untimed
-  warm-up run of the same length is where the fills land). The reads still cost
-  a short decode a little before it gains: tg128 there goes from 121.4, 119.8 to
-  117.0, 117.7 (Qwen3) and 139.1, 139.9 to 136.6, 135.9 (ERNIE). After a
-  365-token prefill, at `paging.cache=4g paging.dram=12g`, and resident,
-  throughput is unchanged. `paging.stats` prints each pool's `fills`.
+  168.6 t/s, ERNIE-4.5-21B-A3B (new in this release) 174.4, 174.5 (the bench's
+  untimed warm-up run of the same length is where the fills land). The reads
+  still cost a short decode a little before it gains: tg128 there goes from
+  121.4, 119.8 to 117.0, 117.7 (Qwen3). After a 365-token prefill, at
+  `paging.cache=4g paging.dram=12g`, and resident, throughput is unchanged.
+  `paging.stats` prints each pool's `fills`.
 - **Paged MoE decode on Vulkan is up to 11% faster** where the expert cache
   holds every layer: a paged decode token is re-recorded each time, and the GPU
   used to wait for the whole recording before starting. On the RX 7900 XTX,
   interleaved with the previous build, tg128 after a 365-token prefill at
   `paging.cache=20g`: Qwen3-30B-A3B 160.4, 158.7 to 176.8, 177.1 t/s,
-  ERNIE-4.5-21B-A3B 166.2, 165.8 to 177.9, 178.1 (resident: 186.4 and 184.4). At
-  `paging.cache=4g paging.dram=12g` Qwen3-30B-A3B goes from 76.7, 79.8 to 82.5,
-  82.1; ERNIE there is unchanged, and ERNIE decoding with no prefill at
-  `paging.cache=20g` is about 1.5% slower (141.6, 141.5 to 139.8, 139.1).
-  Streamed dense prefill on the integrated GPU gains too (Qwen3-1.7B pp128 at
-  `paging.cache=200m`: 117.3, 117.2 to 130.5, 130.2). Resident runs take no
-  early cut.
-- **Prefill on the CPU backend is 2.6-6.1× faster, and ahead of llama.cpp's CPU
+  ERNIE-4.5-21B-A3B (new in this release) 177.9, 178.1 (resident: 186.4 and
+  184.4). At `paging.cache=4g paging.dram=12g` Qwen3-30B-A3B goes from 76.7,
+  79.8 to 82.5, 82.1; ERNIE decoding with no prefill at `paging.cache=20g` runs
+  139.8, 139.1. Streamed dense prefill on the integrated GPU gains too
+  (Qwen3-1.7B pp128 at `paging.cache=200m`: 117.3, 117.2 to 130.5, 130.2).
+  Resident runs take no early cut.
+- **Prefill on the CPU backend is 2.6-3.6× faster, and ahead of llama.cpp's CPU
   at 512 tokens.** Warm pp512 on a Ryzen 9 9950X3D, 16 threads, interleaved with
   the previous build: SmolLM3-3B Q4_K_M from 175-184 to 622-636 tok/s
-  (llama.cpp: 579), ERNIE-4.5-21B-A3B Q4_K_M from 73-81 to 374-449 (llama.cpp:
-  246), Qwen3-30B-A3B Q4_K_M from 147-151 to 395-400 (llama.cpp: 231). Short
-  prompts gain too: pp16 SmolLM3 54-68 to 292-309 (llama.cpp: 381), ERNIE 13-20
-  to 101-121 (llama.cpp: 111), Qwen3-30B-A3B 54-63 to 155-160 (llama.cpp: 120).
-  Every result is bit-identical to before and every CPU golden is unchanged. The
-  causes, in order of size: each op wrote a fresh multi-megabyte buffer, so the
-  forward spent much of its time faulting in zeroed pages (`execute` now reuses
-  the buffers the previous layer freed); Q4_K, Q5_K and Q6_K prefill Linears and
-  MoE expert GEMMs run a packed AVX-512 VNNI GEMM that carries four tokens per
-  pass over an 8-row weight group (Q6_K from three tokens up, below which its
-  per-row kernels are as fast), packs each group into per-thread scratch instead
-  of allocating per call, and writes the row-major output directly instead of
-  through a transposed temporary (Q5_K had no packed path at all; the dense Q6_K
-  path rebuilt its whole-weight pack on every request); `Rope` ran on one thread
-  and recomputed its angles per head; attention's q·k dots, and an f32 MoE
-  router's, waited on one FMA chain at a time; and the MoE down stage
-  un-transposed a whole layer's output with a cache line per element. The dense
-  Q6_K pack cache is gone, so `kernels.cpu.repack_mb` now bounds only the
-  fused-gate/up MoE Q4_K packs. Decode is unchanged.
+  (llama.cpp: 579), Qwen3-30B-A3B Q4_K_M from 147-151 to 395-400 (llama.cpp:
+  231); ERNIE-4.5-21B-A3B Q4_K_M, new in this release, runs 374-449 (llama.cpp:
+  246). Short prompts gain too: pp16 SmolLM3 54-68 to 292-309 (llama.cpp: 381),
+  Qwen3-30B-A3B 54-63 to 155-160 (llama.cpp: 120); ERNIE runs 101-121
+  (llama.cpp: 111). Every result is bit-identical to before and every CPU golden
+  is unchanged. The causes, in order of size: each op wrote a fresh
+  multi-megabyte buffer, so the forward spent much of its time faulting in
+  zeroed pages (`execute` now reuses the buffers the previous layer freed);
+  Q4_K, Q5_K and Q6_K prefill Linears and MoE expert GEMMs run a packed AVX-512
+  VNNI GEMM that carries four tokens per pass over an 8-row weight group (Q6_K
+  from three tokens up, below which its per-row kernels are as fast), packs each
+  group into per-thread scratch instead of allocating per call, and writes the
+  row-major output directly instead of through a transposed temporary (Q5_K had
+  no packed path at all; the dense Q6_K path rebuilt its whole-weight pack on
+  every request); `Rope` ran on one thread and recomputed its angles per head;
+  attention's q·k dots, and an f32 MoE router's, waited on one FMA chain at a
+  time; and the MoE down stage un-transposed a whole layer's output with a cache
+  line per element. The dense Q6_K pack cache is gone, so
+  `kernels.cpu.repack_mb` now bounds only the fused-gate/up MoE Q4_K packs.
+  Decode is unchanged.
 - **MoE decode on the CPU backend is 3.4-3.5× faster.** A single-token MoE step
   runs its routed experts on f32 activations, and dequantized every expert
   weight row through the general host dequant first: four allocations and two
@@ -1359,13 +3530,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the stack and fed straight into the dot, with the same bits as before, so
   every output is unchanged. The codebook and fp4 formats (the IQ and TQ quants,
   MXFP4 as gpt-oss's experts use, NVFP4, Q2_0) still take the old path. Warm
-  decode on a Ryzen 9 9950X3D, 16 threads: ERNIE-4.5-21B-A3B Q4_K_M from 7.4 to
-  25.2 tok/s (llama.cpp's CPU: 29.70), Qwen3-30B-A3B Q4_K_M from 7.5 to 26.1
-  tok/s (llama.cpp: 31.01). Prefill is unchanged.
+  decode on a Ryzen 9 9950X3D, 16 threads: Qwen3-30B-A3B Q4_K_M from 7.5 to 26.1
+  tok/s (llama.cpp: 31.01); ERNIE-4.5-21B-A3B Q4_K_M, new in this release, runs
+  25.2 tok/s (llama.cpp's CPU: 29.70). Prefill is unchanged.
 - **Vulkan MoE prefill and decode are faster, and so is dense prefill on the AMD
   Windows driver.** Interleaved with the previous build on an RX 7900 XTX (AMD
   Windows driver, idle machine), pp512 / tg128 tok/s: ERNIE-4.5-21B-A3B Q4_K_M
-  2618-2620 → 3021-3043 and 178.1-178.2 → 187.5-187.6 (llama.cpp Vulkan: 4032 /
+  (new in this release) 3021-3043 and 187.5-187.6 (llama.cpp Vulkan: 4032 /
   213.3); Qwen3-30B-A3B Q4_K_M 2855-2858 → 3118-3131 and 173.8 → 191.7
   (llama.cpp: 3798 / 202.8); SmolLM3-3B Q4_K_M 3615-3640 → 4020-4022 prefill,
   decode unchanged (229.9-230.1 → 229.4-229.6; llama.cpp: 5462 / 256.6). The
@@ -1421,6 +3592,159 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   conversation with tools, and every conversation, respectively, and now render.
 
 ### Fixed
+
+- **`kv.overflow_reserve_mb` (`INFR_KV_OVERFLOW_RESERVE_MB`) is read.** It is
+  the device memory, in MiB, a cache `kv.overflow` spills leaves free on top of
+  what the run is priced to need after it; unset adds nothing, and a cache that
+  fits is sized without it. Nothing read the key before, so the documented
+  default of max(12% of VRAM, 2 GiB) was never applied.
+- **`gemv.variant = wg128` computes the right Q4_K decode GEMV**, in both its
+  plain build and the fused-residual build the decode Linear+Add takes. Its
+  128-thread workgroup reduced its partial sums through a 64-slot shared array
+  starting at stride 32, so threads 64 to 127 wrote past the array and their
+  half of the dot product was dropped. The reduction in `native_gemv_rm_v2.comp`
+  now spans the workgroup. The default variant (`reg`) and the other variants
+  compile to the same SPIR-V as before.
+- **A process that builds many Vulkan backends keeps its GPU.** Every
+  `VulkanBackend` and every `VulkanBackend::enumerate_devices` (`infr devices`)
+  created and destroyed a `VkInstance` of its own, and the NVIDIA driver
+  (620.73.04) stops listing its GPU after 21 instance lifetimes in one process,
+  so a test suite or `infr tune check` that built more backends than that lost
+  the device partway through. The process now creates one instance, on first
+  use, and shares it: a backend creates and destroys only its own `VkDevice`,
+  and the instance is never destroyed, which also saves its creation cost on
+  every backend after the first. A failed creation (no loader, no driver) is not
+  kept, so the next backend tries again. How the loader's environment is read
+  now is under Changed.
+- **The Vulkan memory guard counts an allocation from the moment it is made on
+  Mesa ANV.** On a unified-memory Intel iGPU, ANV reports
+  `VK_EXT_memory_budget`'s budget as about nine tenths of the host's available
+  memory plus the process's usage, so a new allocation raised the budget and the
+  usage together and the free figure did not drop until its pages were written.
+  The allocation guard (shared-block charging included), the context fit before
+  and after the weight load, the `kv.overflow` placement and the unified-memory
+  spill all read that figure, so the guard admitted any number of unwritten
+  allocations and a context sized from the room could come out larger than the
+  device could hold. A backend on Mesa ANV with unified memory now makes three
+  unwritten 64 MiB allocations when it opens and measures the free figure of the
+  heap they land in. Where the median drop is under half of one (32 MiB), every
+  later reading is held at the per-heap budget read then, so the room is that
+  budget less what the process holds, or the live figure when that is lower.
+  Where the drop is at least that, where the device refuses the allocation, and
+  on a device without `VK_EXT_memory_budget`, no ceiling is set and the reading
+  is used as before. Where that heap has under 96 MiB free before a round, the
+  probe is skipped and no ceiling is set either; on ANV that means under about
+  107 MiB of host memory available at open, and that backend is then left
+  unguarded as before for its life, so the defect returns if the host frees
+  memory later. `kernels.vulkan.vram_limit` caps the result as before. On ANV
+  the guard now refuses allocations it used to admit, and an auto-sized context
+  can come out smaller: memory the host frees after the backend opens, including
+  pages a backend closed just before freed, is not seen by it. Every other
+  driver skips the probe and keeps its reading as before. The probe was run only
+  on the Intel iGPU so far.
+- **Vulkan RoPE takes the CPU reference's angle, and accurate sine and cosine of
+  it, on drivers with loose transcendental built-ins.** Every rotary shader
+  (`rope.comp`, `qk_norm_rope.comp`, `qk_norm_rope_interleaved.comp`,
+  `mla.comp`) took its frequency from GLSL `pow`, its YaRN / `rope_freqs` divide
+  from `/` and its rotation from `sin` and `cos`, which Vulkan lets be off by
+  several ulp and by 2^-11 absolute. Mesa ANV on Intel uses that slack: `pow`
+  was up to 11 ulp off, `sin`/`cos` up to 3.4e-5 below 1000 rad and meaningless
+  past it, so a llama3-style rope at position 131070 missed the reference by 2.7
+  times its tolerance. They now share `rope_angle.glsl`, which takes no
+  transcendental built-in. The angle is bit for bit the CPU's `pos * freq`, then
+  `/ divisor`: the divide equals binary32 `/`, and the frequencies are the CPU's
+  own `rope_freqs` table, built once per (theta, rope width) on the host and
+  bound to the shaders (`VulkanBackend::rope_freq_table`). Sine and cosine are
+  not bit-identical: they are within 2^-22 absolute of the exact values for
+  angles up to 2^24 rad (1.8 × 2^-24 measured on Intel), which is the domain the
+  GPU test `rope_angle_matches_f64` covers; a session that could reach a larger
+  angle is refused (see Changed). The extra arithmetic costs some prefill speed.
+  On the Intel iGPU (Mesa ANV, packed int8 dot on for every build, two
+  alternated rounds of `infr bench -r 3`), against the build before this fix,
+  Qwen3-1.7B Q4_K_M pp512 went from 152.4 / 152.5 to 150.4 / 150.0 t/s and tg128
+  from 17.6 / 17.5 to 17.4 / 17.5; gemma-3-1b-it Q4_K_M pp512 from 353.4 / 352.9
+  to 352.7 / 352.6 and tg128 from 15.1 / 15.0 to 17.8 / 17.7. That decode gain
+  is larger than anything RoPE cost before, and its cause is not known yet
+  (B-GEMMA-DECODE-ROPE-GAIN). On the RX 7900 XTX (AMD Windows driver 2.0.353,
+  six alternated rounds of `infr bench -r 3`), against the build before this
+  fix, Qwen3-1.7B Q4_K_M tg128 went from 451.76 to 452.67 t/s and pp512 from
+  11542.20 to 11514.98, and gemma-3-1b-it Q4_K_M tg128 from 420.96 to 418.93.
+- **Expert-parallel MoE prefill on Vulkan stays inside the guaranteed workgroup
+  limit.** The band remap after each MoE layer's top-k (`moe_ep_band_remap`)
+  dispatched one workgroup per (token, slot) assignment where each workgroup
+  covers 64 of them, so `INFR_EXPERT_PARALLEL` with a top-8 model at an 8192-row
+  chunk (`INFR_UBATCH=8192`) asked for 65,536 workgroups in one dimension, past
+  the 65,535 that a device enforcing Vulkan's minimum (Mesa ANV) accepts. It now
+  dispatches 64 times fewer; the output is unchanged.
+- **A `</think>` with no `<think>` before it no longer panics `infr serve`.** A
+  reply that streamed content and then emitted a stray closer panicked the
+  reasoning/content splitter (`ChatStream`), failing the request; pushed in one
+  piece, the same reply silently lost the text before the closer. Only a closer
+  after an opener ends reasoning now, and a stray one is shown as content text,
+  so the split no longer depends on how the reply was chunked. The non-streaming
+  history parser (`split_think`) still reads the text before a stray closer as
+  reasoning, which a stream cannot do once that text has gone out.
+- **An MTP-enabled model applies a request's penalties.** The MTP draft-verify
+  loop applies none, so a request that carries `presence_penalty`,
+  `frequency_penalty` or `repeat_penalty` now runs the ordinary decode instead
+  (on the CPU, Vulkan and Metal backends); requests without them still take MTP.
+- **Qwen3.5 files that write `attention.head_count_kv` per block load.** The key
+  may be one entry per block, 0 on the gated-DeltaNet blocks, where infr read
+  only the scalar form. The full-attention blocks must agree on one positive
+  count, which becomes the model's KV head count; the recurrent blocks' entries
+  are not read (contributed in PR 113). A wrong-length array, a non-integer
+  entry, disagreeing attention blocks or a file with no attention block is
+  refused by name, and so is `full_attention_interval = 0`. A `recurrent_layers`
+  layout infr cannot place is reported before any of these. Such a per-block
+  array is accepted by infr only: llama.cpp shapes every attention layer's K and
+  V by block 0's entry, which is a recurrent block's 0 in these files. The other
+  architectures that read one KV head count read such an array too: a uniform
+  array is that one count; an array whose attention blocks disagree is refused
+  by name. Such a file used to fall back to the query head count without a word.
+  gemma4 and diffusion-gemma read their array per layer kind and LFM3 reads its
+  own (zeros mark its short-convolution layers); the deepseek2 and deepseek32
+  MLA attention has one KV head and reads no count.
+- **A malformed `attention.head_count_kv` is refused instead of crashing or
+  reading past the KV cache.** Attention maps query head `h` to KV head
+  `h / (head_count / head_count_kv)`, so a KV head count above
+  `attention.head_count` divided by zero and one that does not divide it (32
+  query heads over 24 KV heads) read K and V heads past the cache, on the CPU
+  and in the Vulkan shaders. Every reader of `{arch}.attention.head_count_kv`
+  (the scalar, a per-block array entry, gemma4's and diffusion-gemma's per-layer
+  array, LFM3's array) now refuses such a count when the model config is built,
+  naming the key, the layer and both values. gemma4 and diffusion-gemma used to
+  read two entries of their array (the first sliding-window layer's and the
+  first full-attention layer's) and fall back to `attention.head_count` for a
+  value that is not an integer; they now refuse an array whose length is not
+  `block_count`, an entry that disagrees with the other layers of its kind (infr
+  builds one count per kind where llama.cpp builds each layer at its own), and a
+  value of the wrong type. A zero `attention.key_length` or
+  `attention.key_length_swa`, or an `embedding_length` smaller than
+  `attention.head_count` with no `key_length`, is refused too, where it left the
+  attention a zero head dimension. So is a head count, KV head count or head
+  dimension past 32 bits, or `attention.head_count` times the head dimension
+  past 32 bits: the graph's ops carry these as `u32`, where a head count of 2^33
+  over 2^32 KV heads passed the divisibility check and truncated to 0. A gemma
+  `attention.sliding_window_pattern` array that does not repeat the period infr
+  reads from it (one past its first `false`), or has other than `block_count`
+  entries, is refused by that key, naming the first entry that breaks the
+  period; infr places sliding-window layers by that period alone, so such a file
+  was built with other layers windowed than it declares.
+- **Vulkan placement prices the KV cache formats the session allocates.** Dense
+  placement priced an explicit `kv.type_k`/`kv.type_v` pair as f16 (or as q8_0
+  on its auto-q8 rung), so an f32 pair could be placed resident against half the
+  cache it then allocated and a q8_0 pair could be refused a tier it fitted
+  (contributed in PR 114). The MoE expert budget priced both sides as one format
+  in the same way (contributed in PR 116). Every estimate (the context fit, the
+  spill rung, dense placement, the MoE budget) and the runner now resolve the
+  pair through one function, so a format the runner falls back from — turbo2/3/4
+  on heads that are not a multiple of 128, q8_0 or a low-bit block quant on rows
+  that are not whole 32-element blocks — is priced as the f16 it allocates
+  rather than as the format named.
+- **The CPU arena budget holds back an explicit KV format.** A CPU run priced
+  its KV cache at f16 whatever `kv.type_k`/`kv.type_v` said, so an f32 cache was
+  reserved at half its size; it is now priced in the formats the CPU runner
+  allocates.
 
 - **Vulkan prefill of a MoE model whose expert width (`n_ff_exp`, or the model
   width) is not a multiple of 64 no longer gives NaN or wrong logits.** The
@@ -1526,7 +3850,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   q8_0 was pinned, then cut after it) may now miss it, and then stays f16 at
   fewer tokens; and an explicit `--ctx` close to the device's limit gets a q8_0
   cache where it got f16, which would have used the driver's reserve. Without a
-  limit both models keep their trained window.
+  limit both models keep their trained window. A session with no room for even
+  that minimum is refused at load ("this model does not fit the device's free
+  memory..."), where it used to load and then fail every request with "prompt N
+  - gen M exceeds the session KV capacity 0".
 - **Vulkan KV cache buffers each get their own device allocation, so a context
   the fit accepts is no longer refused, or over-committed, over a shared
   block.** A KV buffer below the 32 MiB dedicated threshold (every buffer of a
@@ -1539,7 +3866,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   plus a fixed cost per allocation, all measured when the backend is built off
   the process heap usage of a few probe allocations. On the integrated GPU
   (RADV, RAPHAEL_MENDOCINO) that is a 4096-byte step in both classes and no
-  overhead; the RX 7900 XTX and other drivers were not probed, and a device that
+  overhead; that is the only device it was measured on: under the AMD Windows
+  driver the probe over-prices each buffer (see Known issues), and a device that
   cannot report its heap usage is priced by a guess (a 64 KiB and a 2 MiB step).
   On the integrated GPU with Qwen3-0.6B Q4_K_M, `INFR_VRAM_LIMIT` from 2660 to
   2730 MiB used to refuse the run at the guard and now runs (2640 to 2740 MiB,
@@ -1578,26 +3906,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   KL ratio 0.70 to 0.98 per model), with single positions moving both ways. The
   split is not only a first-token event: on the inputs of the FFN down
   projections it fires all through a sequence (1.6 to 38% of rows, by model and
-  weight format). As first landed it dotted each split block with a whole
-  one-block kernel call per weight row, which cost 3.5% of Qwen3-1.7B's prefill
-  on a native build, 1.9% of gemma-3-1b's, 1.65% and 1.5% on baseline builds and
-  2.9% of ERNIE-4.5-21B-A3B's MoE prefill (quiet machine, twelve and ten paired
-  rounds). The sparse part is now dotted from the weight elements at its codes
-  alone, the one-row kernel's own expression, so no output bit changed: per
-  weight row about 6 ns against 115 for a K-quant part, and in a prefill the
-  elements are decoded once per weight row for every row's parts, inside the
-  packed GEMM's group tasks. Against the build before the split, prefill medians
-  are now -0.69% / +1.43% (Qwen3-1.7B native / baseline), -0.03% / -0.06%
-  (gemma-3-1b), +1.30% / +0.64% (ERNIE-4.5-21B-A3B) and -0.30% / +0.57%
-  (Qwen3-30B-A3B), inside the protocol's noise of about 1.2%; against the split
-  as first landed, +1.90% / +3.12%, +1.46% / +1.13%, +1.61% / +1.87% and +0.18%
-  / +1.28%. Decode is level. The quantizer also clears an ordinary block from
-  its max pass (a bound on the sum of magnitudes) instead of a second pass. The
-  grid formats (IQ1/IQ2/IQ3) gain less (backlog B223). Blocks without such
-  outliers quantize to the same bits as before. Measurements and the options
-  weighed are in `docs/cpu-activations.md`. **Upgrade note:** the production
-  CPU's output changes once for every model whose activations carry such
-  outliers (the CPU goldens were re-blessed, Windows and Linux under WSL
+  weight format). The sparse part is dotted from the weight elements at its
+  codes alone, the one-row kernel's own expression: per weight row about 6 ns
+  against 115 for a K-quant part, and in a prefill the elements are decoded once
+  per weight row for every row's parts, inside the packed GEMM's group tasks.
+  Against the build before the split, prefill medians are now -0.69% / +1.43%
+  (Qwen3-1.7B native / baseline), -0.03% / -0.06% (gemma-3-1b), +1.30% / +0.64%
+  (ERNIE-4.5-21B-A3B) and -0.30% / +0.57% (Qwen3-30B-A3B), inside the protocol's
+  noise of about 1.2%. Decode is level. The quantizer also clears an ordinary
+  block from its max pass (a bound on the sum of magnitudes) instead of a second
+  pass. The grid formats (IQ1/IQ2/IQ3) gain less (backlog B223). Blocks without
+  such outliers quantize to the same bits as before. Measurements and the
+  options weighed are in `docs/cpu-activations.md`. **Upgrade note:** the
+  production CPU's output changes once for every model whose activations carry
+  such outliers (the CPU goldens were re-blessed, Windows and Linux under WSL
   agreeing); one-token llama.cpp parity dumps now differ at position 0 by design
   (B212).
 
@@ -1609,12 +3931,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   forward segments submitted, newest first, each with its dispatch count, first
   and last kernel, how long before the failure it was submitted and how long it
   ran on the GPU.
-
-- **`device.submit_dispatches` is documented as what it does.** A value above 0
-  sets the dispatch cap a device STARTS with; the measured loop only lowers it
-  from there, so a larger value does not raise where it ends (on issue 94's RX
-  580, 128 and 256 both ended on 62). The docs called it the cap. The "submit
-  splitter ARMED" warning also lost the runs of spaces it carried.
 
 - **A GPU submit that never completes is an error, not a hang.** Every Vulkan
   host wait (segment fences, replays, one-shot copies, `Backend::sync`,
@@ -1638,13 +3954,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   segments only:** after a watchdog reset AMD's Windows driver signals the fence
   of work it threw away, and a forward segment (prefill chunks, the static
   decode path) whose fence signals without its closing GPU timestamp is the same
-  error, where before a timestamp read waited on it forever. On the Ryzen
-  integrated GPU `infr bench` of SmolLM3-3B with `-u 2048`, or `-u 512` with
-  `INFR_NO_I8DOT=1`, now fails with it instead of hanging. Replayed and chained
+  error, where before a timestamp read waited on it forever (the runs that hit
+  it, SmolLM3-3B at `-u 2048` on the Ryzen integrated GPU among them, now
+  complete: see the work-budget entry under Changed). Replayed and chained
   decode tokens, one-shot copies, staging copies and queues without timestamps
   have no such check: a reset there is reported by the next submit, and the step
-  it hit may return wrong output first (backlog B222). Avoiding the reset is not
-  done yet (plan 12, S2).
+  it hit may return wrong output first (backlog B222).
 
 - **Equal logits sample the same token on every toolchain.** The CPU backend's
   `Op::Sample` and the host sampler's top-k path ordered equal logits by
@@ -1665,20 +3980,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whose Q8_0 tensors take it, prefills and decodes on the CPU at the same speed
   within run-to-run noise. Upgrade note: CPU output on AVX-512 machines changes
   wherever a model has such Q8_0 tensors; of the cached CPU goldens only
-  Qwen3.5-0.8B Q4_K_M changed (both cases, re-blessed). Its new knight hash is
-  the value a CI runner printed in July when that golden was dropped from CI as
-  "not portable"; its new France hash is not (that run passed France with the
-  old value), so the cause of the July difference is not settled, and the
-  golden's first Linux CI run after this change is the real test. Every kernel
-  family is now held to its scalar kernel's bits at every tier the host has
+  Qwen3.5-0.8B Q4_K_M changed (both cases, re-blessed). Every kernel family is
+  now held to its scalar kernel's bits at every tier the host has
   (`kernels/tier_tests.rs`).
 
-- **`INFR_FLASH_SPLITS` / `INFR_PV_SPLITS` above 8 are refused** instead of
-  dispatched: the coopmat attention prefill sizes its split partials for 8
-  splits, so a larger count wrote past the end of that buffer. The startup error
-  names the variable; 0, unparseable values and values past 2³²−1 still select
-  the split policy, as before. The new `attn_flash.splits`, `attn_pv.splits` and
-  `*.max_splits` tuning parameters carry the same bound.
+- **A fixed attention split count above 8 is refused** instead of dispatched:
+  the coopmat attention prefill sizes its split partials for 8 splits, so a
+  larger count wrote past the end of that buffer. The `attn_flash.splits`,
+  `attn_pv.splits` and `*.max_splits` tuning parameters carry the bound, and the
+  startup error names the setting; 0 selects the split policy.
 
 - **Q5_0 weights give the same result on the CPU at one row as at several.** A
   one-row `Op::Linear` on a Q5_0 weight (every decode step, and the prompt's
@@ -1817,17 +4127,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the same formula over the cached files: Qwen3-1.7B Q4_K_M +0.25 MB (1.1012 →
   1.1015 GB), Qwen3-30B-A3B Q4_K_M +25.59 MB (18.5251 → 18.5507 GB, its f32
   routers), ERNIE-4.5-21B-A3B Q4_K_M +9.14 MB.
-- **`infr bench --ngl 0` warms up before a pp measurement.** The untimed warmup
-  was a one-token prompt with nothing to generate, which runs no forward, so the
-  first timed rep paid the whole page-in of the weight mapping (Qwen3-1.7B pp512
-  first reps of 156.74 and 140.11 t/s against 628.43-733.11 warm on the previous
-  build) and dragged the mean. A pp run now warms up with its own prompt, as
-  `llama-bench`'s warmup prompt run does; Qwen3-30B-A3B's first pp512 rep is
-  warm too (417.37 against 415.36-418.04). A pg run warms up with its prompt and
-  one generated token, and a tg run, as before, with one generated token, so a
-  MoE model's first tg rep still pays for the experts it had not routed to
-  (Qwen3-30B-A3B tg64 3.90 against 27.99-28.08). A fresh process's first real
-  request still pays the page-in (backlog B173).
 - **A qwen35 file that stores `ssm_conv1d` in f16 or bf16 is widened to f32 at
   load.** The Vulkan conv shaders read the kernel as f32 whatever the file's
   dtype, so such a file read half-precision bits as floats there. LFM3's
@@ -1839,25 +4138,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   ERNIE-4.5-21B-A3B with `paging.cache=4g`) armed it on a discrete GPU for the
   rest of the process. It now judges the GPU time each submit actually ran,
   timed with two timestamps per command buffer (wall time only where the queue
-  writes none). Paged ERNIE-4.5-21B-A3B on the RX 7900 XTX: pp512 1169-1174 →
-  1185-1189, tg128 123.2-123.5 → 126.6; paged Qwen3-30B-A3B: pp512 483-485 →
-  482-487, but tg128 53.4-53.7 → 51.2-51.3, because its paged decode had been
-  profiting from the accidental split (see docs/backlog.md B184).
+  writes none). Paged Qwen3-30B-A3B on the RX 7900 XTX: pp512 483-485 → 482-487,
+  but tg128 53.4-53.7 → 51.2-51.3, because its paged decode had been profiting
+  from the accidental split (see docs/backlog.md B184).
   `INFR_SUBMIT_DISPATCHES=0` now disables the splitter for good, as documented;
   before, the first slow forward re-armed it.
-- **Vulkan MoE routing ranks softmax probabilities, as llama.cpp does, when a
-  router bias or expert groups take part.** `moe_topk.comp` ranked a
-  softmax-gated router by raw logit and then added the `exp_probs_b` bias, and
-  scored expert groups by summing logits; the reference adds the bias to, and
-  sums, the full-row softmax probabilities, which can select different experts.
-  The resident and paged paths both route through this kernel and were run with
-  the fix; expert-parallel calls the same kernel by reading the code, but was
-  not run. No file infr ran before reaches the changed rule: the bias-carrying
-  `deepseek2` / `deepseek32` / `deepseek4` files it runs are sigmoid or
-  sqrt-softplus gated, and softmax routing without a bias or groups is
-  unchanged. A softmax-gated `deepseek2` file carrying `expert_group_count` > 1
-  would have routed differently on Vulkan; none was run. ERNIE 4.5 MoE is the
-  first model that needs the rule.
 - **`{% break %}` and `{% continue %}` work in chat templates** (minijinja's
   `loop_controls` feature; Hugging Face loads `jinja2.ext.loopcontrols`).
   Cohere2MoE, Cohere's command-r7b tool-use template, Kimi-K3 and Reka-Edge were
@@ -1897,6 +4182,43 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   aborts the process, in `Url::origin()` on a deeply nested `blob:` URL).
   Reached through `reqwest` and `tower-http`, the HTTP stack model downloads and
   `infr serve` use.
+- Drop the `chrono` dependency, flagged unmaintained by RUSTSEC-2026-0543:
+  `strftime_now` in chat templates now formats through the C library (see
+  Breaking).
+
+### Known issues
+
+- **KV over-pricing on the AMD Windows driver.** The Vulkan backend's KV
+  allocation-cost probe measures each probe allocation alone, and on the RX 7900
+  XTX the driver's usage rose by about 18 MiB per probe allocation where a live
+  KV buffer commits a few KiB, so every KV buffer is priced far past what it
+  commits and a context that fits can be refused or clamped smaller. A process
+  that just dropped a backend can also catch a transient worth gigabytes in the
+  probe. Related: `vram_limit_tests` fail on both GPUs under that driver
+  (B-WIN-VRAM-LIMIT), not yet diagnosed.
+- **Bounded GPU waits** cost about 0.4% of decode under the AMD Windows driver
+  (B222); dropped work is detected on forward segments only, and the work budget
+  has no estimate for some prefill GEMMs, the batched MoE expert GEMM among them
+  (B226).
+- **RDNA4 is largely unmeasured** (B-RDNA4-UNMEASURED, B-RDNA4-I8CM-LAYOUT), and
+  an RDNA4 card on a driver too old to report `VK_EXT_shader_float8` classifies
+  as RDNA3.
+- **Metal:** the kernels for the new ops (`AttnTemp`, `ShortConv`, `HeadGate`,
+  the router bias) have not run on Apple hardware, and Metal's RoPE still uses
+  the built-in `pow`, `sin` and `cos` (B-METAL-ROPE-BUILTINS).
+- **DeepSeek V4:** compressed layers run on the CPU only; V4-Flash output has
+  not been checked against a reference; such a session cannot rewind; quantized
+  KV for the compressed caches is unverified.
+- **NVIDIA MX550:** opening a backend costs about 205 MiB of a 2 GB card
+  (B-NV-BACKEND-OPEN-COST).
+- **Gate tests failing under the AMD Windows driver**, not yet diagnosed:
+  gemma-3's float greedy check on the integrated GPU
+  (B-GEMMA3-FLOAT-GREEDY-WIN-IGPU) and the routed-expert decode switch test on
+  the RX 7900 XTX (B-MOE-FLOAT-BITS-WIN-XTX).
+- **Deliberate trade-offs:** Q5_0 one-row int8 activations cost some accuracy
+  for decode speed (B201); llama.cpp parity at position 0 differs by design
+  (B212); the prefill cost of `quant_q8.experts_hi` was measured before PR
+  #111's Q4_K `mmq` staging rewrite and is owed a re-measurement.
 
 ## [0.3.0] - 2026-11-13
 
@@ -3155,7 +5477,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pointer dereference in the `fmt::Pointer` impl for `Atomic`/`Shared`). Reached
   through `rayon`, so it applies to every CPU-backend build.
 
-[Unreleased]: https://github.com/kryptic-sh/infr/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/kryptic-sh/infr/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/kryptic-sh/infr/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kryptic-sh/infr/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kryptic-sh/infr/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kryptic-sh/infr/releases/tag/v0.1.0

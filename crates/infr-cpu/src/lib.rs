@@ -21,6 +21,7 @@ pub mod paged;
 #[cfg(test)]
 mod paged_moe_tests;
 mod pool;
+mod prefill;
 pub mod turbo;
 
 mod dequant_row;
@@ -321,6 +322,9 @@ pub struct CpuBackend {
     /// never spawn threads; `execute` builds it up front only for a graph with an `Op::Linear`,
     /// to place the dispatching thread for the walk.
     pool: std::sync::OnceLock<pool::SpinPool>,
+    /// The prefill `Op::Linear` cache blocking ([`prefill::Tiling`]) for `pool`'s threads, worked
+    /// out with the pool and dropped with it.
+    tiling: std::sync::OnceLock<prefill::Tiling>,
     /// The engine configuration this backend reads its knobs from — one value, held for the
     /// backend's whole life, borrowed (never cloned) at every read site. The knobs it reads are
     /// the `kernels.cpu` ones ([`infr_core::config::CpuCfg`]), `prof.prof_ops` and
@@ -343,6 +347,20 @@ pub struct CpuBackend {
     /// stride, so its upper experts slice past the bank's end inside the pool's tasks.
     #[cfg(test)]
     double_whole_bank_stride: std::sync::atomic::AtomicBool,
+    /// A test's route pin: prefill `Op::Linear` skips the packed GEMM, so a host that has it can
+    /// still run the per-row and 8-row Q4_K / Q5_K / Q6_K routes.
+    #[cfg(test)]
+    per_row_only: std::sync::atomic::AtomicBool,
+    /// How many prefill `Op::Linear`s ran on the decode-once kernels ([`Self::linear_rows`]), so
+    /// a test can tell which route a weight took.
+    #[cfg(test)]
+    decoded_linears: std::sync::atomic::AtomicUsize,
+    /// How many prefill `Op::MoeFfn` expert GEMM tasks ran cache blocked
+    /// ([`Self::moe_blocked_tasks`]).
+    moe_blocked_tasks: std::sync::atomic::AtomicUsize,
+    /// The same tasks by the route each ran blocked on, so a test can tell which routes ran.
+    #[cfg(test)]
+    moe_blocked_routes: Mutex<HashMap<moe::ExpertRoute, usize>>,
 }
 
 /// `default()` is `new()` — the env-sourced bridge, NOT `Config::default()`. Keeping them the same
@@ -383,11 +401,19 @@ impl CpuBackend {
             rope_freq_cache: Mutex::default(),
             repack_cache: Mutex::default(),
             pool: std::sync::OnceLock::new(),
+            tiling: std::sync::OnceLock::new(),
             cfg,
             attn_query_block: ATTN_QUERY_BLOCK,
             op_hash: op_hash::TapCounter::default(),
             #[cfg(test)]
             double_whole_bank_stride: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            per_row_only: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            decoded_linears: std::sync::atomic::AtomicUsize::new(0),
+            moe_blocked_tasks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            moe_blocked_routes: Mutex::default(),
         }
     }
 
@@ -430,6 +456,15 @@ impl CpuBackend {
     /// backend then holds no threads either.
     pub fn release_pool(&mut self) {
         self.pool = std::sync::OnceLock::new();
+        self.tiling = std::sync::OnceLock::new();
+    }
+
+    /// How many prefill `Op::MoeFfn` expert GEMM tasks this backend has run cache blocked
+    /// (`kernels.cpu.moe_blocking`) over its whole life, cumulative across graphs, so a caller
+    /// can confirm the blocking reached its buckets.
+    pub fn moe_blocked_tasks(&self) -> usize {
+        self.moe_blocked_tasks
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The number of threads a job on this backend's pool runs on (the caller and the workers),
@@ -442,6 +477,35 @@ impl CpuBackend {
     fn pool(&self) -> &pool::SpinPool {
         self.pool
             .get_or_init(|| pool::SpinPool::new(&self.cfg.kernels.cpu))
+    }
+
+    /// The prefill `Op::Linear` blocking for this backend's pool: the caches one of its threads
+    /// gets ([`infr_plat::cache::Caches::per_thread`]) and the `kernels.cpu.prefill_*` sizes.
+    fn tiling(&self) -> &prefill::Tiling {
+        self.tiling.get_or_init(|| {
+            let caches = infr_plat::cache::Caches::detect();
+            let threads = self.pool().threads();
+            let share = caches.per_thread(threads, infr_plat::cpu::allowed_logical());
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::debug!(
+                    "cpu prefill tiling: {:?} caches, {} logical, {threads} threads: {share:?}",
+                    caches.source,
+                    caches.logical
+                );
+            });
+            prefill::Tiling::new(share, threads, &self.cfg.kernels.cpu)
+        })
+    }
+
+    /// The packed GEMM's token tile: `kernels.cpu.packed_tile`, else
+    /// [`repack::DEFAULT_PACKED_TILE`].
+    fn packed_tile(&self) -> repack::PackedTile {
+        self.cfg
+            .kernels
+            .cpu
+            .packed_tile
+            .unwrap_or(repack::DEFAULT_PACKED_TILE)
     }
 
     /// Add each activation row's sparse part ([`Q8::hi`], [`vec_dot_hi`]) into a prefill
@@ -569,9 +633,10 @@ impl CpuBackend {
     }
 
     /// Prefill `Op::Linear` on the packed VNNI GEMM (see [`linear_packed_ok`]): `out` is the
-    /// row-major `[m, out_f]` result, written in full. Each task packs one 8-row group into its
-    /// thread's scratch group and runs the GEMM over every token: the pack costs one pass over
-    /// the group's weights, which the `m` tokens share, and nothing is held past the call. The
+    /// row-major `[m, out_f]` result, written in full. Each task packs its 8-row groups into its
+    /// thread's scratch groups and runs the GEMM over the tokens in [`prefill`]'s blocking: the
+    /// pack costs one pass over the groups' weights, which the tokens of a span share, and
+    /// nothing is held past the call. The
     /// `out_f % 8` tail rows take the per-row batch kernels. Every kernel here is bit-identical
     /// to the single-token one, so the result does not depend on the route. Rows with a sparse
     /// activation part ([`Q8::hi`]) get it added as every route adds it (`dense +
@@ -590,33 +655,58 @@ impl CpuBackend {
         assert_eq!(out.len(), m * out_f);
         let (nb, bpr, groups) = (in_f / 256, wbytes.len() / out_f, out_f / 8);
         let gout = repack::GemmOut::row_major(out, out_f);
-        // SAFETY: `linear_packed_ok` checked AVX-512BW + VNNI; each task writes only its own
-        // group's rows `8g..8g + 8` of `out`, which outlives the `run`.
-        let gemm = |g: usize| unsafe {
-            let rows = std::array::from_fn(|i| &wbytes[(8 * g + i) * bpr..(8 * g + i + 1) * bpr]);
-            match dt {
-                DType::Q4K | DType::Q5K => {
-                    repack::q4k_pack_and_gemm_group(dt, rows, nb, q8s, gout, 8 * g)
-                }
-                DType::Q6K => repack::q6k_pack_and_gemm_group(rows, nb, q8s, gout, 8 * g),
-                _ => unreachable!("linear_packed_ok admits Q4_K, Q5_K and Q6_K only"),
-            }
+        let tile = self.packed_tile();
+        let b = self.tiling().blocks_for(
+            "packed GEMM",
+            dt,
+            prefill::Shape {
+                units: groups,
+                unit_rows: 8,
+                unit_bytes: repack::packed_group_bytes(dt, nb),
+                token_bytes: q8s[0].bytes(),
+                tile: tile.tokens(),
+                kernel: prefill::Kernel::Packed,
+                m,
+            },
+        );
+        let rows = |g: usize| -> [&[u8]; 8] {
+            std::array::from_fn(|i| &wbytes[(8 * g + i) * bpr..(8 * g + i + 1) * bpr])
         };
-        // The sparse activation parts ([`HiBatch`]): each GEMM task adds them to its own group's
-        // results while it holds those weight rows, so they read no weight memory again.
-        let hb = HiBatch::new(dt, in_f, q8s);
-        match &hb {
-            Some(hb) => self.pool().run(groups, &|g| {
-                gemm(g);
-                // One allocation per group task (`chunk_len` i32s: 16 per distinct element and block);
-                // the thread-local scratch (`moe::with_block_scratch`) holds f32s, so is not reused.
-                let mut tab = vec![0i32; hb.chunk_len()];
-                hb.for_group(wbytes, bpr, 8 * g, 8, &mut tab, |r, acc| {
-                    // SAFETY: as the GEMM's stores: this task's group, rows `8g..8g + 8`.
-                    unsafe { gout.add8(8 * g, r, acc) }
-                });
-            }),
-            None => self.pool().run(groups, &|g| gemm(g)),
+        for span in b.spans(m) {
+            let (q8span, sout) = (&q8s[span.clone()], gout.tokens_from(span.start));
+            // The sparse activation parts ([`HiBatch`]): each GEMM task adds them to its own
+            // groups' results while it holds those weight rows, so they read no weight memory
+            // again.
+            let hb = HiBatch::new(dt, in_f, q8span);
+            self.pool().run(b.tasks(groups), &|task| {
+                let gs = b.task_units(task, groups);
+                // SAFETY: `linear_packed_ok` checked AVX-512BW + VNNI; each task writes only its
+                // own groups' rows `8 * gs.start..8 * gs.end` of `out`, which outlives the `run`.
+                unsafe {
+                    repack::pack_and_gemm_groups(
+                        dt,
+                        &rows,
+                        gs.clone(),
+                        nb,
+                        q8span,
+                        b.token_blocks(0..span.len()),
+                        sout,
+                        tile,
+                    )
+                };
+                if let Some(hb) = &hb {
+                    // One allocation per task (`chunk_len` i32s: 16 per distinct element and
+                    // block); the thread-local scratch (`moe::with_block_scratch`) holds f32s, so
+                    // is not reused.
+                    let mut tab = vec![0i32; hb.chunk_len()];
+                    for g in gs {
+                        hb.for_group(wbytes, bpr, 8 * g, 8, &mut tab, |r, acc| {
+                            // SAFETY: as the GEMM's stores: this task's group, rows `8g..8g + 8`.
+                            unsafe { sout.add8(8 * g, r, acc) }
+                        });
+                    }
+                }
+            });
         }
         let tail = out_f - 8 * groups;
         if tail > 0 {
@@ -630,7 +720,7 @@ impl CpuBackend {
                     _ => vec_dot_q6k_batch::<CAP>(row, q8s, in_f, col),
                 }
             });
-            if let Some(hb) = &hb {
+            if let Some(hb) = &HiBatch::new(dt, in_f, q8s) {
                 hb.add_o_major(wbytes, bpr, 8 * groups, tail, &mut cols, m);
             }
             for (i, col) in cols.chunks(m).enumerate() {
@@ -638,6 +728,89 @@ impl CpuBackend {
                     out[r * out_f + 8 * groups + i] = v;
                 }
             }
+        }
+    }
+
+    /// Prefill per-row `Op::Linear` on the decode-once kernels ([`kernels::rows`]) where `dt` has
+    /// one at this tier and it pays: Q4_K and Q6_K (and Q8_0 where [`q8_0_decodes_once`] says so,
+    /// below AVX-512) on `q8s` (the 256-element activation, empty when the route took
+    /// the 32-element one), Q5_0 on `q8s32`. Writes every value of the o-major `out_t` in
+    /// [`prefill::for_decoded_rows_mut`]'s blocking and returns true; returns false, writing
+    /// nothing, where there is no such kernel, and the caller runs the batch kernels.
+    #[cfg(target_arch = "x86_64")]
+    fn linear_rows<'w, const CAP: bool>(
+        &self,
+        dt: DType,
+        in_f: usize,
+        q8s: &[Q8],
+        q8s32: &[Q8x32],
+        row: &(dyn Fn(usize) -> &'w [u8] + Sync),
+        out_t: &mut [f32],
+    ) -> bool {
+        use kernels::rows::{Q4kRows, Q5_0Rows, Q6kRows, Q8_0Rows, RowDots};
+        fn go<'w, K: RowDots>(
+            be: &CpuBackend,
+            dt: DType,
+            k: Option<K>,
+            row: &(dyn Fn(usize) -> &'w [u8] + Sync),
+            acts: &[K::Act],
+            out_t: &mut [f32],
+        ) -> bool {
+            let Some(k) = k else { return false };
+            prefill::for_decoded_rows_mut(be.pool(), be.tiling(), dt, &k, row, acts, out_t);
+            #[cfg(test)]
+            be.decoded_linears
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        match dt {
+            DType::Q8_0 if !q8s.is_empty() && q8_0_decodes_once::<CAP>() => {
+                go(self, dt, Q8_0Rows::<CAP>::new(in_f), row, q8s, out_t)
+            }
+            DType::Q4K if !q8s.is_empty() => {
+                go(self, dt, Q4kRows::<CAP>::new(in_f), row, q8s, out_t)
+            }
+            DType::Q6K if !q8s.is_empty() => {
+                go(self, dt, Q6kRows::<CAP>::new(in_f), row, q8s, out_t)
+            }
+            DType::Q5_0 if !q8s32.is_empty() => {
+                go(self, dt, Q5_0Rows::<CAP>::new(in_f), row, q8s32, out_t)
+            }
+            _ => false,
+        }
+    }
+
+    /// Off x86-64 there are no decode-once kernels: every per-row route runs the batch kernels.
+    #[cfg(not(target_arch = "x86_64"))]
+    fn linear_rows<'w, const CAP: bool>(
+        &self,
+        _dt: DType,
+        _in_f: usize,
+        _q8s: &[Q8],
+        _q8s32: &[Q8x32],
+        _row: &(dyn Fn(usize) -> &'w [u8] + Sync),
+        _out_t: &mut [f32],
+    ) -> bool {
+        false
+    }
+
+    /// Note a staged `Op::MoeFfn` GEMM task's [`moe::expert_gemm_range`] result: the route it
+    /// ran cache blocked on, or [`moe::ExpertRoute::Fixed`] where it did not.
+    #[inline]
+    fn note_expert_task(&self, route: moe::ExpertRoute) {
+        if route == moe::ExpertRoute::Fixed {
+            return;
+        }
+        self.moe_blocked_tasks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            *self
+                .moe_blocked_routes
+                .lock()
+                .unwrap()
+                .entry(route)
+                .or_default() += 1;
         }
     }
 
@@ -894,6 +1067,40 @@ const DECODE_ROWS_MAX: usize = 128;
 
 /// Query rows one `Op::Attention` task runs for one head; see the dispatch there.
 const ATTN_QUERY_BLOCK: usize = 16;
+
+/// A prefill batch kernel on the native-32-block activation ([`Q8x32`]): `kernel(row, q8s, in_f,
+/// out)` writes `out[r]` for each `q8s[r]`.
+type Blk32Batch = fn(&[u8], &[Q8x32], usize, &mut [f32]);
+
+/// The [`Q8x32`]-activation batch kernel a prefill `Op::Linear` of `dt` over `in_f` inputs takes,
+/// or `None` when it takes the 256-superblock [`Q8`] or a float route: the native-32-block
+/// formats (64-block for Q2_0 and NVFP4, whose blocks span two activation blocks), and Q8_0 when
+/// `q8_0_blk32` says its `in_f` is not a multiple of 256.
+fn blk32_batch<const CAP: bool>(dt: DType, in_f: usize, q8_0_blk32: bool) -> Option<Blk32Batch> {
+    let (blk32, blk64) = (in_f.is_multiple_of(32), in_f.is_multiple_of(64));
+    Some(match dt {
+        DType::Q8_0 if q8_0_blk32 => vec_dot_q8_0_32_batch::<CAP>,
+        DType::Q5_0 if blk32 => vec_dot_q5_0_32_batch::<CAP>,
+        DType::Q5_1 if blk32 => vec_dot_q5_1_32_batch::<CAP>,
+        DType::Q4_0 if blk32 => vec_dot_q4_0_32_batch::<CAP>,
+        DType::Q4_1 if blk32 => vec_dot_q4_1_32_batch::<CAP>,
+        DType::Iq4Nl if blk32 => vec_dot_iq4nl_32_batch::<CAP>,
+        DType::Mxfp4 if blk32 => vec_dot_mxfp4_32_batch::<CAP>,
+        DType::Q2_0 if blk64 => vec_dot_q2_0_batch::<CAP>,
+        DType::Nvfp4 if blk64 => vec_dot_nvfp4_batch::<CAP>,
+        _ => return None,
+    })
+}
+
+/// Whether Q8_0 prefill takes the decode-once route ([`CpuBackend::linear_rows`]) at this tier:
+/// below AVX-512 only. On Llama-3.2-1B at AVX2 it trades a small loss on short prompts for a
+/// larger gain on long ones, which the owner accepted, since deep prefill is where speed matters
+/// more. At AVX-512 it lost at both prompt sizes on a Ryzen 5 7600, so it keeps the batch
+/// kernel's fixed schedule there. The figures are in `docs/perf/cpu.md`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn q8_0_decodes_once<const CAP: bool>() -> bool {
+    !simd::avx512::<CAP>()
+}
 
 /// Whether a prefill `Op::Linear` of `m` tokens over this weight runs on
 /// [`CpuBackend::linear_packed`]: Q4_K, Q5_K or Q6_K with at least one full 8-row group, at
@@ -1179,20 +1386,26 @@ impl Backend for CpuBackend {
             coopmat_f16: None,
             f8: false,
             coopmat_f8: None,
+            f4_coopmat: false,
             i8: true,
             i8_dot: false,
             i8_dot_fast: false,
             coopmat_i8: None,
             bf16: false,
+            bf16_dot: false,
             coopmat_bf16: None,
+            coopmat2: false,
+            coopvec: false,
             subgroup_min: 0,
             subgroup_max: 0,
             sg_pref: 0, // no subgroup pinning on the scalar interpreter
+            subgroup_rotate: false,
             // Device-class fields: there is no GPU here, so no watchdog and nothing to bound.
             // (`integrated` means "an iGPU whose submits must stay under a TDR" — NOT "shares
             // system memory", which is what `unified_memory` below already says.)
             integrated: false,
             compute_units: 0,
+            default_ubatch: None,
             buffer_device_address: false, // CPU interpreter has no device-address concept
             max_shared_memory_bytes: u32::MAX, // scalar interpreter: no shared-memory tiling
             unified_memory: true,
@@ -1888,48 +2101,86 @@ impl CpuBackend {
                         };
                         // AVX-512 VNNI: Q4_K, Q5_K and Q6_K run the packed 8-row GEMM straight
                         // into the row-major output, with no o-major temp to transpose after.
-                        if linear_packed_ok::<CAP>(dt, in_f, out_f, m) {
+                        let packed = linear_packed_ok::<CAP>(dt, in_f, out_f, m);
+                        #[cfg(test)]
+                        let packed =
+                            packed && !self.per_row_only.load(std::sync::atomic::Ordering::Relaxed);
+                        if packed {
                             #[cfg(target_arch = "x86_64")]
                             self.linear_packed::<CAP>(dt, wbytes, in_f, out_f, &q8s, &mut out);
                             #[cfg(not(target_arch = "x86_64"))]
                             unreachable!("linear_packed_ok is false off x86_64");
                         } else {
                             let mut out_t = rc.zeroed(out_f * m);
-                            // For Q4_K, use 8-row tiling: each rayon task handles 8 consecutive
-                            // output rows and loads the Q8 activation zmm ONCE per (block, nibble-pair),
-                            // reusing it across all 8 weight rows. This is 4× less activation traffic
-                            // than the 2-row path and 8× less than the single-row path. Remainder rows
-                            // (out_f % 8) fall through to the 2-row tile then the 1-row batch.
-                            if dt == DType::Q4K && out_f >= 8 {
+                            let tiling = self.tiling();
+                            // One weight row per unit: the per-row batch kernels' blocking.
+                            let per_row = |token_bytes: usize| {
+                                tiling.blocks_for(
+                                    "per-row batch",
+                                    dt,
+                                    prefill::Shape {
+                                        units: out_f,
+                                        unit_rows: 1,
+                                        unit_bytes: bpr,
+                                        token_bytes,
+                                        tile: 1,
+                                        kernel: prefill::Kernel::Fixed,
+                                        m,
+                                    },
+                                )
+                            };
+                            let row = |o: usize| &wbytes[o * bpr..o * bpr + bpr];
+                            // For Q4_K, use 8-row tiling: each unit is 8 consecutive output rows,
+                            // and the kernel loads the Q8 activation zmm ONCE per (block,
+                            // nibble-pair), reusing it across all 8 weight rows. This is 4× less
+                            // activation traffic than the 2-row path and 8× less than the
+                            // single-row path. Remainder rows (out_f % 8) fall through to the
+                            // 2-row tile then the 1-row batch.
+                            // The 8- and 2-row Q4_K tiles share the activation loads across
+                            // their rows only at AVX-512; below it they are the per-row batch
+                            // kernel per row, so Q4_K takes the per-row route below instead: the
+                            // decode-once kernels at AVX2, the batch kernel at the scalar tier
+                            // and off x86-64.
+                            #[cfg(target_arch = "x86_64")]
+                            let q4k_tiles = dt == DType::Q4K && simd::avx512::<CAP>();
+                            #[cfg(not(target_arch = "x86_64"))]
+                            let q4k_tiles = false;
+                            if q4k_tiles && out_f >= 8 {
                                 let groups8 = out_f / 8;
                                 let rem = out_f % 8;
                                 let (g8_t, rest_t) = out_t.split_at_mut(groups8 * 8 * m);
-                                // 8-row groups across the spin-pool.
-                                self.pool().for_chunks_mut(g8_t, 8 * m, 1, &|g, dc| {
-                                    let o = g * 8;
-                                    let (r0, rest) = dc.split_at_mut(m);
-                                    let (r1, rest) = rest.split_at_mut(m);
-                                    let (r2, rest) = rest.split_at_mut(m);
-                                    let (r3, rest) = rest.split_at_mut(m);
-                                    let (r4, rest) = rest.split_at_mut(m);
-                                    let (r5, rest) = rest.split_at_mut(m);
-                                    let (r6, r7) = rest.split_at_mut(m);
-                                    vec_dot_q4k_batch8::<CAP>(
-                                        [
-                                            &wbytes[o * bpr..o * bpr + bpr],
-                                            &wbytes[(o + 1) * bpr..(o + 1) * bpr + bpr],
-                                            &wbytes[(o + 2) * bpr..(o + 2) * bpr + bpr],
-                                            &wbytes[(o + 3) * bpr..(o + 3) * bpr + bpr],
-                                            &wbytes[(o + 4) * bpr..(o + 4) * bpr + bpr],
-                                            &wbytes[(o + 5) * bpr..(o + 5) * bpr + bpr],
-                                            &wbytes[(o + 6) * bpr..(o + 6) * bpr + bpr],
-                                            &wbytes[(o + 7) * bpr..(o + 7) * bpr + bpr],
-                                        ],
-                                        &q8s,
-                                        in_f,
-                                        [r0, r1, r2, r3, r4, r5, r6, r7],
-                                    );
-                                });
+                                let b8 = tiling.blocks_for(
+                                    "Q4_K 8-row tile",
+                                    dt,
+                                    prefill::Shape {
+                                        units: groups8,
+                                        unit_rows: 8,
+                                        unit_bytes: 8 * bpr,
+                                        token_bytes: q8s[0].bytes(),
+                                        tile: 1,
+                                        kernel: prefill::Kernel::Fixed,
+                                        m,
+                                    },
+                                );
+                                prefill::for_blocks_mut(
+                                    self.pool(),
+                                    g8_t,
+                                    m,
+                                    8,
+                                    b8,
+                                    &|g, t, dc| {
+                                        let o = g * 8;
+                                        let mut outs = dc.chunks_mut(m).map(|c| &mut c[t.clone()]);
+                                        let outs: [&mut [f32]; 8] =
+                                            std::array::from_fn(|_| outs.next().expect("8 rows"));
+                                        vec_dot_q4k_batch8::<CAP>(
+                                            std::array::from_fn(|i| row(o + i)),
+                                            &q8s[t.clone()],
+                                            in_f,
+                                            outs,
+                                        );
+                                    },
+                                );
                                 // Remainder: up to 7 rows → 2-row pairs, then at most 1 odd tail.
                                 let pairs_rem = rem / 2;
                                 let (g2_t, odd_t) = rest_t.split_at_mut(pairs_rem * 2 * m);
@@ -1937,216 +2188,156 @@ impl CpuBackend {
                                     self.pool().for_chunks_mut(g2_t, 2 * m, 1, &|pair, dc| {
                                         let o = groups8 * 8 + pair * 2;
                                         let (chunk_a, chunk_b) = dc.split_at_mut(m);
-                                        let row_a = &wbytes[o * bpr..o * bpr + bpr];
-                                        let row_b = &wbytes[(o + 1) * bpr..(o + 1) * bpr + bpr];
                                         vec_dot_q4k_batch2::<CAP>(
-                                            row_a, row_b, &q8s, in_f, chunk_a, chunk_b,
+                                            row(o),
+                                            row(o + 1),
+                                            &q8s,
+                                            in_f,
+                                            chunk_a,
+                                            chunk_b,
                                         );
                                     });
                                 }
                                 if rem % 2 != 0 {
-                                    let o = out_f - 1;
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_q4k_batch::<CAP>(row, &q8s, in_f, odd_t);
+                                    vec_dot_q4k_batch::<CAP>(row(out_f - 1), &q8s, in_f, odd_t);
                                 }
-                            } else if dt == DType::Q4K && out_f >= 2 {
+                            } else if q4k_tiles && out_f >= 2 {
                                 // Small out_f < 8: fall back to 2-row tile.
                                 let pairs = out_f / 2;
                                 let (even_t, odd_t) = out_t.split_at_mut(pairs * 2 * m);
                                 self.pool().for_chunks_mut(even_t, 2 * m, 1, &|pair, dc| {
                                     let o = pair * 2;
                                     let (chunk_a, chunk_b) = dc.split_at_mut(m);
-                                    let row_a = &wbytes[o * bpr..o * bpr + bpr];
-                                    let row_b = &wbytes[(o + 1) * bpr..(o + 1) * bpr + bpr];
                                     vec_dot_q4k_batch2::<CAP>(
-                                        row_a, row_b, &q8s, in_f, chunk_a, chunk_b,
+                                        row(o),
+                                        row(o + 1),
+                                        &q8s,
+                                        in_f,
+                                        chunk_a,
+                                        chunk_b,
                                     );
                                 });
                                 if out_f % 2 != 0 {
-                                    let o = out_f - 1;
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_q4k_batch::<CAP>(row, &q8s, in_f, odd_t);
+                                    vec_dot_q4k_batch::<CAP>(row(out_f - 1), &q8s, in_f, odd_t);
                                 }
-                            } else if q8_0_blk32 {
-                                // Q8_0 weight with a sub-256 `in_f` (multiple of 32 but not 256): the
-                                // 256-superblock Q8 batch kernel would truncate the tail, so use the
-                                // native 32-block Q8x32-activation batch kernel instead. `in_f % 32 == 0`
-                                // always holds for a Q8_0 (32-block) weight.
+                            } else if let Some(kernel) = blk32_batch::<CAP>(dt, in_f, q8_0_blk32) {
+                                // The native-32-block weights, and Q8_0 with a sub-256 `in_f`
+                                // (whose tail the 256-superblock kernel would drop), on the
+                                // Q8x32 activation.
                                 let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
                                     quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
                                 });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_q8_0_32_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else if dt == DType::Q5_0 && in_f.is_multiple_of(32) {
-                                // Dense-layer Q5_0 (DG stores 16 of its 30 dense ffn_down weights as
-                                // Q5_0): reuse the MoE path's Q8x32-activation batch kernel. This
-                                // dtype previously fell through to the dequant+f32-dot fallback below
-                                // (~11% of every DG denoise step in the samply profile) — the switch
-                                // puts it on the same int8-quantized-activation regime every other
-                                // quantized dtype in this dispatch already uses.
-                                let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
-                                    quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
-                                });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_q5_0_32_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else if dt == DType::Q5_1 && in_f.is_multiple_of(32) {
-                                // Q5_1 (affine sibling of Q5_0: `y = d·q5 + m`, 5-bit code + f16 `m`
-                                // min, block stride 24): previously fell through to the dequant+f32
-                                // fallback below. Reuse the Q8x32-activation batch kernel with the
-                                // affine per-block form.
-                                let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
-                                    quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
-                                });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_q5_1_32_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else if dt == DType::Q4_0 && in_f.is_multiple_of(32) {
-                                // Q4_0 (same 32-block int8-activation regime as Q5_0, minus the 5th
-                                // bit and with offset 8): previously fell through to the dequant+f32
-                                // fallback below. Reuse the Q8x32-activation batch kernel.
-                                let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
-                                    quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
-                                });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_q4_0_32_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else if dt == DType::Q4_1 && in_f.is_multiple_of(32) {
-                                // Q4_1 (affine sibling of Q4_0: `y = d·q4 + m`, block stride 20):
-                                // previously fell through to the dequant+f32 fallback below. Reuse the
-                                // Q8x32-activation batch kernel with the affine per-block form.
-                                let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
-                                    quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
-                                });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_q4_1_32_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else if dt == DType::Iq4Nl && in_f.is_multiple_of(32) {
-                                // IQ4_NL (flat 32-block codebook cousin of IQ4_XS: ONE f16 `d` per
-                                // 32-weight block, signed KVALUES codebook, no super-block scales):
-                                // previously fell through to the dequant+f32 fallback below. Reuse the
-                                // Q8x32-activation batch kernel with the codebook signed-dot.
-                                let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
-                                    quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
-                                });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_iq4nl_32_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else if dt == DType::Mxfp4 && in_f.is_multiple_of(32) {
-                                // MXFP4 (flat 32-block codebook, structurally identical to IQ4_NL but
-                                // with a 1-byte E8M0 exponent scale `d = 2^(e−128)` per block and the
-                                // KVALUES_MXFP4 codebook): previously fell through to the dequant+f32
-                                // fallback below. Reuse the Q8x32-activation batch kernel.
-                                let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
-                                    quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
-                                });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_mxfp4_32_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else if dt == DType::Q2_0 && in_f.is_multiple_of(64) {
-                                // Q2_0 ("Bonsai ternary", 2-bit linear-offset quant on a 64-weight
-                                // block): previously fell through to the dequant+f32 fallback below.
-                                // Reuse the Q8x32-activation batch kernel — each 64-weight block maps to
-                                // two consecutive 32-element activation sub-blocks. Guarded on
-                                // `is_multiple_of(64)` (the block size) so the sub-block count is even.
-                                let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
-                                    quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
-                                });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_q2_0_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else if dt == DType::Nvfp4 && in_f.is_multiple_of(64) {
-                                // NVFP4 (E2M1 codebook + four per-16-element UE4M3 sub-block scales on a
-                                // 64-weight block): previously fell through to the dequant+f32 fallback
-                                // below. Reuse the Q8x32-activation batch kernel — each 64-weight block
-                                // maps to two consecutive 32-element activation sub-blocks, and each of
-                                // those spans two NVFP4 sub-blocks with distinct weight scales. Guarded on
-                                // `is_multiple_of(64)` (the block size) so the sub-block count is even.
-                                let q8s32: Vec<Q8x32> = self.pool().collect(m, &|r| {
-                                    quantize_q8_32(&xs[r * in_f..r * in_f + in_f])
-                                });
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    vec_dot_nvfp4_batch::<CAP>(row, &q8s32, in_f, chunk);
-                                });
-                            } else {
-                                // Grain 8: at lm_head shape this loop is 262k one-row chunks; per-row
-                                // cursor claims (or rayon's per-item splitting) are real overhead.
-                                self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                    let row = &wbytes[o * bpr..o * bpr + bpr];
-                                    match dt {
-                                        DType::Q4K => {
-                                            vec_dot_q4k_batch::<CAP>(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Q6K => {
-                                            vec_dot_q6k_batch::<CAP>(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Q8_0 => {
-                                            vec_dot_q8_0_batch::<CAP>(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Q5K => {
-                                            vec_dot_q5k_batch::<CAP>(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Q2K => {
-                                            vec_dot_q2k_batch::<CAP>(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Q3K => {
-                                            vec_dot_q3k_batch::<CAP>(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Iq4Xs => {
-                                            vec_dot_iq4xs_batch::<CAP>(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Iq2S => vec_dot_iq2s_batch(row, &q8s, in_f, chunk),
-                                        DType::Iq2Xs => vec_dot_iq2xs_batch(row, &q8s, in_f, chunk),
-                                        DType::Iq2Xxs => {
-                                            vec_dot_iq2xxs_batch(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Iq1S => vec_dot_iq1s_batch(row, &q8s, in_f, chunk),
-                                        DType::Iq1M => vec_dot_iq1m_batch(row, &q8s, in_f, chunk),
-                                        DType::Iq3S => vec_dot_iq3s_batch(row, &q8s, in_f, chunk),
-                                        DType::Iq3Xxs => {
-                                            vec_dot_iq3xxs_batch(row, &q8s, in_f, chunk)
-                                        }
-                                        DType::Tq2_0 => vec_dot_tq2_0_batch(row, &q8s, in_f, chunk),
-                                        DType::Tq1_0 => vec_dot_tq1_0_batch(row, &q8s, in_f, chunk),
-                                        DType::F32 => {
-                                            let w32 = f32_row(row);
-                                            for r in 0..m {
-                                                chunk[r] =
-                                                    dots.dot(&w32, &xs[r * in_f..r * in_f + in_f]);
+                                if !self.linear_rows::<CAP>(dt, in_f, &[], &q8s32, &row, &mut out_t)
+                                {
+                                    let b = per_row(q8s32[0].bytes());
+                                    prefill::for_blocks_mut(
+                                        self.pool(),
+                                        &mut out_t,
+                                        m,
+                                        1,
+                                        b,
+                                        &|o, t, c| {
+                                            kernel(row(o), &q8s32[t.clone()], in_f, &mut c[t]);
+                                        },
+                                    );
+                                }
+                            } else if !self.linear_rows::<CAP>(
+                                dt,
+                                in_f,
+                                &q8s,
+                                &[],
+                                &row,
+                                &mut out_t,
+                            ) {
+                                let token_bytes = q8s.first().map_or(4 * in_f, Q8::bytes);
+                                let b = per_row(token_bytes);
+                                prefill::for_blocks_mut(
+                                    self.pool(),
+                                    &mut out_t,
+                                    m,
+                                    1,
+                                    b,
+                                    &|o, t, c| {
+                                        let (row, chunk) = (row(o), &mut c[t.clone()]);
+                                        // Only the int8 arms take `q`: the float ones run on `xs`, and
+                                        // `q8s` is empty for them.
+                                        let q = || &q8s[t.clone()];
+                                        let x = |r: usize| &xs[r * in_f..r * in_f + in_f];
+                                        match dt {
+                                            DType::Q4K => {
+                                                vec_dot_q4k_batch::<CAP>(row, q(), in_f, chunk)
+                                            }
+                                            DType::Q6K => {
+                                                vec_dot_q6k_batch::<CAP>(row, q(), in_f, chunk)
+                                            }
+                                            DType::Q8_0 => {
+                                                vec_dot_q8_0_batch::<CAP>(row, q(), in_f, chunk)
+                                            }
+                                            DType::Q5K => {
+                                                vec_dot_q5k_batch::<CAP>(row, q(), in_f, chunk)
+                                            }
+                                            DType::Q2K => {
+                                                vec_dot_q2k_batch::<CAP>(row, q(), in_f, chunk)
+                                            }
+                                            DType::Q3K => {
+                                                vec_dot_q3k_batch::<CAP>(row, q(), in_f, chunk)
+                                            }
+                                            DType::Iq4Xs => {
+                                                vec_dot_iq4xs_batch::<CAP>(row, q(), in_f, chunk)
+                                            }
+                                            DType::Iq2S => {
+                                                vec_dot_iq2s_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::Iq2Xs => {
+                                                vec_dot_iq2xs_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::Iq2Xxs => {
+                                                vec_dot_iq2xxs_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::Iq1S => {
+                                                vec_dot_iq1s_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::Iq1M => {
+                                                vec_dot_iq1m_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::Iq3S => {
+                                                vec_dot_iq3s_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::Iq3Xxs => {
+                                                vec_dot_iq3xxs_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::Tq2_0 => {
+                                                vec_dot_tq2_0_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::Tq1_0 => {
+                                                vec_dot_tq1_0_batch(row, q(), in_f, chunk)
+                                            }
+                                            DType::F32 => {
+                                                let w32 = f32_row(row);
+                                                for (dst, r) in chunk.iter_mut().zip(t.clone()) {
+                                                    *dst = dots.dot(&w32, x(r));
+                                                }
+                                            }
+                                            DType::F16 => {
+                                                for (dst, r) in chunk.iter_mut().zip(t.clone()) {
+                                                    *dst = dots.dot_f16(row, x(r));
+                                                }
+                                            }
+                                            DType::Bf16 => {
+                                                for (dst, r) in chunk.iter_mut().zip(t.clone()) {
+                                                    *dst = dots.dot_bf16(row, x(r));
+                                                }
+                                            }
+                                            _ => {
+                                                // Dequant the weight row once per token block.
+                                                let wf = bytes_to_f32(row, dt);
+                                                for (dst, r) in chunk.iter_mut().zip(t.clone()) {
+                                                    *dst = dots.dot(&wf, x(r));
+                                                }
                                             }
                                         }
-                                        DType::F16 => {
-                                            for r in 0..m {
-                                                chunk[r] = dots
-                                                    .dot_f16(row, &xs[r * in_f..r * in_f + in_f]);
-                                            }
-                                        }
-                                        DType::Bf16 => {
-                                            for r in 0..m {
-                                                chunk[r] = dots
-                                                    .dot_bf16(row, &xs[r * in_f..r * in_f + in_f]);
-                                            }
-                                        }
-                                        _ => {
-                                            // Dequant the weight row ONCE, reuse across all m tokens.
-                                            let wf = bytes_to_f32(row, dt);
-                                            for r in 0..m {
-                                                chunk[r] =
-                                                    dots.dot(&wf, &xs[r * in_f..r * in_f + in_f]);
-                                            }
-                                        }
-                                    }
-                                });
+                                    },
+                                );
                             }
                             // The sparse activation parts (empty `q8s` on the 32-block and float
                             // routes, so nothing runs there).
@@ -3322,7 +3513,15 @@ impl CpuBackend {
                     let int8_ok = !reference;
                     let pool = self.pool();
                     let logits_all: Vec<f32> = moe::router_logits::<CAP>(
-                        pool, &rbytes, rdt, ne, n_expert, &rxs, rows, int8_ok,
+                        pool,
+                        &rbytes,
+                        rdt,
+                        ne,
+                        n_expert,
+                        &rxs,
+                        rows,
+                        int8_ok,
+                        self.packed_tile(),
                     );
                     struct RouteRow {
                         /// Selected experts, sorted by DESCENDING router prob — the same order the
@@ -3538,21 +3737,17 @@ impl CpuBackend {
                     for (b, &(_, _, count)) in buckets.iter().enumerate() {
                         gu_off[b + 1] = gu_off[b] + out_gu * count;
                     }
-                    // 8-aligned o-chunks (64 rows) per bucket — the flat GEMM task list. Dynamic
-                    // claiming spreads a straggler expert's chunks over every idle thread, which
-                    // replaces both the old per-expert fan-out AND its nested straggler split.
-                    let gemm_tasks = |out_f: usize| -> Vec<(u32, u32, u32)> {
-                        let mut t = Vec::new();
-                        for b in 0..buckets.len() as u32 {
-                            let mut o = 0u32;
-                            while (o as usize) < out_f {
-                                let o1 = (o + 64).min(out_f as u32);
-                                t.push((b, o, o1));
-                                o = o1;
-                            }
-                        }
-                        t
-                    };
+                    // Each bucket's token count, which sizes its blocking (`moe::stage_blocking`)
+                    // and, with `kernels.cpu.moe_largest_first`, orders its tasks.
+                    let counts: Vec<usize> = buckets.iter().map(|&(_, _, n)| n).collect();
+                    let moe_blocking = self.cfg.kernels.cpu.moe_blocking;
+                    // 8-aligned o-chunks (`moe::GEMM_TASK_ROWS`) per bucket — the flat GEMM task
+                    // list. Dynamic claiming spreads a straggler expert's chunks over every idle
+                    // thread, which replaces both the old per-expert fan-out AND its nested
+                    // straggler split.
+                    let largest_first = self.cfg.kernels.cpu.moe_largest_first;
+                    let gemm_tasks = |out_f: usize| moe::gemm_tasks(&counts, out_f, largest_first);
+                    let tile = self.packed_tile();
 
                     // ── Stage A: gate/up activations, quantized ONCE per distinct row (the old
                     // per-expert gather re-quantized a row for every expert it routed to), then
@@ -3635,8 +3830,27 @@ impl CpuBackend {
                     } else {
                         rc.for_overwrite(gu_off[buckets.len()])
                     };
+                    // The bytes of one token's activation in a stage's `kind`, which size its token
+                    // blocks. The f32 activations' sizing is never used: `Raw` is not blocked.
+                    let token_bytes =
+                        |kind: ActsKind, q8: &[Q8], q832: &[Q8x32], in_f: usize| match kind {
+                            ActsKind::Super => q8.first().map_or(0, Q8::bytes),
+                            ActsKind::Blk32 => q832.first().map_or(0, Q8x32::bytes),
+                            ActsKind::Raw => 4 * in_f,
+                        };
                     {
                         let tasks = gemm_tasks(out_gu);
+                        let g_blk = moe::stage_blocking::<CAP>(
+                            self.tiling(),
+                            gdt,
+                            g_kind,
+                            ne,
+                            token_bytes(g_kind, &q8_pairs, &q832_pairs, ne),
+                            &counts,
+                            &|b| gu_packs[b].is_some(),
+                            moe_blocking,
+                            tile,
+                        );
                         let gu_ptr = pool::SendPtr::new(gu_all.as_mut_ptr());
                         pool.run(tasks.len(), &|t| {
                             let (b, o0, o1) = tasks[t];
@@ -3649,20 +3863,33 @@ impl CpuBackend {
                                     (o1 - o0) * count,
                                 )
                             };
-                            expert_gemm_range::<CAP>(
+                            self.note_expert_task(expert_gemm_range::<CAP>(
                                 gb.expert(e),
                                 gdt,
                                 ne,
                                 out_gu,
                                 &acts_for(g_kind, b),
                                 gu_packs[b].as_deref(),
+                                g_blk[b],
+                                tile,
                                 o0,
                                 o1,
                                 dst,
-                            );
+                            ));
                         });
                         if !fused_gate_up {
                             let ub = ub.as_ref().expect("split gate/up: up_exps missing");
+                            let u_blk = moe::stage_blocking::<CAP>(
+                                self.tiling(),
+                                udt,
+                                u_kind,
+                                ne,
+                                token_bytes(u_kind, &q8_pairs, &q832_pairs, ne),
+                                &counts,
+                                &|_| false,
+                                moe_blocking,
+                                tile,
+                            );
                             let up_ptr = pool::SendPtr::new(up_all.as_mut_ptr());
                             pool.run(tasks.len(), &|t| {
                                 let (b, o0, o1) = tasks[t];
@@ -3675,17 +3902,19 @@ impl CpuBackend {
                                         (o1 - o0) * count,
                                     )
                                 };
-                                expert_gemm_range::<CAP>(
+                                self.note_expert_task(expert_gemm_range::<CAP>(
                                     ub.expert(e),
                                     udt,
                                     ne,
                                     nffx,
                                     &acts_for(u_kind, b),
                                     None,
+                                    u_blk[b],
+                                    tile,
                                     o0,
                                     o1,
                                     dst,
-                                );
+                                ));
                             });
                         }
                     }
@@ -3769,6 +3998,17 @@ impl CpuBackend {
                     let mut y_pairs = rc.for_overwrite(n_pairs * ne);
                     {
                         let tasks = gemm_tasks(ne);
+                        let d_blk = moe::stage_blocking::<CAP>(
+                            self.tiling(),
+                            ddt,
+                            d_kind,
+                            nffx,
+                            token_bytes(d_kind, &dq8_pairs, &dq832_pairs, nffx),
+                            &counts,
+                            &|_| false,
+                            moe_blocking,
+                            tile,
+                        );
                         let y_ptr = pool::SendPtr::new(y_pairs.as_mut_ptr());
                         pool.run(tasks.len(), &|t| {
                             let (b, o0, o1) = tasks[t];
@@ -3776,17 +4016,19 @@ impl CpuBackend {
                             let (e, p0, count) = buckets[b];
                             let s_e = dscale.as_ref().map(|ds| ds[e]);
                             moe::with_block_scratch((o1 - o0) * count, |blk| {
-                                expert_gemm_range::<CAP>(
+                                self.note_expert_task(expert_gemm_range::<CAP>(
                                     db.expert(e),
                                     ddt,
                                     nffx,
                                     ne,
                                     &dacts_for(b),
                                     None,
+                                    d_blk[b],
+                                    tile,
                                     o0,
                                     o1,
                                     blk,
-                                );
+                                ));
                                 for i in 0..count {
                                     // SAFETY: pair rows `p0..p0 + count` belong to bucket `b`
                                     // alone and columns `o0..o1` to this task, so tasks write
@@ -3884,6 +4126,7 @@ impl CpuBackend {
                             &rxs,
                             rows,
                             !reference,
+                            self.packed_tile(),
                         )
                     };
                     let bias = exp_probs_b.map(weight);
@@ -5721,55 +5964,64 @@ mod tests {
 
     /// The packed prefill Linear writes the row-major output directly, with an `out_f % 8` tail
     /// on the per-row kernels: every element must be the single-token kernel's bits, for every
-    /// dtype it takes, a token count that is not a whole number of GEMM tiles, and a scratch
-    /// group reused across calls of different widths (it must not leak the previous call's rows).
+    /// dtype it takes, every token tile (`kernels.cpu.packed_tile`, unset and each width), a
+    /// token count that is not a whole number of any width's tiles, and a scratch group reused
+    /// across calls of different widths (it must not leak the previous call's rows).
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn linear_packed_matches_the_single_token_kernels_bitwise() {
-        let (out_f, m) = (20usize, 7usize);
-        assert!(out_f % 8 != 0 && m > repack::TILE_TOKENS && m % repack::TILE_TOKENS != 0);
-        let be = CpuBackend::new();
-        for (dt, in_f) in [
-            (DType::Q4K, 512usize),
-            (DType::Q4K, 256),
-            (DType::Q4K, 768),
-            (DType::Q5K, 512),
-            (DType::Q5K, 256),
-            (DType::Q6K, 512),
-        ] {
-            if !linear_packed_ok::<false>(dt, in_f, out_f, m) {
-                // Only AVX-512 VNNI hosts take this route; others run the per-row kernels,
-                // which `linear_prefill_matches_the_single_token_kernels_bitwise` covers.
-                eprintln!("SKIP linear_packed: this CPU lacks AVX-512BW + AVX-512 VNNI");
-                return;
-            }
-            let nb = in_f / 256;
-            let w = match dt {
-                DType::Q4K => det_quant_rows(out_f, nb, 144, &[0, 2], in_f as u64),
-                DType::Q5K => det_quant_rows(out_f, nb, 176, &[0, 2], in_f as u64),
-                _ => det_quant_rows(out_f, nb, 210, &[208], in_f as u64),
-            };
-            let x: Vec<f32> = (0..m * in_f)
-                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0)
-                .collect();
-            let q8s: Vec<Q8> = x.chunks(in_f).map(quantize_q8).collect();
-            let mut out = vec![f32::NAN; m * out_f];
-            be.linear_packed::<false>(dt, &w, in_f, out_f, &q8s, &mut out);
-            let bpr = w.len() / out_f;
-            for o in 0..out_f {
-                let row = &w[o * bpr..(o + 1) * bpr];
-                for (r, q8) in q8s.iter().enumerate() {
-                    let want = match dt {
-                        DType::Q4K => vec_dot_q4k::<false>(row, q8, in_f),
-                        DType::Q5K => vec_dot_q5k::<false>(row, q8, in_f),
-                        _ => vec_dot_q6k::<false>(row, q8, in_f),
-                    };
-                    let got = out[r * out_f + o];
-                    assert_eq!(
-                        got.to_bits(),
-                        want.to_bits(),
-                        "{dt:?} in_f={in_f} o={o} r={r}: got {got}, want {want}"
-                    );
+        let (out_f, m) = (20usize, 2 * repack::MAX_TILE_TOKENS + 1);
+        assert!(out_f % 8 != 0);
+        assert!(repack::PackedTile::ALL
+            .iter()
+            .all(|t| m > t.tokens() && m % t.tokens() != 0));
+        for tile in std::iter::once(None).chain(repack::PackedTile::ALL.map(Some)) {
+            // One backend per tile, so its pool threads' scratch groups serve every call below.
+            let mut cfg = Config::default();
+            cfg.kernels.cpu.packed_tile = tile;
+            let be = CpuBackend::new_with(Arc::new(cfg));
+            for (dt, in_f) in [
+                (DType::Q4K, 512usize),
+                (DType::Q4K, 256),
+                (DType::Q4K, 768),
+                (DType::Q5K, 512),
+                (DType::Q5K, 256),
+                (DType::Q6K, 512),
+            ] {
+                if !linear_packed_ok::<false>(dt, in_f, out_f, m) {
+                    // Only AVX-512 VNNI hosts take this route; others run the per-row kernels,
+                    // which `linear_prefill_matches_the_single_token_kernels_bitwise` covers.
+                    eprintln!("SKIP linear_packed: this CPU lacks AVX-512BW + AVX-512 VNNI");
+                    return;
+                }
+                let nb = in_f / 256;
+                let w = match dt {
+                    DType::Q4K => det_quant_rows(out_f, nb, 144, &[0, 2], in_f as u64),
+                    DType::Q5K => det_quant_rows(out_f, nb, 176, &[0, 2], in_f as u64),
+                    _ => det_quant_rows(out_f, nb, 210, &[208], in_f as u64),
+                };
+                let x: Vec<f32> = (0..m * in_f)
+                    .map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0)
+                    .collect();
+                let q8s: Vec<Q8> = x.chunks(in_f).map(quantize_q8).collect();
+                let mut out = vec![f32::NAN; m * out_f];
+                be.linear_packed::<false>(dt, &w, in_f, out_f, &q8s, &mut out);
+                let bpr = w.len() / out_f;
+                for o in 0..out_f {
+                    let row = &w[o * bpr..(o + 1) * bpr];
+                    for (r, q8) in q8s.iter().enumerate() {
+                        let want = match dt {
+                            DType::Q4K => vec_dot_q4k::<false>(row, q8, in_f),
+                            DType::Q5K => vec_dot_q5k::<false>(row, q8, in_f),
+                            _ => vec_dot_q6k::<false>(row, q8, in_f),
+                        };
+                        let got = out[r * out_f + o];
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{dt:?} in_f={in_f} tile {tile:?} o={o} r={r}: got {got}, want {want}"
+                        );
+                    }
                 }
             }
         }
@@ -6019,6 +6271,19 @@ mod tests {
 
     /// A prefill `Op::Linear` of `m` tokens through `execute`, returning its `[m, out_f]` output.
     fn run_linear(dt: DType, w: &[u8], x: &[f32], m: usize, in_f: usize, out_f: usize) -> Vec<f32> {
+        run_linear_on(&CpuBackend::new(), dt, w, x, m, in_f, out_f)
+    }
+
+    /// [`run_linear`] on `be`.
+    fn run_linear_on(
+        be: &CpuBackend,
+        dt: DType,
+        w: &[u8],
+        x: &[f32],
+        m: usize,
+        in_f: usize,
+        out_f: usize,
+    ) -> Vec<f32> {
         let mut g = Graph::new();
         let xi = g.input(TensorDesc::new(vec![m, in_f], DType::F32));
         let wi = g.weight(TensorDesc::new(vec![out_f, in_f], dt));
@@ -6032,7 +6297,6 @@ mod tests {
             out_f: out_f as u32,
             w_off: 0,
         });
-        let be = CpuBackend::new();
         let up = |bytes: &[u8]| {
             let b = be.alloc(bytes.len(), BufferUsage::Activations).unwrap();
             be.upload(b.as_ref(), bytes).unwrap();
@@ -6127,8 +6391,8 @@ mod tests {
             let min = repack::packed_min_tokens(dt);
             let w = det_quant_rows(out_f, nb, blk, d_offs, blk as u64);
             // Below the threshold (when there is a below: prefill starts at two tokens), at it,
-            // and past a whole number of GEMM tiles.
-            let mut counts = vec![min.max(2), 2 * repack::TILE_TOKENS + 1];
+            // and past a whole number of the widest GEMM tiles.
+            let mut counts = vec![min.max(2), 2 * repack::MAX_TILE_TOKENS + 1];
             if min > 2 {
                 counts.push(min - 1);
             }
@@ -6159,6 +6423,476 @@ mod tests {
                             g.to_bits(),
                             want.to_bits(),
                             "{dt:?} m={m} packed={packed} o={o} r={r}: got {g}, want {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a prefill `Op::Linear` of `m` tokens over a `dt` weight of `in_f` inputs and
+    /// `out_f` rows runs on the decode-once kernels (`CpuBackend::linear_rows`), at the tier this
+    /// process runs at (so under `INFR_CPU_MAX_TIER` too), written from the route's rules rather
+    /// than its code: not on the packed GEMM, Q4_K only where its tiles do not take it, and Q8_0
+    /// only below AVX-512 (`q8_0_decodes_once`).
+    fn decodes_once(dt: DType, in_f: usize, out_f: usize, m: usize, per_row: bool) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let packed = !per_row
+                && matches!(dt, DType::Q4K | DType::Q5K | DType::Q6K)
+                && out_f >= 8
+                && in_f.is_multiple_of(256)
+                && m >= repack::packed_min_tokens(dt)
+                && simd::vnni::<true>();
+            simd::avx2::<true>()
+                && !packed
+                && match dt {
+                    DType::Q8_0 => in_f.is_multiple_of(256) && !simd::avx512::<true>(),
+                    DType::Q6K => in_f.is_multiple_of(256),
+                    DType::Q5_0 => in_f.is_multiple_of(32),
+                    DType::Q4K => {
+                        in_f.is_multiple_of(256) && (!simd::avx512::<true>() || out_f < 2)
+                    }
+                    _ => false,
+                }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (dt, in_f, out_f, m, per_row);
+            false
+        }
+    }
+
+    /// The prefill `Op::Linear` gives the same bits under every cache blocking
+    /// (`kernels.cpu.prefill_*`, [`prefill`]) as under the fixed one it replaced (a task per eight
+    /// rows, every token in one block, one span), on every route: the packed GEMM where the host
+    /// has AVX-512 VNNI, and on every host the per-row int8 kernels on both activation layouts
+    /// (Q8_0 also at a sub-256 `in_f`), the 8-row Q4_K kernel, the per-row Q5_K and Q6_K kernels (a
+    /// host with the packed GEMM is pinned off it with `per_row_only`), the float dots, and the
+    /// Q6_K count below its packed threshold. Where the host has them, the decode-once kernels
+    /// (`kernels::rows`: Q5_0, Q6_K, and Q8_0 and Q4_K below AVX-512) take their formats, and the
+    /// test checks each weight took the route it should. The blockings include odd sizes, one token
+    /// and one row at a time, blocks that do not divide the token count, sizes far past the shape
+    /// (which once wrapped the task arithmetic and left output rows unwritten), and the automatic
+    /// one. On the packed dtypes every blocking also runs at every packed token tile
+    /// (`kernels.cpu.packed_tile`, unset and each width), against the fixed blocking at the
+    /// narrowest. Activations carry sparse parts, and the weight has a row tail past its last
+    /// full group.
+    #[test]
+    fn linear_prefill_is_bit_identical_under_every_blocking() {
+        use crate::test_util::{spiky_row, synth_weights, Q8_DTYPES};
+        let out_f = 37usize;
+        let blockings: [(Option<usize>, Option<usize>, Option<usize>); 11] = [
+            (Some(3), Some(2), Some(13)),
+            (Some(5), Some(7), None),
+            (None, Some(1), None),
+            (Some(16), Some(5), Some(11)),
+            (Some(24), Some(3), Some(7)),
+            (Some(1), Some(1), Some(1)),
+            (Some(1000), Some(4), Some(9)),
+            (Some(40), Some(23), Some(2)),
+            (Some(8), Some(6), None),
+            (Some(1 << 62), Some(usize::MAX), Some(usize::MAX)),
+            (None, None, None),
+        ];
+        use infr_core::simd::SimdTier;
+        // The host's widest tier, then AVX2 where the host has more: the decode-once routes
+        // differ between them (Q8_0's, Q4_K's), and `INFR_CPU_MAX_TIER` does not reach a backend
+        // built from its own config. The ceiling is process-wide, and any backend another test
+        // builds resets it, so the AVX2 pass is reliable only under nextest (one process per
+        // test); the checks after every run make a reset fail loudly under plain `cargo test`
+        // rather than pass at the host's tier. It cannot move to a binary of its own: it reads
+        // the backend's `#[cfg(test)]` fields (`per_row_only`, `decoded_linears`).
+        struct ResetCeiling;
+        impl Drop for ResetCeiling {
+            fn drop(&mut self) {
+                infr_core::simd::set_max(None);
+            }
+        }
+        let _reset = ResetCeiling;
+        let ceiling_held = |tier: Option<SimdTier>| {
+            if let Some(t) = tier {
+                assert_eq!(infr_core::simd::active(), t, "the ceiling did not hold");
+            }
+        };
+        let mut tiers: Vec<Option<SimdTier>> = vec![None];
+        if cfg!(target_arch = "x86_64")
+            && SimdTier::Avx2.supported()
+            && infr_core::simd::active() > SimdTier::Avx2
+        {
+            tiers.push(Some(SimdTier::Avx2));
+        }
+        let backend = |tier: Option<SimdTier>,
+                       b: (Option<usize>, Option<usize>, Option<usize>),
+                       tile: Option<repack::PackedTile>,
+                       per_row: bool| {
+            let mut cfg = Config::default();
+            cfg.kernels.cpu.max_tier = tier;
+            cfg.kernels.cpu.packed_tile = tile;
+            (
+                cfg.kernels.cpu.prefill_rows,
+                cfg.kernels.cpu.prefill_tokens,
+                cfg.kernels.cpu.prefill_span,
+            ) = b;
+            let be = CpuBackend::new_with(Arc::new(cfg));
+            ceiling_held(tier);
+            be.per_row_only
+                .store(per_row, std::sync::atomic::Ordering::Relaxed);
+            be
+        };
+        // Three super-blocks a row, so a change in the order they are summed in shows.
+        let mut cases: Vec<(DType, usize)> = Q8_DTYPES.iter().map(|&d| (d, 768)).collect();
+        cases.extend(
+            [
+                DType::Q4_0,
+                DType::Q4_1,
+                DType::Q5_0,
+                DType::Q5_1,
+                DType::Iq4Nl,
+                DType::Mxfp4,
+                DType::Q2_0,
+                DType::Nvfp4,
+            ]
+            .map(|d| (d, 512)),
+        );
+        cases.extend([(DType::Q8_0, 544), (DType::Q4_0, 544)]);
+        let float = |dt: DType, in_f: usize| -> Vec<u8> {
+            let v = (0..out_f * in_f).map(|i| ((i * 13 % 31) as f32 - 15.0) / 17.0);
+            match dt {
+                DType::F32 => v.flat_map(f32::to_le_bytes).collect(),
+                DType::F16 => v
+                    .flat_map(|x| half::f16::from_f32(x).to_le_bytes())
+                    .collect(),
+                _ => v
+                    .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+                    .collect(),
+            }
+        };
+        let mut floats = vec![
+            (DType::F32, 512usize),
+            (DType::F16, 512),
+            (DType::Bf16, 512),
+        ];
+        cases.append(&mut floats);
+        for (tier, (dt, in_f)) in tiers
+            .iter()
+            .flat_map(|&t| cases.iter().map(move |&c| (t, c)))
+        {
+            let w = if matches!(dt, DType::F32 | DType::F16 | DType::Bf16) {
+                float(dt, in_f)
+            } else {
+                synth_weights(dt, out_f, in_f, 0x3c, &[(1.0, 1.0), (-0.5, 2.0)])
+            };
+            // Four tokens make the absurd blocking's task arithmetic wrap without the caps.
+            let counts: &[usize] = if dt == DType::Q6K {
+                &[2, 4, 29]
+            } else {
+                &[4, 29]
+            };
+            // The packed dtypes also run pinned to the per-row routes, and at every token tile.
+            let packed_dt = matches!(dt, DType::Q4K | DType::Q5K | DType::Q6K);
+            let pins: &[bool] = if packed_dt { &[false, true] } else { &[false] };
+            let tiles: Vec<Option<repack::PackedTile>> = if packed_dt {
+                std::iter::once(None)
+                    .chain(repack::PackedTile::ALL.map(Some))
+                    .collect()
+            } else {
+                vec![None]
+            };
+            for (&m, &per_row) in counts.iter().flat_map(|m| pins.iter().map(move |p| (m, p))) {
+                let x: Vec<f32> = (0..m).flat_map(|r| spiky_row(r, in_f)).collect();
+                let fixed = backend(
+                    tier,
+                    (Some(8), Some(usize::MAX), Some(usize::MAX)),
+                    Some(repack::PackedTile::T4),
+                    per_row,
+                );
+                let want = run_linear_on(&fixed, dt, &w, &x, m, in_f, out_f);
+                ceiling_held(tier);
+                drop(fixed);
+                let decoded = decodes_once(dt, in_f, out_f, m, per_row);
+                for (b, tile) in blockings
+                    .into_iter()
+                    .flat_map(|b| tiles.iter().map(move |&t| (b, t)))
+                {
+                    // One backend (and its pool) alive at a time.
+                    let be = backend(tier, b, tile, per_row);
+                    let got = run_linear_on(&be, dt, &w, &x, m, in_f, out_f);
+                    ceiling_held(tier);
+                    let ran = be
+                        .decoded_linears
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(
+                        ran > 0,
+                        decoded,
+                        "{dt:?} in_f={in_f} m={m} per_row={per_row} tier {tier:?}: \
+                         decode-once route ran {ran}x"
+                    );
+                    for (i, (g, e)) in got.iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            e.to_bits(),
+                            "{dt:?} in_f={in_f} m={m} per_row={per_row} tier {tier:?} \
+                             blocking {b:?} tile {tile:?}: token {} row {}: got {g}, fixed {e}",
+                            i / out_f,
+                            i % out_f
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A prefill `Op::MoeFfn` gives the same bits under every cache blocking of its expert GEMMs
+    /// (`kernels.cpu.prefill_rows` / `prefill_tokens`, [`moe::ExpertBlocking`]) as with every
+    /// bucket in one token block, on every bank format with a route that holds rows: a split and
+    /// a fused (cached pack at AVX-512 VNNI) Q4_K gate/up, Q5_K, Q6_K (buckets on both sides of
+    /// its packed threshold), Q8_0 and Q5_0, at the host's tier and at AVX2 where the host has
+    /// more (the decode-once routes differ between them). The activations carry sparse parts, so
+    /// the sparse add runs after the blocked dense part (the rows past a bank's last 8-row group
+    /// are `moe::tests`' to check). With many rows a bucket, the forced blockings must have run
+    /// blocked on exactly the routes the rules, written here apart from `moe::expert_route`, give
+    /// the op's stages (the gate stage on the cached pack where there is one), and with
+    /// `kernels.cpu.moe_blocking` off on none. The packed formats also run every blocking at
+    /// every packed token tile (`kernels.cpu.packed_tile`), against the unblocked op at the
+    /// narrowest. The tier ceiling is process-wide, as in
+    /// `linear_prefill_is_bit_identical_under_every_blocking`.
+    #[test]
+    fn moe_prefill_is_bit_identical_under_every_blocking() {
+        use crate::test_util::{spiky_row, synth_weights};
+        use infr_core::simd::SimdTier;
+        use infr_core::tensor::TensorDesc;
+        let (ne, nff, n_expert, n_used) = (768usize, 256usize, 4usize, 2usize);
+        struct ResetCeiling;
+        impl Drop for ResetCeiling {
+            fn drop(&mut self) {
+                infr_core::simd::set_max(None);
+            }
+        }
+        let _reset = ResetCeiling;
+        let mut tiers: Vec<Option<SimdTier>> = vec![None];
+        if cfg!(target_arch = "x86_64")
+            && SimdTier::Avx2.supported()
+            && infr_core::simd::active() > SimdTier::Avx2
+        {
+            tiers.push(Some(SimdTier::Avx2));
+        }
+        let backend = |tier: Option<SimdTier>,
+                       rows: Option<usize>,
+                       tokens: Option<usize>,
+                       tile: Option<repack::PackedTile>,
+                       on: bool| {
+            let mut cfg = Config::default();
+            cfg.kernels.cpu.max_tier = tier;
+            cfg.kernels.cpu.prefill_rows = rows;
+            cfg.kernels.cpu.prefill_tokens = tokens;
+            cfg.kernels.cpu.packed_tile = tile;
+            cfg.kernels.cpu.moe_blocking = on;
+            let be = CpuBackend::new_with(Arc::new(cfg));
+            if let Some(t) = tier {
+                assert_eq!(infr_core::simd::active(), t, "the ceiling did not hold");
+            }
+            be
+        };
+        let run = |be: &CpuBackend, dt: DType, fused: bool, w: &[Vec<u8>; 4], x: &[f32]| {
+            let rows = x.len() / ne;
+            let mut g = Graph::new();
+            let xi = g.input(TensorDesc::new(vec![rows, ne], DType::F32));
+            let ri = g.weight(TensorDesc::new(vec![n_expert, ne], DType::F32));
+            let gu_rows = if fused { 2 * nff } else { nff };
+            let gi = g.weight(TensorDesc::new(vec![n_expert, gu_rows, ne], dt));
+            let ui = g.weight(TensorDesc::new(vec![n_expert, nff, ne], dt));
+            let di = g.weight(TensorDesc::new(vec![n_expert, ne, nff], dt));
+            let yi = g.output(TensorDesc::new(vec![rows, ne], DType::F32));
+            g.push(Op::MoeFfn {
+                x: xi,
+                router_x: xi,
+                router: ri,
+                gate_exps: gi,
+                up_exps: if fused { gi } else { ui },
+                down_exps: di,
+                down_scale: None,
+                fused_gate_up: fused,
+                dst: yi,
+                ne: ne as u32,
+                n_expert: n_expert as u32,
+                n_used: n_used as u32,
+                n_ff_exp: nff as u32,
+                scale: 1.0,
+                act: Activation::Silu,
+                gating: MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                swiglu_clamp: None,
+                expert_ids: None,
+            });
+            let mut bind = Bindings::new();
+            let mut bufs = Vec::new();
+            let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            for (id, bytes, usage) in [
+                (xi, &x_bytes, BufferUsage::Activations),
+                (ri, &w[0], BufferUsage::Weights),
+                (gi, &w[1], BufferUsage::Weights),
+                (ui, &w[2], BufferUsage::Weights),
+                (di, &w[3], BufferUsage::Weights),
+            ] {
+                if fused && id == ui {
+                    continue;
+                }
+                let b = be.alloc(bytes.len(), usage).unwrap();
+                be.upload(b.as_ref(), bytes).unwrap();
+                bufs.push((id, b));
+            }
+            for (id, b) in &bufs {
+                bind.bind(*id, b.as_ref());
+            }
+            let yb = be.alloc(rows * ne * 4, BufferUsage::Readback).unwrap();
+            bind.bind(yi, yb.as_ref());
+            let plan = be.compile(&g).unwrap();
+            be.execute(plan.as_ref(), &bind).unwrap();
+            let mut o = vec![0u8; rows * ne * 4];
+            be.download(yb.as_ref(), &mut o).unwrap();
+            o.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect::<Vec<f32>>()
+        };
+        // The route a bucket of many tokens runs blocked on, on a `dt` bank (with a resident
+        // pack or not) at the active tier, from the routes' rules rather than `moe::expert_route`:
+        // the packed GEMM at VNNI (Q4_K, Q5_K, Q6_K; Q4_K on its pack where there is one), Q6_K's
+        // decode-once kernel from AVX2, Q4_K's and Q8_0's below AVX-512, Q5_0's below VNNI.
+        use moe::ExpertRoute;
+        let route_of = |dt: DType, pack: bool| -> Option<ExpertRoute> {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (avx2, avx512, vnni) = (
+                    simd::avx2::<true>(),
+                    simd::avx512::<true>(),
+                    simd::vnni::<true>(),
+                );
+                match dt {
+                    DType::Q4K if vnni && pack => Some(ExpertRoute::PackedCached),
+                    DType::Q4K | DType::Q5K | DType::Q6K if vnni => Some(ExpertRoute::Packed),
+                    DType::Q4K | DType::Q8_0 if avx2 && !avx512 => {
+                        Some(ExpertRoute::DecodeOnce(dt))
+                    }
+                    DType::Q6K if avx2 => Some(ExpertRoute::DecodeOnce(dt)),
+                    DType::Q5_0 if avx2 && !vnni => Some(ExpertRoute::DecodeOnce(dt)),
+                    _ => None,
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (dt, pack);
+                None
+            }
+        };
+        let ran_routes = |be: &CpuBackend| -> std::collections::BTreeSet<String> {
+            let map = be.moe_blocked_routes.lock().unwrap();
+            map.iter()
+                .filter(|(_, &n)| n > 0)
+                .map(|(r, _)| format!("{r:?}"))
+                .collect()
+        };
+        let blockings: [(Option<usize>, Option<usize>); 5] = [
+            (Some(8), Some(1)),
+            (Some(16), Some(3)),
+            (Some(64), Some(5)),
+            (None, Some(2)),
+            (None, None),
+        ];
+        let cases = [
+            (DType::Q4K, false),
+            (DType::Q4K, true),
+            (DType::Q5K, false),
+            (DType::Q6K, false),
+            (DType::Q8_0, false),
+            (DType::Q5_0, false),
+        ];
+        let router: Vec<u8> = (0..n_expert * ne)
+            .flat_map(|i| ((((i * 37) % 101) as f32 - 50.0) / 400.0).to_le_bytes())
+            .collect();
+        for (tier, (dt, fused)) in tiers
+            .iter()
+            .flat_map(|&t| cases.iter().map(move |&c| (t, c)))
+        {
+            let scales = [(1.0, 1.0), (-0.5, 2.0)];
+            let gu_rows = if fused { 2 * nff } else { nff };
+            let w = [
+                router.clone(),
+                synth_weights(dt, n_expert * gu_rows, ne, 0x41, &scales),
+                synth_weights(dt, n_expert * nff, ne, 0x42, &scales),
+                synth_weights(dt, n_expert * ne, nff, 0x43, &scales),
+            ];
+            let tiles: Vec<Option<repack::PackedTile>> =
+                if matches!(dt, DType::Q4K | DType::Q5K | DType::Q6K) {
+                    std::iter::once(None)
+                        .chain(repack::PackedTile::ALL.map(Some))
+                        .collect()
+                } else {
+                    vec![None]
+                };
+            // A few rows give buckets of one to three tokens (Q6_K's packed threshold); many give
+            // buckets past every forced token block.
+            for rows in [3usize, 61] {
+                let x: Vec<f32> = (0..rows).flat_map(|r| spiky_row(r, ne)).collect();
+                let narrowest = Some(repack::PackedTile::T4);
+                let fixed = backend(tier, None, Some(usize::MAX), narrowest, true);
+                let want = run(&fixed, dt, fused, &w, &x);
+                assert_eq!(
+                    fixed.moe_blocked_tasks(),
+                    0,
+                    "{dt:?}: one token block ran blocked"
+                );
+                drop(fixed);
+                // `kernels.cpu.moe_blocking = false` blocks nothing, whatever is forced.
+                let off = backend(tier, Some(8), Some(1), None, false);
+                let got = run(&off, dt, fused, &w, &x);
+                let ran = off.moe_blocked_tasks();
+                assert_eq!(
+                    ran, 0,
+                    "{dt:?} rows={rows}: blocking off, {ran} tasks ran blocked"
+                );
+                assert!(
+                    got.iter()
+                        .map(|v| v.to_bits())
+                        .eq(want.iter().map(|v| v.to_bits())),
+                    "{dt:?} rows={rows}: blocking off"
+                );
+                drop(off);
+                for ((held, tokens), tile) in blockings
+                    .into_iter()
+                    .flat_map(|b| tiles.iter().map(move |&t| (b, t)))
+                {
+                    let be = backend(tier, held, tokens, tile, true);
+                    let got = run(&be, dt, fused, &w, &x);
+                    let at = format!(
+                        "{dt:?} fused={fused} rows={rows} tier {tier:?} rows {held:?} tokens \
+                         {tokens:?} tile {tile:?}"
+                    );
+                    // Many rows a bucket: every stage's buckets pass every forced token block, so
+                    // each stage ran blocked on its route (the gate stage on the pack, if any).
+                    if rows > 3 && tokens.is_some() {
+                        let want: std::collections::BTreeSet<String> =
+                            [route_of(dt, fused), route_of(dt, false)]
+                                .into_iter()
+                                .flatten()
+                                .map(|r| format!("{r:?}"))
+                                .collect();
+                        assert_eq!(ran_routes(&be), want, "{at}: the routes that ran blocked");
+                    }
+                    for (i, (g, e)) in got.iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            e.to_bits(),
+                            "{at}: row {} element {}: got {g}, unblocked {e}",
+                            i / ne,
+                            i % ne
                         );
                     }
                 }

@@ -14,8 +14,8 @@
 // on `rows`, so decode (m=1) and verify (m=2..16) are bit-identical at the same weight/activation/
 // position by construction — same threads, same sub-block striding, same accumulation order, same
 // subgroupAdd width, whether `rows` is 1 or 16. This is the fix for the mmv_mw/mrow reassociation
-// gap README footnote 3 described (mmv_mw is retired from the AMD decode path for the dtypes that
-// need the symmetry guarantee; Intel keeps mmv_mw, untouched, see adapter.rs). `-DUSE_RES` fuses a
+// gap README footnote 3 described (no decode tier dispatches mmv_mw on any vendor; only its parity
+// tests do, see adapter.rs's `mmv_mw_choice`). `-DUSE_RES` fuses a
 // residual add (`y = residual + x·Wᵀ`) — only ever dispatched at rows=1 (the decode Linear+Add
 // fusion); the shader does not special-case this, it just adds `r_buf` unconditionally, which is
 // only reached by row 0 when rows=1.
@@ -26,8 +26,8 @@
 // Reduction: per-row subgroupAdd + one shared combine across waves (the mrow pattern — its 8-row
 // shared-tree replacement measured as the real cost there; see native_gemv_mrow.comp's header).
 // -DFMT_Q4K / -DFMT_Q5K / -DFMT_Q6K / -DFMT_Q2K / -DFMT_Q3K / -DFMT_IQ4XS, plus the legacy 32-block
-// set -DFMT_Q8_0 / -DFMT_Q4_0 / -DFMT_Q5_0 / -DFMT_Q4_1 / -DFMT_Q5_1 / -DFMT_IQ4NL, select the
-// weight format (the formats
+// set -DFMT_Q8_0 / -DFMT_Q4_0 / -DFMT_Q5_0 / -DFMT_Q4_1 / -DFMT_Q5_1 / -DFMT_IQ4NL / -DFMT_Q2_0,
+// select the weight format (the formats
 // with a symmetric-int8 tier on either the decode `mmv_mw` or the verify `mrow` side — see
 // adapter.rs's `mmv_mw_choice`/`mmv_gate` doc for the per-dtype policy table; others keep the
 // dequant mrow fallback). Q2_K/Q3_K's dequant math is a direct port of `native_mmv_mw.comp`'s
@@ -41,6 +41,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #include "wave64.glsl"
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -92,6 +93,14 @@ const uint MAX_SG = 8u;                  // 64 threads / min 8-wide subgroup
 // Only the 2-output (non-OUTS4) reduction uses this tree; the OUTS4 build reduces via part4, so
 // declaring `part` there just burned 512 B of LDS and cut occupancy on the small-in_f shape.
 shared float part[2u * MR * MAX_SG];     // one partial per (output, row, subgroup)
+#endif
+#if defined(FMT_IQ4XS) || defined(FMT_IQ4NL)
+// IQ4_NL/IQ4_XS 16-entry signed codebook (ggml `kvalues_iq4nl`) staged once per workgroup into
+// LDS as unsigned byte values in 16 separate 4-byte slots (16 distinct LDS banks on RDNA3,
+// avoiding bank conflicts and replacing 32x register-select + bitfieldExtract cascades per
+// sub-block).
+const uint KV_IQ4NL_W[4] = uint[](0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
+shared uint iq4_lut[16];
 #endif
 
 // Weight-word read chokepoint — see native_mmv.comp for why this family declares its own `NW(i)`
@@ -166,9 +175,9 @@ void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
     uint bd = (gelem / 256u) * 144u; // super-block byte base
     uint sub = (gelem / 32u) & 7u;   // sub-block 0..7
 #ifdef Q4K_PACKED_META
-    // The 16-byte header is aligned (144-byte block stride): one wide load replaces
-    // repeated byte/half loads of d, dmin and the twelve packed scale/min bytes.
-    // Extract the exact same six-bit fields as k4(), including sub-blocks 4..7.
+    // The 16-byte header is aligned by the 144-byte block stride, so ONE wide load replaces the
+    // repeated byte/half loads of d, dmin and the twelve packed scale/min bytes. Same six-bit
+    // fields as k4(), including sub-blocks 4..7.
     uvec4 meta = NW4(bd >> 2u);
     vec2 dm = unpackHalf2x16(meta.x);
     float d = dm.x;
@@ -358,40 +367,38 @@ void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
 
 #ifdef FMT_IQ4XS
 #define ARM_SINGLE_DP
+#define ARM_NO_MIN
 // IQ4_XS: [f16 d][u16 scales_h][u8 scales_l[4]][u8 qs[128]] = 136 bytes, 256 elements, 8 sub-blocks.
 // Non-linear codebook (KV_IQ4NL, signed int8): gather codebook[code] -> int8, then row r dp4a's it
 // against qa[r]. One 6-bit scale dl per 32-elem sub-block (symmetric — no min term), so f0 = dl and
 // f1 = 0 and the Q4_K-style single-dp accumulation (`f0·dact·dp − f1·sact`) degenerates correctly.
 // Element order matches the activation aw[8]: qp[0..3] = KV of low nibbles (elems 0..15),
 // qp[4..7] = KV of high nibbles (elems 16..31). Same dl*KV product as the scalar dqblk decode.
-// Byte-packed LUT (see native_decode.glsl's kv_iq4nl): a 4-way dynamic index + bitfieldExtract
-// instead of a 16-way dynamic index — same values, bit-identical, cheaper ALU.
-const uint KV_IQ4NL_W[4] = uint[](0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
-int kv_iq4nl(uint idx) {
-    return bitfieldExtract(int(KV_IQ4NL_W[idx >> 2u]), int((idx & 3u) << 3u), 8);
-}
+// 136 % 4 == 0 -> `bd` is always 4-byte aligned, so the entire 8-byte header
+// `[f16 d][u16 scales_h][u8 scales_l[4]]` comes from one b64 `NW2(bd >> 2u)` load instead of
+// three separate scalar BDA loads.
 void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
     uint p = gelem % 256u;
     uint bd = (gelem / 256u) * 136u;
-    float d = f16tof32(ru16(bd));
-    uint scales_h = ru16(bd + 2u);
     uint ib = p / 32u;
-    uint lo = (rb(bd + 4u + (ib >> 1u)) >> (4u * (ib & 1u))) & 0xFu;
-    uint hi = (scales_h >> (2u * ib)) & 3u;
+    uvec2 hdr = NW2(bd >> 2u);
+    float d = f16tof32(hdr.x);
+    uint hi = (hdr.x >> (16u + 2u * ib)) & 3u;
+    uint lo = (hdr.y >> (4u * ib)) & 0xFu;
     f0 = d * float(int(lo | (hi << 4u)) - 32);
     f1 = 0.0;
     uint qw = (bd + 8u + 16u * ib) >> 2u; // 136%4==0: word-aligned, b128 the 4 qs words
     uvec4 qv = NW4(qw);
     for (uint j = 0u; j < 4u; j++) {
         uint q = qv[j];                  // qs[4j..4j+3]
-        uint wl = 0u; uint wh = 0u;
-        for (uint b = 0u; b < 4u; b++) {
-            uint qbyte = (q >> (8u * b)) & 0xFFu;
-            wl |= (uint(kv_iq4nl(qbyte & 0xFu)) & 0xFFu) << (8u * b);
-            wh |= (uint(kv_iq4nl(qbyte >> 4u)) & 0xFFu) << (8u * b);
-        }
-        qp[j] = wl;
-        qp[j + 4u] = wh;
+        qp[j] = iq4_lut[q & 0xFu]
+              | (iq4_lut[(q >> 8u) & 0xFu] << 8u)
+              | (iq4_lut[(q >> 16u) & 0xFu] << 16u)
+              | (iq4_lut[(q >> 24u) & 0xFu] << 24u);
+        qp[j + 4u] = iq4_lut[(q >> 4u) & 0xFu]
+                   | (iq4_lut[(q >> 12u) & 0xFu] << 8u)
+                   | (iq4_lut[(q >> 20u) & 0xFu] << 16u)
+                   | (iq4_lut[q >> 28u] << 24u);
     }
 }
 #endif
@@ -420,6 +427,7 @@ uint qh_spread(uint qh, uint base) {
 
 #ifdef FMT_Q8_0
 #define ARM_SINGLE_DP
+#define ARM_NO_MIN
 // Q8_0: [f16 d][i8 qs[32]] = 34 bytes, 32 elements. w = d·q8 with `q8` stored as a raw
 // two's-complement byte — the stored byte IS the dp4a operand, so there is NO unpack at all (no
 // nibble mask, no rebias, no codebook): 8 word loads and done. Symmetric, so no min term (f1 = 0)
@@ -437,6 +445,7 @@ void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
 
 #ifdef FMT_Q4_0
 #define ARM_SINGLE_DP
+#define ARM_NO_MIN
 // Q4_0: [f16 d][u8 qs[16]] = 18 bytes, 32 elements. w = (q − 8)·d — one scale, SYMMETRIC
 // zero-point, so no min term (f1 = 0). 18 % 4 == 2 → `ru32u` loads.
 // SWAR-safe rebias (q − 8, q ∈ 0..15, one code per byte lane): a 32-bit `- 0x08080808` would
@@ -458,6 +467,7 @@ void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
 
 #ifdef FMT_Q5_0
 #define ARM_SINGLE_DP
+#define ARM_NO_MIN
 // Q5_0: [f16 d][u8 qh[4]][u8 qs[16]] = 22 bytes, 32 elements. w = (q5 − 16)·d, q5 = 4-bit nibble |
 // a 5th bit from the 32-bit `qh` plane: element j (< 16) takes bit j of qh, element 16+j takes bit
 // 16+j (llama.cpp's xh_0 = (qh >> j) << 4 & 0x10 / xh_1 = (qh >> (j+12)) & 0x10). Symmetric → no
@@ -527,33 +537,66 @@ void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
 
 #ifdef FMT_IQ4NL
 #define ARM_SINGLE_DP
+#define ARM_NO_MIN
 // IQ4_NL: [f16 d][u8 qs[16]] = 18 bytes, 32 elements — Q4_0's exact layout, but the 4-bit code is a
 // LUT index into the same signed 16-entry KV_IQ4NL codebook FMT_IQ4XS uses (already the correct
 // signed dp4a operand, no centering). One flat scale per 32-block, so f0 = d, f1 = 0 (IQ4_XS's
 // 6-bit per-sub-block scale collapses to this).
-// 18 % 4 == 2 → `ru32u` loads (IQ4_XS's 136-byte super-block is word-aligned and uses plain `nw[]`;
-// this is the one substantive difference between the two).
-// Byte-packed LUT (see native_decode.glsl's kv_iq4nl): a 4-way dynamic index + bitfieldExtract
-// instead of a 16-way dynamic index — same values, bit-identical, cheaper ALU.
-const uint KV_IQ4NL_W[4] = uint[](0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
-int kv_iq4nl(uint idx) {
-    return bitfieldExtract(int(KV_IQ4NL_W[idx >> 2u]), int((idx & 3u) << 3u), 8);
-}
+// 18 % 4 == 2 → `bd` is always even (2-aligned), so `d` sits in one half of `NW(bd >> 2u)` and
+// the 16-byte `qs` payload comes from `rw4(bd + 2u)` (IQ4_XS's 136-byte super-block is 4-aligned
+// and uses plain `NW4`).
 void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
     uint bd = (gelem / 32u) * 18u;
-    f0 = f16tof32(ru16(bd));
+    f0 = f16tof32(NW(bd >> 2u) >> ((bd & 2u) * 8u));
     f1 = 0.0;
     uvec4 qv = rw4(bd + 2u); // b128 the 4 qs words (same words as ru32u per word)
     for (uint j = 0u; j < 4u; j++) {
         uint q = qv[j];
-        uint wl = 0u; uint wh = 0u;
-        for (uint b = 0u; b < 4u; b++) {
-            uint qbyte = (q >> (8u * b)) & 0xFFu;
-            wl |= (uint(kv_iq4nl(qbyte & 0xFu)) & 0xFFu) << (8u * b);
-            wh |= (uint(kv_iq4nl(qbyte >> 4u)) & 0xFFu) << (8u * b);
-        }
-        qp[j] = wl;
-        qp[j + 4u] = wh;
+        qp[j] = iq4_lut[q & 0xFu]
+              | (iq4_lut[(q >> 8u) & 0xFu] << 8u)
+              | (iq4_lut[(q >> 16u) & 0xFu] << 16u)
+              | (iq4_lut[(q >> 24u) & 0xFu] << 24u);
+        qp[j + 4u] = iq4_lut[(q >> 4u) & 0xFu]
+                   | (iq4_lut[(q >> 12u) & 0xFu] << 8u)
+                   | (iq4_lut[(q >> 20u) & 0xFu] << 16u)
+                   | (iq4_lut[q >> 28u] << 24u);
+    }
+}
+#endif
+
+#ifdef FMT_Q2_0
+#define ARM_SINGLE_DP
+#define ARM_NO_MIN
+// Q2_0 (Bonsai ternary): [f16 d][u8 qs[16]] = 18 bytes, 64 elements. w = (q - 1) * d, q in 0..3 ->
+// {-1, 0, +1, +2} (symmetric, no min term -> f1 = 0). Each 64-element weight block spans two
+// 32-element activation quant blocks with the same scale d: codes pack sequentially (element j ->
+// byte j/4, shift (j%4)*2), so each 32-element half is 8 contiguous bytes at bd+2 or bd+10.
+// 18 % 4 == 2 -> branchless aligned NW(bd >> 2u) + NW2(qwb) + NW(odd ? qwb : qwb + 2u): zero
+// warp divergence between even/odd blocks and OOB-safe on the last odd block's second half.
+// SWAR unpack of 4 2-bit codes in one byte b -> 4 byte lanes, then borrow-free signed (q - 1):
+// (q + 0x7F7F7F7F) ^ 0x80808080 (q in 0..3 -> q + 127 in 127..130, zero cross-lane carry).
+void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
+    uint bd = (gelem / 64u) * 18u;
+    bool odd = (bd & 2u) != 0u;
+    uint qoff = bd + 2u + ((gelem % 64u) >> 2u); // 0 or 8 bytes into qs
+    uint qwb = qoff >> 2u;
+    uint dw = NW(bd >> 2u);
+    uvec2 qw = NW2(qwb);
+    uint qt = NW(odd ? qwb : (qwb + 2u));
+    f0 = f16tof32(odd ? (dw >> 16u) : dw);
+    f1 = 0.0;
+    uint w0 = odd ? qw.x : ((qw.x >> 16u) | (qw.y << 16u));
+    uint w1 = odd ? qw.y : ((qw.y >> 16u) | (qt << 16u));
+    for (uint j = 0u; j < 4u; j++) {
+        uint b0 = (w0 >> (j * 8u)) & 0xFFu;
+        uint t0 = (b0 | (b0 << 12u)) & 0x000F000Fu;
+        uint q0 = (t0 | (t0 << 6u)) & 0x03030303u;
+        qp[j] = (q0 + 0x7F7F7F7Fu) ^ 0x80808080u;
+
+        uint b1 = (w1 >> (j * 8u)) & 0xFFu;
+        uint t1 = (b1 | (b1 << 12u)) & 0x000F000Fu;
+        uint q1 = (t1 | (t1 << 6u)) & 0x03030303u;
+        qp[j + 4u] = (q1 + 0x7F7F7F7Fu) ^ 0x80808080u;
     }
 }
 #endif
@@ -588,6 +631,7 @@ void wdec2k(uint gelem, out uint qp[8], out float dl0, out float ml0, out float 
 #endif
 
 #ifdef FUSE_QUANT
+#include "math.glsl"
 // Inline per-32-block symmetric int8 activation quantization: read 32 f32 elements, compute amax,
 // quantize to int8, output packed words aw[8] and per-block da/sa. The quantization matches
 // quant_q8.comp (amax/127 scale, round-to-nearest, clamp [−127,127], sa = Σ(d·q)), but da/sa stay
@@ -602,15 +646,17 @@ void fuse_quant(uint row, uint s, out int aw[8], out float da, out float sa) {
         vals[i] = v;
         amax = max(amax, abs(v));
     }
-    da = amax / 127.0;
-    float inv = (amax > 0.0) ? 1.0 / da : 0.0;
+    da = math_div(amax, 127.0);
+    float inv = (amax > 0.0) ? math_div(1.0, da) : 0.0;
     sa = 0.0;
     for (uint j = 0u; j < 8u; j++) {
         int packed = 0;
         for (uint b = 0u; b < 4u; b++) {
-            int q = clamp(int(round(vals[j * 4u + b] * inv)), -127, 127);
+            int q = clamp(int(math_round_even(vals[j * 4u + b] * inv)), -127, 127);
             packed |= (q & 0xFF) << (b * 8u);
+#ifndef ARM_NO_MIN
             sa += da * float(q);
+#endif
         }
         aw[j] = packed;
     }
@@ -620,18 +666,28 @@ void fuse_quant(uint row, uint s, out int aw[8], out float da, out float sa) {
 #ifdef OUTS4
 // (grid = ceil(out_f/4)). The 2-output layout leaves 64 − nsub lanes IDLE when nsub < 64 (E2B's
 // in_f=1536 gate_up: 48 sub-blocks → 25% of the wg dead, one loop iteration); splitting the wg
-// 4×16 keeps every lane on a sub-block. Reduction: shared tree over each output's 16 lanes.
-shared float part4[4u * MR * 16u];   // [out, row, lane]
+// 4×16 keeps every lane on a sub-block. Reduction: when gl_SubgroupSize >= 16 (32/64 hardware
+// waves, wave64 emulation, and 16-wide subgroups), each output's 16 K-lanes live in one cluster
+// and reduce directly in registers via subgroupClusteredAdd(..., 16u) with zero barriers and zero
+// shared memory traffic; on 8-wide subgroups (gl_SubgroupSize < 16), each 8-lane subgroup reduces
+// via subgroupAdd into part4, followed by one barrier and a 2-way sum per row. Per-row reduction
+// stays independent of pc.rows, preserving the decode (rows=1) / MTP-verify (rows>1) bit-identity
+// contract.
+shared float part4[4u * MR * 2u];    // [out, row, half], used only when gl_SubgroupSize < 16u
 
 void main() {
+    uint t = gl_LocalInvocationID.x;
+#if defined(FMT_IQ4XS) || defined(FMT_IQ4NL)
+    if (t < 16u) {
+        iq4_lut[t] = (KV_IQ4NL_W[t >> 2u] >> ((t & 3u) << 3u)) & 0xFFu;
+    }
+    barrier();
+#endif
     // Flat-index recovery for a possibly-2-D dispatch grid. `live` below only gates the writes, and
     // the weight row is still decoded through the 64-bit pointer, so a padding workgroup must return
     // before it reads past the tensor. o0 is workgroup-uniform, so no barrier is skipped unevenly.
     uint o0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4u;
-    if (o0 >= pc.out_f) { return; } // fully-past-the-tail padding workgroup (2-D split
-    // rounding can land whole groups past out_f) — the per-output `live` guard below covers a
-    // PARTIAL tail group; without this, padding groups pay the full K-loop for nothing.
-    uint t = gl_LocalInvocationID.x;
+    if (o0 >= pc.out_f) { return; }
     w_addr = arena_base(pc.arena_lo, pc.arena_hi); // resident slot base byte address; NO slot multiply
     uint ot = t >> 4u;               // which of the 4 outputs this lane serves
     uint sl = t & 15u;               // K sub-lane within the output's 16
@@ -658,91 +714,115 @@ void main() {
                 uvec4 a1 = uvec4(uint(aw[4]), uint(aw[5]), uint(aw[6]), uint(aw[7]));
 #else
                 float da = float(dact[r * nsub + s]);
+#ifndef ARM_NO_MIN
                 float sa = float(sact[r * nsub + s]);
+#endif
                 uint qb = r * in_fq + s * 2u;
                 uvec4 a0 = qa4[qb];
                 uvec4 a1 = qa4[qb + 1u];
 #endif
 #ifdef ARM_SINGLE_DP
                 int dp = 0;
-                dp = dotPacked4x8AccSatEXT(int(qp[0]), int(a0.x), dp);
-                dp = dotPacked4x8AccSatEXT(int(qp[1]), int(a0.y), dp);
-                dp = dotPacked4x8AccSatEXT(int(qp[2]), int(a0.z), dp);
-                dp = dotPacked4x8AccSatEXT(int(qp[3]), int(a0.w), dp);
-                dp = dotPacked4x8AccSatEXT(int(qp[4]), int(a1.x), dp);
-                dp = dotPacked4x8AccSatEXT(int(qp[5]), int(a1.y), dp);
-                dp = dotPacked4x8AccSatEXT(int(qp[6]), int(a1.z), dp);
-                dp = dotPacked4x8AccSatEXT(int(qp[7]), int(a1.w), dp);
+                dp += dotPacked4x8EXT(int(qp[0]), int(a0.x));
+                dp += dotPacked4x8EXT(int(qp[1]), int(a0.y));
+                dp += dotPacked4x8EXT(int(qp[2]), int(a0.z));
+                dp += dotPacked4x8EXT(int(qp[3]), int(a0.w));
+                dp += dotPacked4x8EXT(int(qp[4]), int(a1.x));
+                dp += dotPacked4x8EXT(int(qp[5]), int(a1.y));
+                dp += dotPacked4x8EXT(int(qp[6]), int(a1.z));
+                dp += dotPacked4x8EXT(int(qp[7]), int(a1.w));
+#ifdef ARM_NO_MIN
+                acc[r] += f0 * da * float(dp);
+#else
                 acc[r] += f0 * da * float(dp) - f1 * sa;
+#endif
 #elif defined(FMT_Q2K)
                 int dp0 = 0; int dp1 = 0; int s0 = 0; int s1 = 0;
-                dp0 = dotPacked4x8AccSatEXT(int(qp[0]), int(a0.x), dp0);
-                dp0 = dotPacked4x8AccSatEXT(int(qp[1]), int(a0.y), dp0);
-                dp0 = dotPacked4x8AccSatEXT(int(qp[2]), int(a0.z), dp0);
-                dp0 = dotPacked4x8AccSatEXT(int(qp[3]), int(a0.w), dp0);
-                dp1 = dotPacked4x8AccSatEXT(int(qp[4]), int(a1.x), dp1);
-                dp1 = dotPacked4x8AccSatEXT(int(qp[5]), int(a1.y), dp1);
-                dp1 = dotPacked4x8AccSatEXT(int(qp[6]), int(a1.z), dp1);
-                dp1 = dotPacked4x8AccSatEXT(int(qp[7]), int(a1.w), dp1);
-                s0 = dotPacked4x8AccSatEXT(0x01010101, int(a0.x), s0);
-                s0 = dotPacked4x8AccSatEXT(0x01010101, int(a0.y), s0);
-                s0 = dotPacked4x8AccSatEXT(0x01010101, int(a0.z), s0);
-                s0 = dotPacked4x8AccSatEXT(0x01010101, int(a0.w), s0);
-                s1 = dotPacked4x8AccSatEXT(0x01010101, int(a1.x), s1);
-                s1 = dotPacked4x8AccSatEXT(0x01010101, int(a1.y), s1);
-                s1 = dotPacked4x8AccSatEXT(0x01010101, int(a1.z), s1);
-                s1 = dotPacked4x8AccSatEXT(0x01010101, int(a1.w), s1);
+                dp0 += dotPacked4x8EXT(int(qp[0]), int(a0.x));
+                dp0 += dotPacked4x8EXT(int(qp[1]), int(a0.y));
+                dp0 += dotPacked4x8EXT(int(qp[2]), int(a0.z));
+                dp0 += dotPacked4x8EXT(int(qp[3]), int(a0.w));
+                dp1 += dotPacked4x8EXT(int(qp[4]), int(a1.x));
+                dp1 += dotPacked4x8EXT(int(qp[5]), int(a1.y));
+                dp1 += dotPacked4x8EXT(int(qp[6]), int(a1.z));
+                dp1 += dotPacked4x8EXT(int(qp[7]), int(a1.w));
+                s0 += dotPacked4x8EXT(0x01010101, int(a0.x));
+                s0 += dotPacked4x8EXT(0x01010101, int(a0.y));
+                s0 += dotPacked4x8EXT(0x01010101, int(a0.z));
+                s0 += dotPacked4x8EXT(0x01010101, int(a0.w));
+                s1 += dotPacked4x8EXT(0x01010101, int(a1.x));
+                s1 += dotPacked4x8EXT(0x01010101, int(a1.y));
+                s1 += dotPacked4x8EXT(0x01010101, int(a1.z));
+                s1 += dotPacked4x8EXT(0x01010101, int(a1.w));
                 acc[r] += da * (dl0 * float(dp0) + dl1 * float(dp1))
                         - da * (ml0 * float(s0) + ml1 * float(s1));
 #else
                 // Q6_K/Q3_K: split dot per 16-elem scale group (uvec4 a0 / a1); no min term.
                 int dpa = 0; int dpb = 0;
-                dpa = dotPacked4x8AccSatEXT(int(qp[0]), int(a0.x), dpa);
-                dpa = dotPacked4x8AccSatEXT(int(qp[1]), int(a0.y), dpa);
-                dpa = dotPacked4x8AccSatEXT(int(qp[2]), int(a0.z), dpa);
-                dpa = dotPacked4x8AccSatEXT(int(qp[3]), int(a0.w), dpa);
-                dpb = dotPacked4x8AccSatEXT(int(qp[4]), int(a1.x), dpb);
-                dpb = dotPacked4x8AccSatEXT(int(qp[5]), int(a1.y), dpb);
-                dpb = dotPacked4x8AccSatEXT(int(qp[6]), int(a1.z), dpb);
-                dpb = dotPacked4x8AccSatEXT(int(qp[7]), int(a1.w), dpb);
+                dpa += dotPacked4x8EXT(int(qp[0]), int(a0.x));
+                dpa += dotPacked4x8EXT(int(qp[1]), int(a0.y));
+                dpa += dotPacked4x8EXT(int(qp[2]), int(a0.z));
+                dpa += dotPacked4x8EXT(int(qp[3]), int(a0.w));
+                dpb += dotPacked4x8EXT(int(qp[4]), int(a1.x));
+                dpb += dotPacked4x8EXT(int(qp[5]), int(a1.y));
+                dpb += dotPacked4x8EXT(int(qp[6]), int(a1.z));
+                dpb += dotPacked4x8EXT(int(qp[7]), int(a1.w));
                 acc[r] += da * (f0 * float(dpa) + f1 * float(dpb));
 #endif
             }
         }
     }
-    for (uint r = 0u; r < MR; r++) {
-        if (r < pc.rows) { part4[(ot * MR + r) * 16u + sl] = acc[r]; }
-    }
-    barrier();
-    for (uint stride = 8u; stride > 0u; stride /= 2u) {
-        if (sl < stride) {
-            for (uint r = 0u; r < MR; r++) {
-                if (r < pc.rows) {
-                    part4[(ot * MR + r) * 16u + sl] += part4[(ot * MR + r) * 16u + sl + stride];
+    if (gl_SubgroupSize >= 16u) {
+        for (uint r = 0u; r < MR; r++) {
+            if (r < pc.rows) {
+                float sum = subgroupClusteredAdd(acc[r], 16u);
+                if (sl == 0u && live) {
+#ifdef USE_RES
+                    // USE_RES is only ever dispatched at pc.rows=1 (the decode Linear+Add fusion),
+                    // so this branch is only reached by r==0 — add the residual unconditionally
+                    // rather than special-casing r, keeping the code identical to the non-res path
+                    // plus one term.
+                    y_buf[r * pc.out_f + o0 + ot] = r_buf[o0 + ot] + sum;
+#else
+                    y_buf[r * pc.out_f + o0 + ot] = sum;
+#endif
+                }
+            }
+        }
+    } else {
+        for (uint r = 0u; r < MR; r++) {
+            if (r < pc.rows) {
+                float s8 = subgroupAdd(acc[r]);
+                if (subgroupElect()) {
+                    part4[(ot * MR + r) * 2u + (sl >> 3u)] = s8;
                 }
             }
         }
         barrier();
-    }
-    if (sl < pc.rows && live) {
+        if (sl < pc.rows && live) {
+            float sum = part4[(ot * MR + sl) * 2u] + part4[(ot * MR + sl) * 2u + 1u];
 #ifdef USE_RES
-        // USE_RES is only ever dispatched at pc.rows=1 (the decode Linear+Add fusion), so this
-        // branch is only reached by sl==0 — add the residual unconditionally rather than
-        // special-casing sl, keeping the code identical to the non-res path plus one term.
-        y_buf[sl * pc.out_f + o0 + ot] = r_buf[o0 + ot] + part4[(ot * MR + sl) * 16u];
+            y_buf[sl * pc.out_f + o0 + ot] = r_buf[o0 + ot] + sum;
 #else
-        y_buf[sl * pc.out_f + o0 + ot] = part4[(ot * MR + sl) * 16u];
+            y_buf[sl * pc.out_f + o0 + ot] = sum;
 #endif
+        }
     }
 }
 #else
 void main() {
+    uint t = gl_LocalInvocationID.x;
+#if defined(FMT_IQ4XS) || defined(FMT_IQ4NL)
+    if (t < 16u) {
+        iq4_lut[t] = (KV_IQ4NL_W[t >> 2u] >> ((t & 3u) << 3u)) & 0xFFu;
+    }
+    barrier();
+#endif
     // Flat-index recovery for a possibly-2-D dispatch grid — see native_mmv.comp's main(). The
     // early return keeps a padding workgroup from decoding a weight row past the tensor and from
     // the final `y_buf[t*pc.out_f + o0]` write below, which is unconditional on o0.
     uint o0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 2u;
     if (o0 >= pc.out_f) { return; }
-    uint t = gl_LocalInvocationID.x;
     w_addr = arena_base(pc.arena_lo, pc.arena_hi); // resident slot base byte address; NO slot multiply
     uint nsub = pc.in_f / 32u;
     uint in_fq = pc.in_f >> 4u;      // activation row stride in packed uvec4s
@@ -770,7 +850,9 @@ void main() {
                 fuse_quant(r, s, aw, da, sa);
 #else
                 float da = float(dact[r * nsub + s]);
+#ifndef ARM_NO_MIN
                 float sa = float(sact[r * nsub + s]);
+#endif
                 uint qb = r * in_fq + s * 2u;
                 uvec4 av0 = qa4[qb];
                 uvec4 av1 = qa4[qb + 1u];
@@ -780,23 +862,28 @@ void main() {
 #ifdef ARM_SINGLE_DP
                 int dp0 = 0; int dp1 = 0;
                 for (uint j = 0u; j < 8u; j++) {
-                    dp0 = dotPacked4x8AccSatEXT(int(qp0[j]), aw[j], dp0);
-                    if (has1) { dp1 = dotPacked4x8AccSatEXT(int(qp1[j]), aw[j], dp1); }
+                    dp0 += dotPacked4x8EXT(int(qp0[j]), aw[j]);
+                    if (has1) { dp1 += dotPacked4x8EXT(int(qp1[j]), aw[j]); }
                 }
+#ifdef ARM_NO_MIN
+                acc0[r] += a0 * da * float(dp0);
+                if (has1) { acc1[r] += a1 * da * float(dp1); }
+#else
                 acc0[r] += a0 * da * float(dp0) - b0 * sa;
                 if (has1) { acc1[r] += a1 * da * float(dp1) - b1 * sa; }
+#endif
 #elif defined(FMT_Q2K)
                 int dp0a = 0; int dp0b = 0; int dp1a = 0; int dp1b = 0;
                 int s0a = 0; int s0b = 0;
                 for (uint j = 0u; j < 4u; j++) {
-                    dp0a = dotPacked4x8AccSatEXT(int(qp0[j]), aw[j], dp0a);
-                    if (has1) { dp1a = dotPacked4x8AccSatEXT(int(qp1[j]), aw[j], dp1a); }
-                    s0a = dotPacked4x8AccSatEXT(0x01010101, aw[j], s0a);
+                    dp0a += dotPacked4x8EXT(int(qp0[j]), aw[j]);
+                    if (has1) { dp1a += dotPacked4x8EXT(int(qp1[j]), aw[j]); }
+                    s0a += dotPacked4x8EXT(0x01010101, aw[j]);
                 }
                 for (uint j = 4u; j < 8u; j++) {
-                    dp0b = dotPacked4x8AccSatEXT(int(qp0[j]), aw[j], dp0b);
-                    if (has1) { dp1b = dotPacked4x8AccSatEXT(int(qp1[j]), aw[j], dp1b); }
-                    s0b = dotPacked4x8AccSatEXT(0x01010101, aw[j], s0b);
+                    dp0b += dotPacked4x8EXT(int(qp0[j]), aw[j]);
+                    if (has1) { dp1b += dotPacked4x8EXT(int(qp1[j]), aw[j]); }
+                    s0b += dotPacked4x8EXT(0x01010101, aw[j]);
                 }
                 acc0[r] += da * (dl00 * float(dp0a) + dl10 * float(dp0b))
                          - da * (ml00 * float(s0a) + ml10 * float(s0b));
@@ -808,12 +895,12 @@ void main() {
                 // Q6_K/Q3_K: split dot per 16-elem scale group (words 0..3 / 4..7); no min term.
                 int dp0a = 0; int dp0b = 0; int dp1a = 0; int dp1b = 0;
                 for (uint j = 0u; j < 4u; j++) {
-                    dp0a = dotPacked4x8AccSatEXT(int(qp0[j]), aw[j], dp0a);
-                    if (has1) { dp1a = dotPacked4x8AccSatEXT(int(qp1[j]), aw[j], dp1a); }
+                    dp0a += dotPacked4x8EXT(int(qp0[j]), aw[j]);
+                    if (has1) { dp1a += dotPacked4x8EXT(int(qp1[j]), aw[j]); }
                 }
                 for (uint j = 4u; j < 8u; j++) {
-                    dp0b = dotPacked4x8AccSatEXT(int(qp0[j]), aw[j], dp0b);
-                    if (has1) { dp1b = dotPacked4x8AccSatEXT(int(qp1[j]), aw[j], dp1b); }
+                    dp0b += dotPacked4x8EXT(int(qp0[j]), aw[j]);
+                    if (has1) { dp1b += dotPacked4x8EXT(int(qp1[j]), aw[j]); }
                 }
                 acc0[r] += da * (a0 * float(dp0a) + b0 * float(dp0b));
                 if (has1) { acc1[r] += da * (a1 * float(dp1a) + b1 * float(dp1b)); }
