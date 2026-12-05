@@ -938,9 +938,9 @@ fn kq_fma_gemv_ok(
 enum KqFma {
     /// One row: `Recorder::linear_kq_fma`.
     Decode,
-    /// An MTP verify batch: `Recorder::linear_kq_fma_mrow`, bit-identical to [`KqFma::Decode`]
-    /// row for row.
-    Verify,
+    /// A small batch, an MTP verify batch or a short prefill: `Recorder::linear_kq_fma_mrow`,
+    /// bit-identical to [`KqFma::Decode`] row for row.
+    MultiRow,
 }
 
 /// Whether a resident `Linear` of `m` rows takes an fp32 K-quant GEMV instead of the int8 path,
@@ -951,8 +951,11 @@ enum KqFma {
 /// as the decode step would (`Graph::mtp_verify`): every shape whose decode row takes the fp32
 /// kernel takes its multi-row twin for a verify batch of up to the multi-row bands' row count,
 /// at any output width and whatever the int8 kernels' own gates say. A larger verify batch (a
-/// whole-prompt verify) has no decode partner at its rows and keeps the prefill tiers, as does
-/// every batch that is not a verify.
+/// whole-prompt verify) has no decode partner at its rows and keeps the prefill tiers.
+///
+/// An ordinary batch of up to [`MROW_BAND`]'s row count (a short chat turn) takes the twin too:
+/// where the parameter is on, the int8 dot is emulated, and the int8 multi-row GEMV and the
+/// single-tile GEMM it would otherwise reach run ALU-bound at these rows.
 fn kq_fma_choice(
     on: bool,
     dt: infr_core::DType,
@@ -972,8 +975,9 @@ fn kq_fma_choice(
         None
     } else if m == 1 {
         Some(KqFma::Decode)
-    } else if mtp_verify && m <= MROW_BANDS[MROW16_BAND].max_m {
-        Some(KqFma::Verify)
+    } else if m <= MROW_BANDS[MROW_BAND].max_m || (mtp_verify && m <= MROW_BANDS[MROW16_BAND].max_m)
+    {
+        Some(KqFma::MultiRow)
     } else {
         None
     }
@@ -6735,7 +6739,7 @@ fn quant_linear(
                 rec.linear_kq_fma(dt, wb, w_off, xb, None, y, in_f, out_f);
                 return Ok(());
             }
-            Some(KqFma::Verify) => {
+            Some(KqFma::MultiRow) => {
                 rec.linear_kq_fma_mrow(dt, wb, w_off, xb, y, m, in_f, out_f);
                 return Ok(());
             }
@@ -8880,12 +8884,13 @@ mod tests {
     /// so a verify row and the decode row at its position cannot land on different numerics:
     /// wherever the decode row takes the fp32 kernel, a verify batch of every row count up to the
     /// multi-row bands' takes the twin, at every output width; and where decode does not, neither
-    /// does verify. An ordinary prefill batch, a verify batch past the bands and a device with
-    /// the parameter off take neither.
+    /// does verify. An ordinary batch takes the twin up to the first band's rows only; a verify
+    /// batch past the bands and a device with the parameter off take neither.
     #[test]
     fn kq_fma_decode_and_verify_share_one_choice() {
         use infr_core::DType::{Q4K, Q5K, Q6K, Q8_0};
         let max_verify = MROW_BANDS[MROW16_BAND].max_m;
+        let max_short = MROW_BANDS[MROW_BAND].max_m;
         for dt in [Q4K, Q6K, Q5K, Q8_0] {
             for in_f in [256usize, 768, 2560, 100, 288] {
                 for w_off in [0usize, 256, 96] {
@@ -8905,12 +8910,13 @@ mod tests {
                         );
                         for m in 2..=max_verify + 2 {
                             let verify = kq_fma_choice(true, dt, m, in_f, w_off, true, breaches);
-                            let want = (takes && m <= max_verify).then_some(KqFma::Verify);
+                            let want = (takes && m <= max_verify).then_some(KqFma::MultiRow);
                             assert_eq!(verify, want, "{what} m {m}");
+                            let short = (takes && m <= max_short).then_some(KqFma::MultiRow);
                             assert_eq!(
                                 kq_fma_choice(true, dt, m, in_f, w_off, false, breaches),
-                                None,
-                                "{what} m {m}: an ordinary batch took the verify kernel"
+                                short,
+                                "{what} m {m}: an ordinary batch"
                             );
                         }
                         for m in 1..=max_verify {
