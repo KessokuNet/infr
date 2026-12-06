@@ -10,33 +10,6 @@ use infr_gguf::Gguf;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
-/// Accumulated negative log-likelihoods from [`SeamModel::perplexity`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PplReport {
-    pub nll_sum: f64,
-    pub nll_sq: f64,
-    pub count: usize,
-    pub chunks: usize,
-}
-
-impl PplReport {
-    pub fn ppl(&self) -> f64 {
-        // f64 accumulation, f32 exponential: perplexity is accumulated in f64 while every
-        // exponential in the tree goes through `infr_core::math` (see docs/math.md).
-        infr_core::math::exp((self.nll_sum / self.count.max(1) as f64) as f32) as f64
-    }
-
-    /// `llama-perplexity`'s `+/-` figure.
-    pub fn uncertainty(&self) -> Option<f64> {
-        if self.count < 2 {
-            return None;
-        }
-        let n = self.count as f64;
-        let mean = self.nll_sum / n;
-        let var = self.nll_sq / n - mean * mean;
-        (var > 0.0).then(|| self.ppl() * (var / (n - 1.0)).sqrt())
-    }
-}
 mod bench;
 pub use bench::{BenchWorkload, BENCH_TEXT_BUILTIN};
 
@@ -74,26 +47,14 @@ pub struct BenchPlacement {
     pub expert_layers: usize,
 }
 
-/// Which backend an embedding pass runs on (`docs/plan/22-embedding-models.md`): all of them reach
-/// the same batched all-rows forward, and the pooling stays on the host either way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EmbedBackend {
-    Cpu,
-    Vulkan,
-    /// macOS only; refuses elsewhere.
-    Metal,
-}
-
 /// A **GPU-free** model for the CPU reference backend. Holds only what the agnostic CPU compute
 /// graph needs — the parsed [`Config`], the host f32 token embeddings (for the gather + tied lm
 /// head), the tokenizer, and the gemma4 E2B per-layer-embd tensors. No `VulkanBackend`, no VRAM,
-/// no weight upload: the projection weights are streamed straight from the kept-open weight
-/// source at forward time (a GGUF mmap, or an EXL3 safetensors with folded-F16 linears).
-/// Dense Qwen3/Llama, Gemma 3, Gemma 4 (dense + E2B), qwen3moe, and qwen35
+/// no weight upload: the projection weights are streamed straight from the kept-open GGUF mmap at
+/// forward time. Dense Qwen3/Llama, Gemma 3, Gemma 4 (dense + E2B), qwen3moe, and qwen35
 /// (`MixerW::DeltaNet`) all drive this same struct.
 pub struct SeamModel {
-    weights: std::boxed::Box<dyn infr_core::WeightSource>,
-    path: std::path::PathBuf,
+    gguf: Gguf,
     cfg: Config,
     /// The ENGINE configuration every seam path this model drives reads its knobs from —
     /// `kv.*`, `spec.*`, `sampling.*`, `multi.*`, `device.ubatch*`, `paging.cache`, the seam's
@@ -119,13 +80,6 @@ pub struct SeamModel {
     /// The CPU backend and the weights bound for it, kept between CPU generations (see
     /// [`crate::seam::CpuResident`] and [`SeamModel::with_cpu`]).
     cpu: std::sync::Mutex<CpuSlot>,
-    /// The vision tower (`mmproj-*.gguf`), opened on the FIRST image a prompt carries — text-only
-    /// use never touches the file. The `Err` arm caches why there is none, so a model without a
-    /// projector answers every image request with the same clear message instead of re-probing.
-    #[allow(clippy::type_complexity)]
-    vision: std::sync::OnceLock<
-        std::result::Result<std::sync::Arc<crate::vision::Gemma4Vision>, String>,
-    >,
 }
 
 /// Where a [`SeamModel`] keeps its CPU resident between generations.
@@ -160,63 +114,6 @@ pub(crate) struct SlotPool {
     tick: u64,
 }
 
-/// Paging is the default: put the session's KV in one page pool at the first fork, so this slot
-/// and every later one start from the parent's SHARED prefix pages instead of a copy. The pool
-/// holds one block per slot the session may fork — the same device bytes `max_slots` linear slots
-/// cost — and a pool it cannot build (VRAM, or a model with no pageable layer) degrades to linear
-/// slots with a log line rather than failing the request: a warning when the config asked for
-/// paging by name, an info line when paging was only the default. Only a session with several
-/// slots to share pages builds one (`session_pages`); a lone slot stays linear at debug, since a
-/// pool there is `max_slots` windows of memory with nothing to share it with.
-fn start_paging(
-    src: &mut crate::seam::SeamKv,
-    be: &dyn infr_core::backend::Backend,
-    cfg: &crate::Config,
-    ec: &crate::EngineConfig,
-    max_slots: usize,
-) {
-    if !ec.kv.paging().is_on() || src.is_paged() {
-        return;
-    }
-    let caps = be.capabilities();
-    if !caps.kv_paging {
-        crate::seam::log_paging_off(
-            ec,
-            format_args!(
-                "backend {} reads KV by position and has no page-table path; slots stay linear",
-                caps.name
-            ),
-        );
-        return;
-    }
-    // A pool exists to be shared: with one slot to fill it would hold `blocks` windows of pages
-    // for a session that never forks (`1 + blocks * pps` below), none of which the linear
-    // allocation it replaces had priced. The same condition the fit uses (`session_pages`).
-    if max_slots <= 1 {
-        tracing::debug!(
-            max_slots,
-            "kv.paged: the session has one slot to fill and nothing to share a page pool with; KV \
-             stays linear"
-        );
-        return;
-    }
-    if let Some(why) = crate::seam::no_poolable_layer(cfg) {
-        crate::seam::log_paging_off(ec, format_args!("{why}; slots stay linear"));
-        return;
-    }
-    let (k_fmt, v_fmt) = src.kv_fmts();
-    let blocks = max_slots.max(crate::seam::POOL_BLOCKS);
-    let pps = src.max_ctx().div_ceil(infr_vulkan::paged::PAGE_ROWS).max(1);
-    let built = crate::seam::KvPool::new(be, cfg, src.max_ctx(), k_fmt, v_fmt, 1 + blocks * pps)
-        .and_then(|pool| src.attach_paged(be, cfg, &pool));
-    if let Err(e) = built {
-        crate::seam::log_paging_off(
-            ec,
-            format_args!("could not page this session's KV ({e}); slots stay linear"),
-        );
-    }
-}
-
 /// Pure continuation-slot selection (the "this conversation continuing" arm of [`SlotPool::pick`],
 /// and the twin of [`crate::parallel`]'s `pick_continuation`). Given `(slot_idx, prefix_score,
 /// cached_len)` per candidate slot and `prompt_len`, pick the qualifying slot with the LONGEST
@@ -237,21 +134,19 @@ fn pick_continuation(
         .map(|(idx, _, _)| idx)
 }
 
-/// The q8_0 KV capacity that serves an explicit `want`-token context across `n_slots` caches,
-/// when f16 cannot: `Some` only if the `fit` f16 tokens fall short, q8 is allowed at all, and
-/// `fit_q8` (asked lazily, since it re-runs the fit math) reaches the whole demand.
+/// The fit before the load ([`crate::seam::preload_ctx`]) for an explicit `want`-token context
+/// across `n_slots` caches, each of which owns a full cache: `fit` is the tokens the session's own
+/// formats hold in total, and `fit_q8` (asked lazily, since it re-runs the fit math, and only when
+/// `may_auto_q8`) the tokens a q8_0 cache holds in total.
 ///
 /// Split out as a pure fn so the rung is unit-testable without a live backend.
-fn explicit_ctx_q8_fit(
+fn explicit_ctx_rung(
     want: usize,
     n_slots: usize,
+    overflow: bool,
     fit: usize,
     may_auto_q8: bool,
     fit_q8: impl FnOnce() -> Option<usize>,
-) -> Option<usize> {
-    let need = want.saturating_mul(n_slots);
-    if fit >= need || !may_auto_q8 {
-        return None;
 ) -> crate::seam::CtxRung {
     let n_slots = n_slots.max(1);
     crate::seam::preload_ctx(want, true, overflow, fit / n_slots, || {
@@ -276,7 +171,6 @@ impl PreloadHeld {
     fn total(&self) -> u64 {
         self.weights + self.staging + self.reserve
     }
-    fit_q8().filter(|&f| f >= need)
 }
 
 /// What [`SeamModel::clamp_default_ctx`]'s refusal retake priced, for the messages and the refusal
@@ -316,17 +210,11 @@ fn open_backend(
     dev: Option<usize>,
     cfg: std::sync::Arc<crate::EngineConfig>,
 ) -> Result<infr_vulkan::VulkanBackend> {
-    let vk = match dev {
+    match dev {
         Some(idx) => infr_vulkan::VulkanBackend::new_on_with(idx, cfg)
-            .map_err(|e| anyhow!("vulkan init (Vulkan{idx}): {e}"))?,
-        None => {
-            infr_vulkan::VulkanBackend::new_with(cfg).map_err(|e| anyhow!("vulkan init: {e}"))?
-        }
-    };
-    // The un-pinned prefill chunk default needs one process-wide device class
-    // (`seam::default_ubatch_rows`); a multi-device run sizes every wrapper from its own caps.
-    crate::seam::record_device_class(&infr_core::backend::Backend::capabilities(&vk));
-    Ok(vk)
+            .map_err(|e| anyhow!("vulkan init (Vulkan{idx}): {e}")),
+        None => infr_vulkan::VulkanBackend::new_with(cfg).map_err(|e| anyhow!("vulkan init: {e}")),
+    }
 }
 
 /// A persistent seam session: the backend it owns, the conversation `SlotPool`, and the context
@@ -548,25 +436,13 @@ impl SlotPool {
             // slot can own most of free VRAM) degrades to recycling the LRU slot instead of
             // failing the request: correctness is identical (the slot re-prefills from scratch),
             // only cross-conversation KV reuse is lost.
-            let src_i = self
+            let src = self
                 .slots
                 .iter()
-                .position(|s| s.is_some())
+                .flatten()
+                .next()
                 .expect("pick_slot: no initialized slot to fork from");
-            // `kv.paged`: the FIRST fork is what turns the session's slots into one page pool (a
-            // single-conversation session never allocates one).
-            start_paging(
-                self.slots[src_i].as_mut().expect("slot is Some"),
-                be,
-                cfg,
-                ec,
-                max_slots,
-            );
-            match self.slots[src_i]
-                .as_ref()
-                .expect("slot is Some")
-                .fork(be, cfg)
-            {
+            match src.fork(be, cfg) {
                 Ok(fresh) => {
                     self.slots.push(Some(fresh));
                     self.last_used.push(self.tick);
@@ -639,69 +515,23 @@ impl SeamModel {
         tokenizer_path: Option<&Path>,
         ecfg: std::sync::Arc<crate::EngineConfig>,
     ) -> Result<Self> {
-        let is_safetensors = gguf_path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"));
-        let g: std::boxed::Box<dyn infr_core::WeightSource> = if is_safetensors {
-            let config_path = gguf_path
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("config.json");
-            let config: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(&config_path)
-                    .map_err(|e| anyhow!("read adjacent {}: {e}", config_path.display()))?,
-            )
-            .map_err(|e| anyhow!("parse adjacent config.json: {e}"))?;
-            if matches!(
-                config["model_type"].as_str(),
-                Some("qwen4_exp" | "qwen4_exp_text")
-            ) {
-                std::boxed::Box::new(crate::qwen4_exp_source::Qwen4ExpSource::open(gguf_path)?)
-            } else {
-                // Preserve EXL3's model/quantizer checks and native trellis route.
-                std::boxed::Box::new(crate::Exl3Source::open_native(gguf_path)?)
-            }
-        } else {
-            std::boxed::Box::new(Gguf::open(gguf_path).map_err(|e| anyhow!("open gguf: {e}"))?)
-        };
-        Self::from_source(g, is_safetensors, gguf_path, tokenizer_path, ecfg)
-    }
-
-    pub(crate) fn from_source(
-        g: std::boxed::Box<dyn infr_core::WeightSource>,
-        is_safetensors: bool,
-        gguf_path: &Path,
-        tokenizer_path: Option<&Path>,
-        ecfg: std::sync::Arc<crate::EngineConfig>,
-    ) -> Result<Self> {
-        let mut cfg = Config::from_gguf(&*g)?;
-        let tokenizer = match tokenizer_path {
-            Some(p) => crate::tokenizer::load_tokenizer(&*g, Some(p))?,
-            None if is_safetensors => Tokenizer::from_file(
-                gguf_path
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .join("tokenizer.json"),
-            )
-            .map_err(|e| anyhow!("load adjacent tokenizer.json: {e}"))?,
-            None => crate::tokenizer::load_tokenizer(&*g, None)?,
-        };
-        add_chat_eos(&mut cfg, &tokenizer, infr_core::WeightSource::metadata(&*g));
+        let g = Gguf::open(gguf_path).map_err(|e| anyhow!("open gguf: {e}"))?;
+        let mut cfg = Config::from_gguf(&g)?;
+        let tokenizer = crate::tokenizer::load_tokenizer(&g, tokenizer_path)?;
+        add_chat_eos(&mut cfg, &tokenizer, infr_core::WeightSource::metadata(&g));
         // `token_embd.weight` is NOT dequantized here — see the field's doc. `Config::from_gguf`
         // above already read its shape, so a model missing the tensor still fails at load, not on
         // the lazy path below.
-        let per_layer_embd = build_per_layer_embd(&*g, &cfg)?;
+        let per_layer_embd = build_per_layer_embd(&g, &cfg)?;
         warn_ctx_cap(&cfg, &ecfg);
         Ok(Self {
-            weights: g,
-            path: gguf_path.to_path_buf(),
+            gguf: g,
             cfg,
             ecfg,
             token_embd: std::sync::OnceLock::new(),
             per_layer_embd,
             tokenizer,
             cpu: std::sync::Mutex::new(CpuSlot::default()),
-            vision: std::sync::OnceLock::new(),
         })
     }
 
@@ -757,7 +587,7 @@ impl SeamModel {
             None => crate::seam::CpuResident::open(
                 CpuBackend::new_with(self.ecfg.clone()),
                 &self.ecfg,
-                &*self.weights,
+                &self.gguf,
                 &self.cfg,
             )?,
         });
@@ -773,11 +603,6 @@ impl SeamModel {
     ) -> T {
         let slot = self.cpu.lock().unwrap();
         f(slot.resident.as_ref(), slot.opened)
-    }
-
-    /// The GGUF or HF safetensors file this model was loaded from.
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// The ENGINE configuration this model was loaded with (see the `ecfg` field). Every seam path
@@ -796,14 +621,6 @@ impl SeamModel {
         self.cfg
             .faithful_ctx_limit()
             .map_or(want, |limit| want.min(limit))
-    }
-
-    /// The model's resident weight footprint, computed once and memoized (see the `footprint`
-    /// field). `WeightFootprint` is `Copy`, so callers get it by value.
-    fn footprint(&self) -> crate::weights::WeightFootprint {
-        *self
-            .footprint
-            .get_or_init(|| crate::weights::weight_footprint(&*self.weights))
     }
 
     /// Open a persistent Vulkan seam session: weights uploaded ONCE, the KV cache sized to
@@ -825,16 +642,16 @@ impl SeamModel {
         max_ctx: usize,
     ) -> Result<DenseVulkanSession> {
         let max_ctx = self.session_ctx(max_ctx);
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let vk = open_backend(dev, self.ecfg.clone())?;
         // The auto-q8 rung may pin this session's KV format, so it runs under THIS session's
         // placement scope, as in `vulkan_session_default_on`.
-        let pins = std::sync::Arc::new(crate::seam::PlacementPins::default());
+        let pins = std::sync::Arc::new(crate::seam::PlacementPins::for_model(
+            &vk.capabilities(),
+            &self.cfg,
+        ));
         let scope = crate::seam::PlacementScope::enter(pins.clone());
-        let refused = self.check_window(&vk, Some(max_ctx), 1).and_then(|()| {
-            self.auto_q8_for_explicit_ctx(&vk, max_ctx, 1);
-            self.refuse_explicit_ctx(&vk, max_ctx, 1)
-        });
+        let rung = self.fit_explicit_ctx(&vk, max_ctx, 1);
+        let refused = self.refuse_explicit_ctx(&vk, max_ctx, 1, rung);
         drop(scope);
         refused?;
         Ok(DenseVulkanSession {
@@ -851,7 +668,8 @@ impl SeamModel {
     /// the VRAM budget — a long-context model's trained window (128k+) would otherwise allocate
     /// a KV cache that blows VRAM at startup or on the first request. Explicit contexts
     /// (INFR_CTX → `vulkan_session(ctx)`) are NEVER clamped: they get a q8_0 cache when only
-    /// that fits (`auto_q8_for_explicit_ctx`), and one whose KV cache cannot fit at all is
+    /// that fits (`fit_explicit_ctx`), under `kv.overflow` one neither format fits keeps its
+    /// window with the cache spilled, and otherwise one whose KV cache cannot fit at all is
     /// refused before it is allocated (`refuse_unallocatable_kv`).
     pub fn vulkan_session_default(&self) -> Result<DenseVulkanSession> {
         self.vulkan_session_default_on(None)
@@ -862,15 +680,15 @@ impl SeamModel {
     /// VRAM budget clamps its own default context — a session on the weak iGPU gets a window sized
     /// to the iGPU's memory, independent of the discrete card's.
     pub fn vulkan_session_default_on(&self, dev: Option<usize>) -> Result<DenseVulkanSession> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let vk = open_backend(dev, self.ecfg.clone())?;
         // The clamp's auto-q8 rung may pin this session's KV format — do it under THIS session's
         // placement scope so the decision lands on its own pins, not a process-global cell.
-        let pins = std::sync::Arc::new(crate::seam::PlacementPins::default());
+        let pins = std::sync::Arc::new(crate::seam::PlacementPins::for_model(
+            &vk.capabilities(),
+            &self.cfg,
+        ));
         let scope = crate::seam::PlacementScope::enter(pins.clone());
-        let max_ctx = self
-            .check_window(&vk, None, 1)
-            .and_then(|()| self.clamp_default_ctx(&vk, self.session_ctx(self.cfg.n_ctx_train)));
+        let max_ctx = self.clamp_default_ctx(&vk, self.session_ctx(self.cfg.n_ctx_train));
         drop(scope);
         let max_ctx = max_ctx?;
         Ok(DenseVulkanSession {
@@ -899,17 +717,16 @@ impl SeamModel {
         dev: Option<usize>,
         frac: f64,
     ) -> Result<DenseVulkanSession> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let vk = open_backend(dev, self.ecfg.clone())?;
-        let pins = std::sync::Arc::new(crate::seam::PlacementPins::default());
+        let pins = std::sync::Arc::new(crate::seam::PlacementPins::for_model(
+            &vk.capabilities(),
+            &self.cfg,
+        ));
         let scope = crate::seam::PlacementScope::enter(pins.clone());
         // A pure recurrent-state arch has no per-token KV to size a fraction of — fall back to
         // the trained context (same shape as the default path's `kv_per_tok == 0` escape).
-        let fit = self
-            .check_window(&vk, None, 1)
-            .map(|()| self.kv_fit_ctx(&vk).unwrap_or(self.cfg.n_ctx_train));
+        let fit = self.kv_fit_ctx(&vk).unwrap_or(self.cfg.n_ctx_train);
         drop(scope);
-        let fit = fit?;
         let max_ctx = self.session_ctx(((fit as f64 * frac) as usize).max(1024));
         Ok(DenseVulkanSession {
             be: vk,
@@ -920,20 +737,15 @@ impl SeamModel {
         })
     }
 
-    /// Resolve a DEFAULT context length against the VRAM budget: the full weight footprint + one
-    /// KV cache (priced as the exact allocation, [`kv_fit_ctx`](Self::kv_fit_ctx)) + the dense
-    /// activation reserve must fit the live free bytes. The rung ladder, in order:
+    /// Resolve a DEFAULT context length against the VRAM budget: what the loaded weights will hold
+    /// ([`preload_held`](Self::preload_held)) + one KV cache (priced as the exact allocation,
+    /// [`kv_fit_ctx`](Self::kv_fit_ctx)) + the dense activation reserve must fit the allocatable
+    /// bytes. The rung ladder is [`crate::seam::preload_ctx`]'s, in order:
     ///
     ///  1. **f16 fits `want`** → use it, say nothing. (The overwhelmingly common case, and — since
     ///     the fit now walks the same prefill-chunk ladder placement walks — the case gemma-3-12b
     ///     at ctx 131072 belongs in and used to miss.)
     ///  2. **f16 misses, q8_0 reaches `want`** → pin auto-q8 and `tracing::warn!`. Only a FULL
-    ///     rescue pins q8; a partial one keeps the predictable f16 cache, because auto-q8 exists
-    ///     to avoid losing capability, not to trade decode speed for a still-clamped window.
-    ///  3. **Nothing serves even [`MIN_SESSION_CTX`](crate::seam::MIN_SESSION_CTX)** → `Err`. The
-    ///     weights leave no room for a usable cache on this device, so refusing with the numbers
-    ///     beats a session that errors at its first activation alloc.
-    ///  4. Otherwise **clamp and log**, exactly as before.
     ///     rescue pins q8 here; a partial one keeps the predictable f16 cache, because auto-q8
     ///     exists to avoid losing capability, not to trade decode speed for a still-clamped window.
     ///  3. **f16 serves at least [`MIN_SESSION_CTX`](crate::seam::MIN_SESSION_CTX)** → clamp and
@@ -955,111 +767,17 @@ impl SeamModel {
     ///     can serve — experts in their host tier, or the per-layer weights streamed — replaces
     ///     the refusal. A model placement can neither page nor stream keeps it.
     ///
-    /// A `host` window is priced exactly by the fit, so it needs no rung of its own: the window
-    /// the fit returns already counts the host bytes.
-    ///
-    /// Rung 3 is deliberately narrow. It fires on "no usable context at all", NOT on "the trained
+    /// Rung 6 is deliberately narrow. It fires on "no usable context at all", NOT on "the trained
     /// window is bigger than this card" — a 262144-token trained window on a 24 GiB card is
     /// completely ordinary (Qwen3-30B-A3B) and must keep clamping to a working ~50k, not refuse.
     /// A context the USER asked for explicitly (`--ctx N` / `INFR_CTX=N`) never reaches this
-    /// function at all: those are taken verbatim, given q8_0 by
-    /// [`auto_q8_for_explicit_ctx`](Self::auto_q8_for_explicit_ctx) when only that fits, and
-    /// refused by `refuse_unallocatable_kv` when their KV cache cannot fit at all.
+    /// function at all: those are taken verbatim by [`fit_explicit_ctx`](Self::fit_explicit_ctx),
+    /// which gives them q8_0 when only that fits, and refused by `refuse_unallocatable_kv` when
+    /// their KV cache cannot fit at all.
     ///
     /// Extra KV slots (INFR_KV_SLOTS forks) aren't modeled — the alloc-time budget guard remains
     /// the backstop for those.
     fn clamp_default_ctx(&self, vk: &infr_vulkan::VulkanBackend, want: usize) -> Result<usize> {
-        let Some(fit) = self.kv_fit_ctx(vk) else {
-            return Ok(want); // pure recurrent-state arch: no per-token KV to size.
-        };
-        if fit >= want {
-            return Ok(want);
-        }
-        // Auto-q8 KV rung, clamp flavor (see `crate::seam::PlacementPins` for the policy): before
-        // shrinking the DEFAULT context below the trained window, try a Q8_0 KV cache — roughly
-        // half the bytes per token.
-        let fit_q8 = self
-            .may_auto_q8()
-            .then(|| self.kv_fit_ctx_fmt(vk, true))
-            .flatten();
-        if fit_q8.is_some_and(|f| f >= want) {
-            crate::seam::pin_kv_auto_q8();
-            tracing::warn!(
-                requested_ctx = want,
-                f16_fit_ctx = fit,
-                kv_dtype = "q8_0",
-                "kv auto-quant: q8_0 KV cache — an f16 cache would clamp the default context \
-                 {want} -> {fit}; set INFR_KV_TYPE_K/V=f16 to force f16 (decode is ~10-16% \
-                 slower on q8), or --ctx to pick the window yourself"
-            );
-            return Ok(want);
-        }
-        // f16 cannot reach even the floor but q8 can: pin q8 and clamp to THAT. A partial rescue
-        // normally keeps f16 (see the ladder doc), but the choice here is not "slower cache vs
-        // smaller window" — it is "slower cache vs no session at all".
-        let q8_rescues_the_floor = fit < crate::seam::MIN_SESSION_CTX
-            && fit_q8.is_some_and(|f| f >= crate::seam::MIN_SESSION_CTX);
-        if q8_rescues_the_floor {
-            let f8 = fit_q8.expect("guarded by q8_rescues_the_floor");
-            crate::seam::pin_kv_auto_q8();
-            tracing::warn!(
-                requested_ctx = want,
-                f16_fit_ctx = fit,
-                q8_fit_ctx = f8,
-                kv_dtype = "q8_0",
-                "kv auto-quant: q8_0 KV cache — an f16 cache leaves only {fit} tokens of context, \
-                 below the {} usable minimum; clamping the default context {want} -> {f8}",
-                crate::seam::MIN_SESSION_CTX
-            );
-            return Ok(f8);
-        }
-        let vram = vk.vram();
-        let fp = self.footprint();
-        // Refuse rung: the BEST cache this model may pick on its own (q8_0 when the user set no
-        // format, else the format they did set) cannot serve even a minimally-useful window.
-        let best = fit.max(fit_q8.unwrap_or(0));
-        if best < crate::seam::MIN_SESSION_CTX {
-            let tier = crate::seam::device_pages_bytes(&self.ecfg)?;
-            let free = vram
-                .available
-                .saturating_sub(fp.total())
-                .saturating_sub(tier);
-            let tier_note = if tier == 0 {
-                String::new()
-            } else {
-                format!(" - {:.2} GiB [kv.pages]", tier as f64 / (1u64 << 30) as f64)
-            };
-            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-            let (k_fmt, v_fmt) = self.kv_fit_fmts(false);
-            let need = crate::seam::kv_bytes_estimate_fmt(
-                &self.cfg,
-                want,
-                crate::seam::kv_ring_wanted(&self.cfg, &self.ecfg),
-                crate::seam::ubatch_rows(&self.ecfg),
-                k_fmt,
-                v_fmt,
-            );
-            return Err(anyhow!(
-                "this model cannot be served on this device: no usable KV cache fits.\n  \
-                 requested context   : {want} tokens\n  \
-                 fits at {k_fmt:?}/{v_fmt:?} KV : {fit} tokens\n  \
-                 fits at q8_0 KV     : {}\n  \
-                 KV cache needed     : {:.2} GiB at {want} tokens in {k_fmt:?}/{v_fmt:?}\n  \
-                 free after weights  : {:.2} GiB ({:.2} GiB {} - {:.2} GiB weights{})\n\
-                 Try a smaller window (--ctx N / INFR_CTX=N), an explicitly quantized cache \
-                 (INFR_KV_TYPE_K=q8_0 INFR_KV_TYPE_V=q8_0), a `host` `[[kv.window]]` to place the \
-                 cache in system RAM, or a smaller quant of the model.",
-                match fit_q8 {
-                    Some(f) => format!("{f} tokens"),
-                    None => "not available (an explicit INFR_KV_TYPE_K/V wins)".to_string(),
-                },
-                gib(need),
-                gib(free),
-                gib(vram.available),
-                if vram.live { "free, live" } else { "heap" },
-                gib(fp.total()),
-                tier_note,
-            ));
         use crate::seam::CtxRung;
         crate::seam::debug_assert_scope_for(vk);
         let Some(mut fit) = self.kv_fit_ctx(vk) else {
@@ -1251,94 +969,70 @@ impl SeamModel {
                 ))
             }
         }
-        tracing::warn!(
-            "ctx clamp: default context {want} -> {fit} to fit VRAM (weights {:.2} GiB vs \
-             {:.2} GiB available{}); set INFR_CTX to override",
-            fp.total() as f64 / (1u64 << 30) as f64,
-            vram.available as f64 / (1u64 << 30) as f64,
-            if vram.live { ", live" } else { ", total heap" },
-        );
-        Ok(fit)
     }
 
-    /// The one gate every open path runs before it sizes a window: a window configuration that
-    /// alone takes the window away (`want` tokens, else one minimum window, in `copies` caches) is
-    /// refused naming the section, pricing the best KV format the session could pick. A malformed
-    /// section is an error here too.
-    fn check_window(
-        &self,
-        vk: &infr_vulkan::VulkanBackend,
-        want: Option<usize>,
-        copies: usize,
-    ) -> Result<()> {
-        let mut fmts = vec![self.kv_fit_fmts(crate::seam::kv_auto_q8())];
-        if self.may_auto_q8() {
-            fmts.push(self.kv_fit_fmts(true));
-        }
-        crate::seam::refuse_window(
-            &self.cfg,
-            &self.ecfg,
-            self.footprint().total(),
-            &vk.vram(),
-            &fmts,
-            want,
-            copies,
-        )
-    }
-
-    /// Whether a fit may switch the KV cache to Q8_0 on its own: the user set no KV format and no
-    /// earlier rung already pinned one, and the model is dense (non-MoE) with a q8-compatible
-    /// layout — the placement rung this was validated on, since MoE placement budgets pager arenas
-    /// separately from this fit math.
+    /// Whether a fit may switch the KV cache to Q8_0 on its own ([`crate::seam::may_auto_q8`]).
     fn may_auto_q8(&self) -> bool {
-        self.cfg.moe.is_none()
-            && !crate::seam::kv_auto_q8()
-            && crate::seam::kv_unset(&self.cfg, &self.ecfg)
-            && crate::seam::kv_q8_layout_ok(&self.cfg)
+        crate::seam::may_auto_q8(&self.cfg, &self.ecfg)
     }
 
-    /// The auto-q8 rung for a context the USER chose (`--ctx N` / `INFR_CTX=N`), which is never
-    /// clamped: when `n_slots` f16 caches of `want` tokens do not fit but q8_0 ones do, pin q8_0
-    /// for the current placement scope so the window that was asked for is served. Otherwise
-    /// nothing changes, and a window that fits in neither format is refused by
-    /// `crate::seam::refuse_unallocatable_kv` once the weights are resident.
-    fn auto_q8_for_explicit_ctx(
+    /// The fit before the load for a context the USER chose (`--ctx N` / `INFR_CTX=N`), which is
+    /// never clamped ([`explicit_ctx_rung`]): when `n_slots` caches of `want` tokens do not fit in
+    /// the session's formats but q8_0 ones do, pin q8_0 for the current placement scope so the
+    /// window that was asked for is served. Under `kv.overflow` a window that fits in neither
+    /// format is kept as asked with its cache to be spilled; without it, one whose cache cannot
+    /// land at all is refused by `crate::seam::refuse_unallocatable_kv` (here, by
+    /// [`refuse_explicit_ctx`](Self::refuse_explicit_ctx), and again once the weights are
+    /// resident). The window itself is never changed, so the caller opens `want`.
+    fn fit_explicit_ctx(
         &self,
         vk: &infr_vulkan::VulkanBackend,
         want: usize,
         n_slots: usize,
-    ) {
+    ) -> Option<crate::seam::CtxRung> {
         let Some(fit) = self.kv_fit_ctx(vk) else {
-            return; // pure recurrent-state arch: no per-token KV to size.
+            return None; // pure recurrent-state arch: no per-token KV to size.
         };
-        let Some(fit_q8) = explicit_ctx_q8_fit(want, n_slots, fit, self.may_auto_q8(), || {
-            self.kv_fit_ctx_fmt(vk, true)
-        }) else {
-            return;
-        };
-        crate::seam::pin_kv_auto_q8();
-        tracing::warn!(
-            requested_ctx = want,
-            slots = n_slots,
-            f16_fit_ctx = fit,
-            q8_fit_ctx = fit_q8,
-            kv_dtype = "q8_0",
-            "kv auto-quant: q8_0 KV cache — an f16 cache cannot hold the requested context {want} \
-             (fits {fit} tokens in total); set INFR_KV_TYPE_K/V=f16 to force f16 (decode is ~10-16% \
-             slower on q8)"
+        let mut fit_q8 = None;
+        let rung = explicit_ctx_rung(
+            want,
+            n_slots,
+            infr_core::backend::Backend::kv_spill_armed(vk),
+            fit,
+            self.may_auto_q8(),
+            || {
+                fit_q8 = self.kv_fit_ctx_fmt(vk, true);
+                fit_q8
+            },
         );
+        if let crate::seam::CtxRung::ServeQ8(_) = rung {
+            crate::seam::pin_kv_auto_q8();
+            tracing::warn!(
+                requested_ctx = want,
+                slots = n_slots,
+                f16_fit_ctx = fit,
+                q8_fit_ctx = fit_q8,
+                kv_dtype = "q8_0",
+                "kv auto-quant: q8_0 KV cache — an f16 cache cannot hold the requested context \
+                 {want} (fits {fit} tokens in total); set INFR_KV_TYPE_K/V=f16 to force f16 \
+                 (decode is ~10-16% slower on q8)"
+            );
+        }
+        Some(rung)
     }
 
     /// The refuse rung for a context the USER chose, taken before any weight is loaded: `Err` when
     /// even the smallest KV cache `n_slots` windows of `want` tokens could still allocate
-    /// (`crate::seam::kv_floor_alloc_bytes`) cannot fit the device at all. Runs after
-    /// [`auto_q8_for_explicit_ctx`](Self::auto_q8_for_explicit_ctx), under the same placement
-    /// scope, so a q8_0 pin it just made is what gets priced.
+    /// (`crate::seam::kv_floor_alloc_bytes`) cannot fit the device at all, or, when
+    /// [`fit_explicit_ctx`](Self::fit_explicit_ctx)'s `rung` spills the cache, when the part that
+    /// spills does not fit the host ([`refuse_unhostable_ctx`](Self::refuse_unhostable_ctx)). Runs
+    /// after it, under the same placement scope, so a q8_0 pin it just made is what gets priced.
     fn refuse_explicit_ctx(
         &self,
         vk: &infr_vulkan::VulkanBackend,
         want: usize,
         n_slots: usize,
+        rung: Option<crate::seam::CtxRung>,
     ) -> Result<()> {
         crate::seam::debug_assert_scope_for(vk);
         if let Some(crate::seam::CtxRung::Spill(ctx)) = rung {
@@ -1347,10 +1041,18 @@ impl SeamModel {
             self.refuse_unhostable_ctx(vk, ctx, n_slots, self.preload_held(vk), false)?;
         }
         let (k_fmt, v_fmt) = self.kv_fit_fmts(crate::seam::kv_auto_q8());
-        let sizes =
-            crate::seam::kv_floor_alloc_bytes(&self.cfg, &self.ecfg, want, n_slots, k_fmt, v_fmt);
+        let sizes = crate::seam::kv_floor_alloc_bytes(
+            &self.cfg,
+            &self.ecfg,
+            want,
+            n_slots,
+            infr_core::backend::Backend::kv_row_align(vk),
+            k_fmt,
+            v_fmt,
+        );
         crate::seam::refuse_unallocatable_kv(
             &self.ecfg,
+            infr_core::backend::Backend::kv_spill_armed(vk),
             &sizes,
             Some(vk.alloc_room()),
             want,
@@ -1363,7 +1065,8 @@ impl SeamModel {
 
     /// The VRAM-fit KV capacity in tokens: the LARGEST context whose KV cache — priced as the
     /// exact allocation the runner will make — plus the dense activation reserve still fits the
-    /// device's AVAILABLE memory after the full weight footprint (live free bytes when
+    /// device's AVAILABLE memory after what the loaded weights will hold
+    /// ([`preload_held`](Self::preload_held)) (live free bytes when
     /// VK_EXT_memory_budget is present, so call this BEFORE the weights upload while `available`
     /// still includes their space). Honors the per-layer KV geometry, the SWA ring, and the
     /// runner's KV-dtype env overrides (INFR_KV_TYPE_K/V).
@@ -1373,7 +1076,7 @@ impl SeamModel {
     /// rung is the reader of that. `None` for a pure recurrent-state arch (no per-token KV).
     /// Extra KV slots (INFR_KV_SLOTS forks) aren't modeled — the alloc-time budget guard remains
     /// the backstop.
-    pub(crate) fn kv_fit_ctx(&self, vk: &infr_vulkan::VulkanBackend) -> Option<usize> {
+    fn kv_fit_ctx(&self, vk: &infr_vulkan::VulkanBackend) -> Option<usize> {
         // Price whatever the runner will actually allocate: the auto-q8 pin (if the placement
         // ladder set it earlier in this process) or the plain env-driven formats.
         self.kv_fit_ctx_fmt(vk, crate::seam::kv_auto_q8())
@@ -1385,7 +1088,7 @@ impl SeamModel {
     /// BEFORE pinning that choice process-wide.
     ///
     /// All the arithmetic lives in [`crate::seam::kv_fit_ctx_for`] (GPU-free, unit-tested); this
-    /// only collects the device's VRAM figures and this model's weight footprint and dtypes.
+    /// only collects the device's VRAM figures, what the loaded weights will hold and the dtypes.
     fn kv_fit_ctx_fmt(&self, vk: &infr_vulkan::VulkanBackend, auto_q8: bool) -> Option<usize> {
         self.kv_fit_ctx_held(vk, auto_q8, self.preload_held(vk).total())
     }
@@ -1404,7 +1107,6 @@ impl SeamModel {
         // The fit walks the prefill chunk heights placement could settle on, read from the pins.
         crate::seam::debug_assert_scope_for(vk);
         let vram = vk.vram();
-        let fp = self.footprint();
         let (k_fmt, v_fmt) = self.kv_fit_fmts(auto_q8);
         // The snapshot goes in whole: `kv_fit_ctx_for` derives its budget from the allocator's OWN
         // ceiling (`VramInfo::alloc_room`), not from the raw free figure — the VRAM guard reserves
@@ -1413,25 +1115,6 @@ impl SeamModel {
         // that the rest of this math is exact rather than 5%-shy — that overhang landed as a
         // mid-prefill alloc failure. The placement sweeps derive from the same function, so the
         // context this validates is one placement will actually take (`seam`'s drift tests).
-        crate::seam::kv_fit_ctx_for(&self.cfg, &self.ecfg, fp.total(), &vram, k_fmt, v_fmt)
-    }
-
-    /// The per-side KV dtypes a fit/footprint estimate must price: the user's explicit
-    /// `INFR_KV_TYPE_K`/`_V` when set, else the default ladder (legacy `INFR_KV_Q8`, then a
-    /// placement-pinned or candidate auto-q8, then f16) — the same ladder `parse_kv_fmt` walks in
-    /// the runner. ESTIMATE ONLY in one direction: the runner additionally gates each format on
-    /// backend/alignment and falls back to f16, so a gated-out low-bit request under-estimates
-    /// here and the alloc-time VRAM guard backstops it.
-    fn kv_fit_fmts(&self, auto_q8: bool) -> (DType, DType) {
-        let side = |want: Option<DType>| match want {
-            Some(dt) => dt,
-            None if self.ecfg.kv.force_q8 || auto_q8 => DType::Q8_0,
-            None => DType::F16,
-        };
-        let k = side(self.ecfg.kv.type_k);
-        (
-            k,
-            crate::seam::kv_v_fmt(&self.cfg, k, side(self.ecfg.kv.type_v)),
         crate::seam::kv_fit_ctx_for(
             &self.cfg,
             &self.ecfg,
@@ -1697,9 +1380,7 @@ impl SeamModel {
         req: Option<&crate::sampling::RequestCtx>,
         mut on_piece: impl FnMut(&str),
     ) -> Result<crate::GenStats> {
-        // Images (if any) become placeholder ids + an embedding override the runner reads; the
-        // guard keeps that override published for exactly this generation.
-        let (prompt_tokens, _media) = self.encode_prompt(prompt, session.max_ctx, req, false)?;
+        let prompt_tokens: Vec<u32> = self.encode(prompt)?;
         let mut acc: Vec<u32> = Vec::new();
         let mut printed = crate::StreamOffsets::default();
         let slot = session
@@ -1712,7 +1393,7 @@ impl SeamModel {
         let _scope = crate::seam::PlacementScope::enter(session.pins().clone());
         let (_generated, mut stats) = crate::seam::generate_dense_vulkan_session(
             &session.be,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &session.cfg,
             self.embd(),
@@ -1724,8 +1405,6 @@ impl SeamModel {
             max_ctx,
             constraint,
             req,
-            None, // paged_blocks
-            1,    // slot_copies
         )?;
         // The cold init may have re-clamped the window against the memory the device reported free
         // once the weights were resident (`crate::seam::reclamp_ctx_to_live_room`), so the slot's
@@ -1748,19 +1427,16 @@ impl SeamModel {
         &self.cfg
     }
 
-    /// The open weight source — GGUF for converted models, folded-F16 EXL3 for safetensors.
-    /// MTP Phase 2 (issue #33) needs it to resolve/upload the head's own tensors
-    /// (`crate::mtp::load_mtp_head` / `MtpHeadSession::new_cpu`/`new_vulkan`).
-    pub fn weights(&self) -> &dyn infr_core::WeightSource {
-        &*self.weights
+    /// The open GGUF handle — MTP Phase 2 (issue #33) needs it to resolve/upload the head's own
+    /// tensors (`crate::mtp::load_mtp_head` / `MtpHeadSession::new_cpu`/`new_vulkan`).
+    pub fn gguf(&self) -> &Gguf {
+        &self.gguf
     }
 
-    /// The GGUF behind this model, for tests that read the mapping directly.
-    pub fn gguf(&self) -> &Gguf {
-        self.weights
-            .as_any()
-            .downcast_ref::<Gguf>()
-            .expect("a GGUF-backed model")
+    /// The model's weights as the `WeightSource` the loaders take: the GGUF, which is the only
+    /// source a seam session loads from.
+    pub fn weights(&self) -> &dyn infr_core::WeightSource {
+        &self.gguf
     }
 
     /// The host f32 token-embedding table (`token_embd.weight`), dequantized ONCE on first call
@@ -1780,209 +1456,19 @@ impl SeamModel {
     /// table on: the GPU/Metal dense runners never read it, so handing them the handle (rather
     /// than a materialized slice) keeps the ~4s / ~3.1 GiB dequant off the GPU load path.
     pub(crate) fn embd(&self) -> crate::seam::TokenEmbd<'_> {
-        crate::seam::TokenEmbd::new(&self.token_embd, &*self.weights)
+        crate::seam::TokenEmbd::new(&self.token_embd, &self.gguf)
     }
 
     /// Tokenize raw text with the model's own tokenizer (no chat template) — for callers that
     /// need token ids directly (e.g. a raw-forward validation harness), as opposed to
     /// [`render_chat`](Self::render_chat) + the generation loop.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        // A marker reaching here means a multimodal prompt took a path that cannot splice images
-        // (CPU/Metal/MTP): fail loudly rather than feed the model the marker as literal text.
-        if text.contains(crate::media::IMAGE_MARKER) {
-            return Err(anyhow!(
-                "image input is only supported on the Vulkan backend without MTP"
-            ));
-        }
-        self.encode_text(text)
-    }
-
-    fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
         Ok(self
             .tokenizer
             .encode(text, false)
             .map_err(|e| anyhow!("encode: {e}"))?
             .get_ids()
             .to_vec())
-    }
-
-    /// The vision tower for this model, loaded on first use: `serve.mmproj` when set, else the
-    /// first `mmproj*.gguf` beside the model file.
-    pub fn vision(&self) -> Result<std::sync::Arc<crate::vision::Gemma4Vision>> {
-        self.vision
-            .get_or_init(|| {
-                let path = match self.ecfg.serve.mmproj.clone() {
-                    Some(p) => p,
-                    None => crate::vision::Gemma4Vision::sibling_of(&self.path).ok_or_else(|| {
-                        format!(
-                            "this model has no vision projector: no mmproj*.gguf beside {} \
-                             (pull one, e.g. `infr pull <repo>:mmproj-F16.gguf`, or set serve.mmproj)",
-                            self.path.display()
-                        )
-                    })?,
-                };
-                let v = crate::vision::Gemma4Vision::open(&path).map_err(|e| format!("{e:#}"))?;
-                if v.n_embd_out != self.cfg.n_embd {
-                    return Err(format!(
-                        "mmproj {} projects to {} but the model is {} wide — wrong projector for this model",
-                        path.display(),
-                        v.n_embd_out,
-                        self.cfg.n_embd
-                    ));
-                }
-                Ok(std::sync::Arc::new(v))
-            })
-            .clone()
-            .map_err(|e| anyhow!("{e}"))
-    }
-
-    fn image_token_counts(&self, images: &[std::sync::Arc<[u8]>]) -> Result<Vec<usize>> {
-        if images.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !self.cfg.gemma4 {
-            anyhow::bail!("image input is only supported for Gemma 4 models");
-        }
-        if images.len() > crate::vision::MAX_REQUEST_IMAGES {
-            anyhow::bail!("at most four images are allowed per request");
-        }
-        let vision = self.vision()?;
-        let mut pixels = 0u64;
-        let mut tokens = 0usize;
-        let mut counts = Vec::with_capacity(images.len());
-        for bytes in images {
-            let (w, h) = crate::vision::image_dimensions(bytes)?;
-            pixels += u64::from(w) * u64::from(h);
-            if pixels > crate::vision::MAX_REQUEST_PIXELS {
-                anyhow::bail!("request images exceed the aggregate pixel limit");
-            }
-            let count = vision.image_tokens(bytes, self.ecfg.serve.image_max_tokens)?;
-            tokens += count;
-            if tokens > crate::vision::MAX_IMAGE_TOKENS {
-                anyhow::bail!("request images exceed the aggregate soft-token limit");
-            }
-            counts.push(count);
-        }
-        Ok(counts)
-    }
-
-    /// Validate image support, aggregate budgets, and complete image payloads before a server
-    /// commits response headers. This performs no vision transformer work.
-    pub fn preflight_images(&self, images: &[std::sync::Arc<[u8]>]) -> Result<()> {
-        self.image_token_counts(images)?;
-        for bytes in images {
-            crate::vision::validate_image(bytes)?;
-        }
-        Ok(())
-    }
-
-    /// Tokenize a rendered prompt that may carry [`crate::media::IMAGE_MARKER`]s: each marker
-    /// becomes `<|image>` + one placeholder id per soft token + `<image|>` (the layout llama.cpp's
-    /// mtmd and HF's Gemma 4 processor both produce), and the returned guard publishes the encoded
-    /// image rows for the runner until it drops. A prompt without markers is plain [`encode`].
-    ///
-    /// `frame` wraps the whole sequence in the model's `<bos>`/`<eos>` (as the embedding pass wants)
-    /// BEFORE the placeholder spans are recorded, so the positions stay right; the chat paths pass
-    /// `false` because their template already renders the specials.
-    ///
-    /// [`encode`]: Self::encode
-    pub(crate) fn encode_prompt(
-        &self,
-        prompt: &str,
-        max_ctx: usize,
-        req: Option<&crate::sampling::RequestCtx>,
-        frame: bool,
-    ) -> Result<(Vec<u32>, Option<crate::media::OverrideScope>)> {
-        use crate::media::{
-            current_media, EmbedOverride, OverrideScope, IMAGE_MARKER, MEDIA_ID_BASE,
-        };
-        if !prompt.contains(IMAGE_MARKER) {
-            return Ok((self.encode(prompt)?, None));
-        }
-        if !self.cfg.gemma4 {
-            return Err(anyhow!("image input is only supported for Gemma 4 models"));
-        }
-        let parts: Vec<&str> = prompt.split(IMAGE_MARKER).collect();
-        let n_img = parts.len() - 1;
-        let media = current_media().unwrap_or_default();
-        if media.len() != n_img {
-            return Err(anyhow!(
-                "the prompt has {n_img} image placeholder(s) but {} image(s) were attached",
-                media.len()
-            ));
-        }
-        let counts = self.image_token_counts(&media)?;
-        let mut text: Vec<Vec<u32>> = parts
-            .iter()
-            .map(|part| self.encode_text(part))
-            .collect::<Result<_>>()?;
-        if frame {
-            let md = self.weights.metadata();
-            if let (Some(bos), Some(first)) = (special_bos(md), text.first_mut()) {
-                first.insert(0, bos);
-            }
-            if let (Some(eos), Some(last)) = (special_eos(md), text.last_mut()) {
-                last.push(eos);
-            }
-        }
-        let text_len = text
-            .iter()
-            .try_fold(0usize, |n, p| n.checked_add(p.len()))
-            .ok_or_else(|| anyhow!("image prompt length overflow"))?;
-        let total = counts
-            .iter()
-            .try_fold(text_len, |n, &count| n.checked_add(count + 2))
-            .ok_or_else(|| anyhow!("image prompt length overflow"))?;
-        if total >= max_ctx {
-            return Err(anyhow!(
-                "image prompt ({total} tokens) does not fit context {max_ctx}"
-            ));
-        }
-        let vision = self.vision()?;
-        let special = |s: &str| -> Result<u32> {
-            match self.encode_text(s)?.as_slice() {
-                [id] => Ok(*id),
-                other => Err(anyhow!(
-                    "tokenizer: {s:?} is not a single special token ({other:?})"
-                )),
-            }
-        };
-        let (boi, eoi) = (special("<|image>")?, special("<image|>")?);
-        let max_tokens = self.ecfg.serve.image_max_tokens;
-        let mut ids = Vec::new();
-        let mut spans = Vec::with_capacity(n_img);
-        for (i, part) in text.iter().enumerate() {
-            if req.is_some_and(crate::sampling::RequestCtx::aborted) {
-                return Err(anyhow!("image encoding cancelled"));
-            }
-            ids.extend_from_slice(part);
-            if i == n_img {
-                break;
-            }
-            let bytes = &media[i];
-            let rows = vision.encode_with_request(bytes, max_tokens, req)?;
-            let n = rows.len() / self.cfg.n_embd;
-            if n != counts[i] {
-                return Err(anyhow!("vision output token count differs from preflight"));
-            }
-            // Compact content-derived tags are not identity proofs: KV reuse stops before image
-            // rows. The encoder's cache compares complete bytes, so hash collisions are harmless.
-            let tag = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                bytes.hash(&mut h);
-                (h.finish() as u32) & !MEDIA_ID_BASE
-            };
-            ids.push(boi);
-            spans.push((ids.len(), rows));
-            ids.extend(std::iter::repeat_n(MEDIA_ID_BASE | tag, n));
-            ids.push(eoi);
-        }
-        let scope = OverrideScope::enter(EmbedOverride {
-            n_embd: self.cfg.n_embd,
-            spans,
-        });
-        Ok((ids, Some(scope)))
     }
 
     /// Raw tokenizer accessor for callers outside this module that need incremental detok (the
@@ -2029,24 +1515,14 @@ impl SeamModel {
         // expert widths need it (`seam::moe_small_m_chunk_cap`), in the caller's scope.
         crate::seam::pin_model_chunk_cap(&self.cfg, &vk.capabilities());
         let n_slots = n_slots.max(1);
-        // A paged session prices ONE window: the pool is shared, so N slots do not each own a copy.
-        let paged = crate::seam::session_pages(
-            &self.cfg,
-            &self.ecfg,
-            &infr_core::backend::Backend::capabilities(vk),
-            n_slots,
-        );
-        let copies = if paged { 1 } else { n_slots };
         // An explicit token count is the user's demand — honour it verbatim, at any N, quantizing
         // the cache to q8_0 when that is what it takes to fit.
         if let Some(infr_core::SizeSpec::Bytes(c)) = want {
             let ctx = self.session_ctx((c as usize).max(1));
-            self.check_window(vk, Some(ctx), copies)?;
-            self.auto_q8_for_explicit_ctx(vk, ctx, copies);
-            self.refuse_explicit_ctx(vk, ctx, copies)?;
+            let rung = self.fit_explicit_ctx(vk, ctx, n_slots);
+            self.refuse_explicit_ctx(vk, ctx, n_slots, rung)?;
             return Ok(ctx);
         }
-        self.check_window(vk, None, copies)?;
         let trained = self.session_ctx(self.cfg.n_ctx_train);
         if n_slots == 1 && want.is_none() {
             return self.clamp_default_ctx(vk, trained);
@@ -2058,19 +1534,6 @@ impl SeamModel {
             Some(infr_core::SizeSpec::Percent(f)) => (fit as f64 * f) as usize,
             _ => fit,
         };
-        // A paged session's window is the pool's capacity, not one slot's slice of it: a slot owns
-        // pages only while it uses them, so the advertised window can be the whole KV fit.
-        if paged {
-            let ctx = trained.min(budget);
-            tracing::info!(
-                ctx,
-                trained,
-                fit,
-                slots = n_slots,
-                "kv.paged: the per-request window is the pool's fit, not fit/{n_slots}"
-            );
-            return Ok(ctx);
-        }
         // `MIN_SESSION_CTX` is the runner's own floor — below it a slot is useless and the alloc
         // guard's clear error is the better outcome than a silently-crippled window.
         let per_slot = (budget / n_slots).max(crate::seam::MIN_SESSION_CTX);
@@ -2102,7 +1565,7 @@ impl SeamModel {
     /// caller today (see `docs/diffusion-gemma.md`).
     pub fn prefill_logits_cpu(&self, tokens: &[u32]) -> Result<Vec<f32>> {
         crate::seam::verify_dense_cpu(
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2111,120 +1574,13 @@ impl SeamModel {
         )
     }
 
-    /// Embed one prompt on `backend` (`docs/plan/22-embedding-models.md`): the model's own pooling
-    /// over one bidirectional batched pass. `prompt` may carry [`media::IMAGE_MARKER`]s when the
-    /// caller has entered a [`media::MediaScope`] for this thread — [`embed_image`](Self::embed_image)
-    /// is the one-image wrapper. `dimensions` truncates the vector (Matryoshka) and renormalizes;
-    /// the token count is what `usage` reports.
-    ///
-    /// Tokenized with the model's special tokens — `<bos>`…`<eos>` for EmbeddingGemma 2 — exactly as
-    /// the reference embedding tool's `common_tokenize(vocab, text, true, true)` does. The EOS is one
-    /// of the pooled rows, so leaving it out moves the vector by ~0.1 cosine.
-    pub fn embed(
-        &self,
-        prompt: &str,
-        dimensions: Option<usize>,
-        backend: EmbedBackend,
-    ) -> Result<(Vec<f32>, usize)> {
-        let (tokens, _override) = self.embedding_tokens(prompt)?;
-        let vector = self.embed_tokens(&tokens, dimensions, backend)?;
-        Ok((vector, tokens.len()))
-    }
-
-    /// Embed one image (PNG/JPEG/GIF/WebP bytes) through the `mmproj` vision encoder: the rows are
-    /// spliced into the bidirectional pass the same way an image reaches a chat prompt
-    /// (`docs/plan/22-embedding-models.md` P4).
-    pub fn embed_image(
-        &self,
-        image: &[u8],
-        dimensions: Option<usize>,
-        backend: EmbedBackend,
-    ) -> Result<(Vec<f32>, usize)> {
-        let image: std::sync::Arc<[u8]> = std::sync::Arc::from(image);
-        self.preflight_images(std::slice::from_ref(&image))?;
-        let _media = crate::media::MediaScope::enter(vec![image]);
-        self.embed(crate::media::IMAGE_MARKER, dimensions, backend)
-    }
-
-    /// The batched forward itself, on the backend the caller named.
-    fn embed_tokens(
-        &self,
-        tokens: &[u32],
-        dimensions: Option<usize>,
-        backend: EmbedBackend,
-    ) -> Result<Vec<f32>> {
-        match backend {
-            EmbedBackend::Cpu => crate::seam::embed_cpu(
-                &*self.weights,
-                &self.cfg,
-                &self.ecfg,
-                self.embd(),
-                self.per_layer_embd.as_ref(),
-                tokens,
-                dimensions,
-            ),
-            EmbedBackend::Vulkan => {
-                let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
-                    .map_err(|e| anyhow!("vulkan init: {e}"))?;
-                crate::seam::embed_vulkan(
-                    &vk,
-                    &*self.weights,
-                    &self.cfg,
-                    &self.ecfg,
-                    self.embd(),
-                    self.per_layer_embd.as_ref(),
-                    tokens,
-                    dimensions,
-                )
-            }
-            EmbedBackend::Metal => {
-                #[cfg(target_os = "macos")]
-                {
-                    let mtl = infr_metal::MetalBackend::new_with(self.ecfg.clone())
-                        .map_err(|e| anyhow!("metal init: {e}"))?;
-                    crate::seam::embed_metal(
-                        &mtl,
-                        &*self.weights,
-                        &self.cfg,
-                        &self.ecfg,
-                        self.embd(),
-                        self.per_layer_embd.as_ref(),
-                        tokens,
-                        dimensions,
-                    )
-                }
-                #[cfg(not(target_os = "macos"))]
-                anyhow::bail!("the Metal backend is only available on macOS")
-            }
-        }
-    }
-
-    /// An embedding input's token ids: the model's `<bos>`/`<eos>` framing around the text (or
-    /// around the image's `<|image>`…`<image|>` span), which is what the reference embedding tool
-    /// feeds. The returned guard publishes the vision rows for the forward and must outlive it.
-    fn embedding_tokens(
-        &self,
-        prompt: &str,
-    ) -> Result<(Vec<u32>, Option<crate::media::OverrideScope>)> {
-        let md = self.weights.metadata();
-        if prompt.contains(crate::media::IMAGE_MARKER) {
-            let (ids, scope) = self.encode_prompt(prompt, self.cfg.n_ctx_train, None, true)?;
-            return Ok((ids, scope));
-        }
-        let mut tokens = Vec::new();
-        tokens.extend(special_bos(md));
-        tokens.extend(self.encode(prompt)?);
-        tokens.extend(special_eos(md));
-        Ok((tokens, None))
-    }
-
     /// [`prefill_logits_cpu`](Self::prefill_logits_cpu)'s MTP Phase 1 twin (issue #33,
     /// docs/mtp.md): ALSO returns the LM-head INPUT row (post-`output_norm`, pre-lm_head) for the
     /// same last-prompt-token row the logits came from — the `h_p` primitive Phase 2's MTP driver
     /// needs, validated here via `lm_head(h) == logits`. Returns `(logits, h)`.
     pub fn prefill_logits_and_h_cpu(&self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
         crate::seam::verify_dense_cpu_with_h(
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2240,7 +1596,7 @@ impl SeamModel {
     /// Dense non-MoE models only. Returns `(logits [tokens.len()*vocab], h [tokens.len()*n_embd])`.
     pub fn verify_logits_and_h_cpu(&self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
         crate::seam::verify_rows_cpu_with_h(
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2249,135 +1605,14 @@ impl SeamModel {
         )
     }
 
-    /// Tokenize `text` for perplexity scoring the way `llama-perplexity` does: the model's BOS is
-    /// prepended when the GGUF asks for one (`tokenizer.ggml.add_bos_token`).
-    pub fn perplexity_tokens(&self, text: &str) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
-        if let Some(bos) = perplexity_bos(self.weights.metadata()) {
-            ids.push(bos);
-        }
-        ids.extend(self.encode(text)?);
-        Ok(ids)
-    }
-
-    /// Score consecutive windows' second halves, replacing the first token only for BOS models.
-    pub fn perplexity(
-        &self,
-        tokens: &[u32],
-        n_ctx: usize,
-        max_chunks: Option<usize>,
-        cpu: bool,
-        mut on_chunk: impl FnMut(usize, usize, f64),
-    ) -> Result<PplReport> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
-        use rayon::prelude::*;
-        if n_ctx < 4 {
-            return Err(anyhow!("perplexity: context must be at least 4 tokens"));
-        }
-        let mut n_chunks = tokens.len() / n_ctx;
-        if let Some(cap) = max_chunks {
-            n_chunks = n_chunks.min(cap);
-        }
-        if n_chunks == 0 {
-            return Err(anyhow!(
-                "perplexity: {} tokens is fewer than one {n_ctx}-token window",
-                tokens.len()
-            ));
-        }
-        const PIECE_ROWS: usize = 128;
-        let vocab = self.cfg.vocab;
-        let first = n_ctx / 2;
-        let want_ctx = n_ctx + 1;
-        let vk = if cpu {
-            None
-        } else {
-            Some(
-                infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
-                    .map_err(|e| anyhow!("vulkan init: {e}"))?,
-            )
-        };
-        let cpu_be = CpuBackend::new_with(self.ecfg.clone());
-        let cpu_bind = crate::seam::cpu_upload_bind(&cpu_be);
-        let vk_bind = match &vk {
-            Some(vk) => Some(crate::seam::vulkan_moe_binder(
-                vk,
-                &*self.weights,
-                &self.cfg,
-                &self.ecfg,
-                true,
-                want_ctx,
-            )?),
-            None => None,
-        };
-        let (be, bind): (&dyn Backend, &crate::seam::BindWeight<'_>) = match (&vk, &vk_bind) {
-            (Some(vk), Some(b)) => (vk, &**b),
-            _ => (&cpu_be, &*cpu_bind),
-        };
-        let mut state: Option<crate::seam::SeamKv> = None;
-        let mut report = PplReport::default();
-        let bos = perplexity_bos(self.weights.metadata()).filter(|&bos| tokens[0] == bos);
-        for chunk in 0..n_chunks {
-            let window = perplexity_window(tokens, chunk, n_ctx, bos);
-            if let Some(st) = state.as_mut() {
-                st.reset();
-            }
-            let mut end = 0;
-            while end < n_ctx - 1 {
-                let start = end;
-                end = (end + PIECE_ROWS).min(n_ctx - 1);
-                let logits = crate::seam::window_logits_rows(
-                    be,
-                    bind,
-                    &*self.weights,
-                    &self.cfg,
-                    &self.ecfg,
-                    self.embd(),
-                    self.per_layer_embd.as_ref(),
-                    &window[..end],
-                    &mut state,
-                    want_ctx,
-                )?;
-                let rows = end - start;
-                if logits.len() != rows * vocab {
-                    return Err(anyhow!(
-                        "perplexity: expected {rows}x{vocab} logits, got {}",
-                        logits.len()
-                    ));
-                }
-                let scored: Vec<f64> = (start.max(first)..end)
-                    .into_par_iter()
-                    .map(|j| {
-                        let row = &logits[(j - start) * vocab..(j - start + 1) * vocab];
-                        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-                        let lse = row
-                            .iter()
-                            .map(|&x| infr_core::math::exp((x as f64 - max) as f32) as f64)
-                            .sum::<f64>();
-                        let lse = infr_core::math::ln(lse as f32) as f64;
-                        lse + max - row[window[j + 1] as usize] as f64
-                    })
-                    .collect();
-                for nll in scored {
-                    report.nll_sum += nll;
-                    report.nll_sq += nll * nll;
-                    report.count += 1;
-                }
-            }
-            report.chunks = chunk + 1;
-            on_chunk(chunk + 1, n_chunks, report.ppl());
-        }
-        Ok(report)
-    }
-
     /// [`prefill_logits_cpu`](Self::prefill_logits_cpu)'s Vulkan twin, for the CPU/Vulkan
     /// cross-backend parity check.
     pub fn prefill_logits_vulkan(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
         crate::seam::verify_dense_vulkan(
             &vk,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2394,7 +1629,7 @@ impl SeamModel {
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
         crate::seam::verify_rows_vulkan(
             &vk,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2454,7 +1689,7 @@ impl SeamModel {
         edit(&mut ec);
         let ec = std::sync::Arc::new(ec);
         let (g, c, embd, ple) = (
-            self.gguf(),
+            &self.gguf,
             &self.cfg,
             self.embd(),
             self.per_layer_embd.as_ref(),
@@ -2498,7 +1733,7 @@ impl SeamModel {
         let mut ec = (*self.ecfg).clone();
         edit(&mut ec);
         crate::seam::greedy_tail_vulkan(
-            self.gguf(),
+            &self.gguf,
             &self.cfg,
             &std::sync::Arc::new(ec),
             self.embd(),
@@ -2537,14 +1772,16 @@ impl SeamModel {
         &self,
         max_ctx: usize,
     ) -> Result<DiffusionGemmaVulkanSession> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
         Ok(DiffusionGemmaVulkanSession {
-            be: vk,
             state: None,
             max_ctx,
-            pins: std::sync::Arc::new(crate::seam::PlacementPins::default()),
+            pins: std::sync::Arc::new(crate::seam::PlacementPins::for_model(
+                &vk.capabilities(),
+                &self.cfg,
+            )),
+            be: vk,
         })
     }
 
@@ -2557,7 +1794,6 @@ impl SeamModel {
         &self,
         max_ctx: usize,
     ) -> Result<DiffusionGemmaMetalSession> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let mtl = infr_metal::MetalBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("metal init: {e}"))?;
         Ok(DiffusionGemmaMetalSession {
@@ -2600,7 +1836,7 @@ impl SeamModel {
         let (_, stats) = self.with_cpu(|res| {
             crate::seam::generate_dense_cpu(
                 res,
-                &*self.weights,
+                &self.gguf,
                 &self.cfg,
                 &self.ecfg,
                 self.embd(),
@@ -2621,13 +1857,12 @@ impl SeamModel {
     /// compiled + executed by `VulkanBackend`; greedy tokens are detokenized. Same graph, two
     /// backends — this is the end-to-end dense CPU↔GPU parity path.
     pub fn generate_dense_vulkan(&self, prompt: &str, max_new: usize) -> Result<String> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let prompt_tokens: Vec<u32> = self.encode(prompt)?;
         let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan(
             &vk,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2655,12 +1890,11 @@ impl SeamModel {
         max_new: usize,
         on_id: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan(
             &vk,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2682,11 +1916,10 @@ impl SeamModel {
         prompt: &str,
         max_new: usize,
     ) -> Result<String> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let prompt_tokens: Vec<u32> = self.encode(prompt)?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan_pipeline(
             devices,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2709,10 +1942,9 @@ impl SeamModel {
         max_new: usize,
         on_id: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan_pipeline(
             devices,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2735,11 +1967,10 @@ impl SeamModel {
         prompt: &str,
         max_new: usize,
     ) -> Result<String> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let prompt_tokens: Vec<u32> = self.encode(prompt)?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan_tp(
             devices,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2762,10 +1993,9 @@ impl SeamModel {
         max_new: usize,
         on_id: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan_tp(
             devices,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2788,11 +2018,10 @@ impl SeamModel {
         prompt: &str,
         max_new: usize,
     ) -> Result<String> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let prompt_tokens: Vec<u32> = self.encode(prompt)?;
         let (generated, _stats) = crate::seam::generate_moe_vulkan_ep(
             devices,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2815,10 +2044,9 @@ impl SeamModel {
         max_new: usize,
         on_id: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let (generated, _stats) = crate::seam::generate_moe_vulkan_ep(
             devices,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -2846,9 +2074,10 @@ impl SeamModel {
         pg: Option<(usize, usize)>,
         reps: usize,
     ) -> Result<(Vec<f64>, BenchPlacement)> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
+        // One scope over every rep: they share one session, sized against these pins.
+        let _scope = crate::seam::enter_model_scope(&vk, &self.cfg);
         let (p_eff, g_eff) = pg.unwrap_or((n_prompt, n_gen));
         // +16: the untimed warmup runs an 8-prompt + 2-gen turn through the SAME session, so the
         // KV must fit it even when the measured shape is tiny (pp2 with +8 sized the cache to 10
@@ -2866,7 +2095,7 @@ impl SeamModel {
             let req = workload.decode_req(prompt.len(), gen, vocab);
             let (_, stats) = crate::seam::generate_dense_vulkan_session(
                 &vk,
-                &*self.weights,
+                &self.gguf,
                 &self.cfg,
                 &self.ecfg,
                 self.embd(),
@@ -2877,9 +2106,6 @@ impl SeamModel {
                 state,
                 want,
                 None, // constraint
-                None, // req: bench is a sole sequence — env sampling, no gate
-                None, // paged_blocks
-                1,    // slot_copies
                 // A sole sequence: env sampling, no gate; only the decode feed.
                 req.as_ref(),
             )?;
@@ -2975,8 +2201,6 @@ impl SeamModel {
             samples.push(one_rep(&mut state)?);
         }
         // Read the placement AFTER the reps: the pins are set by the binder on the first load, and
-        // the submit cap can only have moved during the runs. `bench_vulkan` holds no
-        // `PlacementScope`, so these read the process-wide fallback pins this session wrote.
         // the submit cap can only have moved during the runs. These read the scope entered above
         // (or the caller's), the one this session's placement wrote.
         let expert_layers = crate::seam::moe_expert_layers(&self.gguf, &self.cfg);
@@ -3002,7 +2226,6 @@ impl SeamModel {
     /// later calls prefill only the un-cached suffix.
     #[cfg(target_os = "macos")]
     pub fn metal_session(&self, max_ctx: usize) -> Result<DenseMetalSession> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let mtl = infr_metal::MetalBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("metal init: {e}"))?;
         Ok(DenseMetalSession {
@@ -3050,7 +2273,7 @@ impl SeamModel {
         let budget = reply_budget(max_new, session.max_ctx, prompt_tokens.len());
         let (_generated, mut stats) = crate::seam::generate_dense_metal_session(
             &session.be,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &session.cfg,
             self.embd(),
@@ -3079,7 +2302,6 @@ impl SeamModel {
         req: Option<&crate::sampling::RequestCtx>,
         mut on_piece: impl FnMut(&str),
     ) -> Result<crate::GenStats> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
         let prompt_tokens: Vec<u32> = self.encode(prompt)?;
         let mtl = infr_metal::MetalBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("metal init: {e}"))?;
@@ -3087,7 +2309,7 @@ impl SeamModel {
         let mut printed = crate::StreamOffsets::default();
         let (_generated, stats) = crate::seam::generate_dense_metal(
             &mtl,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -3122,8 +2344,6 @@ impl SeamModel {
         k: usize,
         mut on_piece: impl FnMut(&str),
     ) -> Result<crate::GenStats> {
-        crate::qwen4_exp::ensure_forward_supported(&self.cfg)?;
-        crate::qwen4_exp::ensure_forward_supported(&draft.cfg)?;
         let sampler = crate::sampling::Sampler::from_cfg(&self.ecfg.sampling);
         if sampler.temp > 0.0 {
             return Err(anyhow!(
@@ -3167,7 +2387,7 @@ impl SeamModel {
         let mut printed = crate::StreamOffsets::default();
         let (first, _stats) = crate::seam::generate_dense_metal_session(
             &session.be,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &session.cfg,
             self.embd(),
@@ -3222,7 +2442,7 @@ impl SeamModel {
             let td = std::time::Instant::now();
             let (cand, _) = crate::seam::generate_dense_metal_session(
                 &draft_session.be,
-                draft.weights(),
+                &draft.gguf,
                 &draft.cfg,
                 &draft_session.cfg,
                 draft.embd(),
@@ -3250,7 +2470,7 @@ impl SeamModel {
             let tv = std::time::Instant::now();
             let (logits, vstats) = crate::seam::verify_dense_metal2(
                 &session.be,
-                &*self.weights,
+                &self.gguf,
                 &self.cfg,
                 &session.cfg,
                 self.embd(),
@@ -3347,7 +2567,7 @@ impl SeamModel {
         let _profile_guard = (!profile).then(|| session.be.suppress_profiling());
         let (_, stats) = crate::seam::generate_dense_metal_session(
             &session.be,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &session.cfg,
             self.embd(),
@@ -3367,14 +2587,8 @@ impl SeamModel {
     /// Qwen, … — answers coherently). Errors if the GGUF has no `tokenizer.chat_template` or it fails
     /// to render — infr only supports models that ship one (no fabricated-ChatML fallback).
     pub fn render_chat(&self, user: &str) -> Result<String> {
-        render_chat_user(
-            &*self.weights,
-            &self.tokenizer,
-            self.cfg.eos,
-            user,
-            &self.ecfg,
-        )
-        .ok_or_else(no_template_err)
+        render_chat_user(&self.gguf, &self.tokenizer, self.cfg.eos, user, &self.ecfg)
+            .ok_or_else(no_template_err)
     }
 
     /// Render a multi-turn conversation `(role, content)` through the model's OWN embedded chat
@@ -3383,7 +2597,7 @@ impl SeamModel {
     /// [`render_chat`](Self::render_chat), generalized past a single user turn.
     pub fn render_chat_messages(&self, messages: &[(&str, &str)]) -> Result<String> {
         render_chat_jinja(
-            &*self.weights,
+            &self.gguf,
             &self.tokenizer,
             self.cfg.eos,
             messages,
@@ -3424,7 +2638,7 @@ impl SeamModel {
         let (_generated, stats) = self.with_cpu(|res| {
             crate::seam::generate_dense_cpu_mode(
                 res,
-                &*self.weights,
+                &self.gguf,
                 &self.cfg,
                 &self.ecfg,
                 self.embd(),
@@ -3461,12 +2675,12 @@ impl SeamModel {
         let mut res = crate::seam::CpuResident::open(
             infr_cpu::CpuBackend::reference_with(self.ecfg.clone()),
             &self.ecfg,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
         )?;
         let (_generated, stats) = crate::seam::generate_dense_cpu_mode(
             &mut res,
-            &*self.weights,
+            &self.gguf,
             &self.cfg,
             &self.ecfg,
             self.embd(),
@@ -3493,7 +2707,7 @@ impl SeamModel {
         let (generated, _stats) = self.with_cpu(|res| {
             crate::seam::generate_dense_cpu(
                 res,
-                &*self.weights,
+                &self.gguf,
                 &self.cfg,
                 &self.ecfg,
                 self.embd(),
@@ -3550,7 +2764,7 @@ impl DiffusionGemmaCpuSession {
         crate::seam::generate_dense_backend(
             &self.be,
             &*bind,
-            &*model.weights,
+            &model.gguf,
             &model.cfg,
             &model.ecfg,
             model.embd(),
@@ -3567,8 +2781,6 @@ impl DiffusionGemmaCpuSession {
             None,
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )?;
         Ok(())
     }
@@ -3593,7 +2805,7 @@ impl DiffusionGemmaCpuSession {
         crate::seam::generate_dense_backend(
             &self.be,
             &*bind,
-            &*model.weights,
+            &model.gguf,
             &model.cfg,
             &model.ecfg,
             model.embd(),
@@ -3618,8 +2830,6 @@ impl DiffusionGemmaCpuSession {
                 reduced: &mut reduced,
             }),
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )?;
         Ok(out_logits)
     }
@@ -3636,7 +2846,7 @@ impl DiffusionGemmaVulkanSession {
         let _scope = crate::seam::PlacementScope::enter(self.pins.clone());
         let bind = crate::seam::vulkan_moe_binder(
             &self.be,
-            &*model.weights,
+            &model.gguf,
             &model.cfg,
             &model.ecfg,
             self.state.is_none(),
@@ -3645,7 +2855,7 @@ impl DiffusionGemmaVulkanSession {
         crate::seam::generate_dense_backend(
             &self.be,
             &*bind,
-            &*model.weights,
+            &model.gguf,
             &model.cfg,
             &model.ecfg,
             model.embd(),
@@ -3662,8 +2872,6 @@ impl DiffusionGemmaVulkanSession {
             None,
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )?;
         // Once per prefill (a denoise step would print per step — far too noisy).
         self.be.print_moe_pager_stats();
@@ -3698,7 +2906,7 @@ impl DiffusionGemmaVulkanSession {
         // make the same placement decision prefill would have.
         let bind = crate::seam::vulkan_moe_binder(
             &self.be,
-            &*model.weights,
+            &model.gguf,
             &model.cfg,
             &model.ecfg,
             self.state.is_none(),
@@ -3707,7 +2915,7 @@ impl DiffusionGemmaVulkanSession {
         crate::seam::generate_dense_backend(
             &self.be,
             &*bind,
-            &*model.weights,
+            &model.gguf,
             &model.cfg,
             &model.ecfg,
             model.embd(),
@@ -3732,8 +2940,6 @@ impl DiffusionGemmaVulkanSession {
                 reduced: &mut reduced,
             }),
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )?;
         Ok(match reduced {
             Some(r) => crate::seam::DenoiseOutcome::Reduced(r),
@@ -3758,7 +2964,7 @@ impl DiffusionGemmaMetalSession {
         crate::seam::generate_dense_backend(
             &self.be,
             &*bind,
-            &*model.weights,
+            &model.gguf,
             &model.cfg,
             &model.ecfg,
             model.embd(),
@@ -3775,8 +2981,6 @@ impl DiffusionGemmaMetalSession {
             None,
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )?;
         Ok(())
     }
@@ -3795,7 +2999,7 @@ impl DiffusionGemmaMetalSession {
         crate::seam::generate_dense_backend(
             &self.be,
             &*bind,
-            &*model.weights,
+            &model.gguf,
             &model.cfg,
             &model.ecfg,
             model.embd(),
@@ -3820,8 +3024,6 @@ impl DiffusionGemmaMetalSession {
                 reduced: &mut reduced,
             }),
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )?;
         Ok(out_logits)
     }
@@ -3969,9 +3171,9 @@ fn warn_ctx_cap(cfg: &Config, ecfg: &crate::EngineConfig) {
             format!("{w} {ctx}")
         });
         tracing::warn!(
-            "ctx cap: {what} -> at most {limit} tokens: past that this model's reference changes \
-             its attention (a position-dependent temperature; on llama4 also chunking) in a way \
-             infr does not implement"
+            "ctx cap: {what} -> at most {limit} tokens: past that llama4's reference chunks its \
+             attention and scales its NoPE layers' queries by a position-dependent temperature, \
+             neither of which infr applies to llama4 yet"
         );
     }
 }
@@ -4072,82 +3274,6 @@ mod reply_budget_tests {
         assert!(100 + capped < 512);
         assert_eq!(reply_budget(2048, 512, 511), 0);
         assert_eq!(reply_budget(2048, 512, 600), 0);
-    }
-}
-
-fn perplexity_bos(md: &infr_core::loader::Metadata) -> Option<u32> {
-    special_bos(md)
-}
-
-/// The BOS a GGUF asks a generic (non-chat) tokenizer to add: `tokenizer.ggml.add_bos_token`,
-/// defaulting to true for the SentencePiece (`tokenizer.ggml.model == "llama"`) family — the same
-/// rule llama.cpp's vocabulary applies. `None` when the file has no BOS or forbids adding it.
-fn special_bos(md: &infr_core::loader::Metadata) -> Option<u32> {
-    use infr_core::loader::MetaValue;
-    let add = match md.get("tokenizer.ggml.add_bos_token") {
-        Some(MetaValue::Bool(b)) => *b,
-        _ => md.str("tokenizer.ggml.model") == Some("llama"),
-    };
-    add.then(|| {
-        md.u64("tokenizer.ggml.bos_token_id")
-            .and_then(|n| u32::try_from(n).ok())
-    })
-    .flatten()
-}
-
-/// The EOS half of [`special_bos`]: `tokenizer.ggml.add_eos_token`, defaulting to false (llama.cpp
-/// adds an EOS only when the file says so).
-fn special_eos(md: &infr_core::loader::Metadata) -> Option<u32> {
-    use infr_core::loader::MetaValue;
-    let add = matches!(
-        md.get("tokenizer.ggml.add_eos_token"),
-        Some(MetaValue::Bool(true))
-    );
-    add.then(|| {
-        md.u64("tokenizer.ggml.eos_token_id")
-            .and_then(|n| u32::try_from(n).ok())
-    })
-    .flatten()
-}
-
-fn perplexity_window(tokens: &[u32], chunk: usize, n_ctx: usize, bos: Option<u32>) -> Vec<u32> {
-    let mut window = tokens[chunk * n_ctx..(chunk + 1) * n_ctx].to_vec();
-    if let Some(bos) = bos {
-        window[0] = bos;
-    }
-    window
-}
-
-#[cfg(test)]
-mod perplexity_window_tests {
-    use super::*;
-
-    #[test]
-    fn no_bos_preserves_later_windows_first_tokens() {
-        let tokens = [11, 12, 13, 14, 21, 22, 23, 24];
-        assert_eq!(perplexity_window(&tokens, 1, 4, None), [21, 22, 23, 24]);
-        assert_eq!(perplexity_window(&tokens, 0, 4, None), [11, 12, 13, 14]);
-    }
-
-    #[test]
-    fn bos_models_replace_only_the_windows_prefix() {
-        let tokens = [1, 12, 13, 14, 21, 22, 23, 24];
-        assert_eq!(perplexity_window(&tokens, 1, 4, Some(1)), [1, 22, 23, 24]);
-        let mut md = infr_core::loader::Metadata::default();
-        md.kv.insert(
-            "tokenizer.ggml.bos_token_id".into(),
-            infr_core::loader::MetaValue::U64(1),
-        );
-        md.kv.insert(
-            "tokenizer.ggml.add_bos_token".into(),
-            infr_core::loader::MetaValue::Bool(false),
-        );
-        assert_eq!(perplexity_bos(&md), None);
-        md.kv.insert(
-            "tokenizer.ggml.add_bos_token".into(),
-            infr_core::loader::MetaValue::Bool(true),
-        );
-        assert_eq!(perplexity_bos(&md), Some(1));
     }
 }
 
@@ -4342,15 +3468,19 @@ mod pick_continuation_tests {
 }
 
 #[cfg(test)]
+mod vram_limit_tests;
+
+#[cfg(test)]
 mod explicit_ctx_q8_tests {
-    use super::explicit_ctx_q8_fit;
+    use super::explicit_ctx_rung;
+    use crate::seam::CtxRung::{Serve, ServeQ8, Spill};
 
     /// The B12 rung: an explicit window f16 cannot hold gets q8_0 when q8_0 holds all of it.
     #[test]
     fn q8_serves_a_window_f16_cannot() {
         assert_eq!(
-            explicit_ctx_q8_fit(8000, 1, 5000, true, || Some(9000)),
-            Some(9000)
+            explicit_ctx_rung(8000, 1, false, 5000, true, || Some(9000)),
+            ServeQ8(8000)
         );
     }
 
@@ -4358,7 +3488,10 @@ mod explicit_ctx_q8_tests {
     #[test]
     fn a_fitting_window_stays_f16() {
         let probe = || panic!("the q8 fit must not be computed when f16 fits");
-        assert_eq!(explicit_ctx_q8_fit(5000, 1, 5000, true, probe), None);
+        assert_eq!(
+            explicit_ctx_rung(5000, 1, false, 5000, true, probe),
+            Serve(5000)
+        );
     }
 
     /// q8_0 that still falls short is not a rescue: the window stays as asked, f16, and meets the
@@ -4366,29 +3499,58 @@ mod explicit_ctx_q8_tests {
     #[test]
     fn no_partial_or_forbidden_rescue() {
         assert_eq!(
-            explicit_ctx_q8_fit(8000, 1, 5000, true, || Some(7999)),
-            None
+            explicit_ctx_rung(8000, 1, false, 5000, true, || Some(7999)),
+            Serve(8000)
         );
-        assert_eq!(explicit_ctx_q8_fit(8000, 1, 5000, true, || None), None);
+        assert_eq!(
+            explicit_ctx_rung(8000, 1, false, 5000, true, || None),
+            Serve(8000)
+        );
         let probe = || panic!("a forbidden q8 rung must not run the fit");
-        assert_eq!(explicit_ctx_q8_fit(8000, 1, 5000, false, probe), None);
+        assert_eq!(
+            explicit_ctx_rung(8000, 1, false, 5000, false, probe),
+            Serve(8000)
+        );
     }
 
     /// Each `--parallel` slot owns a full cache, so the demand is the window times the slots.
     #[test]
     fn every_slot_owns_a_cache() {
         assert_eq!(
-            explicit_ctx_q8_fit(4000, 2, 6000, true, || Some(9000)),
-            Some(9000)
+            explicit_ctx_rung(4000, 2, false, 6000, true, || Some(9000)),
+            ServeQ8(4000)
         );
         assert_eq!(
-            explicit_ctx_q8_fit(4000, 3, 6000, true, || Some(9000)),
-            None
+            explicit_ctx_rung(4000, 3, false, 6000, true, || Some(9000)),
+            Serve(4000)
         );
         assert_eq!(
-            explicit_ctx_q8_fit(4000, 1, 6000, true, || Some(9000)),
-            None,
+            explicit_ctx_rung(4000, 1, false, 6000, true, || Some(9000)),
+            Serve(4000),
             "f16 fits one"
+        );
+    }
+
+    /// Under `kv.overflow` a window neither format holds is kept, spilled, never cut; q8_0 still
+    /// comes first, and a window that fits does not spill.
+    #[test]
+    fn overflow_spills_only_what_neither_format_holds() {
+        assert_eq!(
+            explicit_ctx_rung(8000, 1, true, 5000, true, || Some(7999)),
+            Spill(8000)
+        );
+        assert_eq!(
+            explicit_ctx_rung(8000, 1, true, 5000, true, || Some(9000)),
+            ServeQ8(8000)
+        );
+        assert_eq!(
+            explicit_ctx_rung(4000, 2, true, 6000, true, || Some(7000)),
+            Spill(4000)
+        );
+        let probe = || panic!("the q8 fit must not be computed when f16 fits");
+        assert_eq!(
+            explicit_ctx_rung(5000, 1, true, 5000, true, probe),
+            Serve(5000)
         );
     }
 }

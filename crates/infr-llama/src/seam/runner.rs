@@ -19,6 +19,7 @@ use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage};
 use infr_core::graph::{Activation, AttnMask, Graph, HyperGates, Op};
 use infr_core::tensor::{DType, TensorDesc, TensorId};
 use infr_core::WeightSource;
+use infr_gguf::Gguf;
 
 /// Combined gate+up FFN upload decision (one GEMV/GEMM + GatedActFused instead of two Linears +
 /// GatedAct). Requires the backend to opt in (`Capabilities::combined_gu` — Vulkan; the CPU keeps
@@ -30,7 +31,7 @@ use infr_core::WeightSource;
 /// `c.moe.is_none()`: a pure MoE arch has no `ffn_gate.weight` at all, so the `.all()` is false
 /// for it regardless; see the original comment block at the call site for the DiffusionGemma
 /// rationale.
-pub(crate) fn fuse_gu_decision(combined_gu: bool, g: &dyn WeightSource, c: &Config) -> bool {
+pub(crate) fn fuse_gu_decision(combined_gu: bool, g: &Gguf, c: &Config) -> bool {
     combined_gu
         && (0..c.n_layer).all(|l| {
             let dt = |s: &str| {
@@ -49,7 +50,7 @@ pub(crate) fn fuse_gu_decision(combined_gu: bool, g: &dyn WeightSource, c: &Conf
 /// for A/B. Shared with the seam's dense-streaming plan — see [`fuse_gu_decision`].
 pub(crate) fn fuse_qkv_decision(
     combined_gu: bool,
-    g: &dyn WeightSource,
+    g: &Gguf,
     c: &Config,
     ec: &EngineConfig,
 ) -> bool {
@@ -73,42 +74,13 @@ pub(crate) fn fuse_qkv_decision(
         })
 }
 
-/// Some Qwen3.5 GGUFs store the time-step bias without the `.bias` suffix.
-fn qwen35_gguf_tensor_name<'a>(g: &dyn WeightSource, c: &Config, name: &'a str) -> &'a str {
-    if !c.qwen35
-        || g.as_any().downcast_ref::<infr_gguf::Gguf>().is_none()
-        || g.tensors().iter().any(|tensor| tensor.name == name)
-    {
-        return name;
-    }
-    let Some(legacy) = name
-        .strip_suffix(".bias")
-        .filter(|name| name.ends_with(".ssm_dt"))
-    else {
-        return name;
-    };
-    if g.tensors().iter().any(|tensor| tensor.name == legacy) {
-        legacy
-    } else {
-        name
-    }
-}
-
 /// Range-check externally-supplied token ids against the vocabulary BEFORE they index the
 /// embedding table (`tok as usize * n_embd`). An out-of-vocab id would otherwise slice the table
 /// out of bounds and panic; surface a clean error instead. Only caller-supplied ids (prompt,
 /// denoise canvas) can be arbitrary — generated ids are always sampling/grammar-bounded to
 /// `< vocab`, so the decode loop never needs this.
-///
-/// Image placeholder ids ({`\u{2265}` [`crate::media::MEDIA_ID_BASE`]}) are legal despite being far
-/// above the vocabulary: they never reach the table. `TokenEmbd::prompt_rows` swaps the vision
-/// rows in, the per-layer gather maps them to pad id 0, and a chunk carrying them forces the
-/// host-embed path instead of the on-device gather.
 fn validate_token_ids(ids: &[u32], vocab: usize) -> AResult<()> {
-    if let Some(&bad) = ids
-        .iter()
-        .find(|&&t| t as usize >= vocab && !crate::media::is_media_id(t))
-    {
+    if let Some(&bad) = ids.iter().find(|&&t| t as usize >= vocab) {
         return Err(anyhow!(
             "token id {bad} out of range for vocab size {vocab}"
         ));
@@ -171,16 +143,12 @@ fn bind_layer_io<'a>(
     n_layer: usize,
     rf_buf: &'a Option<(Box<dyn Buffer>, usize)>,
     yff_buf: &'a Option<(Box<dyn Buffer>, usize)>,
-    kbufs: &'a [std::sync::Arc<dyn Buffer>],
-    vbufs: &'a [std::sync::Arc<dyn Buffer>],
+    kbufs: &'a [Box<dyn Buffer>],
+    vbufs: &'a [Box<dyn Buffer>],
     cbufs: &'a [Vec<Box<dyn Buffer>>],
     step_bufs: &'a [Box<dyn Buffer>],
     wbufs: &'a [Box<dyn Buffer>],
-    page_table: Option<&'a dyn Buffer>,
 ) {
-    if let (Some(tid), Some(tb)) = (h.page_table, page_table) {
-        b.bind(tid, tb);
-    }
     if let (Some(rid), Some((rb, _))) = (h.rope_freqs, rf_buf) {
         b.bind(rid, rb.as_ref());
     }
@@ -211,7 +179,7 @@ fn bind_layer_io<'a>(
 /// is stashed in `SeamKv` and reused via `Arc` on warm calls / forks) instead of every request.
 fn session_stable(
     be: &dyn Backend,
-    g: &dyn WeightSource,
+    g: &Gguf,
     c: &Config,
     ec: &EngineConfig,
 ) -> AResult<SessionStable> {
@@ -227,6 +195,22 @@ fn session_stable(
                 .iter()
                 .any(|t| t.name == format!("blk.{l}.attn_v.weight"))
         })
+        .collect();
+    // gemma4 KV sharing: a layer past `n_layer_kv_from_start` reads an earlier layer's cache, and
+    // llama.cpp's `gemma4.cpp` loads its `attn_k`/`attn_k_norm` with `TENSOR_NOT_REQUIRED`
+    // (`attn_v` is optional on every layer, covered by `has_wv`). A layer that owns its KV always
+    // loads them, so a file missing one is still refused by name in `wload`.
+    let loads_kv_tensor = |l: usize, role: &str| {
+        c.has_own_kv(l)
+            || g.tensors()
+                .iter()
+                .any(|t| t.name == format!("blk.{l}.{role}"))
+    };
+    let has_wk: Vec<bool> = (0..c.n_layer)
+        .map(|l| loads_kv_tensor(l, "attn_k.weight"))
+        .collect();
+    let has_k_norm: Vec<bool> = (0..c.n_layer)
+        .map(|l| loads_kv_tensor(l, "attn_k_norm.weight"))
         .collect();
     // gemma4 per-layer output scale (`layer_output_scale.weight`, a single scalar multiplying the
     // layer output before the next layer). Read host-side; applied as an `Op::Scale`. diffusion-
@@ -372,6 +356,8 @@ fn session_stable(
     };
     Ok(SessionStable {
         has_wv,
+        has_wk,
+        has_k_norm,
         out_scale,
         dec_out_scale,
         rope_freqs,
@@ -382,14 +368,43 @@ fn session_stable(
     })
 }
 
+/// The gain a DeepSeek MLA model's query rotary columns take for its YaRN magnitude `m`
+/// ([`Config::mla_rope_magnitude`]): `m²`, which stands for the `m` ggml's rope puts on the query's
+/// and the key's rotary halves both. `None` when `m` is 1, where nothing is emitted and the graph is
+/// the one it always was.
+fn mla_q_rope_gain(c: &Config) -> Option<f32> {
+    let m = c.mla_rope_magnitude();
+    (m != 1.0).then_some(m * m)
+}
+
+/// The `Op::MulVec` rows that apply [`mla_q_rope_gain`]: 1 on a head's NOPE columns and `gain` on
+/// its rotary ones. First the MLA query head (`[nope | rope]`), then, on deepseek32, the lightning
+/// indexer's (`[rope | nope]`), whose query and key the reference ropes with the same magnitude.
+/// Uploaded in this order after the other synthetic weights, and declared in it by `build`.
+fn mla_q_rope_gain_rows(c: &Config, gain: f32) -> Vec<Vec<f32>> {
+    let row = |lead: usize, lead_gain: f32, tail: usize, tail_gain: f32| {
+        let mut v = vec![lead_gain; lead];
+        v.resize(lead + tail, tail_gain);
+        v
+    };
+    let mut rows = vec![row(c.head_k_mla, 1.0, c.qk_rope_dim, gain)];
+    if c.deepseek32 {
+        // A head no wider than the rope is refused by the indexer emit, by name.
+        rows.push(row(
+            c.qk_rope_dim,
+            gain,
+            c.indexer_head_size.saturating_sub(c.qk_rope_dim),
+            1.0,
+        ));
+    }
+    rows
+}
+
 /// Handles into one freshly-built decode graph that the driver re-binds each step.
 pub(super) struct DecodeHandles {
     hidden: TensorId,
     positions: TensorId,
     rope_freqs: Option<TensorId>, // rope frequency divisors (`Config::rope_freq_factors`)
-    // A paged session's page table (`kv.paged`): bound once per plan, read by every pooled layer's
-    // Attention through its cache's `pages` map. `None` for a linear slot.
-    page_table: Option<TensorId>,
     // DeepSeek V2+ YaRN per-pair frequency divisors (qk_rope_dim/2 floats): the graph Input the
     // driver binds `yff_buf` to (a per-step f32 Input like `rope_freqs`). `None` for non-yarn.
     yarn_ff: Option<TensorId>,
@@ -525,8 +540,8 @@ fn zero_unrewindable_state(
     c: &Config,
     max_ctx: usize,
     k_fmt: DType,
-    kbufs: &[std::sync::Arc<dyn Buffer>],
-    vbufs: &[std::sync::Arc<dyn Buffer>],
+    kbufs: &[Box<dyn Buffer>],
+    vbufs: &[Box<dyn Buffer>],
     cbufs: &[Vec<Box<dyn Buffer>>],
 ) -> AResult<()> {
     for l in 0..c.n_layer {
@@ -558,7 +573,7 @@ fn zero_unrewindable_state(
 pub(crate) fn generate_dense_backend(
     be: &dyn Backend,
     bind_weight: &BindWeight,
-    g: &dyn WeightSource,
+    g: &Gguf,
     cfg: &Config,
     ec: &EngineConfig,
     token_embd: TokenEmbd<'_>,
@@ -575,8 +590,6 @@ pub(crate) fn generate_dense_backend(
     h_out: Option<&mut Vec<f32>>,
     denoise_req: Option<DenoiseReq>,
     req: Option<&crate::sampling::RequestCtx>,
-    paged_blocks: Option<usize>,
-    slot_copies: usize,
 ) -> AResult<(Vec<u32>, GenStats)> {
     generate_dense_backend_bound(
         None,
@@ -601,8 +614,6 @@ pub(crate) fn generate_dense_backend(
         req,
         None, // prefill_logits
         None, // route
-        paged_blocks,
-        slot_copies,
     )
 }
 
@@ -655,7 +666,7 @@ pub(crate) fn generate_dense_backend_bound(
     prebound: Option<&BoundWeights>,
     be: &dyn Backend,
     bind_weight: &BindWeight,
-    g: &dyn WeightSource,
+    g: &Gguf,
     cfg: &Config,
     // The ENGINE configuration this whole forward reads its knobs from — `kv.*`, `spec.*`,
     // `sampling.*`, `device.ubatch*`, `kernels.{qkv_fuse,gated_rmsnorm}` and the `prof.*`
@@ -722,17 +733,8 @@ pub(crate) fn generate_dense_backend_bound(
     // selection instead of their own. `None` everywhere but that harness: no op, no input, no
     // buffer, no download.
     mut route: Option<&mut RouteTap>,
-    // Physical pages the `kv.paged` cold init allocates (zero page included); `None` for a
-    // linear slot.
-    paged_blocks: Option<usize>,
-    // KV copies this engine will hold; slot 0 allocates one here, forks allocate the rest.
-    slot_copies: usize,
 ) -> AResult<(Vec<u32>, GenStats)> {
     let c = cfg;
-    // Qwen4-Exp must never silently take the qwen35 forward: that would ignore its HC
-    // residual streams, n-gram embeddings, indexed mask and different GDN output gate.
-    // Refuse before session derivation, binding weights, or allocating recurrent/KV state.
-    crate::qwen4_exp::ensure_forward_supported(c)?;
     let route_ask = route.as_deref().map(|t| RouteAsk {
         forced: t.forced.is_some(),
         scores: t.scores,
@@ -785,8 +787,6 @@ pub(crate) fn generate_dense_backend_bound(
     // gemma4 E2B (gemma3n): per-layer input embeddings + KV-layer sharing.
     let e2b = c.n_embd_per_layer > 0;
     let npl = c.n_embd_per_layer;
-    // Width of the LM head's output: `vocab` for a decoder, `n_embd_out` for an embedding model.
-    let head = c.head_rows();
 
     // Session-stable derivations (per-layer tensor scans + real dequants, all pure in
     // `(caps, g, c, env)`): computed ONCE at cold init, stashed in `SeamKv`, and reused via `Arc`
@@ -801,6 +801,8 @@ pub(crate) fn generate_dense_backend_bound(
     // Local views into the session-stable derivations (the code below reads these under their
     // original names; `rope_freqs` is read directly as `stable.rope_freqs` at its two sites).
     let has_wv = &stable.has_wv;
+    let has_wk = &stable.has_wk;
+    let has_k_norm = &stable.has_k_norm;
     let out_scale = &stable.out_scale;
     let dec_out_scale = &stable.dec_out_scale;
     let fuse_gu = stable.fuse_gu;
@@ -825,8 +827,7 @@ pub(crate) fn generate_dense_backend_bound(
     // reuse the already-uploaded lm_head buffer (same tensor); untied models upload token_embd
     // once more (extra VRAM = its on-disk size). INFR_NO_GPU_EMBED forces the host path (A/B).
     let untied_lm = g.tensors().iter().any(|t| t.name == "output.weight");
-    let gpu_embed = g.tensor_rows("token_embd.weight", &[])?.is_none()
-        && caps.embed_gather
+    let gpu_embed = caps.embed_gather
         && c.n_embd.is_multiple_of(32)
         && g.tensors()
             .iter()
@@ -842,24 +843,13 @@ pub(crate) fn generate_dense_backend_bound(
     // Op::EmbedGather, table = per_layer_token_embd, scale = sqrt(npl)) — the last host-side
     // per-token gather. Costs the quantized table's on-disk size in VRAM (uploaded once);
     // unlocks the chained decode for E2B (its host ipl gather was the stale-rows blocker).
-    // The per-layer TOKEN table gemma4 E2B gathers from. EmbeddingGemma 2 has the same per-layer
-    // inputs (`n_embd_per_layer`) but no table at all — its PLE is the model-level projection
-    // alone — so every gather/upload below gates on the table, not on the width.
-    let ple_table = e2b
-        && g.tensors()
-            .iter()
-            .any(|t| t.name == "per_layer_token_embd.weight");
     let gpu_ple = gpu_embed
-        && ple_table
+        && e2b
         && (c.n_layer * npl).is_multiple_of(32)
         && g.tensors()
             .iter()
             .find(|t| t.name == "per_layer_token_embd.weight")
             .is_some_and(|t| infr_vulkan::linear::embed_gather_supported(t.dtype));
-
-    // Vision rows this request injects (`infr_llama::media`): a prompt position the model receives
-    // as an already-projected image row instead of a token embedding.
-    let media = crate::media::current_override();
 
     // KV cache dtype, chosen PER-SIDE (K and V independent, like llama's --cache-type-k /
     // --cache-type-v). The graph decl carries the dtype and the config is stable for the process,
@@ -927,7 +917,6 @@ pub(crate) fn generate_dense_backend_bound(
             //    order MUST equal the `g.weight()` order in `build` below. ──────────────────────────────────
             let mut wbufs: Vec<Box<dyn Buffer>> = Vec::new();
             let mut wspecs: Vec<(DType, usize)> = Vec::new();
-            let mut exl3_specs = std::collections::HashMap::new();
             let mut layer_has_epb = vec![false; c.n_layer];
             // Load one weight (zero-copy mmap slice — no alloc, no memcpy) or CONCATENATE several into
             // one owned buffer (the combined gate+up upload; same dtype, row-major concat of [nff, ne]
@@ -974,95 +963,13 @@ pub(crate) fn generate_dense_backend_bound(
                 out
             };
             let mut wload = |names: &[&str]| -> AResult<()> {
-                anyhow::ensure!(!names.is_empty(), "weight load requires a tensor name");
-                // A native EXL3 projection stays compressed: its trellis + two scales upload as-is
-                // and the spec rides beside the handle, so the kernels fold it on read.
-                if let Some(source) = g.as_any().downcast_ref::<crate::Exl3Source>() {
-                    if names.iter().any(|name| source.native_spec(name).is_some()) {
-                        anyhow::ensure!(
-                            names.len() == 1,
-                            "exl3: compressed projections cannot be concatenated"
-                        );
-                        let mut spec = source
-                            .native_spec(names[0])
-                            .expect("native projection checked");
-                        if let Some(heads) = qk_perm_heads(names[0]) {
-                            spec.output_layout = infr_core::Exl3OutputLayout::RopeInterleaved {
-                                heads: u32::try_from(heads)?,
-                                head_dim: u32::try_from(c.head_dim)?,
-                                rotary_dim: u32::try_from(c.rope_dim)?,
-                            };
-                        }
-                        spec.trellis_bytes()?;
-                        exl3_specs.insert(wspecs.len(), spec);
-                        for name in [
-                            names[0].to_owned(),
-                            format!("{}.suh", names[0]),
-                            format!("{}.svh", names[0]),
-                        ] {
-                            let i = g
-                                .tensors()
-                                .iter()
-                                .find(|info| info.name == name)
-                                .ok_or_else(|| anyhow!("exl3: missing native component {name}"))?;
-                            let numel = i.shape.iter().product();
-                            let bytes = g.tensor_bytes(&name)?.to_vec();
-                            let (buf, dt) =
-                                bind_weight(&name, WBytes::Owned(bytes), i.dtype, numel)?;
-                            anyhow::ensure!(
-                                dt == i.dtype,
-                                "exl3: native component dtype was converted"
-                            );
-                            wbufs.push(buf);
-                            wspecs.push((dt, numel));
-                        }
-                        return Ok(());
-                    }
-                }
-                // Bytes for a weight this seam OWNS a copy of, whichever source it came from. A
-                // non-native EXL3 fold is taken fresh instead of through the borrow cache, so a
-                // folded model does not stay resident beside its own trellis.
-                let own_bytes = |name: &str| -> AResult<Vec<u8>> {
-                    if let Some(ex) = g.as_any().downcast_ref::<crate::Exl3Source>() {
-                        if let Some(bytes) = ex.take_fold(name)? {
-                            return Ok(bytes);
-                        }
-                    }
-                    let source_name = qwen35_gguf_tensor_name(g, c, name);
-                    Ok(g.tensor_bytes(source_name)
-                        .map_err(|e| anyhow!("{e}"))?
-                        .to_vec())
-                };
-                // The same tensor as `own_bytes`, but a GGUF keeps its zero-copy mmap view: the
-                // CPU paged store and `PageReleaser` need the file range a view carries, and a
-                // binder that pages a weight never wants the bytes.
-                let view_or_owned = |name: &str| -> AResult<WBytes> {
-                    if let Some(ex) = g.as_any().downcast_ref::<crate::Exl3Source>() {
-                        if let Some(bytes) = ex.take_fold(name)? {
-                            return Ok(WBytes::Owned(bytes));
-                        }
-                    }
-                    let source_name = qwen35_gguf_tensor_name(g, c, name);
-                    match g.as_any().downcast_ref::<infr_gguf::Gguf>() {
-                        Some(gg) => Ok(WBytes::Mmap(
-                            gg.tensor_bytes_arc(source_name)
-                                .map_err(|e| anyhow!("{e}"))?,
-                        )),
-                        None => Ok(WBytes::Owned(
-                            g.tensor_bytes(source_name)
-                                .map_err(|e| anyhow!("{e}"))?
-                                .to_vec(),
-                        )),
-                    }
-                };
                 // Found AND the shape the graph will index it as: a mismatch is refused here, naming
                 // both shapes, rather than read out of bounds by the first forward pass.
                 let info = |name: &str| {
-                    let source_name = qwen35_gguf_tensor_name(g, c, name);
                     let t = g
                         .tensors()
                         .iter()
-                        .find(|t| t.name == source_name)
+                        .find(|t| t.name == name)
                         .cloned()
                         .ok_or_else(|| anyhow!("tensor not found: {name}"))?;
                     super::wshape::check_weight_shape(c, name, &t.shape)?;
@@ -1093,7 +1000,7 @@ pub(crate) fn generate_dense_backend_bound(
                             return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
                         }
                         numel += i.shape.iter().product::<usize>();
-                        let tb = own_bytes(name)?;
+                        let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
                         let f32v =
                             crate::dequant_block(DType::I2S, &tb).map_err(|e| anyhow!("{e}"))?;
                         let f16: Vec<u8> = f32v
@@ -1128,28 +1035,21 @@ pub(crate) fn generate_dense_backend_bound(
                             && (name.ends_with("attn_k_b.weight")
                                 || name.ends_with("attn_v_b.weight"))
                     {
-                        let tb = own_bytes(name)?;
+                        let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
                         let numel = i.shape.iter().product();
                         let f32v =
                             crate::dequant_block(i.dtype, &tb).map_err(|e| anyhow!("{e}"))?;
                         let bytes: Vec<u8> = f32v.iter().flat_map(|&x| x.to_le_bytes()).collect();
                         (WBytes::Owned(bytes), DType::F32, numel)
                     } else {
-                        let tb = view_or_owned(name)?;
+                        let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
                         let numel = i.shape.iter().product();
                         match qk_perm_heads(name) {
                             Some(heads) => {
                                 let rb = row_bytes(name, i.dtype);
-                                let cat = match &tb {
-                                    WBytes::Owned(v) => permute_rows(v, heads, rb),
-                                    WBytes::Mmap(t) => permute_rows(t, heads, rb),
-                                    WBytes::Concat(_) => {
-                                        unreachable!("a single tensor is no group")
-                                    }
-                                };
-                                (WBytes::Owned(cat), i.dtype, numel)
+                                (WBytes::Owned(permute_rows(&tb, heads, rb)), i.dtype, numel)
                             }
-                            None => (tb, i.dtype, numel),
+                            None => (WBytes::Mmap(tb), i.dtype, numel),
                         }
                     }
                 } else {
@@ -1171,47 +1071,24 @@ pub(crate) fn generate_dense_backend_bound(
                             return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
                         }
                         numel += i.shape.iter().product::<usize>();
+                        parts.push(g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?);
                         permuted |= qk_perm_heads(name).is_some();
                     }
-                    match g.as_any().downcast_ref::<infr_gguf::Gguf>() {
-                        // Only a GGUF source can hand over zero-copy mmap views; a non-mmap source
-                        // (EXL3) joins its group into one owned buffer instead.
-                        None => {
-                            let mut cat = Vec::new();
-                            for name in names {
-                                let tb = own_bytes(name)?;
-                                match qk_perm_heads(name) {
-                                    Some(heads) => cat.extend_from_slice(&permute_rows(
-                                        &tb,
-                                        heads,
-                                        row_bytes(name, dt),
-                                    )),
-                                    None => cat.extend_from_slice(&tb),
-                                }
-                            }
-                            (WBytes::Owned(cat), dt, numel)
-                        }
-                        Some(gg) => {
-                            for name in names {
-                                parts.push(gg.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?);
-                            }
-                            if !permuted {
-                                (WBytes::Concat(parts), dt, numel)
-                            } else {
-                                let mut cat = Vec::new();
-                                for (name, tb) in names.iter().zip(&parts) {
-                                    match qk_perm_heads(name) {
-                                        Some(heads) => cat.extend_from_slice(&permute_rows(
-                                            tb,
-                                            heads,
-                                            row_bytes(name, dt),
-                                        )),
-                                        None => cat.extend_from_slice(tb),
-                                    }
-                                }
-                                (WBytes::Owned(cat), dt, numel)
+                    if !permuted {
+                        (WBytes::Concat(parts), dt, numel)
+                    } else {
+                        let mut cat = Vec::new();
+                        for (name, tb) in names.iter().zip(&parts) {
+                            match qk_perm_heads(name) {
+                                Some(heads) => cat.extend_from_slice(&permute_rows(
+                                    tb,
+                                    heads,
+                                    row_bytes(name, dt),
+                                )),
+                                None => cat.extend_from_slice(tb),
                             }
                         }
+                        (WBytes::Owned(cat), dt, numel)
                     }
                 };
                 // bind_weight returns the EFFECTIVE dtype the buffer holds (the GPU binder may convert float
@@ -1233,9 +1110,6 @@ pub(crate) fn generate_dense_backend_bound(
                 // output projection, attention sinks, hyper-connections and up to two compressor blocks
                 // per layer. `false` for every other arch. See docs/deepseek.md § Stage 4.
                 let is_dsv4 = c.deepseek4;
-                // gemma4 E2B/E4B KV sharing: a shared layer has no `attn_k`/`attn_v`/`attn_k_norm`
-                // tensors and attends an earlier layer's cache instead (`Config::has_own_kv`).
-                let own_kv = c.has_own_kv(l);
                 wload(&[&p("attn_norm.weight")])?;
                 if is_mla {
                     // MLA: wq_a → q_a_norm → wq_b (or wq for lite), wkv_a_mqa, kv_a_norm, wk_b, wv_b, wo.
@@ -1345,11 +1219,11 @@ pub(crate) fn generate_dense_backend_bound(
                     ])?;
                 } else {
                     wload(&[&p("attn_q.weight")])?;
-                    if own_kv {
+                    if has_wk[l] {
                         wload(&[&p("attn_k.weight")])?;
-                        if has_wv[l] {
-                            wload(&[&p("attn_v.weight")])?;
-                        }
+                    }
+                    if has_wv[l] {
+                        wload(&[&p("attn_v.weight")])?;
                     }
                 }
                 // Qwen2/2.5 q/k/v projection biases (small f32 [out_f] vectors). Loaded AFTER the q/k/v
@@ -1361,7 +1235,7 @@ pub(crate) fn generate_dense_backend_bound(
                 }
                 if qk_norm && !is_delta && !is_sc && !is_mla {
                     wload(&[&p("attn_q_norm.weight")])?;
-                    if own_kv {
+                    if has_k_norm[l] {
                         wload(&[&p("attn_k_norm.weight")])?;
                     }
                 }
@@ -1529,19 +1403,8 @@ pub(crate) fn generate_dense_backend_bound(
                 wload(&["per_layer_model_proj.weight"])?;
                 wload(&["per_layer_proj_norm.weight"])?;
                 // Sanity-check the two uploads landed with the shapes the GPU prologue assumes
-                // (model_proj is `[n_layer*npl, n_embd]`, proj_norm is `[npl]`). A native EXL3
-                // projection uploads its trellis + two scale vectors instead, so its geometry is
-                // checked from the spec.
-                if let Some(spec) = g
-                    .as_any()
-                    .downcast_ref::<crate::Exl3Source>()
-                    .and_then(|src| src.native_spec("per_layer_model_proj.weight"))
-                {
-                    debug_assert_eq!(spec.in_f as usize, ne);
-                    debug_assert_eq!(spec.out_f as usize, c.n_layer * npl);
-                } else {
-                    debug_assert_eq!(wspecs[wspecs.len() - 2].1, c.n_layer * npl * ne);
-                }
+                // (model_proj is `[n_layer*npl, n_embd]`, proj_norm is `[npl]`).
+                debug_assert_eq!(wspecs[wspecs.len() - 2].1, c.n_layer * npl * ne);
                 debug_assert_eq!(wspecs[wspecs.len() - 1].1, npl);
             }
             // gemma4 weightless per-head V-norm = `QkNorm` with a unit weight (out = x/rms). One ones-vector
@@ -1598,138 +1461,39 @@ pub(crate) fn generate_dense_backend_bound(
                 wbufs.push(b);
                 wspecs.push((DType::F32, c.hc_mult * ne));
             }
-            Some((wbufs, wspecs, exl3_specs, layer_has_epb))
+            // DeepSeek MLA whose YaRN magnitude is not 1: the query rotary gain rows (see
+            // `mla_q_rope_gain_rows`, and the matching `mla_q_gain` / `ix_q_gain` handles in
+            // `build`).
+            if let Some(gain) = mla_q_rope_gain(c) {
+                for row in mla_q_rope_gain_rows(c, gain) {
+                    let b = be
+                        .alloc(row.len() * 4, BufferUsage::Weights)
+                        .map_err(|e| anyhow!("{e}"))?;
+                    be.upload(b.as_ref(), bytemuck::cast_slice(&row))
+                        .map_err(|e| anyhow!("{e}"))?;
+                    wbufs.push(b);
+                    wspecs.push((DType::F32, row.len()));
+                }
+            }
+            Some((wbufs, wspecs, layer_has_epb))
         };
 
         // ── re-decide the context against what the device says is LEFT ───────────────────────
         // Every weight this session will hold is resident by now — including the arena block tails
-        // and the driver's own memory that no pre-load footprint prices — so the budget query here
-        // is a MEASUREMENT where the clamp that sized `want_ctx` could only estimate. Shrinks only,
-        // and never a context the user pinned. See `reclamp_ctx_to_live_room`.
-        let kv_copies = if paged_blocks.is_some() {
-            1
-        } else {
-            slot_copies
-        };
-        let mut want_ctx =
-            crate::seam::reclamp_ctx_to_live_room(be, c, ec, want_ctx, k_fmt, v_fmt, kv_copies)?;
+        // past the floor the pre-load fit priced, and the driver's own memory — so the budget
+        // query here is a MEASUREMENT where the clamp that sized `want_ctx` could only estimate.
+        // Shrinks only, and never a context the user pinned. See `reclamp_ctx_to_live_room`. It
+        // may also switch an f16 cache that would leave less than a usable window to q8_0, which
+        // nothing has been sized in yet: both formats ring alike, so `kv_ring` above still holds.
+        let live = crate::seam::reclamp_ctx_to_live_room(be, c, ec, want_ctx, k_fmt, v_fmt)?;
+        (k_fmt, v_fmt) = (live.k_fmt, live.v_fmt);
+        let want_ctx = live.ctx;
         // A model infr only matches the reference over a bounded context gets no larger cache.
         // Sessions arrive already capped (`SeamModel::session_ctx`); this is the one-shot paths'
         // cap (they size `prompt + max_new + 1`). The load already warned.
-        want_ctx = c
+        let want_ctx = c
             .faithful_ctx_limit()
             .map_or(want_ctx, |limit| want_ctx.min(limit));
-        // The guard prices the whole pool, so measure the budget before allocating it.
-        let room = be.device_alloc_room();
-        let mut pool_pages = paged_blocks;
-        if let Some(pages) = pool_pages.as_mut() {
-            let page_bytes = crate::seam::kv_page_bytes(c, k_fmt, v_fmt);
-            let windows = (*pages as u64).saturating_mul(page_bytes);
-            let (ring, ubatch, fmts) = (kv_ring, crate::seam::ubatch_rows(ec), (k_fmt, v_fmt));
-            let slot_bytes =
-                crate::seam::kv_paged_slot_bytes(c, want_ctx, ring, ubatch, fmts, slot_copies);
-            if let Some(from_cap) = crate::seam::kv_pool_cap_bytes(ec, windows, slot_bytes)?
-                .and_then(|cap| crate::seam::pool_pages_for_cap(cap, page_bytes))
-            {
-                *pages = from_cap;
-            }
-            *pages = crate::seam::kv_pool_pages_placing(
-                c,
-                ec,
-                want_ctx,
-                ring,
-                ubatch,
-                fmts,
-                slot_copies,
-                room.unwrap_or(u64::MAX),
-                *pages,
-            );
-            tracing::debug!(
-                windows,
-                slot_bytes,
-                page_bytes,
-                pages = *pages,
-                "kv.paged: sized the page pool"
-            );
-        }
-        if let Some(pages) = pool_pages {
-            // Placement is a cap, not a promise: the pool can end up with fewer pages than the
-            // window needs, and then a slot cannot map `want_ctx`. Serve what the pool really
-            // maps instead of advertising a window its pages cannot reach. Pages are shared, so
-            // this is the whole pool, not a share of it per slot: parking is what lets several
-            // conversations take turns inside one conversation's worth of pages.
-            let per_slot = crate::seam::pool_slot_ctx(pages);
-            if per_slot < want_ctx {
-                if per_slot < crate::seam::MIN_SESSION_CTX {
-                    // Under the floor a slot is useless, and a pool built anyway would fail every
-                    // request that filled it: price the linear caches instead.
-                    crate::seam::log_paging_off(
-                        ec,
-                        format_args!(
-                            "the {pages}-page pool that places maps only {per_slot} tokens, under \
-                             the {}-token floor a session needs; slots stay linear",
-                            crate::seam::MIN_SESSION_CTX
-                        ),
-                    );
-                    pool_pages = None;
-                } else {
-                    tracing::info!(
-                        pool_ctx = per_slot,
-                        want_ctx,
-                        pages,
-                        "kv.paged: the {pages}-page pool that places maps {per_slot} tokens, so the \
-                         session window is capped there"
-                    );
-                    want_ctx = per_slot;
-                }
-            }
-        }
-        let pool = match pool_pages.filter(|_| caps.kv_paging) {
-            Some(pages) => match crate::seam::KvPool::new(be, c, want_ctx, k_fmt, v_fmt, pages) {
-                Ok(pool) => {
-                    let (pooled, n_layer) = (
-                        (0..c.n_layer)
-                            .filter(|&l| crate::seam::paged_layer(c, l))
-                            .count(),
-                        c.n_layer,
-                    );
-                    let (pages, rows) = (pool.pages(), pool.slot_rows());
-                    tracing::info!(
-                        pages,
-                        rows,
-                        "kv.paged: {pooled} of {n_layer} layers in a {pages}-page pool of \
-                         {rows} rows"
-                    );
-                    Some(pool)
-                }
-                Err(e) => {
-                    crate::seam::log_paging_off(
-                        ec,
-                        format_args!("could not page this session's KV ({e}); slots stay linear"),
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
-        // A failed pool falls back to one linear cache per slot, which is the allocation the
-        // pool was sized to replace: re-clamp against that shape instead of keeping the paged
-        // window.
-        let want_ctx = if pool.is_none() && paged_blocks.is_some() {
-            let linear = crate::seam::linear_kv_config(ec);
-            crate::seam::reclamp_ctx_to_live_room(
-                be,
-                c,
-                &linear,
-                want_ctx,
-                k_fmt,
-                v_fmt,
-                slot_copies,
-            )?
-        } else {
-            want_ctx
-        };
-        let pool_rows = pool.as_ref().map(|p| p.total_rows());
         // Every backend's session sizing passes here, before this session's KV cache exists and
         // before anything rotates (an MTP draft head allocates its own cache earlier): refuse a
         // window whose RoPE angles would leave the range every backend computes them in.
@@ -1752,31 +1516,25 @@ pub(crate) fn generate_dense_backend_bound(
         // DeepSeek2 MLA layers have ONE k_cache (key_length = kv_lora_rank + qk_rope_dim wide) per
         // token; V is an aliased prefix view — no separate v_cache.
         let ubatch = crate::seam::ubatch_rows(ec);
-        let kv_sizes: Vec<(usize, usize)> = (0..c.n_layer)
-            .map(|l| {
-                crate::seam::kv_layer_alloc_bytes_pooled(
-                    c,
-                    l,
-                    want_ctx,
-                    kv_ring,
-                    ubatch,
-                    be.kv_row_align(),
-                    k_fmt,
-                    v_fmt,
-                    pool_rows,
-                )
-            })
-            .collect();
-        // The guard prices the pool once, non-pooled layers once per slot, and V4 buffers per slot.
-        let mut guarded = crate::seam::kv_guard_sizes(c, &kv_sizes, pool.is_some(), slot_copies);
-        let dsv4: Vec<(usize, usize)> = (0..c.n_layer)
-            .flat_map(|l| crate::seam::dsv4_comp_allocs(c, l, want_ctx, k_fmt))
-            .collect();
-        for _ in 0..slot_copies.max(1) {
-            guarded.extend_from_slice(&dsv4);
-        }
+        // Every KV-class allocation this init makes, which the guard sees whole: the K/V pairs,
+        // which lead the list and are what the loop below allocates, then a V4 compressed layer's
+        // block caches and rings, one entry each.
+        let guarded: Vec<(usize, usize)> = crate::seam::kv_init_allocs(
+            c,
+            want_ctx,
+            kv_ring,
+            ubatch,
+            be.kv_row_align(),
+            k_fmt,
+            v_fmt,
+        )
+        .collect();
+        let kv_sizes = &guarded[..c.n_layer];
+        let room = be.device_alloc_room();
+        let spill = be.kv_spill_armed();
         crate::seam::refuse_unallocatable_kv(
             ec,
+            spill,
             &guarded,
             room,
             want_ctx,
@@ -1790,36 +1548,84 @@ pub(crate) fn generate_dense_backend_bound(
                     ec,
                     budget,
                     &[ubatch],
+                    crate::seam::KvAlign::of(be),
                     k_fmt,
                     v_fmt,
-                    slot_copies,
                 )
             },
         )?;
-        let mut kbufs: Vec<std::sync::Arc<dyn Buffer>> = Vec::new();
-        let mut vbufs: Vec<std::sync::Arc<dyn Buffer>> = Vec::new();
-        for (l, &(k_bytes, v_bytes)) in kv_sizes.iter().enumerate() {
-            if let Some(pool) = &pool {
-                if let Some(k) = pool.k(l) {
-                    kbufs.push(std::sync::Arc::clone(k));
-                    vbufs.push(std::sync::Arc::clone(
-                        pool.v(l).expect("pooled layer has both sides"),
-                    ));
-                    continue;
-                }
+        // `kv.overflow` (where it can spill): a KV buffer that would take the memory the rest of
+        // the run is priced to need after the cache goes to system RAM instead, so no later
+        // allocation is refused for want of it — the one figure the spill was priced with
+        // (`kv_spill_split`). A cache the ladder spilled is allocated under it. One it served
+        // whole was fitted as without the flag, so its own buffers are allocated with no reserve,
+        // as without the flag. Everything allocated after it (a fork, a recurrent-state snapshot,
+        // the next slot's cold init) is held to the reserve, which `restore` puts back however
+        // this allocation exits.
+        struct RestoreReserve<'a>(&'a dyn Backend, u64);
+        impl Drop for RestoreReserve<'_> {
+            fn drop(&mut self) {
+                self.0.set_kv_spill_reserve(self.1);
             }
-            kbufs.push(std::sync::Arc::from(
+        }
+        let restore = spill
+            .then(|| crate::seam::kv_spill_reserve(c, ec, want_ctx, ubatch, be.dense_paged()))
+            .map(|reserve| {
+                be.set_kv_spill_reserve(if live.spilled { reserve } else { 0 });
+                RestoreReserve(be, reserve)
+            });
+        let mut kbufs: Vec<Box<dyn Buffer>> = Vec::new();
+        let mut vbufs: Vec<Box<dyn Buffer>> = Vec::new();
+        for &(k_bytes, v_bytes) in kv_sizes {
+            kbufs.push(
                 be.alloc(k_bytes, BufferUsage::KvCache)
                     .map_err(|e| anyhow!("{e}"))?,
-            ));
-            vbufs.push(std::sync::Arc::from(
+            );
+            vbufs.push(
                 be.alloc(v_bytes, BufferUsage::KvCache)
                     .map_err(|e| anyhow!("{e}"))?,
-            ));
+            );
         }
         let cbufs = super::weights::alloc_dsv4_comp_bufs(be, c, want_ctx, k_fmt)?;
-        // VRAM-first window placement: now that every per-layer/per-side KV buffer is placed, let
-        // the backend log the resident-vs-spilled split once. No-op without a window plan.
+        drop(restore);
+        // What the allocations above took from the device's budget, as the device reports it: the
+        // buffers themselves plus whatever the driver committed around them (on Vulkan each
+        // buffer's own allocation, rounded up by the driver). One driver query, made only when
+        // the debug line below is on or a test reads the figure.
+        let kv_committed = (cfg!(test) || tracing::enabled!(tracing::Level::DEBUG))
+            .then(|| room.zip(be.device_alloc_room()))
+            .flatten()
+            .map(|(before, after)| before.saturating_sub(after));
+        // What the buffers just allocated hold, beside the estimate the context was fitted with.
+        // The two differ by the recurrent-state snapshot, which a slot allocates on first use, and
+        // by what the device commits for each buffer past its size (`KvAlign::commit`).
+        tracing::debug!(
+            want_ctx,
+            kv_committed_bytes = kv_committed,
+            kv_alloc_cost = ?be.kv_alloc_cost(),
+            kv_alloc_bytes = kbufs
+                .iter()
+                .chain(&vbufs)
+                .chain(cbufs.iter().flatten())
+                .map(|b| b.len_bytes())
+                .sum::<usize>(),
+            kv_snapshot_bytes = (0..c.n_layer)
+                .filter_map(|l| crate::seam::kv_recurrent_alloc_bytes(c, l))
+                .map(|(k, v)| k + v)
+                .sum::<usize>(),
+            kv_estimate_bytes = crate::seam::kv_bytes_estimate_fmt(
+                c,
+                want_ctx,
+                kv_ring,
+                ubatch,
+                crate::seam::KvAlign::of(be),
+                k_fmt,
+                v_fmt
+            ),
+            "KV cache allocated"
+        );
+        // VRAM-first KV overflow (`INFR_KV_OVERFLOW`): now that every per-layer/per-side KV buffer
+        // is placed, let the backend log the resident-vs-spilled split once. No-op with the flag off.
         be.kv_overflow_report();
 
         // ── per-step IO buffers ────────────────────────────────────────────────────────
@@ -1830,7 +1636,7 @@ pub(crate) fn generate_dense_backend_bound(
             .alloc(4, BufferUsage::Staging)
             .map_err(|e| anyhow!("{e}"))?;
         let weights = match fresh {
-            Some((wbufs, wspecs, exl3_specs, layer_has_epb)) => {
+            Some((wbufs, wspecs, layer_has_epb)) => {
                 let rf_buf = match &stable.rope_freqs {
                     Some(rf) => {
                         let b = be
@@ -1856,7 +1662,6 @@ pub(crate) fn generate_dense_backend_bound(
                 std::sync::Arc::new(SeamWeights {
                     wbufs,
                     wspecs,
-                    exl3_specs,
                     rf_buf,
                     yff_buf,
                     layer_has_epb,
@@ -1870,7 +1675,7 @@ pub(crate) fn generate_dense_backend_bound(
         };
         // gemma4 E2B per-(token,layer) input vector `[n_layer*npl]`, recomputed + re-uploaded each step.
         // (Host path only — `gpu_ple` gathers it on-device from the resident table.)
-        let ipl_buf = if ple_table && !gpu_ple {
+        let ipl_buf = if e2b && !gpu_ple {
             Some(
                 be.alloc(c.n_layer * npl * 4, BufferUsage::Staging)
                     .map_err(|e| anyhow!("{e}"))?,
@@ -1879,7 +1684,7 @@ pub(crate) fn generate_dense_backend_bound(
             None
         };
         let logits_buf = be
-            .alloc(c.head_rows() * 4, BufferUsage::Readback)
+            .alloc(c.vocab * 4, BufferUsage::Readback)
             .map_err(|e| anyhow!("{e}"))?;
         *state = Some(SeamKv {
             weights,
@@ -1894,17 +1699,15 @@ pub(crate) fn generate_dense_backend_bound(
             ipl_buf,
             logits_buf,
             max_ctx: want_ctx,
+            #[cfg(test)]
+            kv_committed,
+            #[cfg(test)]
+            room_after_weights: room,
             kv_ring,
             ubatch,
             cached: Vec::new(),
             written_end: 0,
             delta_snapshot_refused: false,
-            recurrent_snaps: Vec::new(),
-            mirror: None,
-            paged: match &pool {
-                Some(pool) => Some(crate::seam::PagedSlot::new(pool, be)?),
-                None => None,
-            },
             denoise_cache: None,
             self_cond_w: None,
             sc_embt: None,
@@ -1923,16 +1726,19 @@ pub(crate) fn generate_dense_backend_bound(
         kbufs,
         vbufs,
         cbufs,
-        k_fmt: slot_k_fmt,
-        v_fmt: slot_v_fmt,
+        k_fmt: _,
+        v_fmt: _,
         hidden_buf,
         pos_buf,
         ipl_buf,
         logits_buf,
         max_ctx,
+        #[cfg(test)]
+            kv_committed: _,
+        #[cfg(test)]
+            room_after_weights: _,
         cached,
         written_end,
-        paged,
         denoise_cache,
         self_cond_w,
         sc_embt,
@@ -1941,12 +1747,9 @@ pub(crate) fn generate_dense_backend_bound(
         sc_temp_inv_buf,
         mtp_delta_ckpt,
         delta_snapshot_refused,
-        recurrent_snaps,
-        mirror,
-        // The env-derived local `kv_ring` above is this same value on every call (stable env);
-        // the field is destructured so a slot whose buffers disagree is caught here rather than
-        // mis-addressed by the mirror.
-        kv_ring: slot_ring,
+        // The env-derived local `kv_ring` above is this same value on every call (stable env),
+        // so the struct field is only read by fork/seed (which have no backend caps at hand).
+        kv_ring: _,
         // The chunk height this slot's rings were sized with — the one source the cache
         // declarations, the rewind guard and fork/seed all read.
         ubatch: ring_ubatch,
@@ -1955,42 +1758,9 @@ pub(crate) fn generate_dense_backend_bound(
         moe_promotion,
     } = state.as_mut().expect("seam state just initialized");
     let ring_ubatch = *ring_ubatch;
-    debug_assert_eq!(
-        *slot_ring, kv_ring,
-        "the slot's ring rows and the env's must agree on every call"
-    );
-    // A store-led list (see `crate::seam::Mirror`): after every forward that advances the
-    // window, the slot's rows go out to the store and come back. A no-op without a mirror, which
-    // is every placement but a store-backed window. One macro rather than a
-    // helper because the locals it reads are the destructured slot fields, borrowed mutably
-    // further down the loop; it expands INSIDE each site's existing GPU-baton scope.
-    macro_rules! mirror_step {
-        () => {
-            if let Some(m) = mirror.as_ref() {
-                m.step(
-                    be,
-                    c,
-                    crate::seam::SlotView {
-                        kbufs: &kbufs[..],
-                        vbufs: &vbufs[..],
-                        k_fmt: *slot_k_fmt,
-                        v_fmt: *slot_v_fmt,
-                        max_ctx: *max_ctx,
-                        kv_ring: *slot_ring,
-                        ubatch: ring_ubatch,
-                        paged: paged.as_ref(),
-                        snaps: &recurrent_snaps[..],
-                        rows: *written_end,
-                        cached: &cached[..],
-                    },
-                )?;
-            }
-        };
-    }
     let SeamWeights {
         wbufs,
         wspecs,
-        exl3_specs,
         rf_buf,
         yff_buf,
         layer_has_epb,
@@ -2077,16 +1847,9 @@ pub(crate) fn generate_dense_backend_bound(
         // from it, and a zeroed state invalidates it.
         // The ring check runs here, against the high-water mark the restore below resets: once
         // restored, `written_end` no longer says how far past the snapshot the ring was written.
-        let snap_resume = super::weights::snap_at_or_before(recurrent_snaps, pfx)
-            .filter(|&p| p < prompt.len())
-            .filter(|&p| ring_keeps(p, *written_end));
-        let delta_resume = super::weights::delta_snapshot_len(mtp_delta_ckpt)
+        let resume = super::weights::delta_snapshot_len(mtp_delta_ckpt)
             .filter(|&p| p > 0 && p <= pfx && p < prompt.len())
             .filter(|&p| ring_keeps(p, *written_end));
-        let resume = match (delta_resume, snap_resume) {
-            (Some(d), Some(s)) => Some(d.max(s)),
-            (d, s) => d.or(s),
-        };
         if !cached.is_empty()
             && pfx == cached.len()
             && pfx < prompt.len()
@@ -2102,22 +1865,9 @@ pub(crate) fn generate_dense_backend_bound(
             cached.truncate(p);
             let kept = std::mem::take(cached);
             *written_end = 0;
-            let restored = if super::weights::delta_snapshot_len(mtp_delta_ckpt) == Some(p) {
-                super::weights::restore_delta(be, &kbufs[..], &vbufs[..], mtp_delta_ckpt).map(|_| p)
-            } else {
-                let r = super::weights::restore_recurrent(
-                    be,
-                    recurrent_snaps,
-                    &kbufs[..],
-                    &vbufs[..],
-                    p,
-                );
-                if r.is_err() {
-                    recurrent_snaps.retain(|s| s.pos != p);
-                }
-                r.map(|_| p)
-            };
-            if let Err(e) = restored {
+            if let Err(e) =
+                super::weights::restore_delta(be, &kbufs[..], &vbufs[..], mtp_delta_ckpt)
+            {
                 super::weights::invalidate_delta(mtp_delta_ckpt);
                 return Err(e);
             }
@@ -2181,21 +1931,6 @@ pub(crate) fn generate_dense_backend_bound(
         cached.clear();
     }
 
-    // Paged slot: reserve the pages this request can write (prompt plus the reply budget), then
-    // take private copies of the rows [start, prompt.len()) it is about to prefill — pages a fork
-    // shares with its parent. `refresh` pushes a table a `reset` left behind.
-    if let Some(p) = paged.as_mut() {
-        let need = prompt.len().saturating_add(max_new).min(max_ctx);
-        p.reserve_rows(be, need)?;
-        p.refresh(be)?;
-        p.make_private(be, start, prompt.len())?;
-    }
-    let pg_table = paged.as_ref().map(|p| p.table.as_ref() as &dyn Buffer);
-    let pg_desc = paged.as_ref().map(|p| {
-        let pool = p.map.pool();
-        (pool.table_len(), p.row_base(), pool.total_rows())
-    });
-
     // Build a forward graph for `batch` tokens starting at absolute position `start_pos`.
     // `batch = 1` is the normal decode path; `batch > 1` is the batched-prefill path.
     // Scratch tensors scale by `batch`; the LM head runs on the last `logits_rows` tokens —
@@ -2244,12 +1979,6 @@ pub(crate) fn generate_dense_backend_bound(
     // does).
     let mut penalties = crate::sampling::Penalties::resolve(req);
     let penalize = penalties.is_some();
-    // The request's reasoning budget, advanced with every id the loop emits. It is what turns the
-    // chained decode off above: a chain hands the host no point at which to take an id away from
-    // the model.
-    let mut think = req
-        .and_then(|r| r.sampling().think.as_ref())
-        .map(crate::sampling::ThinkBlock::tracker);
     // `infr bench`'s llama-bench workload: the ids each decode step feeds, in place of the
     // sampled ones (`RequestCtx::with_decode_feed`). A grammar forces the tokens it emits, which a
     // feed would override, so the two are never combined.
@@ -2483,7 +2212,7 @@ pub(crate) fn generate_dense_backend_bound(
         // Internal filled by an Op::EmbedGather from the resident table — `pl_gathered` marks
         // that the driver must NOT bind it (DecodeHandles.pl_tok_in goes out as None).
         let pl_gathered = use_ids && gpu_ple;
-        let pl_tok_in = if ple_table {
+        let pl_tok_in = if e2b {
             Some(if pl_gathered {
                 g.internal(f32d(batch * c.n_layer * npl))
             } else {
@@ -2513,9 +2242,6 @@ pub(crate) fn generate_dense_backend_bound(
         // `k_cache[l]`/`v_cache[l]` instead declare that layer's state Inputs (see the matching
         // alloc in `generate_dense_backend`, `Config::recurrent_state_elems`, and the
         // `MixerW::DeltaNet` / `MixerW::ShortConv` emits below).
-        // Paged session: every pooled layer reads through this one table, so the graph declares it
-        // once and the adapter finds the same table on every pooled cache's `pages` map.
-        let page_table = pg_desc.map(|(len, _, _)| g.input(f32d(len)));
         let mut k_cache = Vec::new();
         let mut v_cache = Vec::new();
         for l in 0..c.n_layer {
@@ -2531,30 +2257,15 @@ pub(crate) fn generate_dense_backend_bound(
             let (k_row, v_row) = crate::seam::kv_row_elems(c, l);
             let rows_l =
                 crate::seam::kv_rows_at(c, l, max_ctx, kv_ring, ring_ubatch, be.kv_row_align());
-            let (mut kdesc, mut vdesc) = (
-                kd(crate::seam::kv_side_elems(rows_l * k_row)),
-                vd(crate::seam::kv_side_elems(rows_l * v_row)),
-            );
-            // A pooled layer declares the WHOLE pool: the kernels address rows by physical page,
-            // and the block bias keeps a slot's own writes inside its block.
-            if let (Some((_, row_base, pool_rows)), Some(table)) = (pg_desc, page_table) {
-                if crate::seam::paged_layer(c, l) {
-                    let pages = infr_core::tensor::PageMap {
-                        table,
-                        page_rows: infr_vulkan::paged::PAGE_ROWS as u32,
-                        row_base,
-                    };
-                    kdesc = kd(crate::seam::kv_side_elems(pool_rows * k_row));
-                    kdesc.pages = Some(pages);
-                    vdesc = vd(crate::seam::kv_side_elems(pool_rows * v_row));
-                    vdesc.pages = Some(pages);
-                }
-            }
-            let k = g.input(kdesc);
+            let k = g.input(kd(crate::seam::kv_side_elems(rows_l * k_row)));
             k_cache.push(k);
             // deepseek4 has no V cache: its V handle is the K cache, so no dead placeholder Input
             // exists for an executor to load each step (`crate::seam::kv_row_elems`).
-            v_cache.push(if c.deepseek4 { k } else { g.input(vdesc) });
+            v_cache.push(if c.deepseek4 {
+                k
+            } else {
+                g.input(vd(crate::seam::kv_side_elems(rows_l * v_row)))
+            });
         }
         // DeepSeek V4 compressed layers' block caches and state rings, declared at the geometry
         // the session allocated them with (`crate::seam::dsv4_comp_bufs`).
@@ -2594,22 +2305,11 @@ pub(crate) fn generate_dense_backend_bound(
         // `wpush` records the handle in the flat `weights` list (for binding) and returns it.
         let mut weights: Vec<TensorId> = Vec::new();
         let mut wi = 0usize;
-        let mut exl3_handles = std::collections::HashMap::new();
         let mut wpush = |g: &mut Graph, weights: &mut Vec<TensorId>| -> TensorId {
-            let native = exl3_specs.get(&wi).copied();
             let (dt, n) = wspecs[wi];
             wi += 1;
             let id = g.weight(TensorDesc::new(vec![n], dt));
             weights.push(id);
-            if let Some(spec) = native {
-                let (dt, n) = wspecs[wi];
-                let suh = g.weight(TensorDesc::new(vec![n], dt));
-                let (dt, n) = wspecs[wi + 1];
-                let svh = g.weight(TensorDesc::new(vec![n], dt));
-                wi += 2;
-                weights.extend([suh, svh]);
-                exl3_handles.insert(id, (suh, svh, spec));
-            }
             id
         };
         let mut lw: Vec<LayerW> = Vec::new();
@@ -2620,8 +2320,6 @@ pub(crate) fn generate_dense_backend_bound(
             let is_delta = c.qwen35 && !c.is_qwen35_attn_layer(l);
             let is_sc = c.is_shortconv_layer(l);
             let is_mla = c.deepseek2;
-            // Mirrors `wload`: a gemma4 shared-KV layer pushes no k/v weights.
-            let own_kv = c.has_own_kv(l);
             let mut mixer = if c.deepseek4 {
                 // EXACT order of `wload`'s `is_dsv4` arm — `wpush` consumes `wspecs` sequentially,
                 // so one handle out of place binds every later weight in the model one buffer off,
@@ -2712,8 +2410,12 @@ pub(crate) fn generate_dense_backend_bound(
                     (wqkv, Some(wqkv), Some(wqkv))
                 } else {
                     let wq = wpush(&mut g, &mut weights);
-                    let wk = own_kv.then(|| wpush(&mut g, &mut weights));
-                    let wv = if own_kv && has_wv[l] {
+                    let wk = if has_wk[l] {
+                        Some(wpush(&mut g, &mut weights))
+                    } else {
+                        None
+                    };
+                    let wv = if has_wv[l] {
                         Some(wpush(&mut g, &mut weights))
                     } else {
                         None
@@ -2732,8 +2434,17 @@ pub(crate) fn generate_dense_backend_bound(
                 } else {
                     (None, None, None)
                 };
-                let q_norm = qk_norm.then(|| wpush(&mut g, &mut weights));
-                let k_norm = (qk_norm && own_kv).then(|| wpush(&mut g, &mut weights));
+                let (q_norm, k_norm) = if qk_norm {
+                    let q_norm = wpush(&mut g, &mut weights);
+                    let k_norm = if has_k_norm[l] {
+                        Some(wpush(&mut g, &mut weights))
+                    } else {
+                        None
+                    };
+                    (Some(q_norm), k_norm)
+                } else {
+                    (None, None)
+                };
                 let wo = wpush(&mut g, &mut weights);
                 // LFM3's `attn_gate`, loaded right after `attn_output`.
                 let head_gate = c.lfm3.then(|| wpush(&mut g, &mut weights));
@@ -3004,13 +2715,21 @@ pub(crate) fn generate_dense_backend_bound(
         } else {
             None
         };
+        // The MLA query rotary gain rows, when the YaRN magnitude is not 1 — upload order matches
+        // `mla_q_rope_gain_rows`: the MLA head's, then deepseek32's indexer head's.
+        let (mla_q_gain, ix_q_gain) = if mla_q_rope_gain(c).is_some() {
+            let mla = wpush(&mut g, &mut weights);
+            (Some(mla), c.deepseek32.then(|| wpush(&mut g, &mut weights)))
+        } else {
+            (None, None)
+        };
         // `logits_rows == 0` (task #27): a HEADLESS graph — the chunked batched-prefill path,
         // whose per-chunk logits nothing ever consumes (the sampler reads the decode loop's own
         // fresh logits for the LAST prompt token; earlier rows' logits were always discarded).
         // No logits Output is declared and the whole LM-head tail (output_norm RmsNorm over the
         // chunk, last-row Copy, vocab-wide Linear, Softcap, sampling ops) is skipped — the
         // graph's effect is purely its KV writes.
-        let logits = (logits_rows > 0).then(|| g.output(f32d(head * logits_rows)));
+        let logits = (logits_rows > 0).then(|| g.output(f32d(c.vocab * logits_rows)));
 
         // scratch (sized to the per-layer max × batch; ops reallocate dst, so these are upper bounds)
         let hn = g.internal(f32d(batch * ne));
@@ -3277,16 +2996,14 @@ pub(crate) fn generate_dense_backend_bound(
             }
         }
 
-        // gemma4 E2B / embeddinggemma-2 prologue: compute the full per-(token,layer) input vector
-        // `per_layer_inp` ([batch, n_layer*npl]) that the layer loop below consumes, on the GPU —
-        // matches llama.cpp's split (host: gather+dequant the per-layer token embedding row; GPU: the
+        // gemma4 E2B prologue: compute the full per-(token,layer) input vector `per_layer_inp`
+        // ([batch, n_layer*npl]) that the layer loop below consumes, on the GPU — matches
+        // llama.cpp's split (host: gather+dequant the per-layer token embedding row; GPU: the
         // model_proj GEMV + RMSNorm + combine). `hidden` here is already the scaled token
         // embedding (`emb = token_embd[tok] * embed_scale`), so it IS the `emb` the host version
-        // used to dot against `model_proj`. EmbeddingGemma 2 ships no per-layer token table
-        // (`pl_tok_in` is `None`): its per-layer inputs are the projection alone, with no
-        // `(proj + emb)/√2` combine (`gemma-embedding2.cpp`'s `build_inp_per_layer`).
-        let per_layer_inp = match (mp_w, pn_w) {
-            (Some(mp_w), Some(pn_w)) => {
+        // used to dot against `model_proj`.
+        let per_layer_inp =
+            if let (Some(mp_w), Some(pn_w), Some(pl_tok_in)) = (mp_w, pn_w, pl_tok_in) {
                 let nlnpl = c.n_layer * npl;
                 let acc = g.internal(f32d(batch * nlnpl));
                 g.push(Op::Linear {
@@ -3313,28 +3030,23 @@ pub(crate) fn generate_dense_backend_bound(
                     dim: npl as u32,
                     eps,
                 });
-                match pl_tok_in {
-                    Some(pl_tok_in) => {
-                        let ipl = g.internal(f32d(batch * nlnpl));
-                        g.push(Op::Add {
-                            a: normed,
-                            b: pl_tok_in,
-                            dst: ipl,
-                            n: (batch * nlnpl) as u32,
-                        });
-                        g.push(Op::Scale {
-                            x: ipl,
-                            dst: ipl,
-                            s: 1.0 / 2f32.sqrt(),
-                            n: (batch * nlnpl) as u32,
-                        });
-                        Some(ipl)
-                    }
-                    None => Some(normed),
-                }
-            }
-            _ => None,
-        };
+                let ipl = g.internal(f32d(batch * nlnpl));
+                g.push(Op::Add {
+                    a: normed,
+                    b: pl_tok_in,
+                    dst: ipl,
+                    n: (batch * nlnpl) as u32,
+                });
+                g.push(Op::Scale {
+                    x: ipl,
+                    dst: ipl,
+                    s: 1.0 / 2f32.sqrt(),
+                    n: (batch * nlnpl) as u32,
+                });
+                Some(ipl)
+            } else {
+                None
+            };
 
         // Phase-B perf: DiffusionGemma in-graph canvas embedding (ported from the reference's
         // `dg_canvas_embed` in diffusion-gemma.cpp — see docs/diffusion-gemma.md's Phase-B).
@@ -3521,18 +3233,6 @@ pub(crate) fn generate_dense_backend_bound(
                     0
                 };
                 AttnMask::Canvas { lo }
-            } else if c.non_causal {
-                // EmbeddingGemma 2: bidirectional. A full-attention layer sees the whole prompt
-                // (`Canvas`'s "every row attends [lo, kv_len)" with `lo = 0`); a sliding-window
-                // layer sees the SYMMETRIC window a non-causal model masks with —
-                // `|p0 - p1| <= n_swa / 2` (`src/llama-hparams.h:553`).
-                if swa {
-                    AttnMask::Banded {
-                        half: c.swa_window / 2,
-                    }
-                } else {
-                    AttnMask::Canvas { lo: 0 }
-                }
             } else if swa {
                 AttnMask::SlidingWindow(c.swa_window)
             } else {
@@ -4167,10 +3867,17 @@ pub(crate) fn generate_dense_backend_bound(
                             neox: true,
                             backward: false,
                         });
-                        // The fork applies the MLA YaRN magnitude by folding `mscale²` into
-                        // `Op::Mla`'s score scale (see `mla_scale` below), not by scaling the
-                        // query's rotary half — so no `Op::MulVec` gain is emitted here.
-                        // `docs/backlog.md` B246 carries the divergence and what closes it.
+                        // The YaRN magnitude the reference's rope puts on this query and on the
+                        // cached key, applied to the query alone (`mla_q_rope_gain`).
+                        if let Some(gain) = ix_q_gain {
+                            g.push(Op::MulVec {
+                                x: ix_q,
+                                vec: gain,
+                                dst: ix_q,
+                                rows: batch as u32 * ix_nh,
+                                n: ix_hd,
+                            });
+                        }
                         // Per-head weights `w[t, h]`, UNSCALED — `Op::LightningIndexer` applies
                         // the `1/sqrt(head_dim * n_head)` normaliser to the WEIGHT, which is where
                         // llama.cpp folds it too ("pre-scale weights to avoid scaling operations
@@ -4307,12 +4014,13 @@ pub(crate) fn generate_dense_backend_bound(
                 // interpolated frequencies soften the attention, so the score is boosted by
                 // `mscale²` where `mscale = attn_factor_org * (1 + 0.1*log_mul*ln(1/freq_scale))`
                 // and `attn_factor_org = yarn_attn_factor * (1 + 0.1*ln(1/freq_scale))` with
-                // `yarn_attn_factor = 1/(1 + 0.1*ln(1/freq_scale))` when log_mul != 0 (so
-                // attn_factor_org = 1.0 for the GGUF's log_mul = 0.707). ggml's rope ALSO scales
+                // `yarn_attn_factor = ratio/(1 + 0.1*ln(1/freq_scale))` when log_mul != 0
+                // (`config::yarn_mscale_ratio`; on deepseek2 the ratio is 1, so attn_factor_org =
+                // 1.0 for V2-Lite's log_mul = 0.707). ggml's rope ALSO scales
                 // the q_pe/k_pe vectors themselves by `attn_factor_org` (`rope_yarn`'s `mscale`);
                 // that reaches only the rotary half of the score, so it cannot be folded into this
-                // whole-score scale — the loader refuses a file where it is not 1
-                // (`config::mla_rope_mscale`), and the kernels need only the frequency divisors.
+                // whole-score scale — the `mla_q_gain` multiply below applies it, and the kernels
+                // need only the frequency divisors.
                 // The GGUF's `rope.scaling.attn_factor` multiplies `attn_factor` BEFORE
                 // `attn_factor_org` is recovered from it, matching llama-context.cpp's
                 // `cparams.yarn_attn_factor *= hparams.rope_attn_factor`. Plain (non-yarn) MLA has
@@ -4321,8 +4029,15 @@ pub(crate) fn generate_dense_backend_bound(
                     // fs_inv = ln(1/freq_scale) = ln(factor) — NOT ln(1/factor) (that is the
                     // negative; the GGUF's factor=40 gives +ln 40 = +3.6889).
                     let fs_inv = infr_core::math::ln(c.rope_scaling_factor);
+                    // `yarn_mscale_ratio` is exactly 1 on deepseek2, and differs from it on
+                    // deepseek32 with a multiplier other than 1 (the reference keys that rule on
+                    // the arch string).
                     let yarn_attn_factor = if c.rope_yarn_log_mul != 0.0 {
-                        1.0 / (1.0 + 0.1 * fs_inv)
+                        crate::config::yarn_mscale_ratio(
+                            c.deepseek32,
+                            c.rope_scaling_factor,
+                            c.rope_yarn_log_mul,
+                        ) * (1.0 / (1.0 + 0.1 * fs_inv))
                     } else {
                         1.0
                     };
@@ -4334,8 +4049,18 @@ pub(crate) fn generate_dense_backend_bound(
                     let mscale = c.rope_attn_factor;
                     mscale * mscale / ((qk_nope + qk_rope) as f32).sqrt()
                 };
-                // The MLA query's rotary magnitude is folded into `Op::Mla`'s score scale below
-                // (`mla_scale`), the fork's implementation of it; no query-side gain is emitted.
+                // ggml's rope also scales q_pe and k_pe by the YaRN magnitude; that is the query
+                // rotary gain here (`mla_q_rope_gain`). Rope is linear, so scaling before the
+                // kernel ropes q_pe is exact.
+                if let Some(gain) = mla_q_gain {
+                    g.push(Op::MulVec {
+                        x: mla_q,
+                        vec: gain,
+                        dst: mla_q,
+                        rows: (batch * c.n_head) as u32,
+                        n: q_head_dim,
+                    });
+                }
                 // Mistral-Large-3's attention temperature (`Config::attn_temp_scale`). The
                 // reference multiplies each row of the absorbed query `[q_nope·wk_b | rope(q_pe)]`
                 // by its position's factor; absorption and rope are linear in the query, so
@@ -4487,13 +4212,11 @@ pub(crate) fn generate_dense_backend_bound(
                 }
                 if own_kv {
                     if !fuse_qkv {
-                        let Some(wk) = aw.wk else {
-                            // `wpush` pairs `wk: None` with `own_kv == false`, always.
-                            unreachable!("layer {l} owns its KV but pushed no attn_k handle")
-                        };
                         g.push(Op::Linear {
                             x: hn,
-                            weight: wk,
+                            weight: aw
+                                .wk
+                                .expect("a layer that owns its KV always loads attn_k (has_wk)"),
                             dst: k,
                             m: batch as u32,
                             in_f: ne as u32,
@@ -5519,7 +5242,7 @@ pub(crate) fn generate_dense_backend_bound(
                 dst: logits,
                 m: logits_rows as u32,
                 in_f: ne as u32,
-                out_f: head as u32,
+                out_f: c.vocab as u32,
                 w_off: 0,
             });
             if c.final_softcap > 0.0 {
@@ -5527,7 +5250,7 @@ pub(crate) fn generate_dense_backend_bound(
                     x: logits,
                     dst: logits,
                     cap: c.final_softcap,
-                    n: (head * logits_rows) as u32,
+                    n: (c.vocab * logits_rows) as u32,
                 });
             }
             // GPU-resident sampling: pick the token ON the device so only the 4-byte id crosses
@@ -5541,7 +5264,7 @@ pub(crate) fn generate_dense_backend_bound(
                 g.push(Op::Argmax {
                     x: logits,
                     dst: tid,
-                    n: head as u32,
+                    n: c.vocab as u32,
                     rows: logits_rows as u32,
                 });
                 (Some(tid), None)
@@ -5552,7 +5275,7 @@ pub(crate) fn generate_dense_backend_bound(
                     x: logits,
                     u: uin,
                     dst: tid,
-                    n: head as u32,
+                    n: c.vocab as u32,
                     top_k: sampler.top_k as u32,
                     temp: sampler.temp,
                     top_p: sampler.top_p,
@@ -5565,44 +5288,12 @@ pub(crate) fn generate_dense_backend_bound(
         } else {
             (None, None, None)
         };
-        // A native EXL3 projection was declared as a plain Linear; rewrite it to the compressed op
-        // now that every handle exists.
-        for op in &mut g.ops {
-            if let Op::Linear {
-                x,
-                weight,
-                dst,
-                m,
-                in_f,
-                out_f,
-                w_off,
-            } = op
-            {
-                if let Some(&(suh, svh, spec)) = exl3_handles.get(weight) {
-                    assert_eq!(
-                        (*in_f, *out_f, *w_off),
-                        (spec.in_f, spec.out_f, 0),
-                        "exl3: graph projection geometry mismatch"
-                    );
-                    *op = Op::LinearExl3 {
-                        x: *x,
-                        trellis: *weight,
-                        suh,
-                        svh,
-                        dst: *dst,
-                        m: *m,
-                        spec,
-                    };
-                }
-            }
-        }
         (
             g,
             DecodeHandles {
                 hidden,
                 positions,
                 rope_freqs,
-                page_table,
                 yarn_ff,
                 pl_tok_in: if pl_gathered { None } else { pl_tok_in },
                 sc_logits: sc_logits_in,
@@ -5718,9 +5409,12 @@ pub(crate) fn generate_dense_backend_bound(
         // the gpu_sc path this is ALL of `hidden_host` — the SC add + weightless norm run IN-GRAPH
         // instead (see `build`'s SC subgraph); on CPU it's completed below exactly as Phase A.
         let embed_scale = if gemma { (ne as f32).sqrt() } else { 1.0 };
-        let mut hidden_host = token_embd.rows(canvas, ne, embed_scale)?.into_owned();
-        // The self-conditioning path still reads the whole table (one-time f16 conversion).
-        let token_embd = token_embd.get()?;
+        let mut hidden_host: Vec<f32> = Vec::with_capacity(cc * ne);
+        let token_embd = token_embd.get()?; // host embed gather → materialize the table
+        for &tok in canvas {
+            let base = tok as usize * ne;
+            hidden_host.extend(token_embd[base..base + ne].iter().map(|&x| x * embed_scale));
+        }
         // Per-step host-premultiplied previous canvas logits for the Metal `gpu_sc` path — `Some`
         // only when `plan_sc && !dyn_sc` (populated below); declared here so it outlives the
         // upload further down. Vulkan's `dyn_sc` path never populates this — see `use_ping`'s doc.
@@ -5908,7 +5602,6 @@ pub(crate) fn generate_dense_backend_bound(
             &cbufs[..],
             &step_bufs[..],
             &wbufs[..],
-            pg_table,
         );
         if plan_sc {
             if dyn_sc {
@@ -5975,7 +5668,6 @@ pub(crate) fn generate_dense_backend_bound(
         *written_end = (*written_end).max(p + cc);
         be.execute(dcache.plan.as_ref(), &db)
             .map_err(|e| anyhow!("{e}"))?;
-        mirror_step!();
         let exec_secs = t_exec0.elapsed().as_secs_f64();
 
         let t_dl0 = std::time::Instant::now();
@@ -6080,15 +5772,17 @@ pub(crate) fn generate_dense_backend_bound(
     // truncates its committed token list and the next call's prefix diff overwrites the
     // stale KV rows. Dense non-E2B models only (mirrors the batched-prefill guard).
     if let Some(out_logits) = verify {
-        if c.moe.is_some() {
-            return Err(anyhow!("speculative verify: dense models only"));
+        if c.moe.is_some() || ple.is_some() {
+            return Err(anyhow!("speculative verify: dense non-E2B models only"));
         }
         let vf_scale = if gemma { (ne as f32).sqrt() } else { 1.0 };
         let m = prompt.len() - start;
-        // `prompt_rows`, not `rows`: a multmodal request (an image embedding) has vision rows
-        // published for placeholder positions above the vocabulary.
-        let vf_hidden =
-            token_embd.prompt_rows(&prompt[start..], start, ne, vf_scale, media.as_deref())?;
+        let mut vf_hidden: Vec<f32> = Vec::with_capacity(m * ne);
+        let token_embd = token_embd.get()?; // host embed gather → materialize the table
+        for &tok in &prompt[start..] {
+            let base = tok as usize * ne;
+            vf_hidden.extend(token_embd[base..base + ne].iter().map(|&x| x * vf_scale));
+        }
         let vf_positions: Vec<i32> = (start as i32..(start + m) as i32).collect();
         let vf_hidden_buf = be
             .alloc(m * ne * 4, BufferUsage::Staging)
@@ -6097,7 +5791,6 @@ pub(crate) fn generate_dense_backend_bound(
             .alloc(m * 4, BufferUsage::Staging)
             .map_err(|e| anyhow!("{e}"))?;
         let vf_logits_buf = be
-            .alloc(m * c.head_rows() * 4, BufferUsage::Readback)
             .alloc(m * c.vocab * 4, BufferUsage::Readback)
             .map_err(|e| anyhow!("{e}"))?;
         be.upload(vf_hidden_buf.as_ref(), bytemuck::cast_slice(&vf_hidden))
@@ -6138,11 +5831,7 @@ pub(crate) fn generate_dense_backend_bound(
             gpu_verify_ids,
             false,
             false,
-            // mtp_verify: this IS the speculative-VERIFY batched forward — except on a
-            // non-causal (embedding) model, whose batched pass is a plain prefill: the MTP-verify
-            // tier masks each row at its own causal end (`attn_partial_mrows`), which is exactly
-            // the window a bidirectional pass must not have.
-            !c.non_causal,
+            true, // mtp_verify: this IS the speculative-VERIFY batched forward
             None, // span: the whole model in one graph
         );
         let vbuild_secs = t_vbuild0.elapsed().as_secs_f64();
@@ -6158,24 +5847,9 @@ pub(crate) fn generate_dense_backend_bound(
             None
         };
         let step_bufs = upload_step_i32(be, &vh)?;
-        let vf_ipl_buf = match (ple, vh.pl_tok_in) {
-            (Some(ple), Some(_)) => {
-                let rows = e2b_ipl_rows(g, ple, &prompt[start..])?;
-                let b = be
-                    .alloc(rows.len() * 4, BufferUsage::Staging)
-                    .map_err(|e| anyhow!("{e}"))?;
-                be.upload(b.as_ref(), bytemuck::cast_slice(&rows))
-                    .map_err(|e| anyhow!("{e}"))?;
-                Some(b)
-            }
-            _ => None,
-        };
         let mut vb = Bindings::new();
         vb.bind(vh.hidden, vf_hidden_buf.as_ref());
         vb.bind(vh.positions, vf_pos_buf.as_ref());
-        if let (Some(pid), Some(ib)) = (vh.pl_tok_in, &vf_ipl_buf) {
-            vb.bind(pid, ib.as_ref());
-        }
         bind_layer_io(
             &mut vb,
             &vh,
@@ -6187,7 +5861,6 @@ pub(crate) fn generate_dense_backend_bound(
             &cbufs[..],
             &step_bufs[..],
             &wbufs[..],
-            pg_table,
         );
         vb.bind(
             vh.logits.expect("verify build has logits"),
@@ -6221,7 +5894,7 @@ pub(crate) fn generate_dense_backend_bound(
             be.download(ib.as_ref(), bytemuck::cast_slice_mut(out_ids))
                 .map_err(|e| anyhow!("{e}"))?;
         } else {
-            out_logits.resize(m * c.head_rows(), 0.0);
+            out_logits.resize(m * c.vocab, 0.0);
             be.download(vf_logits_buf.as_ref(), bytemuck::cast_slice_mut(out_logits))
                 .map_err(|e| anyhow!("{e}"))?;
         }
@@ -6246,9 +5919,6 @@ pub(crate) fn generate_dense_backend_bound(
         // truncate above); either way it now holds the whole prompt.
         cached.clear();
         cached.extend_from_slice(prompt);
-        // After the extend, so the window's metadata names every row the verify wrote: ahead of it
-        // the meta would stop at `start` and the accepted suffix would never reach the store.
-        mirror_step!();
         return Ok((
             Vec::new(),
             GenStats {
@@ -6329,13 +5999,10 @@ pub(crate) fn generate_dense_backend_bound(
     let embed_scale = if gemma { (ne as f32).sqrt() } else { 1.0 };
     let mut out = Vec::new();
     let mut cur = prompt.to_vec();
-    let mut logits = vec![0f32; c.head_rows()];
+    let mut logits = vec![0f32; c.vocab];
     // INFR_PROF_STAGES=1: report prompt-ingest + decode tok/s to stderr (CPU perf iteration).
     let prof = ec.prof.stages;
     let mut prompt_t = std::time::Duration::ZERO;
-    // A long prefill reports every 5% of the suffix, so a server log shows it moving.
-    let prefill_report_step = ((prompt.len().saturating_sub(start)) / 20).max(1);
-    let mut prefill_next_report = prefill_report_step;
     let mut decode_t = std::time::Duration::ZERO;
     let mut decode_n = 0usize;
     // Of `decode_n`, the tokens that came back from chained submits (`GenStats::n_chained`).
@@ -6534,9 +6201,6 @@ pub(crate) fn generate_dense_backend_bound(
                     // the baton to whichever sequence has been waiting longest.
                     let _gp = req.and_then(|r| r.gate_pass());
                     let pf_m = cend - cstart;
-                    // Image rows in this chunk force the host-embed path for it (see `media`).
-                    let chunk_media = media.as_deref().filter(|o| o.any_in(cstart..cend));
-                    let chunk_gpu_embed = gpu_embed && chunk_media.is_none();
                     if live[ci].is_none() {
                         // GPU embed gather: upload the chunk's token IDS (4*pf_m bytes) — the graph's
                         // Op::EmbedGather dequantizes the rows on-device. Host-embed fallback keeps
@@ -6551,21 +6215,22 @@ pub(crate) fn generate_dense_backend_bound(
                                 .map_err(|e| anyhow!("{e}"))?;
                             Ok(b)
                         };
-                        let ids = if hash_ids && !chunk_gpu_embed {
+                        let ids = if hash_ids && !gpu_embed {
                             Some(upload_ids()?)
                         } else {
                             None
                         };
-                        let input = if chunk_gpu_embed {
+                        let input = if gpu_embed {
                             upload_ids()?
                         } else {
-                            let pf_hidden = token_embd.prompt_rows(
-                                &prompt[cstart..cend],
-                                cstart,
-                                ne,
-                                embed_scale,
-                                chunk_media,
-                            )?;
+                            let mut pf_hidden: Vec<f32> = Vec::with_capacity(pf_m * ne);
+                            let token_embd = token_embd.get()?; // host embed gather → materialize
+                            for &tok in &prompt[cstart..cend] {
+                                let base = tok as usize * ne;
+                                pf_hidden.extend(
+                                    token_embd[base..base + ne].iter().map(|&x| x * embed_scale),
+                                );
+                            }
                             let b = be
                                 .alloc(pf_m * ne * 4, BufferUsage::Staging)
                                 .map_err(|e| anyhow!("{e}"))?;
@@ -6581,7 +6246,7 @@ pub(crate) fn generate_dense_backend_bound(
                         // binds — the interpreters' write-back is a length-checked `copy_from_slice`
                         // against the declared numel, and the host-embed path has always bound this
                         // shape, so nothing writes past it.
-                        let resid = if chunk_gpu_embed {
+                        let resid = if gpu_embed {
                             Some(
                                 be.alloc(pf_m * ne * 4, BufferUsage::Activations)
                                     .map_err(|e| anyhow!("{e}"))?,
@@ -6599,7 +6264,7 @@ pub(crate) fn generate_dense_backend_bound(
                         // gemma4 E2B: the chunk's per-layer TOKEN embedding rows (gather+dequant only
                         // — the model_proj GEMV/RMSNorm/combine run as GPU graph ops in the `build`
                         // prologue).
-                        let ipl = if let (Some(ple), false) = (ple, gpu_ple && chunk_gpu_embed) {
+                        let ipl = if let (Some(ple), false) = (ple, gpu_ple) {
                             let rows = e2b_ipl_rows(g, ple, &prompt[cstart..cend])?;
                             let b = be
                                 .alloc(rows.len() * 4, BufferUsage::Staging)
@@ -6667,7 +6332,7 @@ pub(crate) fn generate_dense_backend_bound(
                         false,
                         // The token-id input + in-graph gather belong to the span that STARTS the
                         // stack; a later span reads the residual stream that one left behind.
-                        chunk_gpu_embed && span.start == 0,
+                        gpu_embed && span.start == 0,
                         false, // mtp_verify: ordinary chunked prefill, not MTP verify
                         Some(span.clone()),
                     );
@@ -6728,7 +6393,6 @@ pub(crate) fn generate_dense_backend_bound(
                         &cbufs[..],
                         &step_bufs[..],
                         &wbufs[..],
-                        pg_table,
                     );
                     debug_assert_eq!(
                         pf_h.logits.is_some(),
@@ -6738,7 +6402,6 @@ pub(crate) fn generate_dense_backend_bound(
                     let pf_logits_buf = match pf_h.logits {
                         Some(lg) => {
                             let buf = be
-                                .alloc(head_rows * head * 4, BufferUsage::Staging)
                                 .alloc(head_rows * c.vocab * 4, BufferUsage::Readback)
                                 .map_err(|e| anyhow!("{e}"))?;
                             Some((lg, buf))
@@ -6751,7 +6414,6 @@ pub(crate) fn generate_dense_backend_bound(
                     *written_end = (*written_end).max(cstart + ch.m);
                     be.execute(pf_plan.as_ref(), &pf_b)
                         .map_err(|e| anyhow!("{e}"))?;
-                    mirror_step!();
                     if let (Some(bufs), Some(tap)) = (&pf_route, route.as_deref_mut()) {
                         bufs.download(be, tap, cstart)?;
                     }
@@ -6759,7 +6421,7 @@ pub(crate) fn generate_dense_backend_bound(
                         (prefill_logits.as_deref_mut(), &pf_logits_buf)
                     {
                         let at = tap.logits.len();
-                        tap.logits.resize(at + head_rows * head, 0.0);
+                        tap.logits.resize(at + head_rows * c.vocab, 0.0);
                         be.download(
                             buf.as_ref(),
                             bytemuck::cast_slice_mut(&mut tap.logits[at..]),
@@ -6787,44 +6449,6 @@ pub(crate) fn generate_dense_backend_bound(
                     // Last span for this chunk: its uploads and its residual stream are dead.
                     if si + 1 == spans.len() {
                         live[ci] = None;
-                        if c.has_recurrent_state()
-                            && cend > 0
-                            && cend % infr_vulkan::paged::PAGE_ROWS == 0
-                        {
-                            let _gp = req.and_then(|r| r.gate_pass());
-                            if let Err(e) = super::weights::snapshot_recurrent(
-                                be,
-                                c,
-                                &kbufs[..],
-                                &vbufs[..],
-                                recurrent_snaps,
-                                cend,
-                            ) {
-                                tracing::warn!(
-                                    pos = cend,
-                                    error = %e,
-                                    "recurrent-state snapshot failed; this boundary re-prefills"
-                                );
-                            } else {
-                                tracing::debug!(pos = cend, "recurrent-state snapshot taken");
-                            }
-                        }
-                        if cend >= prefill_next_report && prompt.len().saturating_sub(start) >= 4096
-                        {
-                            prefill_next_report = cend + prefill_report_step;
-                            let done = cend.saturating_sub(start);
-                            let total = prompt.len().saturating_sub(start);
-                            tracing::info!(
-                                prefilled = done,
-                                total,
-                                pct = done * 100 / total.max(1),
-                                prefill_tps = format_args!(
-                                    "{:.0}",
-                                    done as f64 / prompt_t.as_secs_f64().max(1e-9)
-                                ),
-                                "prefill progress"
-                            );
-                        }
                     }
                 }
             }
@@ -6890,6 +6514,8 @@ pub(crate) fn generate_dense_backend_bound(
             .all(|l| c.layer_head_dim(l).is_multiple_of(4) && c.layer_head_dim(l) <= 512);
     let dyn_replay = caps.decode_replay
         && (mirror_admits || replay_mirror_bypassed())
+        // Not a mirror of a backend refusal, so the test bypass above does not lift it.
+        && replay_plan_covers_every_step(c)
         // MTP h-tap (Phase 1, issue #33): the replay tape binds a FIXED set of tensors once: an
         // h-tap request changes the graph shape (an extra Output + Copy) per-call based on
         // whether THIS position is the one being sampled, which the static replay tape can't
@@ -6952,7 +6578,6 @@ pub(crate) fn generate_dense_backend_bound(
             &cbufs[..],
             &[],
             &wbufs[..],
-            pg_table,
         );
         b.bind(
             h.logits.expect("decode build has logits"),
@@ -7000,9 +6625,6 @@ pub(crate) fn generate_dense_backend_bound(
         && ro.is_some()
         && chain_n >= 2
         && ipl_buf.is_none()
-        // A reasoning budget has to inspect every id to know when the block has ended, and a
-        // chain hands the host no such point.
-        && req.is_none_or(|r| r.sampling().think.is_none())
         // A chain feeds each step the id the device sampled; a decode feed replaces that id.
         && decode_feed.is_none()
         && ec.kernels.vulkan.gpu_pos;
@@ -7127,7 +6749,6 @@ pub(crate) fn generate_dense_backend_bound(
                     .execute_chain(plan.as_ref(), b, n)
                     .map_err(|e| anyhow!("{e}"))?
                 {
-                    mirror_step!();
                     let mut stop = false;
                     let mut fed = 0usize;
                     for &id in &ids {
@@ -7191,11 +6812,18 @@ pub(crate) fn generate_dense_backend_bound(
                 .map_err(|e| anyhow!("{e}"))?;
         }
         if !gpu_embed {
-            // Host embed (gemma scales by √n_embd; qwen3/llama identity). A row-only source folds
-            // just this token's row; a table-backed one borrows the slice, no per-token copy.
-            let row = token_embd.rows(&[tok as u32], ne, embed_scale)?;
-            be.upload(hidden_buf.as_ref(), bytemuck::cast_slice(&row))
-                .map_err(|e| anyhow!("{e}"))?;
+            // Host embed (gemma scales by √n_embd; qwen3/llama identity). At the identity scale the
+            // table slice is already the row to upload — hand it straight to the backend rather
+            // than allocating a throwaway `Vec<f32>` per token to copy it.
+            let row = &token_embd.get()?[tok * ne..tok * ne + ne];
+            if embed_scale == 1.0 {
+                be.upload(hidden_buf.as_ref(), bytemuck::cast_slice(row))
+                    .map_err(|e| anyhow!("{e}"))?;
+            } else {
+                let emb: Vec<f32> = row.iter().map(|&x| x * embed_scale).collect();
+                be.upload(hidden_buf.as_ref(), bytemuck::cast_slice(&emb))
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
         }
         be.upload(pos_buf.as_ref(), bytemuck::cast_slice(&[pos as i32]))
             .map_err(|e| anyhow!("{e}"))?;
@@ -7284,7 +6912,6 @@ pub(crate) fn generate_dense_backend_bound(
                 &cbufs[..],
                 &step_bufs[..],
                 &wbufs[..],
-                pg_table,
             );
             b.bind(
                 h.logits.expect("decode build has logits"),
@@ -7304,7 +6931,6 @@ pub(crate) fn generate_dense_backend_bound(
             be.execute(plan.as_ref(), &b).map_err(|e| anyhow!("{e}"))?;
             exec_el = t_exec.elapsed();
         }
-        mirror_step!();
         // This step wrote `cur[pos]`'s KV row (a prompt token, a fed generated token, or a fed
         // grammar-forced token — all kept). The final sampled token and any forced tokens queued
         // past the frontier are pushed AFTER this and never re-enter the loop, so they stay
@@ -7373,34 +6999,23 @@ pub(crate) fn generate_dense_backend_bound(
                     break;
                 }
             } else {
-                let forced = think.as_mut().and_then(|t| t.forced());
-                let next = match forced {
-                    // The reasoning budget decided this id: written without sampling, so it spends
-                    // no RNG draw. A logprobs request still reports it below, from the same row.
-                    Some(id) => id,
-                    None if gpu_argmax || gpu_sample => {
-                        // Device-side sampling (Op::Argmax / Op::Sample): read back the 4-byte id.
-                        let mut idb = [0u8; 4];
-                        be.download(id_out, &mut idb).map_err(|e| anyhow!("{e}"))?;
-                        u32::from_le_bytes(idb)
+                let next = if gpu_argmax || gpu_sample {
+                    // Device-side sampling (Op::Argmax / Op::Sample): read back the 4-byte id.
+                    let mut idb = [0u8; 4];
+                    be.download(id_out, &mut idb).map_err(|e| anyhow!("{e}"))?;
+                    u32::from_le_bytes(idb)
+                } else {
+                    // Serve-only: logit_bias and repetition penalties patch the row in place (no-op
+                    // allocation-wise — `penalties` is `None` on every other path, so this is one
+                    // branch per token).
+                    if let Some(p) = penalties.as_ref() {
+                        p.apply(&mut logits);
                     }
-                    None => {
-                        // Serve-only: logit_bias and repetition penalties patch the row in place
-                        // (no-op allocation-wise — `penalties` is `None` on every other path, so
-                        // this is one branch per token).
-                        if let Some(p) = penalties.as_ref() {
-                            p.apply(&mut logits);
-                        }
-                        crate::sampling::sample_logits(&logits, sampler, &mut rng)
-                    }
+                    crate::sampling::sample_logits(&logits, sampler, &mut rng)
                 };
                 if let Some(p) = penalties.as_mut() {
                     p.observe(next);
                 }
-                if let Some(t) = think.as_mut() {
-                    t.observe(next);
-                }
-                let is_eos = !ignore_eos && (c.eos_ids.contains(&next) || next == c.eos);
                 // A fed decode's length is the feed's, not the model's: its sampled ids are only
                 // read, never fed, so an EOS among them ends nothing.
                 let is_eos = !ignore_eos
@@ -7411,12 +7026,6 @@ pub(crate) fn generate_dense_backend_bound(
                 decode_n += 1;
                 if !is_eos {
                     if let (Some(top_n), Some(req)) = (logprobs, req) {
-                        // A forced id reports the model's own probability at its step: the row is
-                        // on the host here (`logprobs` rules out both GPU sampling paths), and one
-                        // entry per emitted id is what keeps the text-to-logprob mapping aligned.
-                        req.push_logprob(crate::sampling::token_logprob(
-                            &logits, sampler, next, top_n,
-                        ));
                         req.push_logprob(crate::sampling::token_logprob(&logits, next, top_n));
                     }
                     on_token(next); // stream the token (EOS is not emitted)
@@ -7513,13 +7122,6 @@ pub(crate) fn generate_dense_backend_bound(
     // grammar-forced tokens queued past the frontier that a break left un-fed. On every run where
     // the old `prompt ++ out[..out.len()-1]` was already correct this is byte-identical to it.
     *cached = resident_after_gen(&cur, last_written);
-    // Last mirror step of the turn: `cached` only becomes the full prompt+output here, so without
-    // this the store would keep the pre-`start` prefix as its metadata and a later process could
-    // not resume the window. Takes its own GPU baton — the loop's was released with its iteration.
-    {
-        let _gp = req.and_then(|r| r.gate_pass());
-        mirror_step!();
-    }
     // The activation reserve is a PREDICTION, and this is the one place the predicted quantity can
     // be compared with what happened: the backend's high-water mark of concurrently-live
     // activation bytes. Nothing else in the tree observes it, so without this a reserve wrong by a
@@ -7586,6 +7188,16 @@ pub(crate) fn generate_dense_backend_bound(
     Ok((out, stats))
 }
 
+/// Whether `c`'s record-once decode plan, built at position 0 with one row, holds every op its
+/// later steps run, so that a backend asked to replay it can judge them all. A model with an
+/// attention temperature (`Config::attn_temp_scale`) fails this: the runner emits `Op::AttnTemp`
+/// only once a position reaches `Config::attn_temp_floor_scale`, so the position-0 plan never holds
+/// it, and the replay refusals Vulkan and Metal have for that op (its position is baked in) would
+/// never see it. Such a model decodes on the per-token rebuild, which bakes each step's position.
+fn replay_plan_covers_every_step(c: &Config) -> bool {
+    c.attn_temp_scale == 0.0
+}
+
 /// Test hook: lets `generate_dense_backend` build a replay plan its mirror gate would skip
 /// (`mirror_admits`), so a test can show the backend's own `decode_replay_ready` is what keeps a
 /// plan the backend will not replay off the decode loop. Always `false` outside this crate's
@@ -7616,11 +7228,10 @@ fn seed_step_uniform(ring: &mut [f32; 64], pos: usize, u: f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        resident_after_gen, seed_step_uniform, validate_token_ids, Config, EngineConfig, SeamKv,
+        resident_after_gen, seed_step_uniform, validate_token_ids, Config, EngineConfig, Gguf,
+        SeamKv,
     };
     use crate::seam::TokenEmbd;
-    use infr_core::WeightSource;
-    use infr_gguf::Gguf;
     use infr_testkit::gguf::{Fill, Meta, SyntheticModel, TempGguf, TensorSpec};
 
     thread_local! {
@@ -7628,6 +7239,20 @@ mod tests {
         /// reach a generation another test runs at the same time.
         pub(super) static REPLAY_MIRROR_BYPASS: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+    }
+
+    /// A model with an attention temperature never takes the record-once decode: its position-0
+    /// plan holds no `Op::AttnTemp` for the backends' replay refusals to see.
+    #[test]
+    fn a_temperature_keeps_decode_off_the_replay_plan() {
+        let plain = Config::default();
+        assert!(super::replay_plan_covers_every_step(&plain));
+        let temp = Config {
+            attn_temp_scale: 0.1,
+            attn_temp_floor_scale: 8192,
+            ..Config::default()
+        };
+        assert!(!super::replay_plan_covers_every_step(&temp));
     }
 
     /// B125: the runner cannot tell whether the backend replays its plan (sampler reads slot
@@ -7725,16 +7350,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_token_ids_accepts_image_placeholders() {
-        // The vision splice replaces these rows; they must not be treated as vocabulary ids.
-        let tag = crate::media::MEDIA_ID_BASE | 17;
-        assert!(validate_token_ids(&[0, 1, tag], 100).is_ok());
-    }
-
-    #[test]
     fn validate_token_ids_rejects_far_out_of_vocab() {
-        // Below the media base but far past the vocabulary: still a real id, still refused.
-        assert!(validate_token_ids(&[crate::media::MEDIA_ID_BASE - 1], 100).is_err());
+        assert!(validate_token_ids(&[u32::MAX], 100).is_err());
     }
 
     // ── what a slot reuses across turns ───────────────────────────────────────────────────────
@@ -7877,35 +7494,9 @@ mod tests {
         synthetic_gguf("qwen35", &u32_keys, &tensors, f16)
     }
 
-    /// Loading a Qwen3.5 GGUF with the bare time-step bias name still binds the recurrent weights.
-    #[test]
-    fn qwen35_gguf_accepts_the_bare_legacy_dt_tensor_name() {
-        let mut gguf = qwen35_gguf(false);
-        gguf.tensors
-            .iter_mut()
-            .find(|tensor| tensor.name == "blk.0.ssm_dt.bias")
-            .unwrap()
-            .name = "blk.0.ssm_dt".into();
-        gguf.meta.extend([
-            ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
-            (
-                "tokenizer.ggml.tokens".into(),
-                Meta::StrArr((0..Q35_VOCAB).map(|i| format!("t{i}")).collect()),
-            ),
-            ("tokenizer.ggml.merges".into(), Meta::StrArr(Vec::new())),
-        ]);
-        let tmp = TempGguf::write("q35-legacy-dt", &gguf);
-        let model = crate::SeamModel::load_with(
-            tmp.path(),
-            None,
-            std::sync::Arc::new(EngineConfig::default()),
-        )
-        .unwrap();
-
-        assert_eq!(model.generate_cpu_ids(&[1], 1, |_| {}).unwrap().len(), 1);
-    }
-
-    /// The weight-shape table accepts each valid Qwen3.5 tensor and refuses a widened shape.
+    /// The weight-shape table accepts every tensor of a well-formed qwen35 model that has a rule,
+    /// the full-attention layer's projections, gated query and head norms among them, and refuses
+    /// each of those widened by one along its contiguous axis.
     #[test]
     fn qwen35_weight_shapes_are_checked() {
         use crate::seam::wshape::{check_weight_shape, expected_weight_shape};
@@ -7942,40 +7533,28 @@ mod tests {
 
     /// The last prompt token's logits for `prompt`, run on `state` (`None` = a fresh slot).
     fn q35_logits(
-        g: &dyn WeightSource,
+        g: &Gguf,
         cfg: &Config,
         embd: &std::sync::OnceLock<Vec<f32>>,
         prompt: &[u32],
         state: &mut Option<SeamKv>,
     ) -> Vec<f32> {
         let ec = EngineConfig::default();
-        q35_logits_in(g, cfg, embd, prompt, state, &ec, 32).0
-    }
-
-    fn q35_logits_in(
-        g: &dyn WeightSource,
-        cfg: &Config,
-        embd: &std::sync::OnceLock<Vec<f32>>,
-        prompt: &[u32],
-        state: &mut Option<SeamKv>,
-        ec: &EngineConfig,
-        max_ctx: usize,
-    ) -> (Vec<f32>, crate::GenStats) {
         let be = infr_cpu::CpuBackend::new();
         let mut logits = Vec::new();
-        let stats = super::generate_dense_backend(
+        super::generate_dense_backend(
             &be,
             &crate::seam::cpu_upload_bind(&be),
             g,
             cfg,
-            ec,
+            &ec,
             TokenEmbd::new(embd, g),
             None,
             prompt,
             1,
             |_| {},
             state,
-            max_ctx,
+            32,
             None,
             None,
             None,
@@ -7983,11 +7562,9 @@ mod tests {
             None,
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )
-        .expect("synthetic generation");
-        (logits, stats.1)
+        .expect("qwen35 synthetic generation");
+        logits
     }
 
     /// `INFR_DELTA_STRIDED` makes the decode read DeltaNet's q/k/v as slices of the conv output.
@@ -8027,7 +7604,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan GPU"]
     fn qwen35_strided_deltanet_vulkan_matches_cpu() {
-        let Ok(vk) = infr_vulkan::VulkanBackend::new() else {
+        let Some(vk) = infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new()) else {
             return;
         };
         let (g, cfg) = open_synthetic("qwen35-strided-vk", &qwen35_gguf(true));
@@ -8043,6 +7620,7 @@ mod tests {
         );
         let mut ec = EngineConfig::default();
         ec.kernels.vulkan.delta_strided = true;
+        let _scope = crate::seam::enter_backend_scope(&vk);
         let bind = crate::seam::vulkan_moe_binder(&vk, &g, &cfg, &ec, true, 64)
             .expect("vulkan weight binder");
         let got = fresh_logits(&vk, &*bind, &g, &cfg, &ec, &prompt);
@@ -8208,50 +7786,6 @@ mod tests {
         );
     }
 
-    /// A divergence inside a page's worth of tokens resumes from the newest page-boundary snapshot:
-    /// the slot reuses 1024 tokens and prefills the rest, landing on a fresh full prefill's logits.
-    #[test]
-    fn lfm3_divergence_inside_a_page_resumes_from_a_snapshot() {
-        let (g, cfg) = open_synthetic("lfm3-snap", &lfm3_gguf());
-        let embd = std::sync::OnceLock::new();
-        let mut ec = EngineConfig::default();
-        ec.device.ubatch = Some(512);
-        let first: Vec<u32> = (0..1400).map(|i| ((i * 37) % 7 + 1) as u32).collect();
-        let mut second = first[..1024].to_vec();
-        second.extend((0..300).map(|i| ((i * 11) % 7 + 1) as u32));
-        let (fresh, _) = q35_logits_in(&g, &cfg, &embd, &second, &mut None, &ec, 2048);
-        let mut slot = None;
-        q35_logits_in(&g, &cfg, &embd, &first, &mut slot, &ec, 2048);
-        assert!(
-            slot.as_ref()
-                .expect("a slot")
-                .recurrent_snaps
-                .iter()
-                .any(|s| s.pos == 1024),
-            "the 1024-token boundary was not snapshotted"
-        );
-        let (after, stats) = q35_logits_in(&g, &cfg, &embd, &second, &mut slot, &ec, 2048);
-        assert_eq!(
-            stats.n_cached, 1024,
-            "a divergent turn did not resume from its page snapshot"
-        );
-        let err = fresh
-            .iter()
-            .zip(&after)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, |m, d| {
-                if m.is_nan() || d.is_nan() {
-                    f32::NAN
-                } else {
-                    m.max(d)
-                }
-            });
-        assert!(
-            err < 1e-4,
-            "the resumed turn misses a fresh prefill by {err}"
-        );
-    }
-
     /// A turn that extends the slot's tokens continues from its history and KV rows, prefilling
     /// only the new tokens, and lands on a fresh full prefill's logits. Past the four-token window,
     /// so the window layer reads reused rows. Not bit-exact: the two runs batch the rows
@@ -8317,8 +7851,6 @@ mod tests {
                 None,
                 None,
                 req,
-                None, // paged_blocks
-                1,    // slot_copies
             )
             .map(|_| logits)
         };
@@ -8386,8 +7918,7 @@ mod tests {
         body: impl FnOnce(&infr_vulkan::VulkanBackend, &Q35Run<'_>),
     ) {
         use std::io::Write;
-        let Ok(vk) = infr_vulkan::VulkanBackend::new() else {
-            eprintln!("skip: no Vulkan device");
+        let Some(vk) = infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new()) else {
             return;
         };
         let name = infr_core::backend::Backend::capabilities(&vk).name;
@@ -8418,7 +7949,6 @@ mod tests {
         let (g, cfg) = open_synthetic(tag, model);
         check(&cfg);
         let embd = std::sync::OnceLock::new();
-        let bind = crate::seam::vulkan_moe_binder(&vk, &g, &cfg, &ec, true, ctx)
         let _scope = crate::seam::enter_backend_scope(vk);
         let bind = crate::seam::vulkan_moe_binder(vk, &g, &cfg, &ec, true, ctx)
             .expect("vulkan weight binder");
@@ -8452,8 +7982,6 @@ mod tests {
                 None,
                 None,
                 req,
-                None, // paged_blocks
-                1,    // slot_copies
             )
             .expect("synthetic generation on Vulkan")
         };
@@ -9016,6 +8544,93 @@ mod tests {
     /// `rope_freqs` when given. The llama4 variant routes four experts but interleaves them every
     /// second layer, so its only layer is a dense ROPE layer (`no_rope_layer_step` 4 makes layer 3
     /// the first NoPE one) and needs no expert banks.
+    /// `crate::seam::weight_upload_units` groups a layer's q/k/v projections, and its gate/up
+    /// projections, into one unit each exactly where the runner uploads them concatenated, and
+    /// leaves every tensor its own unit where it does not. The synthetic llama's q/k/v are made
+    /// q8_0 so the q/k/v concatenation applies at all (it needs a native quantized dtype); neither
+    /// cached GPU model takes either concatenation.
+    #[test]
+    fn weight_upload_units_follow_the_runner_concatenations() {
+        use infr_core::WeightSource;
+        let mut model = llama_gguf("llama", None);
+        for t in &mut model.tensors {
+            if ["attn_q", "attn_k", "attn_v"]
+                .iter()
+                .any(|p| t.name == format!("blk.0.{p}.weight"))
+            {
+                t.fill = Fill::Quant(infr_core::DType::Q8_0);
+            }
+        }
+        let (g, cfg) = open_synthetic("weight-upload-units", &model);
+        let ec = EngineConfig::default();
+        let bytes = |name: &str| {
+            let t = g
+                .tensors()
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the model"));
+            crate::weights::tensor_resident_bytes(t.dtype, t.shape.iter().product(), t.nbytes)
+        };
+        let mut every: Vec<u64> = g.tensors().iter().map(|t| bytes(&t.name)).collect();
+        every.sort_unstable();
+        let sorted = |mut v: Vec<u64>| {
+            v.sort_unstable();
+            v
+        };
+
+        // A backend without combined weights: no concatenation, one unit per tensor.
+        assert!(!super::fuse_qkv_decision(false, &g, &cfg, &ec));
+        assert_eq!(
+            sorted(crate::seam::weight_upload_units(&g, &cfg, &ec, false)),
+            every
+        );
+
+        // With them, both concatenations apply to this model.
+        assert!(super::fuse_qkv_decision(true, &g, &cfg, &ec));
+        assert!(super::fuse_gu_decision(true, &g, &cfg));
+        let qkv: u64 = ["attn_q", "attn_k", "attn_v"]
+            .iter()
+            .map(|p| bytes(&format!("blk.0.{p}.weight")))
+            .sum();
+        let gu = bytes("blk.0.ffn_gate.weight") + bytes("blk.0.ffn_up.weight");
+        let mut expect: Vec<u64> = g
+            .tensors()
+            .iter()
+            .filter(|t| {
+                !["attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up"]
+                    .iter()
+                    .any(|p| t.name == format!("blk.0.{p}.weight"))
+            })
+            .map(|t| bytes(&t.name))
+            .chain([qkv, gu])
+            .collect();
+        expect.sort_unstable();
+        assert_eq!(
+            sorted(crate::seam::weight_upload_units(&g, &cfg, &ec, true)),
+            expect
+        );
+
+        // `kernels.qkv_fuse` off keeps q/k/v apart and still joins gate/up.
+        let mut no_qkv = EngineConfig::default();
+        no_qkv.kernels.qkv_fuse = false;
+        let mut expect: Vec<u64> = g
+            .tensors()
+            .iter()
+            .filter(|t| {
+                !["ffn_gate", "ffn_up"]
+                    .iter()
+                    .any(|p| t.name == format!("blk.0.{p}.weight"))
+            })
+            .map(|t| bytes(&t.name))
+            .chain([gu])
+            .collect();
+        expect.sort_unstable();
+        assert_eq!(
+            sorted(crate::seam::weight_upload_units(&g, &cfg, &no_qkv, true)),
+            expect
+        );
+    }
+
     fn llama_gguf(arch: &str, rope_freqs: Option<Vec<f32>>) -> SyntheticModel {
         let hd = Q35_NE / 2;
         let t = |name: &str, shape: Vec<usize>, base: f32| (name.to_string(), shape, base);
@@ -9071,7 +8686,7 @@ mod tests {
     /// `sampling` — the serve path's request scope, through the real decode loop and its
     /// device-sampling gates (the CPU backend runs `Op::Argmax` and `Op::Sample` as a GPU does).
     fn llama_tokens(
-        g: &dyn WeightSource,
+        g: &Gguf,
         cfg: &Config,
         prompt: &[u32],
         sampling: crate::sampling::RequestSampling,
@@ -9113,12 +8728,6 @@ mod tests {
             None,
             None,
             None,
-            Some(&req),
-            None, // paged_blocks
-            1,    // slot_copies
-        )
-        .expect("synthetic generation");
-        out
             Some(req),
         )?;
         Ok(out)
@@ -9358,7 +8967,7 @@ mod tests {
     fn fresh_logits(
         be: &dyn infr_core::backend::Backend,
         bind: &super::BindWeight<'_>,
-        g: &dyn WeightSource,
+        g: &Gguf,
         cfg: &Config,
         ec: &EngineConfig,
         prompt: &[u32],
@@ -9385,8 +8994,6 @@ mod tests {
             None,
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )
         .expect("synthetic generation");
         logits
@@ -9462,21 +9069,21 @@ mod tests {
     /// runner's replay mirror bypassed (`REPLAY_MIRROR_BYPASS`). Returns the last prompt token's
     /// logits, how many record-once recordings the backend made, and how many tokens it decoded.
     fn vulkan_logits_past_the_mirror(
-        g: &dyn WeightSource,
+        g: &Gguf,
         cfg: &Config,
         prompt: &[u32],
     ) -> Option<(Vec<f32>, u64, usize)> {
         let mut ec = infr_testkit::env_config();
         ec.kernels.vulkan.no_replay = false;
         ec.sampling.ignore_eos = true;
-        let Ok(vk) = infr_vulkan::VulkanBackend::new_with(std::sync::Arc::new(ec.clone())) else {
-            eprintln!("skip: no Vulkan device");
-            return None;
-        };
+        let vk = infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new_with(
+            std::sync::Arc::new(ec.clone()),
+        ))?;
         eprintln!(
             "vulkan device: {}",
             infr_core::backend::Backend::capabilities(&vk).name
         );
+        let _scope = crate::seam::enter_backend_scope(&vk);
         let bind = crate::seam::vulkan_moe_binder(&vk, g, cfg, &ec, true, 64)
             .expect("vulkan weight binder");
         // Cleared on the way out, panic included, so no later test on this thread inherits it.
@@ -9510,8 +9117,6 @@ mod tests {
             None,
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )
         .expect("synthetic generation on Vulkan");
         drop(bypass);
@@ -9882,330 +9487,6 @@ mod tests {
         }
     }
 
-    /// The CPU backend counting the bytes it is asked to place as KV cache.
-    struct KvSpy {
-        cpu: infr_cpu::CpuBackend,
-        kv_bytes: std::sync::atomic::AtomicUsize,
-    }
-
-    impl KvSpy {
-        fn count(&self, bytes: usize, usage: infr_core::backend::BufferUsage) {
-            if usage == infr_core::backend::BufferUsage::KvCache {
-                self.kv_bytes
-                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
-
-    impl infr_core::backend::Backend for KvSpy {
-        fn name(&self) -> &str {
-            self.cpu.name()
-        }
-        fn capabilities(&self) -> infr_core::backend::Capabilities {
-            self.cpu.capabilities()
-        }
-        fn alloc(
-            &self,
-            bytes: usize,
-            usage: infr_core::backend::BufferUsage,
-        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Buffer>> {
-            self.count(bytes, usage);
-            self.cpu.alloc(bytes, usage)
-        }
-        fn alloc_uninit(
-            &self,
-            bytes: usize,
-            usage: infr_core::backend::BufferUsage,
-        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Buffer>> {
-            self.count(bytes, usage);
-            self.cpu.alloc_uninit(bytes, usage)
-        }
-        fn upload(
-            &self,
-            dst: &dyn infr_core::backend::Buffer,
-            src: &[u8],
-        ) -> infr_core::error::Result<()> {
-            self.cpu.upload(dst, src)
-        }
-        fn download(
-            &self,
-            src: &dyn infr_core::backend::Buffer,
-            dst: &mut [u8],
-        ) -> infr_core::error::Result<()> {
-            self.cpu.download(src, dst)
-        }
-        fn copy_buffer(
-            &self,
-            src: &dyn infr_core::backend::Buffer,
-            dst: &dyn infr_core::backend::Buffer,
-            bytes: usize,
-        ) -> infr_core::error::Result<()> {
-            self.cpu.copy_buffer(src, dst, bytes)
-        }
-        fn compile(
-            &self,
-            graph: &infr_core::graph::Graph,
-        ) -> infr_core::error::Result<Box<dyn infr_core::backend::Plan>> {
-            self.cpu.compile(graph)
-        }
-        fn execute(
-            &self,
-            plan: &dyn infr_core::backend::Plan,
-            bindings: &infr_core::backend::Bindings,
-        ) -> infr_core::error::Result<()> {
-            self.cpu.execute(plan, bindings)
-        }
-        fn sync(&self) -> infr_core::error::Result<()> {
-            self.cpu.sync()
-        }
-    }
-
-    /// A `host` window asks the backend for the same KV buffers a `vram` window does, all of which
-    /// fit inside the window's `size`, and the unchanged kernels produce the same tokens and the
-    /// same cache rows. The CPU cache is host memory already, so this pins the sizing and the rows;
-    /// that no device KV is allocated is the Vulkan counter test's to show.
-    #[test]
-    fn a_host_window_runs_the_same_tokens_and_rows_as_a_vram_window() {
-        const TIER: u64 = 64 << 20;
-        let (g, cfg) = open_synthetic("kv-host-tier", &llama_gguf("llama", None));
-        let tier = |backend| infr_core::config::WindowEntry {
-            backend: Some(backend),
-            size: Some(infr_core::SizeSpec::Bytes(TIER)),
-        };
-        let run = |backend| {
-            let be = KvSpy {
-                cpu: infr_cpu::CpuBackend::new(),
-                kv_bytes: 0.into(),
-            };
-            let mut ec = EngineConfig::default();
-            ec.kv.window = vec![tier(backend)];
-            let embd = std::sync::OnceLock::new();
-            let mut slot = None;
-            let (ids, _) = super::generate_dense_backend(
-                &be,
-                &crate::seam::cpu_upload_bind(&be.cpu),
-                &g,
-                &cfg,
-                &ec,
-                TokenEmbd::new(&embd, &g),
-                None,
-                &[1, 2, 3, 4, 5],
-                6,
-                |_| {},
-                &mut slot,
-                64,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None, // paged_blocks
-                1,    // slot_copies
-            )
-            .expect("synthetic generation");
-            let slot = slot.expect("slot initialized");
-            let rows: Vec<Vec<u8>> = slot
-                .kbufs
-                .iter()
-                .chain(&slot.vbufs)
-                .map(|b| {
-                    let mut bytes = vec![0u8; b.len_bytes()];
-                    infr_core::backend::Backend::download(&be, &**b, &mut bytes).expect("download");
-                    bytes
-                })
-                .collect();
-            (ids, rows, be.kv_bytes.into_inner())
-        };
-        let (vram_ids, vram_rows, vram_bytes) = run(infr_core::config::KvBackend::Vram);
-        let (host_ids, host_rows, host_bytes) = run(infr_core::config::KvBackend::Host);
-        assert_eq!(host_ids, vram_ids);
-        assert_eq!(host_rows, vram_rows);
-        assert!(vram_rows.iter().any(|r| r.iter().any(|&b| b != 0)));
-        assert_eq!(host_bytes, vram_bytes);
-        assert!(0 < host_bytes && host_bytes as u64 <= TIER);
-    }
-
-    /// A redb store that backs the live window, and the in-memory store its window is mirrored
-    /// into.
-    fn leading_redb() -> EngineConfig {
-        let mut ec = EngineConfig::default();
-        ec.sampling.ignore_eos = true;
-        ec.kv.block = vec![infr_core::config::KvBlock {
-            backend: Some(infr_core::config::KvBackend::Redb),
-            size: Some(infr_core::SizeSpec::Bytes(1 << 20)),
-            ..Default::default()
-        }];
-        ec.kv.store_backed = true;
-        ec
-    }
-
-    fn memory_window() -> std::sync::Arc<crate::seam::LiveWindow> {
-        let store: Box<dyn crate::seam::KvStore> = Box::new(
-            crate::seam::kv_tier::RedbKv::open_memory(0, 1 << 22).expect("in-memory store"),
-        );
-        std::sync::Arc::new(crate::seam::LiveWindow::new(std::sync::Arc::new(
-            std::sync::Mutex::new(crate::seam::BlockCache::new(store, true)),
-        )))
-    }
-
-    /// Bytes one row of the synthetic llama's KV cache takes: one layer, two KV heads of 16 f16
-    /// elements, K and V.
-    const LLAMA_ROW_BYTES: u64 = 2 * 2 * 16 * 2;
-
-    /// A store-backed window is authoritative for the live rows: every forward that advances it
-    /// writes the rows to the store and reads them back into the slot, and the tokens are the ones
-    /// a `vram` window produces. The counters are the proof the steps happened at all —
-    /// a mirrored run whose mirror never fired would also be bit-identical.
-    #[test]
-    fn a_leading_storage_tier_mirrors_every_step_and_keeps_the_tokens() {
-        let (g, cfg) = open_synthetic("kv-store-backed", &llama_gguf("llama", None));
-        let be = infr_cpu::CpuBackend::new();
-        let embd = std::sync::OnceLock::new();
-        let prompt = [3u32, 1, 4, 1, 5, 9, 2, 6];
-        let window = memory_window();
-        let plain = EngineConfig::default();
-        let tiered = leading_redb();
-        let run = |ec: &EngineConfig, slot: &mut Option<SeamKv>, max_new: usize| {
-            super::generate_dense_backend(
-                &be,
-                &crate::seam::cpu_upload_bind(&be),
-                &g,
-                &cfg,
-                ec,
-                TokenEmbd::new(&embd, &g),
-                None,
-                &prompt,
-                max_new,
-                |_| {},
-                slot,
-                512,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None, // paged_blocks
-                1,    // slot_copies
-            )
-            .expect("synthetic generation")
-        };
-
-        let (vram_ids, _) = run(&plain, &mut None, LLAMA_GEN);
-        // The slot has to exist before a mirror can be attached to it. The warm-up prefills and
-        // samples nothing, and the run under test starts from exactly that window either way.
-        let mut slot = None;
-        run(&tiered, &mut slot, 0);
-        let mut kv = slot.take().expect("the warm-up initialized the slot");
-        crate::seam::attach_mirror(&mut kv, &window, 0).expect("mirror attaches");
-        let mut slot = Some(kv);
-        let (ids, _) = run(&tiered, &mut slot, LLAMA_GEN);
-
-        assert_eq!(ids, vram_ids, "a mirrored window changed the tokens");
-        let rows = slot.as_ref().expect("slot").written_end as u64;
-        let (steps, written, read, last) = window.stats().expect("stats");
-        assert_eq!(
-            steps,
-            LLAMA_GEN as u64 + 1,
-            "one step per prefill chunk and per fed decode token, plus the teardown that names the \
-             full window"
-        );
-        assert_eq!(written, read, "the store gave back what it was given");
-        assert_eq!(
-            last,
-            LLAMA_ROW_BYTES * rows,
-            "the last step moved the window"
-        );
-        assert!(
-            written > last,
-            "every step grew the window, so the total exceeds the largest one: {written} vs {last}"
-        );
-    }
-
-    /// A window the store holds is loaded into a fresh slot instead of being prefilled again, and
-    /// the continuation is the one the model produces from that prefix — which is what shows the
-    /// restored rows are the rows the slot had, not merely the right number of bytes.
-    #[test]
-    fn a_stored_window_resumes_a_fresh_slot_without_a_reprefill() {
-        let (g, cfg) = open_synthetic("kv-remote-resume", &llama_gguf("llama", None));
-        let be = infr_cpu::CpuBackend::new();
-        let embd = std::sync::OnceLock::new();
-        let window = memory_window();
-        let tiered = leading_redb();
-        let prompt: Vec<u32> = (0..300).map(|i| (i * 7 + 3) % Q35_VOCAB as u32).collect();
-        let run = |slot: &mut Option<SeamKv>, prompt: &[u32], max_new: usize| {
-            super::generate_dense_backend(
-                &be,
-                &crate::seam::cpu_upload_bind(&be),
-                &g,
-                &cfg,
-                &tiered,
-                TokenEmbd::new(&embd, &g),
-                None,
-                prompt,
-                max_new,
-                |_| {},
-                slot,
-                512,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None, // paged_blocks
-                1,    // slot_copies
-            )
-            .expect("synthetic generation")
-        };
-
-        // First turn: prefill the 300-token prompt and sample from it, with the mirror attached so
-        // the store ends up holding the window (through the teardown step, which names it).
-        let mut slot = None;
-        run(&mut slot, &prompt, 0);
-        let mut kv = slot.take().expect("the warm-up initialized the slot");
-        crate::seam::attach_mirror(&mut kv, &window, 0).expect("mirror attaches");
-        let mut slot = Some(kv);
-        let (first, _) = run(&mut slot, &prompt, LLAMA_GEN);
-
-        // Second turn on a slot that never saw this conversation: the prompt extends the first by
-        // part of what it generated, so the stored window covers all but the last token.
-        let mut next = prompt.clone();
-        next.extend_from_slice(&first[..4]);
-        let mut fresh = None;
-        run(&mut fresh, &[1, 2, 3, 4], 0);
-        let mut fresh = fresh.expect("the warm-up initialized the slot");
-        let id = crate::seam::kv_tier::live_window_id(0);
-        let mut cache = window.cache().expect("cache");
-        let n = cache
-            .hydrate(&be, &cfg, &mut fresh, &next, id)
-            .expect("hydrate");
-        assert_eq!(
-            n,
-            next.len() - 1,
-            "the whole stored window but the frontier"
-        );
-        assert_eq!(fresh.cached_len(), n);
-        drop(cache);
-
-        let mut slot = Some(fresh);
-        let (second, stats) = run(&mut slot, &next, LLAMA_GEN - 4);
-        assert_eq!(
-            stats.n_cached, n,
-            "the turn prefilled again instead of continuing the restored window"
-        );
-        assert_eq!(
-            second,
-            first[4..],
-            "the restored window changed the continuation"
-        );
-        assert_eq!(window.hydrated().expect("stats"), (1, n as u64));
-    }
-
     /// The multi-device one-shot sizes its prefill chunk from the backend it runs on, not from the
     /// class of whichever device the process opened first: a backend reporting an integrated
     /// device prefills a prompt longer than the integrated chunk in more steps than one reporting
@@ -10248,6 +9529,84 @@ mod tests {
         );
     }
 
+    /// A one-shot of `prompt` on a [`ClassedCpu`] of the given class through the single-device
+    /// runner, in the scope `enter_backend_scope` gives it when `scoped`; returns how many
+    /// executes it took.
+    fn classed_oneshot_executes(
+        g: &Gguf,
+        cfg: &Config,
+        prompt: &[u32],
+        integrated: bool,
+        scoped: bool,
+    ) -> usize {
+        let be = ClassedCpu {
+            cpu: infr_cpu::CpuBackend::new(),
+            integrated,
+            executes: 0.into(),
+        };
+        let _scope = scoped.then(|| crate::seam::enter_backend_scope(&be));
+        let embd = std::sync::OnceLock::new();
+        super::generate_dense_backend(
+            &be,
+            &crate::seam::cpu_upload_bind(&be.cpu),
+            g,
+            cfg,
+            &EngineConfig::default(),
+            TokenEmbd::new(&embd, g),
+            None,
+            prompt,
+            1,
+            |_| {},
+            &mut None,
+            prompt.len() + 2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("synthetic one-shot");
+        be.executes.into_inner()
+    }
+
+    /// Two backends of different classes in one process each prefill at their own default chunk,
+    /// in either order: each one-shot runs in a scope made for its own backend
+    /// (`enter_backend_scope`), where the chunk used to come from whichever Vulkan device the
+    /// process opened first.
+    #[test]
+    fn single_device_oneshot_chunks_by_the_backends_class() {
+        let (g, cfg) = open_synthetic("llama-chunk-class-1dev", &llama_gguf("llama", None));
+        let rows = infr_core::integrated_ubatch_rows(2);
+        let prompt: Vec<u32> = (0..rows as u32 + 8)
+            .map(|i| (i * 5 + 3) % Q35_VOCAB as u32)
+            .collect();
+        let run = |integrated| classed_oneshot_executes(&g, &cfg, &prompt, integrated, true);
+        let igpu_first = run(true);
+        let discrete = run(false);
+        let igpu_again = run(true);
+        assert_eq!(
+            (igpu_first, igpu_again),
+            (discrete + 1, discrete + 1),
+            "a {}-token prompt takes one more prefill step at the integrated chunk ({rows} rows), \
+             whichever class ran first",
+            prompt.len()
+        );
+    }
+
+    /// The runner's check holds an integrated backend to pins made for its class: run on the
+    /// process fallback (no scope, the CPU's class) it fails in a debug build instead of
+    /// prefilling at the discrete chunk, which on a real integrated GPU can trip the watchdog.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "made for another backend class")]
+    fn an_integrated_backend_outside_its_scope_is_caught() {
+        let (g, cfg) = open_synthetic("llama-chunk-unscoped", &llama_gguf("llama", None));
+        let prompt: Vec<u32> = (0..12u32).map(|i| (i * 5 + 3) % Q35_VOCAB as u32).collect();
+        classed_oneshot_executes(&g, &cfg, &prompt, true, false);
+    }
+
     /// A context larger than `Config::faithful_ctx_limit` — even one the caller pinned — gets a KV
     /// cache of only the faithful length, so no position past it can be computed.
     #[test]
@@ -10277,8 +9636,6 @@ mod tests {
             None,
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )
         .expect("llama4 synthetic generation");
         assert_eq!(slot.expect("slot initialized").max_ctx, limit);
@@ -10572,7 +9929,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan GPU"]
     fn llama4_vulkan_sessions_open_at_the_cap() {
-        if infr_vulkan::VulkanBackend::new().is_err() {
+        if infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new()).is_none() {
             return;
         }
         let (_tmp, model) = llama4_session_model();
@@ -10624,8 +9981,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // paged_blocks
-                1,    // slot_copies
             )
             .map(|_| n)
         };
@@ -10673,8 +10028,6 @@ mod tests {
             None,
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )
         .expect_err("a 3-element rope_freqs on a 16-wide rope must be refused");
         assert_eq!(
@@ -10764,7 +10117,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan GPU"]
     fn llama_rope_freqs_vulkan_matches_cpu() {
-        let Ok(vk) = infr_vulkan::VulkanBackend::new() else {
+        let Some(vk) = infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new()) else {
             return;
         };
         println!(
@@ -10790,6 +10143,7 @@ mod tests {
                     &ec,
                     &prompt,
                 );
+                let _scope = crate::seam::enter_backend_scope(&vk);
                 let bind = crate::seam::vulkan_moe_binder(&vk, &g, &cfg, &ec, true, 64)
                     .expect("vulkan weight binder");
                 let got = fresh_logits(&vk, &*bind, &g, &cfg, &ec, &prompt);
@@ -10884,8 +10238,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // paged_blocks
-                1,    // slot_copies
             )
             .expect("gemma3 synthetic generation");
             out
@@ -10968,8 +10320,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None, // paged_blocks
-                1,    // slot_copies
             )
             .expect("gemma3 synthetic generation");
             out
@@ -11052,8 +10402,6 @@ mod tests {
                 None,
                 None,
                 req,
-                None, // paged_blocks
-                1,    // slot_copies
             )
             .map(|_| out)
         };

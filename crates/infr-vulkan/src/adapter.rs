@@ -79,11 +79,6 @@ struct DecodeReplay {
     /// read at ([`StreamedSlots::epoch`]); `None` when no weight streams. A replay checks it first
     /// (see [`current_replay`]).
     epoch: Option<u64>,
-    /// Paged K/V: the slot's page table device address and page size, seeded into `params` words
-    /// 2-3 at record time. `None` for a linear cache. ONE table covers every layer of a slot
-    /// (page ids are token-granular and identical across layers) and the buffer is allocated once
-    /// at session setup, so the address stays valid for every replay without a per-token write.
-    page_table: Option<(u64, u32)>,
     /// The `WeightAliases::revision` this recording resolved its expert banks at (plan 14, slice
     /// D). An alias install after it replaced a buffer its descriptors baked, so the tape is
     /// replayable only while the map still admits this revision (see [`replays`]); `0` for every
@@ -138,11 +133,6 @@ fn is_turbo(dt: infr_core::DType) -> bool {
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn is_kv_prepass(dt: infr_core::DType) -> bool {
     is_kv_quant(dt) || is_kv_dense_alt(dt) || is_turbo(dt)
-}
-
-/// Row offset of a cache's private block inside a shared page pool; 0 for a linear cache.
-fn kv_row_base(graph: &Graph, id: TensorId) -> usize {
-    graph.desc(id).pages.map_or(0, |p| p.row_base)
 }
 
 /// Lever 1 (kv-decode-perf-levers #1): mainline low-bit block quants the DECODE split-K kernel can
@@ -354,14 +344,6 @@ fn graph_decode_refusal(graph: &Graph) -> Option<DecodeRefusal> {
                 return Some(DecodeRefusal::NoDynKernel {
                     op: i,
                     kind: "AttnTemp",
-                });
-            }
-            // A multi-row EXL3 projection folds on the host per call; the record-once replay
-            // pipeline has no params-driven twin for it.
-            Op::LinearExl3 { m, .. } if *m != 1 => {
-                return Some(DecodeRefusal::NoDynKernel {
-                    op: i,
-                    kind: "LinearExl3",
                 });
             }
             // Any mask (SWA windows ride push constants + the window-aware prologue) and any
@@ -595,67 +577,6 @@ fn resolve<'a>(
     }
 }
 
-/// A cache's page table as `(device address, page rows)`, or `None` for a linear cache
-/// (`page_rows == 0`). A paged cache whose table exposes no device address is a hard error —
-/// silently falling back to the linear `row_base` store would write the wrong rows.
-fn cache_pages(
-    graph: &Graph,
-    scratch: &[Option<Box<dyn Buffer>>],
-    bindings: &Bindings,
-    id: TensorId,
-) -> Result<Option<(u64, u32)>> {
-    match graph.desc(id).pages.filter(|p| p.page_rows > 0) {
-        Some(p) => {
-            let addr = resolve(scratch, bindings, p.table)?
-                .device_addr()
-                .ok_or_else(|| be("vulkan adapter: paged KV cache table has no device address"))?;
-            Ok(Some((addr, p.page_rows)))
-        }
-        None => Ok(None),
-    }
-}
-
-/// Paged K/V: the single page table a paged decode reads through, as `(device address, page rows)`.
-/// Page ids are token-granular and identical across layers, so ONE table per slot covers every
-/// layer's K and V caches — a graph whose caches disagree would silently read one layer's rows
-/// through another's pages, so that is a hard error. `None` for a fully linear graph.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-fn replay_page_table(
-    graph: &Graph,
-    scratch: &ScratchSet,
-    bindings: &Bindings,
-) -> Result<Option<(u64, u32)>> {
-    let mut table: Option<(infr_core::TensorId, u32)> = None;
-    for (i, decl) in graph.tensors.iter().enumerate() {
-        let Some(p) = decl.desc.pages else { continue };
-        match table {
-            Some((t, rows)) if (t, rows) != (p.table, p.page_rows) => {
-                return Err(be(format!(
-                    "vulkan adapter: paged KV cache (tensor {i}) disagrees on the page table: \
-                     table {} with {} rows/page against table {} with {} elsewhere",
-                    p.table.0, p.page_rows, t.0, rows
-                )))
-            }
-            _ => table = Some((p.table, p.page_rows)),
-        }
-    }
-    let Some((id, rows)) = table else {
-        return Ok(None);
-    };
-    let addr = resolve(scratch, bindings, id)?
-        .device_addr()
-        .ok_or_else(|| be("vulkan adapter: paged KV cache table has no device address"))?;
-    Ok(Some((addr, rows)))
-}
-
-/// Write `[table_lo, table_hi]` into params words 2-3 (zero when the cache is linear).
-fn write_page_table(pbytes: &mut [u8; 16], table: Option<(u64, u32)>) {
-    if let Some((addr, _)) = table {
-        pbytes[8..12].copy_from_slice(&(addr as u32).to_le_bytes());
-        pbytes[12..16].copy_from_slice(&((addr >> 32) as u32).to_le_bytes());
-    }
-}
-
 /// Allocate the `Internal` scratch (activations) for `graph`. The leading (row) dim is padded to a
 /// multiple of 64 so the prefill GEMM / flash kernels — which write ceil(rows/64)*64 output rows —
 /// write DIRECTLY into these buffers (no padded temp + copy). Padding rows are never read (downstream
@@ -861,37 +782,6 @@ fn mrow_int8_dtype_ok(t: &crate::tuning::Tuning, dt: infr_core::DType, verify: b
     }
 }
 
-/// Does the m=1 decode tier dispatch through the unified `linear_mmv_mrow(rows=1)` kernel (the
-/// SAME reduction as the m>=3 verify tier — bit-identical at the same position by construction,
-/// see `native_mmv_mrow.comp`'s header) instead of the legacy `native_mmv_mw.comp`
-/// (warp-per-row, reassociation-tolerant only)?
-///
-/// YES, always, for every vendor and every dtype `mmv_mw_choice` gates on — the unified kernel
-/// exists for all dtypes, is bit-identical by construction (proved by `mmv_row1_bit_identical`),
-/// and paths not covered by `mmv_mw_choice` (Intel's legacy set, any future dtype) fall through
-/// the same gate. The Intel-specific carve-out was removed as part of the capability-first
-/// architecture: new hardware needs no vendor quirk here.
-fn unified_mmv_row1(_caps: &infr_core::backend::Capabilities) -> bool {
-    true
-}
-
-/// Does an m=1 Linear take the fp32 K-quant decode GEMV (`Recorder::linear_kq_fma`) instead of
-/// quant_q8 + the dp4a GEMV? Auto-on where int8 dot is emulated (`kernels.vulkan.kq_fma_gemv`).
-fn kq_fma_gemv_ok(
-    be_: &VulkanBackend,
-    dt: infr_core::DType,
-    in_f: usize,
-    out_f: usize,
-    w_off: usize,
-) -> bool {
-    let vk = &be_.cfg().kernels.vulkan;
-    vk.kq_fma_gemv.unwrap_or(!be_.caps().i8_dot_fast)
-        && crate::gemm::native_gemv_kq_fma_spv(dt, false, 8, false).is_some()
-        && in_f.is_multiple_of(256)
-        && w_off.is_multiple_of(256)
-        && !crate::recorder::bda_weight_breaches(dt, in_f, out_f, vk)
-}
-
 /// Which fp32 K-quant GEMV a resident `Linear` takes ([`kq_fma_choice`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KqFma {
@@ -922,7 +812,7 @@ fn kq_fma_choice(
     breaches: bool,
 ) -> Option<KqFma> {
     let shape_ok = on
-        && crate::gemm::native_gemv_kq_fma_spv(dt, false, 8, false).is_some()
+        && crate::gemm::native_gemv_kq_fma_spv(dt, false, 8).is_some()
         && crate::gemm::native_gemv_kq_fma_mrow_spv(dt, 8).is_some()
         && in_f.is_multiple_of(256)
         && w_off.is_multiple_of(256)
@@ -1313,40 +1203,22 @@ enum RopeMode<'a> {
 /// shared [`infr_core::tier::cap_chunk_count`] / [`infr_core::tier::baked_chunk`] policy is
 /// parameterized by.
 pub(crate) const ATTN_MAX_CHUNKS: usize = 1024;
+
 /// `attn_partial.comp` stages one chunk's scores in `shared float sc[ATTN_PARTIAL_MAX_CHUNK]`, so a
 /// chunk of more keys is an OOB shared-memory write. Every chunk size the adapter hands that kernel
 /// is capped here first (the count then rises to cover the span); a span past
 /// `ATTN_PARTIAL_MAX_CHUNK * ATTN_MAX_CHUNKS` keys fits neither cap and does not take the split-K
 /// kernel. `attn_partial_chunk_bound_matches_host` keeps the shader's copy in step.
-const ATTN_PARTIAL_MAX_CHUNK: usize = 1024;
-/// `AttnMask::Banded`'s marker in the `window` push constant's high bit: the low bits are the band
-/// half-width. Mirrors `BANDED_FLAG` in `attn_partial.comp`.
-const BANDED_WINDOW_FLAG: usize = 1 << 31;
 pub(crate) const ATTN_PARTIAL_MAX_CHUNK: usize = 1024;
 
 /// The rows-batched split-K tier (`attn_partial_mrows_c256`) stages its chunk scores in a shared
 /// array sized by its `-DSC_MAX` build define (`build.rs`): its fixed chunk, and its bound.
 const ATTN_MROWS_CHUNK: usize = 256;
 
-/// Baked split-K chunk floor for DECODE rows. Shallow kv is latency-bound, not bandwidth-bound:
-/// a 64-key floor put one wave64 per (head, chunk) on the device and left a 42-layer chain of
-/// ~40us dispatches at kv < 200. Both decode paths re-derive `max(span/32, floor)` from the live
-/// span, so a lower floor only binds below span 512 and deep decode is unchanged.
-const ATTN_DECODE_MIN_CHUNK: usize = 16;
+/// `AttnMask::Banded`'s marker in the `window` push constant's high bit: the low bits are the band
+/// half-width. Mirrors `BANDED_FLAG` in `attn_partial.comp`.
+const BANDED_WINDOW_FLAG: usize = 1 << 31;
 
-/// Decode's [`ATTN_SPLIT`]: the same ~32 chunks/head shape with the decoder's lower floor.
-const ATTN_SPLIT_DECODE: infr_core::tier::AttnSplitCfg = infr_core::tier::AttnSplitCfg {
-    target_chunks: 32,
-    min_chunk: ATTN_DECODE_MIN_CHUNK,
-    max_chunk: 512,
-    rounding: infr_core::tier::ChunkRounding::Down,
-};
-
-/// Flash-decoding split-K chunk policy: ~32 chunks/head, each 64..512 keys, floor-rounded (the
-/// measured Vulkan `attn_partial` shape — see [`infr_core::tier::ChunkRounding`] for why the
-/// rounding is config and not a shared constant). Decode rows, and the MTP verify rows that must
-/// match them, take the same shape with the floor of the tuning parameter
-/// `attn_split.decode_min_chunk` (`crate::attn_chunk`).
 /// Whether a prefill of `rows` query rows over a `kv_len`-deep cache takes the coopmat flash
 /// prefill, whose per-chunk cost is paid over `rows * nkv` tiles (`attn_flash.min_head_rows`,
 /// default 64 — measured on the RX 7900 XTX under RADV at a 32k depth with `attn_flash.min_rows`
@@ -1434,7 +1306,7 @@ fn canvas_chunk(kv_len: usize, n: usize) -> usize {
 
 /// Cap the static split-K attention chunk COUNT so `n_chunks = span.div_ceil(chunk) <= 1024` (see
 /// [`ATTN_MAX_CHUNKS`]). Raises the chunk floor to `span.div_ceil(1024)`; only bites when
-/// `span > 512*1024` (≈524k keys, reachable with a `host` window and a huge ctx). Below that it
+/// `span > 512*1024` (≈524k keys, reachable under `INFR_KV_OVERFLOW` huge ctx). Below that it
 /// returns `chunk` unchanged, so the recorded dispatch is byte-identical for every realistic span.
 fn split_k_chunk_count_cap(span: usize, chunk: usize) -> usize {
     infr_core::tier::cap_chunk_count(span, chunk, ATTN_MAX_CHUNKS)
@@ -1850,10 +1722,8 @@ fn lower_op(
             Some(sb) => rec.softmax_dyn(r(*x)?, r(*sb)?, r(*dst)?, *rows as usize, *dim as usize),
             None => rec.softmax(r(*x)?, r(*dst)?, *rows as usize, *dim as usize, *scale),
         },
-        // `dst = x · Wᵀ` — dispatch by weight dtype AND row count. Decode (m=1) uses the native
-        // GEMV (or f16 GEMV). Prefill (m>1) with a native-quant weight uses the TILED coopmat GEMM
-        // `matmul_native` (decode each weight element ONCE, reuse across the 64-row tile) instead
-        // of the GEMV (which re-reads every weight row per output row) — the prefill perf win.
+        // An EXL3 ternary/trellis projection: the input Hadamard into scratch, the trellis GEMV
+        // (rows==1) or prefill dot, then the output Hadamard into `dst`.
         Op::LinearExl3 {
             x,
             trellis,
@@ -1894,6 +1764,10 @@ fn lower_op(
                 *spec,
             )?;
         }
+        // `dst = x · Wᵀ` — dispatch by weight dtype AND row count. Decode (m=1) uses the native
+        // GEMV (or f16 GEMV). Prefill (m>1) with a native-quant weight uses the TILED coopmat GEMM
+        // `matmul_native` (decode each weight element ONCE, reuse across the 64-row tile) instead
+        // of the GEMV (which re-reads every weight row per output row) — the prefill perf win.
         Op::Linear {
             x,
             weight,
@@ -2428,9 +2302,6 @@ fn lower_op(
             let src_f16 = matches!(graph.desc(*src).dtype, infr_core::DType::F16);
             // Planar scales region begins at byte `cap` = total cache elements.
             let cap = graph.desc(*cache).numel();
-            // Linear stores bias into the slot's block; paged stores resolve rows through the table.
-            let rb = kv_row_base(graph, *cache);
-            let pages = cache_pages(graph, scratch, bindings, *cache)?;
             // SWA ring cache: the write for position p lands at row p % cap_rows — the ring only
             // recycles rows whose positions the window mask already excludes (see the runner's
             // ring sizing). A batched prefill write crossing the wrap splits into two contiguous
@@ -2463,93 +2334,38 @@ fn lower_op(
                 )));
             }
             match mode {
-                RopeMode::Static(_) if cache_q8 => match pages {
-                    Some((table, page_rows)) => {
-                        for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
-                            rec.store_q8_paged(
-                                s,
-                                c,
-                                nr * rs,
-                                dr,
-                                rs,
-                                cap,
-                                src_f16,
-                                sr * rs,
-                                table,
-                                page_rows,
-                            );
-                        }
+                RopeMode::Static(_) if cache_q8 => {
+                    for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
+                        rec.store_q8(s, c, nr * rs, dr * rs, cap, src_f16, sr * rs);
                     }
-                    None => {
-                        for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
-                            rec.store_q8(s, c, nr * rs, (dr + rb) * rs, cap, src_f16, sr * rs);
-                        }
-                    }
-                },
-                RopeMode::Dynamic(params) if cache_q8 => match pages {
-                    Some((_, page_rows)) => {
-                        rec.store_q8_dyn_paged(s, *params, c, n, cap, src_f16, page_rows)
-                    }
-                    None => rec.store_q8_dyn(s, *params, c, n, cap, src_f16),
-                },
+                }
+                RopeMode::Dynamic(params) if cache_q8 => {
+                    rec.store_q8_dyn(s, *params, c, n, cap, src_f16)
+                }
                 // Mainline low-bit KV quants: quantize into standard GGUF blocks (static only — a
                 // quantized KV cache forces static decode, so a Dynamic WriteKv never reaches here).
-                RopeMode::Static(_) if is_kv_quant(cache_dt) => match pages {
-                    Some((table, page_rows)) => {
-                        rec.quant_kv_paged(cache_dt, s, c, n, pos, rs, src_f16, table, page_rows)
-                    }
-                    None => rec.quant_kv(cache_dt, s, c, n, (pos + rb) * rs, src_f16),
-                },
+                RopeMode::Static(_) if is_kv_quant(cache_dt) => {
+                    rec.quant_kv(cache_dt, s, c, n, pos * rs, src_f16)
+                }
                 // Dense f32/bf16 cache: cast-store the row (also static-only).
-                RopeMode::Static(_) if is_kv_dense_alt(cache_dt) => match pages {
-                    Some((table, page_rows)) => rec.store_kv_dense_paged(
-                        cache_dt, s, c, n, pos, rs, src_f16, table, page_rows,
-                    ),
-                    None => rec.store_kv_dense(cache_dt, s, c, n, (pos + rb) * rs, src_f16),
-                },
+                RopeMode::Static(_) if is_kv_dense_alt(cache_dt) => {
+                    rec.store_kv_dense(cache_dt, s, c, n, pos * rs, src_f16)
+                }
                 // TurboQuant cache: WHT-quantize the row (static-only). NOT BDA-migrated (#74 slice 3
                 // deferred turbo — its dequant read is byte-granular, outside the u32-word/f16 read
                 // family; experimental, not in the gate suite).
                 RopeMode::Static(_) if is_turbo(cache_dt) => {
-                    rec.quant_turbo(cache_dt, s, c, n, (pos + rb) * rs, src_f16)
+                    rec.quant_turbo(cache_dt, s, c, n, pos * rs, src_f16)
                 }
                 RopeMode::Static(_) => {
                     for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
                         match graph.desc(*src).dtype {
-                            infr_core::DType::F16 => match (c_addr, pages) {
-                                (Some(a), Some((table, page_rows))) => rec.store_f16_off_paged_at(
-                                    s,
-                                    c,
-                                    a,
-                                    nr * rs,
-                                    dr,
-                                    rs,
-                                    sr * rs,
-                                    table,
-                                    page_rows,
-                                    true,
-                                ),
-                                _ => rec.copy(s, sr * rs * 2, c, (dr + rb) * rs * 2, nr * rs * 2),
-                            },
-                            _ => match (c_addr, pages) {
-                                (Some(a), Some((table, page_rows))) => rec.store_f16_off_paged_at(
-                                    s,
-                                    c,
-                                    a,
-                                    nr * rs,
-                                    dr,
-                                    rs,
-                                    sr * rs,
-                                    table,
-                                    page_rows,
-                                    false,
-                                ),
-                                (Some(a), None) => {
-                                    rec.store_f16_off_at(s, c, a, nr * rs, (dr + rb) * rs, sr * rs)
-                                }
-                                (None, _) => {
-                                    rec.store_f16_off(s, c, nr * rs, (dr + rb) * rs, sr * rs)
-                                }
+                            infr_core::DType::F16 => {
+                                rec.copy(s, sr * rs * 2, c, dr * rs * 2, nr * rs * 2)
+                            }
+                            _ => match c_addr {
+                                Some(a) => rec.store_f16_off_at(s, c, a, nr * rs, dr * rs, sr * rs),
+                                None => rec.store_f16_off(s, c, nr * rs, dr * rs, sr * rs),
                             },
                         }
                     }
@@ -2560,25 +2376,9 @@ fn lower_op(
                     infr_core::DType::F16 => {
                         return Err(be("vulkan adapter: dynamic decode f16 WriteKv unexpected"))
                     }
-                    _ => match (c_addr, pages) {
-                        (Some(a), Some((_, page_rows))) => {
-                            rec.store_f16_dyn_paged_at(s, *params, c, a, n, page_rows)
-                        }
-                        (Some(a), None) => {
-                            // A pooled slot's rows start at `row_base`. The record-once store reads
-                            // its position from params (no host bias possible), so the block offset
-                            // rides the base address instead; `row_base + max_ctx <= cap_rows`, so
-                            // the in-kernel ring modulo never wraps past the block.
-                            rec.store_f16_dyn_at(
-                                s,
-                                *params,
-                                c,
-                                a + (rb * rs * 2) as u64,
-                                n,
-                                cap_rows,
-                            )
-                        }
-                        (None, _) => rec.store_f16_dyn(s, *params, c, n, cap_rows),
+                    _ => match c_addr {
+                        Some(a) => rec.store_f16_dyn_at(s, *params, c, a, n, cap_rows),
+                        None => rec.store_f16_dyn(s, *params, c, n, cap_rows),
                     },
                 },
             }
@@ -2632,22 +2432,7 @@ fn lower_op(
             // exposes a device address); the un-fused Q-scratch write (Activations, no address) stays
             // on the bound build. `out_buf` stays bound at its write slot in the `_at` method for the
             // store→read barrier. Bit-identical to the bound dispatch.
-            let k_row = (*n_head as usize) * (*head_dim as usize);
-            let fused_pages = match fused_kv_write.get(&op_idx) {
-                Some(&(cache, _)) => cache_pages(graph, scratch, bindings, cache)?,
-                None => None,
-            };
-            // The row-base bias drops ONLY when the fused kernel actually receives the page table
-            // (the BDA arm); a bound fallback keeps the linear bias.
             let y_addr = out_buf.device_addr();
-            let k_bias = match (fused_pages, y_addr) {
-                (Some(_), Some(_)) => 0,
-                _ => fused_kv_write.get(&op_idx).map_or(0, |&(cache, _)| {
-                    kv_row_base(graph, cache)
-                        * graph.desc(cache).dtype.dense_bytes(k_row).unwrap_or(0)
-                }),
-            };
-            let y_addr = y_addr.map(|a| a + k_bias as u64);
             // The per-pair frequencies, the CPU reference's table (bit-identical angles).
             let rf = be_.rope_freq_table(*theta, *rope_dim as usize)?;
             match mode {
@@ -2674,7 +2459,6 @@ fn lower_op(
                                 fused.unwrap_or(0),
                                 *eps,
                                 *x_stride as usize,
-                                fused_pages,
                             ),
                             None => rec.qk_norm_rope_interleaved(
                                 r(*x)?,
@@ -2709,7 +2493,6 @@ fn lower_op(
                                 fused.unwrap_or(0),
                                 *eps,
                                 ff,
-                                fused_pages,
                             ),
                             None => rec.qk_norm_rope(
                                 r(*x)?,
@@ -2768,7 +2551,6 @@ fn lower_op(
                                 out_base_mul,
                                 *eps,
                                 *x_stride as usize,
-                                fused_pages,
                             ),
                             None => rec.qk_norm_rope_interleaved_dyn(
                                 r(*x)?,
@@ -2805,7 +2587,6 @@ fn lower_op(
                                 out_base_mul,
                                 *eps,
                                 kc,
-                                fused_pages,
                             ),
                             None => rec.qk_norm_rope_dyn(
                                 r(*x)?,
@@ -2874,28 +2655,8 @@ fn lower_op(
             };
             // #74: fork to the BDA path when the fused K write lands in the KV cache (device address
             // present); the un-fused Q-scratch write stays bound. `out_buf` stays bound at its write
-            // slot in the `_at` method for the store→read barrier. A pooled slot's rows start at its
-            // block, so the fused write's base address carries the same row-base bias the
-            // `QkNormRope` arm applies.
-            let fused_pages = match fused_kv_write.get(&op_idx) {
-                Some(&(cache, _)) => cache_pages(graph, scratch, bindings, cache)?,
-                None => None,
-            };
-            // The row-base bias drops ONLY when the fused kernel actually receives the page table
-            // (the BDA arm); a bound fallback keeps the linear bias.
+            // slot in the `_at` method for the store→read barrier.
             let y_addr = out_buf.device_addr();
-            let k_bias = match (fused_pages, y_addr) {
-                (Some(_), Some(_)) => 0,
-                _ => fused_kv_write.get(&op_idx).map_or(0, |&(cache, _)| {
-                    kv_row_base(graph, cache)
-                        * graph
-                            .desc(cache)
-                            .dtype
-                            .dense_bytes((*n_head as usize) * (*head_dim as usize))
-                            .unwrap_or(0)
-                }),
-            };
-            let y_addr = y_addr.map(|a| a + k_bias as u64);
             // The per-pair frequencies, the CPU reference's table (bit-identical angles).
             let rf = be_.rope_freq_table(*theta, *rope_dim as usize)?;
             match mode {
@@ -2915,7 +2676,6 @@ fn lower_op(
                                 rope_pos[&positions.0],
                                 fused.unwrap_or(0),
                                 ff,
-                                fused_pages,
                             ),
                             None => rec.rope_f16(
                                 r(*x)?,
@@ -2977,7 +2737,6 @@ fn lower_op(
                             &*rf,
                             usize::from(fused.is_some()),
                             ff,
-                            fused_pages,
                         ),
                         None => rec.rope_f16_dyn(
                             r(*x)?,
@@ -3031,15 +2790,6 @@ fn lower_op(
             // only coupled K==V==Q8 (or no Q8 at all).
             let k_q8 = matches!(graph.desc(*k_cache).dtype, infr_core::DType::Q8_0);
             let v_q8 = matches!(graph.desc(*v_cache).dtype, infr_core::DType::Q8_0);
-            // The embedding-model symmetric band rides `attn_partial`: it is the only tier that
-            // carries a per-row softmax RANGE (`lo` + causal end) rather than a causal-only mask.
-            // The band size travels in the high bits of the `window` push constant (see
-            // `BANDED_FLAG` in attn_partial.comp); every flash/coopmat tier below masks causally
-            // and is excluded from it.
-            let banded = match mask {
-                AttnMask::Banded { half } => Some(*half),
-                _ => None,
-            };
             let kv_q8 = k_q8 && v_q8; // coupled (the Dynamic-branch kernels' q8 variant)
                                       // Planar Q8 scales region base = total cache elements (K and V caches share numel).
             let cap = graph.desc(*k_cache).numel();
@@ -3078,7 +2828,12 @@ fn lower_op(
                     AttnMask::SlidingWindow(w) => *w,
                     // `check_attention` refused a canvas mask.
                     AttnMask::Causal | AttnMask::Canvas { .. } => 0,
-                    AttnMask::Banded { .. } => unreachable!("a comp cache never takes Banded"),
+                    AttnMask::Banded { .. } => {
+                        return Err(be(
+                            "vulkan adapter: Op::Attention with comp under AttnMask::Banded has \
+                             no kernel — the comp builds carry no band marker",
+                        ));
+                    }
                 };
                 let sk = sinks.map(r).transpose()?;
                 let cb = c.bias.map(r).transpose()?;
@@ -3137,7 +2892,13 @@ fn lower_op(
                              bidirectional `lo`",
                         ));
                     }
-                    AttnMask::Banded { .. } => unreachable!("sinks/key_bias never takes Banded"),
+                    AttnMask::Banded { .. } => {
+                        return Err(be(
+                            "vulkan adapter: Op::Attention with sinks/key_bias under \
+                             AttnMask::Banded has no kernel — the sinks builds carry no band \
+                             marker",
+                        ));
+                    }
                 };
                 match (sinks, key_bias) {
                     (Some(sk), Some(kb)) => rec.attn_kv_sinks_bias(
@@ -3204,8 +2965,9 @@ fn lower_op(
                     // denoise is a rows=C static forward, never eligible for this path) — never
                     // actually reached with Canvas; 0 is an arbitrary but harmless placeholder.
                     AttnMask::Canvas { .. } => 0usize,
-                    // Rows==1 is refused for Banded before any path is chosen.
-                    AttnMask::Banded { .. } => unreachable!("Banded is a prefill-only mask"),
+                    // Banded is a prefill-only mask (rows >= 2), refused before any path is
+                    // chosen.
+                    AttnMask::Banded { .. } => 0usize,
                 };
                 let def_scale = (*scale - 1.0 / (hd as f32).sqrt()).abs() < 1e-6;
                 let pscale = if def_scale { 0.0 } else { *scale };
@@ -3229,15 +2991,6 @@ fn lower_op(
                 );
                 let n_chunks = infr_core::tier::n_chunks(cap_rows, chunk);
                 // A cache past `ATTN_PARTIAL_MAX_CHUNK * ATTN_MAX_CHUNKS` rows bakes a chunk the
-                // partial kernel cannot stage; it takes the scalar decode instead. A paged cache
-                // has no single baked chunk, so it always rides the dyn path.
-                let paged_dyn = graph.desc(*k_cache).pages.is_some_and(|p| p.page_rows > 0);
-                if hd % 4 == 0
-                    && hd <= 512
-                    && (paged_dyn || n_chunks > 1)
-                    && chunk <= ATTN_PARTIAL_MAX_CHUNK
-                {
-                    // ONE prologue + ONE scratch set per (nh, hd, chunk, n_chunks, window) key:
                 // partial kernel cannot stage; it takes the scalar decode instead.
                 if hd % 4 == 0 && hd <= 512 && n_chunks > 1 && chunk <= ATTN_PARTIAL_MAX_CHUNK {
                     let kb = r(*k_cache)?;
@@ -3290,14 +3043,6 @@ fn lower_op(
                     // resident decode path, KV is never the dequant scratch here). The caches persist
                     // across replay, so their addresses are stable in the baked push. Bit-identical to
                     // the bound dispatch (kept dual-arm: attn_partial's .comp also serves prefill).
-                    let kb = r(*k_cache)?;
-                    let vb = r(*v_cache)?;
-                    // Paged K/V: the replay reads rows through a page table whose ADDRESS lives in
-                    // params words 2-3 (seeded once at record time); only the page size is pushed
-                    // here. Every layer of a slot shares one table, so any layer's desc answers.
-                    let page_rows = graph.desc(*k_cache).pages.map_or(0, |p| p.page_rows) as usize;
-                    match (kb.device_addr(), vb.device_addr()) {
-                        (Some(ka), Some(va)) => rec.attention_kv_split_dynac_at(
                     match kv_addrs {
                         Some((ka, va)) => rec.attn_kv_split_dynac_at(
                             r(*q)?,
@@ -3321,7 +3066,6 @@ fn lower_op(
                             window,
                             kv_q8,
                             cap,
-                            page_rows,
                         ),
                         _ => rec.attn_kv_split_dynac(
                             r(*q)?,
@@ -3540,11 +3284,7 @@ fn lower_op(
                 // through to `split_ok`/the final `else` — `attn_kv_split`/`attn_kv`,
                 // already the scalar decode/short-prefill path, dispatch with no coopmat and no
                 // row-count ceiling, so they're a correct (if slower) fallback for ANY `rows`.
-                // Paged cache (`kv.paged`): only the split-K kernels walk the page table, so every
-                // tier that tiles the cache as one flat run is off the table. A slot's rows start at
-                // `row_base`, so a flat read would attend the pool's zeroed block 0 instead.
-                let paged = graph.desc(*k_cache).pages.filter(|p| p.page_rows > 0);
-                let flash_ok = flash_geom && !(k_q8_eff || v_q8_eff) && paged.is_none();
+                let flash_ok = flash_geom && !(k_q8_eff || v_q8_eff);
                 // Coopmat prefill shmem-staging mode (Levers 2 & 5). Dequant wins over the pure-f16
                 // stage; both need the flash geometry. INFR_FLASH_STAGE stages the f16 KV (cache, or
                 // the prepass f16 scratch on a quant model) into shmem — the reuse experiment.
@@ -3578,8 +3318,6 @@ fn lower_op(
                 };
                 let nonfa_ok = !flash_ok
                     && canvas_lo.is_none()
-                    && banded.is_none()
-                    && paged.is_none()
                     && rows >= 64
                     // attn_qk reads K tiles up to ceil(kv_len/256)*256 rows (masked in softmax) —
                     // a ring cache past its wrap has neither those rows nor a direct position →
@@ -3670,11 +3408,9 @@ fn lower_op(
                 // against the scalar/split floor).
                 let nc_fa_ok = !flash_ok
                     && !nonfa_ok
-                    && paged.is_none()
                     && !be_.caps().f16_coopmat()
                     && (rows >= 64 || (rows >= flash_min_rows && kv_len >= flash_min_kv_deep))
                     && canvas_lo.is_none()
-                    && banded.is_none()
                     && hd % 4 == 0
                     && hd <= 512
                     && !(k_q8_eff || v_q8_eff)
@@ -3702,16 +3438,6 @@ fn lower_op(
                 // opt-in, which bypasses the rows/kv_len heuristic; `None` = let the heuristic
                 // decide. Reproduces the old `is_err()`/`is_ok()` pair exactly.
                 let mrows_attn = be_.cfg().kernels.vulkan.mrows_attn;
-                let batched_attn = paged.is_none()
-                    && batched_attn_ok(
-                        rows,
-                        hd,
-                        kv_len,
-                        att_cap_rows,
-                        canvas_lo.is_some(),
-                        k_q8_eff || v_q8_eff,
-                        mrows_attn,
-                    );
                 let batched_attn = batched_attn_ok(
                     rows,
                     nkv,
@@ -3759,23 +3485,6 @@ fn lower_op(
                     AttnMask::SlidingWindow(w) => *w,
                     _ => 0,
                 };
-                // A banded row reaches FORWARD (`+half`), so a ring-wrapped SWA cache would have
-                // overwritten keys this pass still has to read. Refuse instead of reading the
-                // wrong rows: the embedding pass is one batch, so the only way here is a prompt
-                // longer than the window's ring.
-                if banded.is_some() && kv_len > att_cap_rows {
-                    return Err(be(format!(
-                        "vulkan adapter: AttnMask::Banded needs {kv_len} KV rows (a symmetric band \
-                         reads forward), but the SWA ring cache holds {att_cap_rows} — shorten the \
-                         input or run it on the CPU backend"
-                    )));
-                }
-                if banded.is_some() && rows < 2 {
-                    return Err(be(
-                        "vulkan adapter: AttnMask::Banded needs a prefill batch (rows >= 2) — the \
-                         decode kernels carry no symmetric window",
-                    ));
-                }
                 let swa_base = if swa_window > 0 && !batched_attn && canvas_lo.is_none() {
                     (pos + 1).saturating_sub(swa_window)
                 } else {
@@ -3826,17 +3535,10 @@ fn lower_op(
                 // `shared float wexp[1024]` by chunk, so n_chunks (= span.div_ceil(chunk), computed
                 // in the `split_ok` arm below) must stay <= 1024. Raising the chunk floor to
                 // span.div_ceil(1024) caps n_chunks at 1024. This only bites above ~524k keys
-                // (span > 512*1024, reachable with a host window and huge ctx); for every realistic
+                // (span > 512*1024, reachable under INFR_KV_OVERFLOW huge ctx); for every realistic
                 // span span.div_ceil(1024) <= the branch value above, so `chunk` — and the recorded
                 // dispatch — is byte-identical. (The Dynamic path caps count the same way, ~2531.)
                 let chunk = split_k_chunk_count_cap(span, chunk);
-                // A paged cache, and a banded mask, may only use the split path — so the span has
-                // to be splittable: leave the live span above one chunk even at a handful of rows
-                // (n_chunks 1 is fine).
-                let chunk = match (paged, banded) {
-                    (Some(_), _) | (_, Some(_)) => chunk.min(span.saturating_sub(1).max(1)),
-                    _ => chunk,
-                };
                 // ...and the chunk SIZE: a span past both caps (more than a million keys) would
                 // need a chunk the partial kernel cannot stage, so it does not take split-K.
                 let chunk_max = if batched_attn {
@@ -3846,12 +3548,7 @@ fn lower_op(
                 };
                 // Canvas forces the split-K tier regardless of row count (see `canvas_lo` above) —
                 // `attn_partial` carries the fixed `lo` override this mask needs; flash/nonfa don't.
-                let split_ok = (rows < 64
-                    || canvas_lo.is_some()
-                    || banded.is_some()
-                    || ring_past
-                    || cap_short
-                    || paged.is_some())
+                let split_ok = (rows < 64 || canvas_lo.is_some() || ring_past || cap_short)
                     && chunk <= chunk_max
                     && span > chunk
                     && hd % 4 == 0
@@ -4000,7 +3697,6 @@ fn lower_op(
                         AttnMask::Causal => 0,
                         AttnMask::SlidingWindow(w) => *w,
                         AttnMask::Canvas { .. } => 0,
-                        // High bit = banded, low bits = `half` (attn_partial.comp's BANDED_FLAG).
                         AttnMask::Banded { half } => *half | BANDED_WINDOW_FLAG,
                     };
                     let n_chunks = span.div_ceil(chunk);
@@ -4027,35 +3723,13 @@ fn lower_op(
                     // address → the `(Some, Some)` arm). `decode_inline` ⟹ `split_ok` here, so this
                     // is the arm that fires. None for f16/Q8/prefill.
                     let kv_ml = if decode_inline { Some(kdt) } else { None };
-                    // Paged cache: the read side maps logical pages through the table on the cache
-                    // tensor's descriptor. Linear caches (the only kind anything allocates today)
-                    // resolve to None, which is the identity in the kernel.
-                    let pmap = paged;
-                    let row_base = pmap.map_or(0, |p| p.row_base);
-                    let pages = match pmap {
-                        Some(p) => r(p.table)?.device_addr().map(|a| (a, p.page_rows)),
-                        None => None,
-                    };
-                    // A pooled cache that keeps its own pages (the SWA rings) reads linearly from its
-                    // block; a shared prefix reads through the table from the pool base.
-                    let bias = match pages {
-                        Some(_) => 0,
-                        None => {
-                            (row_base
-                                * graph
-                                    .desc(*k_cache)
-                                    .dtype
-                                    .dense_bytes(nkv * hd)
-                                    .unwrap_or(0)) as u64
-                        }
-                    };
                     match (kcb.device_addr(), vcb.device_addr()) {
                         (Some(ka), Some(va)) => rec.attn_kv_split_at(
                             r(*q)?,
                             kcb,
                             vcb,
-                            ka + bias,
-                            va + bias,
+                            ka,
+                            va,
                             r(*dst)?,
                             pool[&pm].as_ref(),
                             pool[&pl].as_ref(),
@@ -4076,7 +3750,6 @@ fn lower_op(
                             cap,
                             batched_attn,
                             kv_ml,
-                            pages,
                         ),
                         _ => rec.attn_kv_split(
                             r(*q)?,
@@ -4117,8 +3790,8 @@ fn lower_op(
                         AttnMask::Banded { .. } => {
                             return Err(be(
                                 "vulkan adapter: AttnMask::Banded requires the split-K attention \
-                                 path (split_ok) — the scalar attention_kv fallback carries no \
-                                 symmetric window",
+                                 path (split_ok) — the scalar attn_kv fallback doesn't carry \
+                                 the band marker",
                             ));
                         }
                     };
@@ -5524,7 +5197,7 @@ fn lower_op(
                 AttnMask::Banded { .. } => {
                     return Err(be(
                         "vulkan adapter: Op::Mla with AttnMask::Banded — the MLA kernels carry no \
-                         symmetric-window mode",
+                         band marker",
                     ));
                 }
             };
@@ -5955,10 +5628,9 @@ pub(crate) fn execute(be_: &VulkanBackend, plan: &dyn Plan, bindings: &Bindings)
             resolve(&replay.scratch, bindings, None, replay.positions)?,
         )?;
         let kv_len = pos + 1;
-        let mut pbytes = [0u8; 16];
+        let mut pbytes = [0u8; 8];
         pbytes[0..4].copy_from_slice(&pos.to_le_bytes());
         pbytes[4..8].copy_from_slice(&kv_len.to_le_bytes());
-        write_page_table(&mut pbytes, replay.page_table);
         be_.upload(replay.params.as_ref(), &pbytes)?;
     }
     replay.recorded.replay()?;
@@ -6261,11 +5933,8 @@ fn record_decode_replay(
     aliases: Option<&crate::pager::WeightAliases>,
 ) -> Result<DecodeReplay> {
     let scratch = alloc_scratch(be_, graph)?;
-    // `[pos, kv_len, table_lo, table_hi]` — Staging (host-visible mapped) so per-token `upload` is a
-    // plain memcpy. Words 2-3 hold the paged K/V table's device address (0 = linear cache);
-    // `params_advance` only ever writes words 0-1, so they survive the whole replay.
-    let params = be_.alloc(16, BufferUsage::Staging)?;
-    let page_table = replay_page_table(graph, &scratch, bindings)?;
+    // `[pos, kv_len]` — Staging (host-visible mapped) so per-token `upload` is a plain memcpy.
+    let params = be_.alloc(8, BufferUsage::Staging)?;
     let positions = graph
         .ops
         .iter()
@@ -6344,13 +6013,10 @@ fn record_decode_replay(
     // than leak a command buffer and its descriptor pools. Hence one fallible block.
     let recorded_ops = (|| -> Result<Option<Box<dyn Buffer>>> {
         if self_advancing {
-            let pos0 = read_pos0(be_, resolve(&scratch, bindings, positions)?)?;
-            let mut pbytes = [0u8; 16];
             let pos0 = read_pos0(be_, resolve(&scratch, bindings, aliases, positions)?)?;
             let mut pbytes = [0u8; 8];
             pbytes[0..4].copy_from_slice(&pos0.wrapping_sub(1).to_le_bytes());
             pbytes[4..8].copy_from_slice(&pos0.to_le_bytes());
-            write_page_table(&mut pbytes, page_table);
             be_.upload(params.as_ref(), &pbytes)?;
             // Cross-iteration fence for the chained decode (replay_n submits this recording n times
             // back-to-back): orders iteration i's tail writes (sampled id, id_log) before iteration
@@ -6477,7 +6143,6 @@ fn record_decode_replay(
         self_advancing,
         ring,
         positions,
-        page_table,
         recorded,
         epoch,
         aliases_rev,
@@ -7168,37 +6833,6 @@ enum NcGemm {
     Mmq,
     Fma,
     /// The fp32 K-quant tile (`native_gemm_kq_fma.comp`): Q4_0/Q4_K/Q6_K weights dequantized
-    /// in-shader, for parts without fast int8 dot (GCN) where the dp4a mmq emulation is slow.
-    KqFma,
-}
-
-/// Which non-coopmat tiled GEMM serves a `dt` Linear whose shape passed `gemm_ok`, or `None` when
-/// the device has f16 coopmat (the coopmat tier owns it), `INFR_NO_MMQ_FALLBACK` disabled the tier,
-/// or no build covers `dt`. Shared by `quant_linear` and `float_linear`.
-fn nc_gemm_choice(
-    be_: &VulkanBackend,
-    dt: infr_core::DType,
-    gemm_ok: bool,
-    in_f: usize,
-    w_off: usize,
-) -> Option<NcGemm> {
-    if !gemm_ok || be_.caps().f16_coopmat() || !be_.cfg().kernels.vulkan.mmq_fallback {
-        return None;
-    }
-    // A K-quant tile needs whole superblocks along k and an aligned weight base; anything else
-    // falls through to the generic arms below.
-    let kq_fma = be_
-        .cfg()
-        .kernels
-        .vulkan
-        .kq_fma_tier
-        .unwrap_or(!be_.caps().i8_dot_fast)
-        && crate::gemm::native_gemm_kq_fma_supported(dt)
-        && in_f.is_multiple_of(256)
-        && w_off.is_multiple_of(256);
-    if kq_fma {
-        Some(NcGemm::KqFma)
-    } else if be_.caps().i8_dot && infr_core::tensor::moe_mmq_ok(dt) {
     /// in-shader, for parts without fast int8 dot (GCN) where the dp4a mmq emulation is slow. It
     /// carries the plan [`kq_fma_plan`] checked against the device: tile width and k slices.
     KqFma {
@@ -7480,25 +7114,6 @@ fn nc_gemm_choice(
     }
 }
 
-fn check_nc_gemm_grid(dt: infr_core::DType, m: usize, out_f: usize) -> Result<()> {
-    let nc_groups = crate::recorder::nc_gemm_groups(m, out_f);
-    if !nc_gemm_grid_fits(m, out_f, crate::recorder::Recorder::split_point_x()) {
-        return Err(be(format!(
-            "vulkan adapter: non-coopmat prefill GEMM (m={m}, out_f={out_f}, {dt:?}) needs \
-             {nc_groups} workgroups in one grid dimension, past the {} every Vulkan device \
-             guarantees — run prefill in smaller batches",
-            crate::recorder::Recorder::split_point_x()
-        )));
-    }
-    Ok(())
-}
-
-/// Does the nc GEMMs' flat tile grid for `(m, out_f)` fit in `max_groups_x` workgroups (the
-/// device-guaranteed x limit, `Recorder::split_point_x`)? See [`check_nc_gemm_grid`].
-fn nc_gemm_grid_fits(m: usize, out_f: usize, max_groups_x: u32) -> bool {
-    crate::recorder::nc_gemm_groups(m, out_f) <= max_groups_x as usize
-}
-
 /// A quantised `Op::Linear` weight: where its bytes start, and the buffer holding them when it
 /// is resident.
 #[derive(Clone, Copy)]
@@ -7605,29 +7220,6 @@ fn quant_linear(
             None => {}
         }
     }
-    // The multi-row GEMVs index the weight in u32 and are not chunked, so a weight past the
-    // addressing cap leaves this tier for the chunked per-row GEMV (see `bda_weight_breaches` below).
-    if (in_band(MROW_BAND) || mrow16)
-        && in_f.is_multiple_of(32)
-        && crate::gemm::native_mrow_kernel_name(dt).is_some()
-        && be_.cfg().kernels.vulkan.mrow
-        && !crate::recorder::bda_weight_breaches(dt, in_f, out_f, &be_.cfg().kernels.vulkan)
-    {
-        // fp32 K-quant multi-row GEMV for an MTP-VERIFY batch on the emulated-dot tier (GCN4):
-        // decode runs fp32 here (`linear_kq_fma`), and the int8 mrow would both run ALU-bound on
-        // emulated dp4a and score differently from the fp32 decode stream. Same per-row math as
-        // decode, bit-identical row-for-row, keyed off the DECODE knob.
-        if graph.mtp_verify
-            && w.buffer.is_some()
-            && kq_fma_gemv_ok(be_, dt, in_f, out_f, w_off)
-            && crate::gemm::native_gemv_kq_fma_mrow_spv(dt, 8).is_some()
-        {
-            let Some(wb) = w.buffer else {
-                unreachable!("kq_fma_gemv_ok implies a resident weight buffer")
-            };
-            rec.linear_kq_fma_mrow(dt, wb, w_off, xb, y, m, in_f, out_f);
-            return Ok(());
-        }
     match q2_warp_gemv(be_, graph, dt, m, in_f, out_f, w_off) {
         Some(Q2Warp::Decode(mode)) => {
             let nblk = in_f / 32;
@@ -7803,8 +7395,6 @@ fn quant_linear(
     // All read the weight by 64-bit address, so a streamed weight takes the same tier.
     // Exercisable on coopmat hardware via INFR_NO_COOPMAT=1 (lib.rs's force-disable test
     // knob — drops the device feature itself, a faithful simulation). INFR_NO_MMQ_FALLBACK=1
-    // disables the WHOLE tier (both arms) for A/B against the scalar floor.
-    let nc = nc_gemm_choice(be_, dt, gemm_ok, in_f, w_off);
     // disables the WHOLE tier (every arm) for A/B against the scalar floor.
     let nc = nc_gemm_choice(NcTier::of(be_), graph, dt, gemm_ok, m, in_f, out_f, w_off);
     // A `>= 2^32`-element weight (a big-vocab lm_head/embed) can only take the CHUNKED GEMV
@@ -8174,42 +7764,6 @@ fn quant_linear(
                 );
             }
             *mmv_memo = Some((*x, 1, in_f, "mmv"));
-            if unified_mmv_row1(be_.caps()) {
-                // Same kernel/reduction as the m>=3 verify tier, dispatched at rows=1 — see
-                // the fused-add branch above and `unified_mmv_row1`'s doc.
-                rec.linear_mmv_mrow_at(
-                    dt,
-                    w.addr,
-                    w_off,
-                    pool[&qa].as_ref(),
-                    pool[&dact].as_ref(),
-                    pool[&sact].as_ref(),
-                    None,
-                    y,
-                    1,
-                    in_f,
-                    out_f,
-                );
-            } else {
-                rec.linear_mmv_mw_at(
-                    dt,
-                    warps,
-                    w.addr,
-                    w_off,
-                    pool[&qa].as_ref(),
-                    pool[&dact].as_ref(),
-                    pool[&sact].as_ref(),
-                    None,
-                    y,
-                    in_f,
-                    out_f,
-                );
-            }
-        } else if m == 1 && w.buffer.is_some() && kq_fma_gemv_ok(be_, dt, in_f, out_f, w_off) {
-            let Some(wb) = w.buffer else {
-                unreachable!("kq_fma_gemv_ok implies a resident weight buffer")
-            };
-            rec.linear_kq_fma(dt, wb, w_off, xb, None, y, in_f, out_f);
             // Same kernel/reduction as the m>=3 verify tier, dispatched at rows=1 — see the
             // fused-add branch above and `mmv_mw_choice`'s doc.
             rec.linear_mmv_mrow_at(
@@ -8490,57 +8044,11 @@ fn nc_prefill_gemm(
                     rec.matmul_kq_fma_at(dt, bn, xb, w_addr, w_off, out, m, in_f, out_f);
                 }
             }
-            NcGemm::Fma => rec.matmul_fma_at(dt, xb, w_addr, w_off, out, m, in_f, out_f),
-            NcGemm::KqFma => {
-                // BN=128 only when it still gives every CU a workgroup.
-                let cu = be_.caps().compute_units.max(1) as usize;
-                let bn = if out_f.is_multiple_of(128) && m.div_ceil(128) * (out_f / 128) >= cu {
-                    128
-                } else {
-                    64
-                };
-                let splits = kq_fma_split_plan(m, in_f, out_f, bn, cu, None);
-                if splits > 1 {
-                    let mpad = m.div_ceil(64) * 64;
-                    let pk = pooled(pool, be_, "kq_splitk_part", splits * mpad * out_f * 4)?;
-                    rec.matmul_kq_fma_splitk_at(
-                        dt,
-                        bn,
-                        xb,
-                        w_addr,
-                        w_off,
-                        pool[&pk].as_ref(),
-                        out,
-                        m,
-                        in_f,
-                        out_f,
-                        splits,
-                    );
-                } else {
-                    rec.matmul_kq_fma_at(dt, bn, xb, w_addr, w_off, out, m, in_f, out_f);
-                }
-            }
         }
         Ok(())
     })
 }
 
-/// Split-K count for the fp32 K-quant prefill GEMM (`native_gemm_kq_fma.comp`): enough k slices to
-/// fill the device's compute units at the chosen tile, subject to `in_f % (256 * splits) == 0` so
-/// every slice stays K-block aligned. `force` pins it (a benchmark's knob).
-fn kq_fma_split_plan(
-    m: usize,
-    in_f: usize,
-    out_f: usize,
-    bn: usize,
-    cu: usize,
-    force: Option<usize>,
-) -> usize {
-    let grid = (m.div_ceil(128) * (out_f / bn).max(1)).max(1);
-    let mut splits = match force {
-        Some(n) => n.clamp(1, 8),
-        None => (cu * 8).div_ceil(grid).next_power_of_two().clamp(1, 8),
-    };
 /// Tile width and k-slice count of the fp32 K-quant prefill GEMM (`native_gemm_kq_fma.comp`) for
 /// an `[m, in_f] x [out_f, in_f]ᵀ` product on a device with `cu` compute units, `shared` bytes of
 /// `maxComputeSharedMemorySize` and `max_x` of `maxComputeWorkGroupCount[0]`, or `None` when no
@@ -8711,10 +8219,6 @@ fn float_linear(
     // Only f16 has a coopmat GEMM (`gemm_proj` stages the weight as f16 for the matrix cores);
     // an f32 prefill on a coopmat device keeps the row-tiled f32 GEMV.
     let is_gemm = is_f16 && gemm_ok && be_.caps().f16_coopmat();
-    let nc = nc_gemm_choice(be_, dt, gemm_ok, in_f, w_off);
-    if nc.is_some() {
-        check_nc_gemm_grid(dt, m, out_f)?;
-    }
     let nc = nc_gemm_choice(NcTier::of(be_), graph, dt, gemm_ok, m, in_f, out_f, w_off);
     // The tiled GEMMs decode a 64-row weight tile that cannot be split into single input rows, so a
     // `>= 2^32`-element weight fails loudly there rather than wrap (issue #77).
@@ -10164,7 +9668,7 @@ mod tests {
 
     /// #2 regression guard: the chunk-COUNT cap must NOT change `chunk` (and thus `n_chunks`, the
     /// recorded dispatch) for any realistic span — it may only kick in above ~524k keys. AND it
-    /// must actually bound `n_chunks <= 1024` for the huge spans reachable with a host window,
+    /// must actually bound `n_chunks <= 1024` for the huge spans reachable under INFR_KV_OVERFLOW,
     /// across every static branch's base chunk (the else formula, the ring/cap 512, the batched
     /// 256). attn_combine.comp indexes `shared float wexp[1024]` by chunk, so >1024 is an OOB write.
     #[test]
@@ -14769,12 +14273,6 @@ mod tests {
         let Some(devs) = crate::test_gpus() else {
             return; // no Vulkan — self-skip
         };
-        // A software rasterizer (llvmpipe) enumerates as a device but cannot be pinned at this
-        // backend's subgroup size, so it is not a second rank — the test needs two GPUs.
-        let devs: Vec<_> = devs
-            .into_iter()
-            .filter(|d| d.device_type != "cpu")
-            .collect();
         if devs.len() < 2 {
             eprintln!("skip: ep_matches_single_device_synthetic needs >=2 Vulkan devices");
             return;

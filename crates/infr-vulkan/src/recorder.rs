@@ -195,20 +195,6 @@ fn native_sg_choice(
 
 /// NUM_ROWS for the reassociation-tolerant subgroup id-indexed decode GEMV
 /// (`native_gemv_id_multi_sg.comp`), or `None` to keep the tree id kernel. Same projection-band
-/// discipline as [`native_sg_choice`], but covers BOTH Q6_K (Qwen3-30B expert down, out_f≈2048 — the
-/// largest SG win of all decode shapes) AND Q5_K (Qwen3.6-A3B UD-quant stores most expert downs as
-/// Q5_K at the same out_f≈2048 shape; A/B-confirmed a win — Q4_K idm already saturates and stays on
-/// the tree). Kept independent of `native_sg_choice` so the byte-identical dense SG path is untouched.
-/// Tuning: `gemv_id_sg.enabled = false` forces the tree id path (id-only escape, alias
-/// `INFR_NO_GEMV_ID_SG`); `gemv_sg.enabled = false` (`INFR_NO_GEMV_SG`) disables BOTH the dense and
-/// id SG routes; `gemv_sg.min_out`/`max_out`/`rows` are the shared knobs.
-/// Workgroups for `rope.comp`: one thread per (token, head, slot), where a slot is one rotated
-/// pair or two tail elements. The shader grid-strides, so this is a parallelism choice and not a
-/// coverage bound; it clamps to the guaranteed group-count limit.
-fn rope_groups(t: usize, n_heads: usize, hd: usize) -> u32 {
-    (t * n_heads * hd.div_ceil(2)).div_ceil(64).clamp(1, 65535) as u32
-}
-
 /// discipline as [`native_sg_choice`], but covers BOTH Q6_K (Qwen3-30B expert down, out_f≈2048 —
 /// the largest SG win of all decode shapes) AND Q5_K (Qwen3.6-A3B UD-quant stores most expert downs
 /// as Q5_K at the same out_f≈2048 shape; A/B-confirmed a win — Q4_K idm already saturates and stays
@@ -283,16 +269,6 @@ fn expert_stride_bytes(dtype: infr_core::DType, stride: usize) -> u32 {
         "per-expert byte stride {bytes} ({dtype:?}) exceeds the u32 addressing unit (4 GiB)"
     );
     bytes as u32
-}
-
-/// Outputs per 64-lane workgroup in `native_gemv.comp`; must match the shader's `per_wg`.
-pub(crate) fn native_gemv_outs_per_wg(in_f: usize) -> u32 {
-    let nsub = (in_f / 32).max(1);
-    if nsub >= 64 {
-        1
-    } else {
-        64 / nsub.next_power_of_two() as u32
-    }
 }
 
 /// Reject a native-block dispatch whose K axis is off the 32-element sub-block grid.
@@ -801,14 +777,7 @@ const BDA_CHUNK_UNIT_MAX: u64 = 1 << 32;
 /// it measured faster at every LFM3-1.7B decode shape on the RDNA2 iGPU (the per-op timings are
 /// in the CHANGELOG and backlog B188).
 fn mmv_o4(vk: &infr_core::config::VulkanCfg, in_f: usize, o4: MmvO4) -> bool {
-    // OUTS4 (4 outputs x 16 lanes, K-stride 16) exactly where the 2-output layout would idle
-    // lanes: nsub % 64 != 0 leaves a partial 64-wide K wave, while stride 16 wastes no more than
-    // stride 64 anywhere (both exact, or OUTS4's tail is smaller). Where stride 64 is exact the
-    // 2-output subgroupAdd reduction wins, so it keeps those shapes. `mmv_o4` stays master.
-    if o4.all_widths {
-        return vk.mmv_o4;
-    }
-    vk.mmv_o4 && (in_f < o4.max_in_f || !(in_f / 32).is_multiple_of(64))
+    vk.mmv_o4 && (in_f < o4.max_in_f || o4.all_widths)
 }
 
 /// When [`mmv_o4`] takes the four-outputs build: the `mmv_mrow.o4_max_in_f` and
@@ -858,8 +827,6 @@ pub(crate) fn mmv_mrow_variant(
     let packed_meta = o4.q4k_packed_meta;
     let o4 = mmv_o4(vk, in_f, o4);
     let m4 = rows <= 4 && vk.mmv_m4;
-    // Q4_K has a packed-metadata build for the OUTS4 layout: same dots, cheaper header unpacks.
-    if o4 && dtype == infr_core::DType::Q4K && vk.mmv_q4k_meta {
     // Q4_K's OUTS4 builds have a packed-metadata twin: same dots, same lanes, one 16-byte header
     // load instead of the six or eight byte reads of `d`, `dmin` and the sub-block's scale bytes.
     // `mmv_mrow.q4k_packed_meta` A/Bs the pair.
@@ -2329,14 +2296,6 @@ impl<'a> Recorder<'a> {
         self.sgp() == 16
     }
 
-    /// Whether the decode GEMV family should use its `-DSG=64` NATIVE twins: wave64-only
-    /// devices (GCN) with `kernels.vulkan.wave64_native` on run one full wave64 per workgroup
-    /// with plain subgroup ops instead of 32-lane halves emulated through `subgroupClusteredAdd`.
-    /// False everywhere else (non-wave64 devices never select the SG=64 builds).
-    fn sg64(&self) -> bool {
-        self.be.shared.wave64 && self.vk().wave64_native
-    }
-
     /// `y[rows,out] = x[rows,in] · Wᵀ` (W stored `[out,in]`). Resident-BDA route: `w.device_addr()`
     /// `Some` means `w` is a sub-tensor of a `bufferDeviceAddress` arena block (see
     /// `Buffer::device_addr`'s doc) — always fork to the `-DSTREAMED` twin here rather than binding
@@ -2378,160 +2337,12 @@ impl<'a> Recorder<'a> {
         self.linear_f16_noext_at(arena_addr, x, y, rows, in_f, out_f);
     }
 
-    /// Apply a compressed EXL3 projection with input/output Hadamard transforms.
-    #[allow(clippy::too_many_arguments)]
-    pub fn linear_exl3(
-        &self,
-        trellis: &dyn Buffer,
-        suh: &dyn Buffer,
-        svh: &dyn Buffer,
-        x: &dyn Buffer,
-        xh: &dyn Buffer,
-        z: &dyn Buffer,
-        y: &dyn Buffer,
-        rows: u32,
-        spec: infr_core::Exl3Spec,
-    ) -> Result<()> {
-        let bytes = spec.trellis_bytes()?;
-        let k = spec.in_f as usize;
-        let n = spec.out_f as usize;
-        let m = rows as usize;
-        let input = m
-            .checked_mul(k)
-            .filter(|v| *v <= u32::MAX as usize)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| be("exl3: input address overflow"))?;
-        let output = m
-            .checked_mul(n)
-            .filter(|v| *v <= u32::MAX as usize)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| be("exl3: output address overflow"))?;
-        if bytes / 4 > u32::MAX as usize
-            || trellis.len_bytes() < bytes
-            || suh.len_bytes() < k * 2
-            || svh.len_bytes() < n * 2
-            || x.len_bytes() < input
-            || xh.len_bytes() < input
-            || z.len_bytes() < output
-            || y.len_bytes() < output
-        {
-            return Err(be("exl3: projection buffer size mismatch"));
-        }
-        if rows == 0 {
-            return Ok(());
-        }
-        let addr = |b: &dyn Buffer| {
-            b.device_addr()
-                .ok_or_else(|| be("exl3: weight requires buffer device address"))
-        };
-        let packed = addr(trellis)?;
-        let in_scale = addr(suh)?;
-        let out_scale = addr(svh)?;
-        let push = |words: &[u32]| {
-            words
-                .iter()
-                .flat_map(|v| v.to_ne_bytes())
-                .collect::<Vec<u8>>()
-        };
-        let layout_words = |layout: infr_core::Exl3Layout| match layout {
-            infr_core::Exl3Layout::Identity => [0, 0, 0, 0],
-            infr_core::Exl3Layout::RopeInterleaved {
-                head_dim,
-                rotary_dim,
-                ..
-            } => [1, head_dim, rotary_dim, 0],
-            infr_core::Exl3Layout::GroupedValueHeads {
-                prefix,
-                key_heads,
-                head_dim,
-                ..
-            } => [2, head_dim, key_heads, prefix],
-        };
-        let [layout, head_dim, param, prefix] = layout_words(spec.input_layout);
-        let kin = self
-            .be
-            .kernel("exl3_hadamard_in", crate::exl3::hadamard_in(), 2, 32);
-        let pin = push(&[
-            rows,
-            spec.in_f,
-            in_scale as u32,
-            (in_scale >> 32) as u32,
-            layout,
-            head_dim,
-            param,
-            prefix,
-        ]);
-        self.sync(&[Self::vk_of(suh).buffer], &[], false);
-        self.dispatch_wide(
-            kin,
-            &[Self::vkb(x), Self::vkb(xh)],
-            1,
-            &pin,
-            rows * (spec.in_f / 128),
-        );
-        let batch = if rows == 1 { 1 } else { 8 };
-        let caps = self.be.caps();
-        // The SHUFFLE builds index `subgroupShuffle` by 32-lane ids, which a wave64 device does
-        // not honour; it takes the scalar builds instead. A wave64-only (or forced-wave64) device
-        // reports its subgroup range as (64, 64).
-        let shuffle = caps.subgroup_min >= 32 && caps.subgroup_min < 64;
-        let (name, spv) = if rows == 1 {
-            match (caps.f16, shuffle) {
-                (true, true) if spec.bits == 4 => {
-                    ("exl3_gemv_f16_sh_b4", crate::exl3::gemv_f16_sh_b4())
-                }
-                (false, true) if spec.bits == 4 => ("exl3_gemv_sh_b4", crate::exl3::gemv_sh_b4()),
-                (true, true) => ("exl3_gemv_f16_sh", crate::exl3::gemv_f16_sh()),
-                (true, false) => ("exl3_gemv_f16", crate::exl3::gemv_f16()),
-                (false, true) => ("exl3_gemv_sh", crate::exl3::gemv_sh()),
-                (false, false) => ("exl3_gemv", crate::exl3::gemv()),
-            }
-        } else {
-            ("exl3_prefill", crate::exl3::prefill())
-        };
-        let dot = self.be.kernel(name, spv, 2, 28);
-        let pdot = push(&[
-            rows,
-            spec.in_f,
-            spec.out_f,
-            spec.bits,
-            packed as u32,
-            (packed >> 32) as u32,
-            spec.codebook as u32,
-        ]);
-        self.sync(&[Self::vk_of(trellis).buffer], &[], false);
-        self.dispatch_wide(
-            dot,
-            &[Self::vkb(xh), Self::vkb(z)],
-            1,
-            &pdot,
-            rows.div_ceil(batch) * (spec.out_f / 16),
-        );
-        let [layout, head_dim, param, prefix] = layout_words(spec.output_layout);
-        let kout = self
-            .be
-            .kernel("exl3_hadamard_out", crate::exl3::hadamard_out(), 2, 32);
-        let pout = push(&[
-            rows,
-            spec.out_f,
-            out_scale as u32,
-            (out_scale >> 32) as u32,
-            layout,
-            head_dim,
-            param,
-            prefix,
-        ]);
-        self.sync(&[Self::vk_of(svh).buffer], &[], false);
-        self.dispatch_wide(
-            kout,
-            &[Self::vkb(z), Self::vkb(y)],
-            1,
-            &pout,
-            rows * (spec.out_f / 128),
-        );
-        Ok(())
-    }
-
+    /// f32-weight GEMV `y = x·Wᵀ` — full-precision projection weights (gemma4 E2B's per-layer
+    /// inp_gate/proj and qwen3moe's router ship as F32; reading them through the f16 kernel
+    /// produced garbage). Dispatches the `linear_f32r` family (see
+    /// [`Self::linear_f32_at`]'s mrow/vec4 tile pick) — these weights are small, so the
+    /// simple kernels are fine. (The old eager thread-per-output `linear_f32.comp` is deleted;
+    /// see build.rs's note where its entry used to live.)
     pub fn linear_f32(
         &self,
         w: &dyn Buffer,
@@ -4425,10 +4236,6 @@ impl<'a> Recorder<'a> {
         self.dispatch_wide(kern, &bufs, 1, &push, groups);
     }
 
-    /// One dispatch per k slice of the fp32 K-quant tile, each writing the full
-    /// `ceil(m/64)*64 x n` tile into `dst` (the same buffer bound 3×; the shader reads the slice
-    /// bounds from its push constants). `splits == 1` is the direct tile: a single dispatch into
-    /// `dst`, no partials.
     /// One dispatch of the fp32 K-quant tile over all `splits` k slices: row tiles × column tiles
     /// × slices workgroups, the slice in the top of the workgroup id. Slice `s` writes its
     /// `ceil(m/64)*64 x n` plane at offset `s * ceil(m/64)*64 * n` of `dst`; with `splits == 1`
@@ -4449,15 +4256,11 @@ impl<'a> Recorder<'a> {
         k: usize,
         n: usize,
         splits: usize,
-    ) {
     ) -> bool {
         let (name, spv) = crate::gemm::native_gemm_kq_fma_spv(dtype, bn)
             .expect("kq_fma_slices_at: dtype/tile gated by native_gemm_kq_fma_spv");
         debug_assert!(n.is_multiple_of(bn) && k.is_multiple_of(256) && w_base.is_multiple_of(256));
         debug_assert!(splits >= 1 && k.is_multiple_of(256 * splits));
-        self.label_gemm(name, m, k, n);
-        let kern = self.be.kernel(name, spv, 3, 32);
-        let groups = (m.div_ceil(128) * (n / bn) * splits) as u32;
         let max_x = self.be.kernel_limits().workgroup_count_x;
         let groups = match kq_fma_grid_x(m, n, bn, splits, max_x) {
             Ok(gx) => gx,
@@ -4513,9 +4316,6 @@ impl<'a> Recorder<'a> {
     }
 
     /// Split-K twin of [`Self::matmul_kq_fma_at`]: `kq_fma_slices_at` over `splits` k
-    /// slices into `partials`, then one `splitk_reduce` pass summing the planes. All slices ride
-    /// one dispatch (the slice index is the top of the workgroup id), so they stay co-resident and
-    /// overlap; a grid that underfills the device therefore still fills it.
     /// slices into `partials`, then one `splitk_reduce_kahan` pass summing the planes with
     /// compensation. All slices ride one dispatch (the slice index is the top of the workgroup
     /// id), so they stay co-resident and overlap; a grid that underfills the device therefore
@@ -4537,12 +4337,6 @@ impl<'a> Recorder<'a> {
         splits: usize,
     ) {
         debug_assert!(splits > 1);
-        self.kq_fma_slices_at(dtype, bn, a, arena_addr, w_base, partials, m, k, n, splits);
-        let mpad = m.div_ceil(64) * 64;
-        self.label_gemm("splitk_reduce", m, k, n);
-        let rk = self
-            .be
-            .kernel("splitk_reduce", crate::gemm::splitk_reduce_spv(), 2, 12);
         if !self.kq_fma_slices_at(dtype, bn, a, arena_addr, w_base, partials, m, k, n, splits) {
             return;
         }
@@ -4562,7 +4356,6 @@ impl<'a> Recorder<'a> {
         rp[0..4].copy_from_slice(&(n_elems as u32).to_ne_bytes());
         rp[4..8].copy_from_slice(&(splits as u32).to_ne_bytes());
         rp[8..12].copy_from_slice(&(n_elems as u32).to_ne_bytes());
-        self.dispatch(
         // One thread per output element: a tall chunk of a wide output passes the guaranteed
         // `maxComputeWorkGroupCount[0]` even where the GEMM's own tile grid stays inside it.
         self.neutral();
@@ -4571,7 +4364,6 @@ impl<'a> Recorder<'a> {
             &[Self::vkb(partials), Self::vkb(c)],
             1,
             &rp,
-            (n_elems as u32).div_ceil(64),
             (n_elems as u32).div_ceil(SPLITK_REDUCE_WG as u32),
         );
     }
@@ -4634,30 +4426,6 @@ impl<'a> Recorder<'a> {
         self.linear_kq_fma_nr(dtype, w, w_base, x, residual, y, in_f, out_f, nr);
     }
 
-    /// The GQA-batched decode pass-1 build for this shape, when `kernels.vulkan.attn_decode_gqa`
-    /// enables it explicitly and a build covers `(hd, nh/nkv)`. Auto (None) is off: on the
-    /// only hardware it was tuned for (GFX8/Polaris, wave64-only) the batched pass 1 runs
-    /// ~1.6x slower per dispatch than `attn_decode` (43.8us vs ~27us at qwen d1024;
-    /// tg64@d4096 qwen -7.5%, e4b -5.5%), so it must be opted into per device, not by class.
-    fn gqa_pass1(
-        &self,
-        hd: usize,
-        nh: usize,
-        nkv: usize,
-        window: usize,
-        dynac: bool,
-    ) -> Option<(&'static str, &'static [u32])> {
-        let caps = self.be.caps();
-        let can_pin_64 = caps.subgroup_min <= 64 && caps.subgroup_max >= 64;
-        if !self.vk().attn_decode_gqa.unwrap_or(false) || !can_pin_64 {
-            return None;
-        }
-        if nkv == 0 || !nh.is_multiple_of(nkv) {
-            return None;
-        }
-        crate::gemm::attn_decode_gqa_kernel(hd, nh / nkv, window > 0, dynac)
-    }
-
     /// Rows per workgroup for [`Self::linear_kq_fma`]. A workgroup runs `nr/4 * in_f/256` items over
     /// 8 slots; 8 rows only when it fills the last pass clearly better than 4 and still leaves
     /// 4 workgroups per CU.
@@ -4692,14 +4460,10 @@ impl<'a> Recorder<'a> {
         let arena_addr = w
             .device_addr()
             .expect("resident-BDA weight: linear_kq_fma requires a u64 BDA device address");
-        let ssbo = self.be.cfg().kernels.vulkan.weights_as_ssbo
-            && (Self::vk_of(w).size as u64).next_multiple_of(256)
-                <= crate::max_storage_buffer_range() as u64;
-        let (name, spv) = crate::gemm::native_gemv_kq_fma_spv(dtype, residual.is_some(), nr, ssbo)
+        let (name, spv) = crate::gemm::native_gemv_kq_fma_spv(dtype, residual.is_some(), nr)
             .expect("linear_kq_fma: dtype/nr gated by native_gemv_kq_fma_spv");
         debug_assert!(in_f.is_multiple_of(256) && w_base.is_multiple_of(256));
         self.label_gemv(name, 1, in_f, out_f);
-        let kern = self.be.kernel(name, spv, if ssbo { 4 } else { 3 }, 20);
         // Pin `sg_pref` (16 on Intel, 32 elsewhere; wave64 overrides to 64/VW_HALVES) so the
         // decode kernel and its multi-row verify twin always compile at the same subgroup width
         // and execute the exact same reduction tree (bit-identical row for row).
@@ -4711,11 +4475,6 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         let r = residual.unwrap_or(x);
-        let mut binds = vec![Self::vkb(x), Self::vkb(r), Self::vkb(y)];
-        if ssbo {
-            binds.push(Self::vkb(w));
-        }
-        self.dispatch_wide(kern, &binds, 1, &push, out_f.div_ceil(nr) as u32);
         self.math(Math::F32);
         self.dispatch_wide(
             kern,
@@ -4819,67 +4578,6 @@ impl<'a> Recorder<'a> {
         self.linear_kq_warp_nr(dtype, w, w_base, x, residual, y, in_f, out_f, nr);
     }
 
-    /// fp32 K-quant prefill GEMM for GPUs without fast int8 dot (`native_gemm_kq_fma.comp`):
-    /// `c = a·W[w_base]ᵀ`, Q4_K/Q6_K/Q4_0 weights dequantized in-shader, `c` padded to
-    /// `ceil(m/64)*64` rows. Requires `n % bn == 0` and `k % 256 == 0`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_kq_fma(
-        &self,
-        dtype: infr_core::DType,
-        bn: usize,
-        a: &dyn Buffer,
-        w: &dyn Buffer,
-        w_base: usize,
-        c: &dyn Buffer,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) {
-        let arena_addr = w
-            .device_addr()
-            .expect("resident-BDA weight: matmul_kq_fma requires a u64 BDA device address");
-        self.kq_fma_slices_at(dtype, bn, a, arena_addr, w_base, c, m, k, n, 1);
-    }
-
-    /// [`Self::matmul_kq_fma`] over `splits` k slices with a reduce pass — see
-    /// [`Self::matmul_kq_fma_splitk_at`] for the shape requirements and the reason it exists.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_kq_fma_splitk(
-        &self,
-        dtype: infr_core::DType,
-        bn: usize,
-        a: &dyn Buffer,
-        w: &dyn Buffer,
-        w_base: usize,
-        partials: &dyn Buffer,
-        c: &dyn Buffer,
-        m: usize,
-        k: usize,
-        n: usize,
-        splits: usize,
-    ) {
-        let arena_addr = w
-            .device_addr()
-            .expect("resident-BDA weight: matmul_kq_fma_splitk requires a u64 BDA device address");
-        self.matmul_kq_fma_splitk_at(
-            dtype, bn, a, arena_addr, w_base, partials, c, m, k, n, splits,
-        );
-    }
-
-    /// Native-block dequant GEMV `y = x·Wᵀ`. Raw GGUF block bytes in `w` (padded to u32); format
-    /// identified by `dtype`. Dispatch `rows*out_f` workgroups. Reads the weight from element offset
-    /// `w_base` (pass `0` for the whole tensor) — lets one stacked MoE expert tensor serve all
-    /// experts (`w_base = expert_id * out_f * in_f`).
-    ///
-    /// Resident-BDA route (`w.device_addr()` is `Some`): no single `_streamed` twin mirrors this
-    /// dispatcher's own SG → variant → RM → plain precedence the way [`Self::linear_add_native`]'s
-    /// twin ([`Self::linear_add_native_at`]) does — each branch's kernel has its OWN
-    /// `_streamed` twin instead (see [`Self::linear_native_sg_at`],
-    /// [`Self::linear_native_rm_v2_at`], [`Self::linear_native_rm_at`],
-    /// [`Self::linear_native_at`]), built per-kernel in slice A1. This fork replicates the
-    /// SAME precedence by hand, calling each streamed twin at the exact point its resident
-    /// counterpart would fire — the build tables are 1:1 mirrored (verified against `gemm.rs`), so
-    /// every branch reachable here has a streamed kernel to route to.
     /// [`Self::linear_kq_warp`] at an explicit `nr` (2 or 4) rows per workgroup.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_kq_warp_nr(
@@ -5193,9 +4891,6 @@ impl<'a> Recorder<'a> {
     ) {
         assert_native_k("linear_native_at", in_f);
         self.label_gemv("gemv_streamed", rows, in_f, out_f);
-        let per_wg = native_gemv_outs_per_wg(in_f);
-        let (name, spv) =
-            crate::gemm::native_streamed_build_spv(dtype, false).expect("native streamed GEMV spv");
         let (name, spv, math) = if dtype == infr_core::DType::Bf16 {
             let v = crate::gemm::bf16_gemv_variant(self.be.caps(), self.tuning());
             let (name, spv) = crate::gemm::native_bf16_build_spv(v, false);
@@ -5237,7 +4932,7 @@ impl<'a> Recorder<'a> {
                 in_f,
                 out_f,
                 push,
-                |n| n.div_ceil(per_wg),
+                |n| n,
             );
             return;
         }
@@ -5256,7 +4951,7 @@ impl<'a> Recorder<'a> {
             &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
             1,
             &push,
-            ((rows * out_f) as u32).div_ceil(per_wg),
+            (rows * out_f) as u32,
         );
     }
 
@@ -5357,18 +5052,9 @@ impl<'a> Recorder<'a> {
     ) {
         assert_native_k("linear_native_sg_at", in_f);
         self.label_gemv("gemv_sg_streamed", 1, in_f, out_f);
-        let (name, spv) = if self.sg64() {
-            crate::gemm::native_sg64_streamed_build_spv(dtype, false, nr)
-                .expect("native sg64 streamed spv")
-        } else {
-            crate::gemm::native_sg_streamed_build_spv(dtype, false, nr, self.sg16())
-                .expect("native sg streamed spv")
-        };
-        let k = if self.sg64() {
-            self.be.kernel_sg64_native(name, spv, 3, 24)
-        } else {
-            self.be.kernel_sg(name, spv, 3, 24, self.sgp())
-        };
+        let (name, spv) = crate::gemm::native_sg_streamed_build_spv(dtype, false, nr, self.sg16())
+            .expect("native sg streamed spv");
+        let k = self.be.kernel_sg(name, spv, 3, 24, self.sgp());
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&1u32.to_ne_bytes()); // rows: SG serves m=1 decode only
         push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
@@ -5998,17 +5684,8 @@ impl<'a> Recorder<'a> {
         // Reassociation-tolerant subgroup route — precedence over RM, mirrors linear_add_native.
         if rows == 1 {
             if let Some(nr) = native_sg_choice(dtype, in_f, out_f, self.tuning()) {
-                let sg = if self.sg64() {
-                    crate::gemm::native_sg64_streamed_build_spv(dtype, true, nr)
-                } else {
+                if let Some((name, spv)) =
                     crate::gemm::native_sg_streamed_build_spv(dtype, true, nr, self.sg16())
-                };
-                if let Some((name, spv)) = sg {
-                    let k = if self.sg64() {
-                        self.be.kernel_sg64_native(name, spv, 4, 24)
-                    } else {
-                        self.be.kernel_sg(name, spv, 4, 24, self.sgp())
-                    };
                 {
                     let k = self.be.kernel_sg(name, spv, 4, 24, self.sgp());
                     self.math(Math::F32);
@@ -6041,11 +5718,6 @@ impl<'a> Recorder<'a> {
                 }
             }
         }
-        let (name, spv) = crate::gemm::native_streamed_build_spv(dtype, true)
-            .expect("native streamed GEMV res spv");
-        let k = self.be.kernel(name, spv, 4, 24);
-        let per_wg = native_gemv_outs_per_wg(in_f);
-        self.dispatch_wide(k, &bufs, 1, &push, ((rows * out_f) as u32).div_ceil(per_wg));
         let (name, spv, math) = if dtype == infr_core::DType::Bf16 {
             let v = crate::gemm::bf16_gemv_variant(self.be.caps(), self.tuning());
             let (name, spv) = crate::gemm::native_bf16_build_spv(v, true);
@@ -6458,6 +6130,161 @@ impl<'a> Recorder<'a> {
         };
         self.math(Math::F32);
         self.dispatch_wide(k, &bufs, 1, &push, rows * n_head);
+    }
+
+    /// `Op::LinearExl3`: one EXL3 ternary/trellis projection, `y = (x · (W·Hᵀ))`, as three
+    /// kernels — the input Hadamard, the trellis GEMV or prefill dot, and the output Hadamard.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_exl3(
+        &self,
+        trellis: &dyn Buffer,
+        suh: &dyn Buffer,
+        svh: &dyn Buffer,
+        x: &dyn Buffer,
+        xh: &dyn Buffer,
+        z: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: u32,
+        spec: infr_core::Exl3Spec,
+    ) -> Result<()> {
+        let bytes = spec.trellis_bytes()?;
+        let k = spec.in_f as usize;
+        let n = spec.out_f as usize;
+        let m = rows as usize;
+        let input = m
+            .checked_mul(k)
+            .filter(|v| *v <= u32::MAX as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| be("exl3: input address overflow"))?;
+        let output = m
+            .checked_mul(n)
+            .filter(|v| *v <= u32::MAX as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| be("exl3: output address overflow"))?;
+        if bytes / 4 > u32::MAX as usize
+            || trellis.len_bytes() < bytes
+            || suh.len_bytes() < k * 2
+            || svh.len_bytes() < n * 2
+            || x.len_bytes() < input
+            || xh.len_bytes() < input
+            || z.len_bytes() < output
+            || y.len_bytes() < output
+        {
+            return Err(be("exl3: projection buffer size mismatch"));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let addr = |b: &dyn Buffer| {
+            b.device_addr()
+                .ok_or_else(|| be("exl3: weight requires buffer device address"))
+        };
+        let packed = addr(trellis)?;
+        let in_scale = addr(suh)?;
+        let out_scale = addr(svh)?;
+        let push = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let layout_words = |layout: infr_core::Exl3Layout| match layout {
+            infr_core::Exl3Layout::Identity => [0, 0, 0, 0],
+            infr_core::Exl3Layout::RopeInterleaved {
+                head_dim,
+                rotary_dim,
+                ..
+            } => [1, head_dim, rotary_dim, 0],
+            infr_core::Exl3Layout::GroupedValueHeads {
+                prefix,
+                key_heads,
+                head_dim,
+                ..
+            } => [2, head_dim, key_heads, prefix],
+        };
+        let [layout, head_dim, param, prefix] = layout_words(spec.input_layout);
+        let kin = self
+            .be
+            .kernel("exl3_hadamard_in", crate::exl3::hadamard_in(), 2, 32);
+        let pin = push(&[
+            rows,
+            spec.in_f,
+            in_scale as u32,
+            (in_scale >> 32) as u32,
+            layout,
+            head_dim,
+            param,
+            prefix,
+        ]);
+        self.sync(&[Self::vk_of(suh).buffer], &[], false);
+        self.dispatch_wide(
+            kin,
+            &[Self::vkb(x), Self::vkb(xh)],
+            1,
+            &pin,
+            rows * (spec.in_f / 128),
+        );
+        let batch = if rows == 1 { 1 } else { 8 };
+        let caps = self.be.caps();
+        // The SHUFFLE builds index `subgroupShuffle` by 32-lane ids, which a wave64 device does
+        // not honour; it takes the scalar builds instead. A wave64-only (or forced-wave64) device
+        // reports its subgroup range as (64, 64).
+        let shuffle = caps.subgroup_min >= 32 && caps.subgroup_min < 64;
+        let (name, spv) = if rows == 1 {
+            match (caps.f16, shuffle) {
+                (true, true) if spec.bits == 4 => {
+                    ("exl3_gemv_f16_sh_b4", crate::exl3::gemv_f16_sh_b4())
+                }
+                (false, true) if spec.bits == 4 => ("exl3_gemv_sh_b4", crate::exl3::gemv_sh_b4()),
+                (true, true) => ("exl3_gemv_f16_sh", crate::exl3::gemv_f16_sh()),
+                (true, false) => ("exl3_gemv_f16", crate::exl3::gemv_f16()),
+                (false, true) => ("exl3_gemv_sh", crate::exl3::gemv_sh()),
+                (false, false) => ("exl3_gemv", crate::exl3::gemv()),
+            }
+        } else {
+            ("exl3_prefill", crate::exl3::prefill())
+        };
+        let dot = self.be.kernel(name, spv, 2, 28);
+        let pdot = push(&[
+            rows,
+            spec.in_f,
+            spec.out_f,
+            spec.bits,
+            packed as u32,
+            (packed >> 32) as u32,
+            spec.codebook as u32,
+        ]);
+        self.sync(&[Self::vk_of(trellis).buffer], &[], false);
+        self.dispatch_wide(
+            dot,
+            &[Self::vkb(xh), Self::vkb(z)],
+            1,
+            &pdot,
+            rows.div_ceil(batch) * (spec.out_f / 16),
+        );
+        let [layout, head_dim, param, prefix] = layout_words(spec.output_layout);
+        let kout = self
+            .be
+            .kernel("exl3_hadamard_out", crate::exl3::hadamard_out(), 2, 32);
+        let pout = push(&[
+            rows,
+            spec.out_f,
+            out_scale as u32,
+            (out_scale >> 32) as u32,
+            layout,
+            head_dim,
+            param,
+            prefix,
+        ]);
+        self.sync(&[Self::vk_of(svh).buffer], &[], false);
+        self.dispatch_wide(
+            kout,
+            &[Self::vkb(z), Self::vkb(y)],
+            1,
+            &pout,
+            rows * (spec.out_f / 128),
+        );
+        Ok(())
     }
 
     /// Expand `Op::LightningIndexer`'s `[rows, top_k]` key indices into the additive `[rows,
@@ -7012,7 +6839,6 @@ impl<'a> Recorder<'a> {
                     &[Self::vkb(x), Self::vkb(freqs), Self::vkb(ff), Self::vkb(y)],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -7032,7 +6858,6 @@ impl<'a> Recorder<'a> {
                     &[Self::vkb(x), Self::vkb(freqs), Self::vkb(y)],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -7080,7 +6905,6 @@ impl<'a> Recorder<'a> {
                     &[Self::vkb(x), Self::vkb(freqs), Self::vkb(ff), Self::vkb(y)],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -7094,7 +6918,6 @@ impl<'a> Recorder<'a> {
                     &[Self::vkb(x), Self::vkb(freqs), Self::vkb(y)],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -7146,7 +6969,6 @@ impl<'a> Recorder<'a> {
                     ],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -7165,7 +6987,6 @@ impl<'a> Recorder<'a> {
                     ],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -7959,8 +7780,7 @@ impl<'a> Recorder<'a> {
 
     /// Non-coopmat shared-memory fma flash-attention prefill (`attn_nc_fa.comp`, adapter.rs
     /// `nc_fa_ok` — the Intel Arc tier): fused tile QK^T → online softmax → PV, one workgroup per
-    /// (BM-row query tile, head), no scratch buffers. No subgroup ops and no pinned subgroup size,
-    /// except where `Recorder::sg64` holds: there the `_sg64` twin runs on a pinned full wave64.
+    /// (BM-row query tile, head), no subgroup ops, no pinned subgroup size, no scratch buffers.
     /// Handles causal + sliding-window masks, ring KV caches (position → row via the `cap` push
     /// constant, attn_partial's mapping), caller scale (0 → 1/√hd) and GQA. f16 KV only (the
     /// adapter dequants quantized KV to the f16 ring-layout scratch before rows>1 attention).
@@ -7985,14 +7805,6 @@ impl<'a> Recorder<'a> {
         scale: f32,
         cap: usize,
     ) {
-        let sg64 = self.sg64() && self.be.shared.subgroup_shuffle;
-        let (name, spv, bm) = crate::gemm::attn_nc_fa_spv(hd, sg64)
-            .expect("attention_prefill_nc_fa: hd gated <= 512");
-        let k = if sg64 {
-            self.be.kernel_sg64_native(name, spv, 4, 36)
-        } else {
-            self.be.kernel(name, spv, 4, 36)
-        };
         let gqa = crate::gemm::attn_gqa_heads(self.tuning().attn_nc_fa_gqa_heads, nh, nkv);
         let (name, spv, bm) =
             crate::gemm::attn_nc_fa_spv(hd, self.tuning().attn_nc_fa_pv_unroll8, gqa)
@@ -8213,71 +8025,16 @@ impl<'a> Recorder<'a> {
         off: usize,
         src_off: usize,
     ) {
-        self.store_f16_off_at_impl(src, dst, dst_addr, n, off, 0, 0, src_off, None, false);
-    }
-
-    /// [`Self::store_f16_off_at`] with logical rows `row..row+n/rs` resolved through a page table.
-    #[allow(clippy::too_many_arguments)]
-    pub fn store_f16_off_paged_at(
-        &self,
-        src: &dyn Buffer,
-        dst: &dyn Buffer,
-        dst_addr: u64,
-        n: usize,
-        row: usize,
-        rs: usize,
-        src_off: usize,
-        table: u64,
-        page_rows: u32,
-        src_f16: bool,
-    ) {
-        self.store_f16_off_at_impl(
-            src,
-            dst,
-            dst_addr,
-            n,
-            0,
-            row,
-            rs,
-            src_off,
-            Some((table, page_rows)),
-            src_f16,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn store_f16_off_at_impl(
-        &self,
-        src: &dyn Buffer,
-        dst: &dyn Buffer,
-        dst_addr: u64,
-        n: usize,
-        off: usize,
-        row: usize,
-        rs: usize,
-        src_off: usize,
-        pages: Option<(u64, u32)>,
-        src_f16: bool,
-    ) {
-        let (table, page_rows) = pages.unwrap_or((0, 0));
-        let (name, spv) = if src_f16 {
-            ("store_f16_f16_bda", crate::gemm::store_f16_f16_bda_spv())
-        } else {
-            ("store_f16_bda", crate::gemm::store_f16_bda_spv())
-        };
-        let k = self.be.kernel(name, spv, 2, 44);
-        let mut push = [0u8; 44];
+        let k = self
+            .be
+            .kernel("store_f16_bda", crate::gemm::store_f16_bda_spv(), 2, 24);
+        let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(off as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(src_off as u32).to_ne_bytes());
         // [12..16] cap: dyn-only, zero here.
         push[16..20].copy_from_slice(&(dst_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((dst_addr >> 32) as u32).to_ne_bytes());
-        push[24..28].copy_from_slice(&(row as u32).to_ne_bytes());
-        push[28..32].copy_from_slice(&(rs as u32).to_ne_bytes());
-        push[32..36].copy_from_slice(&page_rows.to_ne_bytes());
-        push[36..40].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[40..44].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
@@ -8299,47 +8056,17 @@ impl<'a> Recorder<'a> {
         n: usize,
         cap_rows: usize,
     ) {
-        self.store_f16_dyn_at_impl(src, params, dst, dst_addr, n, cap_rows, 0);
-    }
-
-    /// [`Self::store_f16_dyn_at`] with the row resolved through the params page table.
-    #[allow(clippy::too_many_arguments)]
-    pub fn store_f16_dyn_paged_at(
-        &self,
-        src: &dyn Buffer,
-        params: &dyn Buffer,
-        dst: &dyn Buffer,
-        dst_addr: u64,
-        n: usize,
-        page_rows: u32,
-    ) {
-        let cap_rows = n.max(1);
-        self.store_f16_dyn_at_impl(src, params, dst, dst_addr, n, cap_rows, page_rows);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn store_f16_dyn_at_impl(
-        &self,
-        src: &dyn Buffer,
-        params: &dyn Buffer,
-        dst: &dyn Buffer,
-        dst_addr: u64,
-        n: usize,
-        cap_rows: usize,
-        page_rows: u32,
-    ) {
         let k = self.be.kernel(
             "store_f16_dyn_bda",
             crate::gemm::store_f16_dyn_bda_spv(),
             3,
-            44,
+            24,
         );
-        let mut push = [0u8; 44];
+        let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(cap_rows as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&(dst_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((dst_addr >> 32) as u32).to_ne_bytes());
-        push[32..36].copy_from_slice(&page_rows.to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
@@ -8367,10 +8094,8 @@ impl<'a> Recorder<'a> {
         pos_offset: usize,
         out_base: usize,
         freq_factors: Option<&dyn Buffer>,
-        pages: Option<(u64, u32)>,
     ) {
-        let (table, page_rows) = pages.unwrap_or((0, 0));
-        let mut push = [0u8; 48];
+        let mut push = [0u8; 36];
         push[0..4].copy_from_slice(&(t as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n_heads as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
@@ -8380,14 +8105,10 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(out_base as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&(y_addr as u32).to_ne_bytes());
         push[32..36].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
-        push[36..40].copy_from_slice(&page_rows.to_ne_bytes());
-        push[40..44].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[44..48].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         match freq_factors {
             Some(ff) => {
                 let k =
                     self.be
-                        .kernel("rope_f16_ff_bda", crate::gemm::rope_f16_ff_bda_spv(), 3, 48);
                         .kernel("rope_f16_ff_bda", crate::gemm::rope_f16_ff_bda_spv(), 4, 36);
                 self.neutral();
                 self.dispatch_wide(
@@ -8395,14 +8116,12 @@ impl<'a> Recorder<'a> {
                     &[Self::vkb(x), Self::vkb(freqs), Self::vkb(ff), Self::vkb(y)],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
             None => {
                 let k = self
                     .be
-                    .kernel("rope_f16_bda", crate::gemm::rope_f16_bda_spv(), 2, 48);
                     .kernel("rope_f16_bda", crate::gemm::rope_f16_bda_spv(), 3, 36);
                 self.neutral();
                 self.dispatch_wide(
@@ -8410,7 +8129,6 @@ impl<'a> Recorder<'a> {
                     &[Self::vkb(x), Self::vkb(freqs), Self::vkb(y)],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -8434,10 +8152,8 @@ impl<'a> Recorder<'a> {
         freqs: &dyn Buffer,
         out_base_mul: usize,
         freq_factors: Option<&dyn Buffer>,
-        pages: Option<(u64, u32)>,
     ) {
-        let (table, page_rows) = pages.unwrap_or((0, 0));
-        let mut push = [0u8; 48];
+        let mut push = [0u8; 36];
         push[0..4].copy_from_slice(&(t as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n_heads as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
@@ -8447,16 +8163,11 @@ impl<'a> Recorder<'a> {
         push[24..28].copy_from_slice(&(out_base_mul as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&(y_addr as u32).to_ne_bytes());
         push[32..36].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
-        push[36..40].copy_from_slice(&page_rows.to_ne_bytes());
-        push[40..44].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[44..48].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         match freq_factors {
             Some(ff) => {
                 let k = self.be.kernel(
                     "rope_f16_dyn_ff_bda",
                     crate::gemm::rope_f16_dyn_ff_bda_spv(),
-                    4,
-                    48,
                     5,
                     36,
                 );
@@ -8472,7 +8183,6 @@ impl<'a> Recorder<'a> {
                     ],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -8480,8 +8190,6 @@ impl<'a> Recorder<'a> {
                 let k = self.be.kernel(
                     "rope_f16_dyn_bda",
                     crate::gemm::rope_f16_dyn_bda_spv(),
-                    3,
-                    48,
                     4,
                     36,
                 );
@@ -8496,7 +8204,6 @@ impl<'a> Recorder<'a> {
                     ],
                     1,
                     &push,
-                    rope_groups(t, n_heads, hd),
                     (t * n_heads).div_ceil(ROPE_WG) as u32,
                 );
             }
@@ -8522,10 +8229,8 @@ impl<'a> Recorder<'a> {
         out_base: usize,
         eps: f32,
         freq_factors: Option<&dyn Buffer>,
-        pages: Option<(u64, u32)>,
     ) {
-        let (table, page_rows) = pages.unwrap_or((0, 0));
-        let mut push = [0u8; 56];
+        let mut push = [0u8; 44];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(nheads as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
@@ -8537,16 +8242,11 @@ impl<'a> Recorder<'a> {
         // [32..36] kcap: dyn-only, zero here.
         push[36..40].copy_from_slice(&(y_addr as u32).to_ne_bytes());
         push[40..44].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
-        push[44..48].copy_from_slice(&page_rows.to_ne_bytes());
-        push[48..52].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[52..56].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         match freq_factors {
             Some(ff) => {
                 let k = self.be.kernel(
                     "qk_norm_rope_ff_bda",
                     crate::gemm::qk_norm_rope_ff_bda_spv(),
-                    4,
-                    56,
                     5,
                     44,
                 );
@@ -8569,8 +8269,6 @@ impl<'a> Recorder<'a> {
                 let k = self.be.kernel(
                     "qk_norm_rope_bda",
                     crate::gemm::qk_norm_rope_bda_spv(),
-                    3,
-                    56,
                     4,
                     44,
                 );
@@ -8605,18 +8303,14 @@ impl<'a> Recorder<'a> {
         out_base: usize,
         eps: f32,
         src_stride: usize,
-        pages: Option<(u64, u32)>,
     ) {
-        let (table, page_rows) = pages.unwrap_or((0, 0));
         let k = self.be.kernel(
             "qk_norm_rope_interleaved_bda",
             crate::gemm::qk_norm_rope_interleaved_bda_spv(),
-            3,
-            56,
             4,
             44,
         );
-        let mut push = [0u8; 56];
+        let mut push = [0u8; 44];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(nheads as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
@@ -8628,9 +8322,6 @@ impl<'a> Recorder<'a> {
         push[32..36].copy_from_slice(&(src_stride as u32).to_ne_bytes());
         push[36..40].copy_from_slice(&(y_addr as u32).to_ne_bytes());
         push[40..44].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
-        push[44..48].copy_from_slice(&page_rows.to_ne_bytes());
-        push[48..52].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[52..56].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
@@ -8661,28 +8352,22 @@ impl<'a> Recorder<'a> {
         out_base_mul: usize,
         eps: f32,
         kcap: usize,
-        pages: Option<(u64, u32)>,
     ) {
-        let (table, page_rows) = pages.unwrap_or((0, 0));
         let k = match ff {
             Some(_) => self.be.kernel(
                 "qk_norm_rope_dyn_ff_bda",
                 crate::gemm::qk_norm_rope_dyn_ff_bda_spv(),
-                5,
-                56,
                 6,
                 44,
             ),
             None => self.be.kernel(
                 "qk_norm_rope_dyn_bda",
                 crate::gemm::qk_norm_rope_dyn_bda_spv(),
-                4,
-                56,
                 5,
                 44,
             ),
         };
-        let mut push = [0u8; 56];
+        let mut push = [0u8; 44];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(nheads as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
@@ -8694,9 +8379,6 @@ impl<'a> Recorder<'a> {
         push[32..36].copy_from_slice(&(kcap as u32).to_ne_bytes());
         push[36..40].copy_from_slice(&(y_addr as u32).to_ne_bytes());
         push[40..44].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
-        push[44..48].copy_from_slice(&page_rows.to_ne_bytes());
-        push[48..52].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[52..56].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         self.neutral();
         match ff {
             Some(f) => self.dispatch_wide(
@@ -8748,18 +8430,14 @@ impl<'a> Recorder<'a> {
         out_base_mul: usize,
         eps: f32,
         src_stride: usize,
-        pages: Option<(u64, u32)>,
     ) {
-        let (table, page_rows) = pages.unwrap_or((0, 0));
         let k = self.be.kernel(
             "qk_norm_rope_interleaved_dyn_bda",
             crate::gemm::qk_norm_rope_interleaved_dyn_bda_spv(),
-            4,
-            56,
             5,
             44,
         );
-        let mut push = [0u8; 56];
+        let mut push = [0u8; 44];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(nheads as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
@@ -8771,9 +8449,6 @@ impl<'a> Recorder<'a> {
         push[32..36].copy_from_slice(&(src_stride as u32).to_ne_bytes());
         push[36..40].copy_from_slice(&(y_addr as u32).to_ne_bytes());
         push[40..44].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
-        push[44..48].copy_from_slice(&page_rows.to_ne_bytes());
-        push[48..52].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[52..56].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
@@ -8806,52 +8481,6 @@ impl<'a> Recorder<'a> {
         src_f16: bool,
         src_off: usize,
     ) {
-        self.store_q8_impl(src, dst, n, off, cap, src_f16, src_off, 0, 0, None);
-    }
-
-    /// [`Self::store_q8`] with logical rows `row..row+n/rs` resolved through a page table.
-    #[allow(clippy::too_many_arguments)]
-    pub fn store_q8_paged(
-        &self,
-        src: &dyn Buffer,
-        dst: &dyn Buffer,
-        n: usize,
-        row: usize,
-        rs: usize,
-        cap: usize,
-        src_f16: bool,
-        src_off: usize,
-        table: u64,
-        page_rows: u32,
-    ) {
-        self.store_q8_impl(
-            src,
-            dst,
-            n,
-            0,
-            cap,
-            src_f16,
-            src_off,
-            row,
-            rs,
-            Some((table, page_rows)),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn store_q8_impl(
-        &self,
-        src: &dyn Buffer,
-        dst: &dyn Buffer,
-        n: usize,
-        off: usize,
-        cap: usize,
-        src_f16: bool,
-        src_off: usize,
-        row: usize,
-        rs: usize,
-        pages: Option<(u64, u32)>,
-    ) {
         // #74 (slice 5): BDA-only. `dst` (the planar-Q8 KV cache) is written by device address; it
         // stays bound at slot 1 as an inert descriptor so Recorder::sync keeps the store→read barrier.
         let dst_addr = dst
@@ -8862,21 +8491,15 @@ impl<'a> Recorder<'a> {
         } else {
             ("store_q8", crate::gemm::store_q8_spv())
         };
-        let (table, page_rows) = pages.unwrap_or((0, 0));
         // Pinned like `quant_q8`: the block scale is one `subgroupMax` over the 32-lane workgroup.
-        let k = self.be.kernel_sg(name, spv, 2, 44, 32);
-        let mut push = [0u8; 44];
+        let k = self.be.kernel_sg(name, spv, 2, 24, 32);
+        let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(off as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(cap as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&(src_off as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&(dst_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((dst_addr >> 32) as u32).to_ne_bytes());
-        push[24..28].copy_from_slice(&(row as u32).to_ne_bytes());
-        push[28..32].copy_from_slice(&(rs as u32).to_ne_bytes());
-        push[32..36].copy_from_slice(&page_rows.to_ne_bytes());
-        push[36..40].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[40..44].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         // One workgroup (32 lanes) per 32-element block.
         self.neutral();
         self.dispatch_wide(
@@ -8899,33 +8522,6 @@ impl<'a> Recorder<'a> {
         cap: usize,
         src_f16: bool,
     ) {
-        self.store_q8_dyn_impl(src, params, dst, n, cap, src_f16, 0);
-    }
-
-    /// [`Self::store_q8_dyn`] with the row resolved through the params page table.
-    pub fn store_q8_dyn_paged(
-        &self,
-        src: &dyn Buffer,
-        params: &dyn Buffer,
-        dst: &dyn Buffer,
-        n: usize,
-        cap: usize,
-        src_f16: bool,
-        page_rows: u32,
-    ) {
-        self.store_q8_dyn_impl(src, params, dst, n, cap, src_f16, page_rows);
-    }
-
-    fn store_q8_dyn_impl(
-        &self,
-        src: &dyn Buffer,
-        params: &dyn Buffer,
-        dst: &dyn Buffer,
-        n: usize,
-        cap: usize,
-        src_f16: bool,
-        page_rows: u32,
-    ) {
         // #74 (slice 5): BDA-only. `dst` (the planar-Q8 KV cache) is written by device address; it
         // stays bound at slot 2 as an inert descriptor so Recorder::sync keeps the store→read barrier.
         let dst_addr = dst
@@ -8936,15 +8532,14 @@ impl<'a> Recorder<'a> {
         } else {
             ("store_q8_dyn", crate::gemm::store_q8_dyn_spv())
         };
-        let k = self.be.kernel_sg(name, spv, 3, 44, 32);
-        let mut push = [0u8; 44];
+        let k = self.be.kernel_sg(name, spv, 3, 24, 32);
+        let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         // [4..8] off: unused (from params). [12..16] src_off: always 0 here (a single decode row
         // never crosses the ring wrap). The kernel derives the ring row capacity from cap/n.
         push[8..12].copy_from_slice(&(cap as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&(dst_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((dst_addr >> 32) as u32).to_ne_bytes());
-        push[32..36].copy_from_slice(&page_rows.to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
@@ -8993,67 +8588,18 @@ impl<'a> Recorder<'a> {
         off: usize,
         src_f16: bool,
     ) {
-        self.quant_kv_impl(dt, src, dst, n, off, 0, 0, src_f16, None);
-    }
-
-    /// [`Self::quant_kv`] with logical rows `row..row+n/rs` resolved through a page table.
-    #[allow(clippy::too_many_arguments)]
-    pub fn quant_kv_paged(
-        &self,
-        dt: infr_core::DType,
-        src: &dyn Buffer,
-        dst: &dyn Buffer,
-        n: usize,
-        row: usize,
-        rs: usize,
-        src_f16: bool,
-        table: u64,
-        page_rows: u32,
-    ) {
-        self.quant_kv_impl(
-            dt,
-            src,
-            dst,
-            n,
-            0,
-            row,
-            rs,
-            src_f16,
-            Some((table, page_rows)),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn quant_kv_impl(
-        &self,
-        dt: infr_core::DType,
-        src: &dyn Buffer,
-        dst: &dyn Buffer,
-        n: usize,
-        off: usize,
-        row: usize,
-        rs: usize,
-        src_f16: bool,
-        pages: Option<(u64, u32)>,
-    ) {
         // #74 (slice 5): BDA-only. `dst` (the GGUF-block KV cache) is written by device address; it
         // stays bound at slot 1 as an inert descriptor so Recorder::sync keeps the store→read barrier.
         let dst_addr = dst
             .device_addr()
             .expect("quant_kv: KV cache dst must have a device address (BufferUsage::KvCache)");
         let (name, spv) = crate::gemm::quant_kv_kernel(dt, src_f16);
-        let (table, page_rows) = pages.unwrap_or((0, 0));
-        let k = self.be.kernel(name, spv, 2, 36);
-        let mut push = [0u8; 36];
+        let k = self.be.kernel(name, spv, 2, 16);
+        let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(off as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(dst_addr as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&((dst_addr >> 32) as u32).to_ne_bytes());
-        push[16..20].copy_from_slice(&(row as u32).to_ne_bytes());
-        push[20..24].copy_from_slice(&(rs as u32).to_ne_bytes());
-        push[24..28].copy_from_slice(&page_rows.to_ne_bytes());
-        push[28..32].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[32..36].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
@@ -9124,67 +8670,18 @@ impl<'a> Recorder<'a> {
         off: usize,
         src_f16: bool,
     ) {
-        self.store_kv_dense_impl(dst_dt, src, dst, n, off, 0, 0, src_f16, None);
-    }
-
-    /// [`Self::store_kv_dense`] with logical rows `row..row+n/rs` resolved through a page table.
-    #[allow(clippy::too_many_arguments)]
-    pub fn store_kv_dense_paged(
-        &self,
-        dst_dt: infr_core::DType,
-        src: &dyn Buffer,
-        dst: &dyn Buffer,
-        n: usize,
-        row: usize,
-        rs: usize,
-        src_f16: bool,
-        table: u64,
-        page_rows: u32,
-    ) {
-        self.store_kv_dense_impl(
-            dst_dt,
-            src,
-            dst,
-            n,
-            0,
-            row,
-            rs,
-            src_f16,
-            Some((table, page_rows)),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn store_kv_dense_impl(
-        &self,
-        dst_dt: infr_core::DType,
-        src: &dyn Buffer,
-        dst: &dyn Buffer,
-        n: usize,
-        off: usize,
-        row: usize,
-        rs: usize,
-        src_f16: bool,
-        pages: Option<(u64, u32)>,
-    ) {
         // #74 (slice 5): BDA-only. `dst` (the dense KV cache) is written by device address; it stays
         // bound at slot 1 as an inert descriptor so Recorder::sync keeps the store→read barrier.
         let dst_addr = dst.device_addr().expect(
             "store_kv_dense: KV cache dst must have a device address (BufferUsage::KvCache)",
         );
         let (name, spv) = crate::gemm::store_kv_dense_kernel(dst_dt, src_f16);
-        let (table, page_rows) = pages.unwrap_or((0, 0));
-        let k = self.be.kernel(name, spv, 2, 36);
-        let mut push = [0u8; 36];
+        let k = self.be.kernel(name, spv, 2, 16);
+        let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(off as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(dst_addr as u32).to_ne_bytes());
         push[12..16].copy_from_slice(&((dst_addr >> 32) as u32).to_ne_bytes());
-        push[16..20].copy_from_slice(&(row as u32).to_ne_bytes());
-        push[20..24].copy_from_slice(&(rs as u32).to_ne_bytes());
-        push[24..28].copy_from_slice(&page_rows.to_ne_bytes());
-        push[28..32].copy_from_slice(&(table as u32).to_ne_bytes());
-        push[32..36].copy_from_slice(&((table >> 32) as u32).to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
@@ -9426,7 +8923,7 @@ impl<'a> Recorder<'a> {
     ) {
         self.attn_kv_split_impl(
             q, kc, vc, o, pm, pl, pacc, rows, pos, kv_len, nh, nkv, hd, chunk, n_chunks, scale,
-            window, canvas_lo, k_q8, v_q8, cap, batched, None, None, None,
+            window, canvas_lo, k_q8, v_q8, cap, batched, None, None,
         );
     }
 
@@ -9467,10 +8964,6 @@ impl<'a> Recorder<'a> {
         // low-bit block quant `dt` (K and V share the dtype) — the cache is read/dequanted in-kernel,
         // no dequant→f16 prepass. Requires the BDA base (this `_at` method); `None` keeps f16/Q8.
         kv_ml: Option<infr_core::DType>,
-        // Paged K/V: `Some((table_addr, page_rows))` reads the cache through a page table, so a slot
-        // can be assembled from a shared page pool instead of a contiguous buffer (`attn_decode`
-        // only; `page_rows == 0` on the wire is the identity, and pass 2 never touches KV).
-        pages: Option<(u64, u32)>,
     ) {
         self.attn_kv_split_impl(
             q,
@@ -9497,7 +8990,6 @@ impl<'a> Recorder<'a> {
             batched,
             Some((k_addr, v_addr)),
             kv_ml,
-            pages,
         );
     }
 
@@ -9550,9 +9042,6 @@ impl<'a> Recorder<'a> {
         // no dequant→f16 prepass). Only ever set with `kv_addr` Some (inline decode needs the BDA
         // base) and with `k_q8`/`v_q8`/`batched` false (mainline is a distinct read path).
         kv_ml: Option<infr_core::DType>,
-        // Paged K/V: `Some((table_addr, page_rows))` reads rows through a page table (attn_decode
-        // builds only), so a slot can point at a shared page pool instead of a contiguous buffer.
-        pages: Option<(u64, u32)>,
     ) {
         let bda = kv_addr.is_some();
         // pass 1: per-chunk partials (subgroup-reduction QK; needs requiredSubgroupSize=32). Each
@@ -9681,22 +9170,6 @@ impl<'a> Recorder<'a> {
         } else {
             None
         };
-        // `fast` being Some already proves every gate the GQA-batched build shares (BDA f16 KV,
-        // one row, no canvas, chunk <= 512, ring-safe).
-        let gqa = fast.and_then(|_| self.gqa_pass1(hd, nh, nkv, window, false));
-        let (p1name, p1spv) = gqa.or(fast).unwrap_or((p1name, p1spv));
-        // The -DKV_BDA push grows by k_lo/k_hi/v_lo/v_hi (uvec2 splits) → 60 bytes, plus the three
-        // paging words `attn_decode.comp` declares (page_lo/page_hi/page_rows) → 72; the bound push
-        // is the base 44. n_buf stays 6 (q, kc, vc, pm, pl, pacc): kc/vc are inert-but-bound under
-        // BDA. A kernel that declares a smaller block (attn_partial's 60) is fine on a larger range —
-        // only a range SHORTER than the declared block fails pipeline creation.
-        let plen: usize = if bda { 72 } else { 44 };
-        let k1 = if gqa.is_some() {
-            self.be.kernel_sg64_native(p1name, p1spv, 6, plen as u32)
-        } else {
-            self.be.kernel_sg(p1name, p1spv, 6, plen as u32, 32)
-        };
-        let mut p1 = [0u8; 72];
         let gqa = if fast.is_some() { gqa } else { 1 };
         let (p1name, p1spv) = fast.unwrap_or((p1name, p1spv));
         // The -DKV_BDA push grows by k_lo/k_hi/v_lo/v_hi (uvec2 splits) → 60 bytes; the bound push is
@@ -9731,11 +9204,6 @@ impl<'a> Recorder<'a> {
             p1[48..52].copy_from_slice(&((k_addr >> 32) as u32).to_ne_bytes());
             p1[52..56].copy_from_slice(&(v_addr as u32).to_ne_bytes());
             p1[56..60].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
-        }
-        if let Some((page_addr, page_rows)) = pages {
-            p1[60..64].copy_from_slice(&(page_addr as u32).to_ne_bytes());
-            p1[64..68].copy_from_slice(&((page_addr >> 32) as u32).to_ne_bytes());
-            p1[68..72].copy_from_slice(&page_rows.to_ne_bytes());
         }
         // Batched: workgroup y = 4-row group; per-row: y = row.
         let gy = if batched { rows.div_ceil(4) } else { rows };
@@ -10376,9 +9844,6 @@ impl<'a> Recorder<'a> {
         q8: bool,
         cap: usize,
     ) {
-        self.attention_kv_split_dynac_impl(
-            q, kc, vc, o, pm, pl, pacc, params, args, nh, nkv, hd, chunk, n_chunks, scale, window,
-            q8, cap, None, 0,
         self.attn_kv_split_dynac_impl(
             q, kc, vc, o, pm, pl, pacc, params, args, kv_len, nh, nkv, hd, chunk, n_chunks, scale,
             window, q8, cap, None,
@@ -10414,9 +9879,6 @@ impl<'a> Recorder<'a> {
         window: usize,
         q8: bool,
         cap: usize,
-        // Paged K/V: rows per page of the table whose address rides `params` words 2-3 (0 = the
-        // linear cache). Pushed only; the address itself is a per-slot constant of the replay.
-        page_rows: usize,
     ) {
         self.attn_kv_split_dynac_impl(
             q,
@@ -10439,7 +9901,6 @@ impl<'a> Recorder<'a> {
             q8,
             cap,
             Some((k_addr, v_addr)),
-            page_rows,
         );
     }
 
@@ -10471,9 +9932,6 @@ impl<'a> Recorder<'a> {
         cap: usize,
         // #74 slice 2: Some((k_addr, v_addr)) selects the `-DKV_BDA` twins; None keeps bound SSBOs.
         kv_addr: Option<(u64, u64)>,
-        // Paged K/V: rows per page (0 = linear). The table ADDRESS is not pushed — it is a per-slot
-        // constant of the replay, so the adapter seeds it into `params` words 2-3 at record time.
-        page_rows: usize,
     ) {
         let bda = kv_addr.is_some();
         // pass 1: self-chunking partials, workgroup count from `args` (the caller records ONE
@@ -10518,20 +9976,6 @@ impl<'a> Recorder<'a> {
         // cannot check the row bound the static gate does, because the replayed kv_len is not known
         // at record time, so covering the ring is a precondition for covering SWA at all) and to
         // hd 256/512 (the `-DDHD4=64/128` builds). Anything else still falls back.
-        let fast = if !crate::gemm::attn_decode_disabled(self.vk())
-            && bda
-            && !q8
-            && chunk <= 512
-            // INFR_NO_ATTN_HD=1 A/Bs the hd 256/512 specialization; the family's hd256/hd512
-            // builds ARE it, so leave those dims on `attn_partial_dynac_nohd_bda` when it is set.
-            && (hd == 128 || !crate::gemm::attn_hd_spec_disabled(self.vk()))
-        {
-            crate::gemm::attn_decode_kernel(hd, window > 0, true)
-        } else {
-            None
-        };
-        let gqa = fast.and_then(|_| self.gqa_pass1(hd, nh, nkv, window, true));
-        let (p1name, p1spv) = gqa.or(fast).unwrap_or((p1name, p1spv));
         let fast = self.attn_decode_replay_kernel(kv_len, nh, nkv, hd, chunk, window, q8, bda);
         let (p1name, p1spv) = fast.map_or((p1name, p1spv), |(name, spv, _)| (name, spv));
         // attn_partial.comp's `layout(push_constant) uniform PC {...}` block is declared
@@ -10543,17 +9987,10 @@ impl<'a> Recorder<'a> {
         // 10069 — confirmed firing on the 7900 XTX under validation layers: "push constant buffer
         // Block with range [0, 44] which is outside the VkPushConstantRange of [0, 36]"). The
         // range must cover the full declared block; the trailing 8 bytes stay zero and unread.
-        // BDA push grows to 60 (k_lo/k_hi/v_lo/v_hi at 44..60), plus the three paging words the
-        // `attn_decode` replay build declares → 72; bound stays 44. n_buf stays 7. Only
-        // `page_rows` is pushed (60..68 stay zero): under -DUSE_PARAMS the table address comes from
-        // `params` words 2-3, which `params_advance` never touches.
-        let plen: usize = if bda { 72 } else { 44 };
-        let k1 = if gqa.is_some() {
-            self.be.kernel_sg64_native(p1name, p1spv, 7, plen as u32)
-        } else {
-            self.be.kernel_sg(p1name, p1spv, 7, plen as u32, 32)
-        };
-        let mut p1 = [0u8; 72];
+        // BDA push grows to 60 (k_lo/k_hi/v_lo/v_hi at 44..60); bound stays 44. n_buf stays 7.
+        let plen: usize = if bda { 60 } else { 44 };
+        let k1 = self.be.kernel_sg(p1name, p1spv, 7, plen as u32, 32);
+        let mut p1 = [0u8; 60];
         p1[4..8].copy_from_slice(&(nh as u32).to_ne_bytes());
         p1[8..12].copy_from_slice(&(nkv as u32).to_ne_bytes());
         p1[12..16].copy_from_slice(&(hd as u32).to_ne_bytes());
@@ -10567,7 +10004,6 @@ impl<'a> Recorder<'a> {
             p1[48..52].copy_from_slice(&((k_addr >> 32) as u32).to_ne_bytes());
             p1[52..56].copy_from_slice(&(v_addr as u32).to_ne_bytes());
             p1[56..60].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
-            p1[68..72].copy_from_slice(&(page_rows as u32).to_ne_bytes());
         }
         self.math(Math::F32);
         self.dispatch_indirect(
@@ -15108,7 +14544,7 @@ mod tests {
                 "store_q8_dyn",
                 vec![
                     f(NQ8),
-                    (16, Fill::Zero, Act),
+                    (8, Fill::Zero, Act),
                     (NQ8 * 17 / 16, Fill::Data, Kv),
                 ],
                 Box::new(|r, b| r.store_q8_dyn(b[0], b[1], b[2], NQ8, NQ8, false)),
@@ -15123,7 +14559,7 @@ mod tests {
             ),
             (
                 "store_f16_dyn_at",
-                vec![f(N), (16, Fill::Zero, Act), (N * 2, Fill::Data, Kv)],
+                vec![f(N), (8, Fill::Zero, Act), (N * 2, Fill::Data, Kv)],
                 Box::new(|r, b| {
                     let a = b[2].device_addr().unwrap();
                     r.store_f16_dyn_at(b[0], b[1], b[2], a, N, 1)
@@ -15327,7 +14763,6 @@ mod tests {
                 vec![f(N * 16), (N * 32, Fill::Data, Kv)],
                 Box::new(|r, b| {
                     let a = b[1].device_addr().unwrap();
-                    r.rope_f16_at(b[0], b[1], a, ROWS, W, 16, 16, 1e4, 0, 0, None, None)
                     r.rope_f16_at(
                         b[0],
                         b[1],
@@ -15349,7 +14784,6 @@ mod tests {
                 vec![f(N * 16), f(8), (N * 32, Fill::Data, Kv)],
                 Box::new(|r, b| {
                     let a = b[2].device_addr().unwrap();
-                    r.rope_f16_at(b[0], b[2], a, ROWS, W, 16, 16, 1e4, 0, 0, Some(b[1]), None)
                     r.rope_f16_at(
                         b[0],
                         b[2],
@@ -15368,10 +14802,9 @@ mod tests {
             ),
             (
                 "rope_f16_dyn_at",
-                vec![f(N * 16), (16, Fill::Zero, Act), (N * 32, Fill::Data, Kv)],
+                vec![f(N * 16), (8, Fill::Zero, Act), (N * 32, Fill::Data, Kv)],
                 Box::new(|r, b| {
                     let a = b[2].device_addr().unwrap();
-                    r.rope_f16_dyn_at(b[0], b[1], b[2], a, ROWS, W, 16, 16, 1e4, 0, None, None)
                     r.rope_f16_dyn_at(
                         b[0],
                         b[1],
@@ -15392,7 +14825,7 @@ mod tests {
                 "rope_f16_dyn_ff_at",
                 vec![
                     f(N * 16),
-                    (16, Fill::Zero, Act),
+                    (8, Fill::Zero, Act),
                     f(8),
                     (N * 32, Fill::Data, Kv),
                 ],
@@ -15408,9 +14841,6 @@ mod tests {
                         16,
                         16,
                         1e4,
-                        0,
-                        Some(b[2]),
-                        None,
                         &*r.be.rope_freq_table(1e4, 16).unwrap(),
                         0,
                         Some(b[2]),
@@ -15497,7 +14927,6 @@ mod tests {
                 Box::new(|r, b| {
                     let a = b[2].device_addr().unwrap();
                     r.qk_norm_rope_at(
-                        b[0], b[1], b[2], a, UNITS, 1, HD, HD, 1e4, 0, 0, 1e-6, None, None,
                         b[0],
                         b[1],
                         b[2],
@@ -16754,7 +16183,7 @@ mod tests {
         let pacc = be
             .alloc(nh * n_chunks * hd * 4, BufferUsage::Activations)
             .unwrap();
-        let params = be.alloc(16, BufferUsage::Activations).unwrap();
+        let params = be.alloc(8, BufferUsage::Activations).unwrap();
         be.upload(
             params.as_ref(),
             bytemuck::cast_slice(&[pos_offset as u32, kv_len as u32]),
@@ -19963,98 +19392,6 @@ mod tests {
         assert!(built, "attn_partial_mrows_c256 never ran");
     }
 
-    /// Non-coopmat fma flash prefill (`attn_nc_fa`): host-reference parity across causal /
-    /// windowed / ring-wrapped / GQA configs on all three HD_MAX builds, PLUS same-dispatch-3x
-    /// bitwise determinism (the mmq barrier-race lesson — goldens can't catch intra-dispatch
-    /// races). Runs on any GPU. On a wave64 device it runs both the `_sg64` twin and the base
-    /// build, which must agree bit for bit: the twin keeps the softmax's summation order.
-    #[test]
-    #[ignore = "requires a Vulkan GPU"]
-    fn attention_prefill_nc_fa_matches_cpu() {
-        // causal, GQA, rows not a tile multiple (pad-row guards), hd128 build
-        run_attn_nc_fa(100, 160, 4, 2, 128, 0, 0.0, None);
-        // multi-block kv, qwen3-shaped
-        run_attn_nc_fa(448, 2000, 16, 8, 128, 0, 0.0, None);
-        // sliding window on a full-context cache + non-default scale (gemma4 pushes 1.0)
-        run_attn_nc_fa(100, 300, 4, 2, 128, 64, 1.0, None);
-        // hd=64 (BK tail guards: hd < the build's HD_MAX)
-        run_attn_nc_fa(80, 300, 9, 3, 64, 0, 0.0, None);
-        // Head dims off the 64-dim V chunk, hd128 build: 96 leaves the second V chunk half
-        // full; 80 leaves a partial QK chunk as well, here windowed.
-        run_attn_nc_fa(100, 300, 4, 2, 96, 0, 0.0, None);
-        run_attn_nc_fa(100, 300, 4, 1, 80, 64, 0.0, None);
-        // hd256 build at 192: the build's last V chunk lies wholly past the head and is skipped.
-        run_attn_nc_fa(96, 288, 8, 4, 192, 0, 0.0, None);
-        // hd256 build, windowed (gemma4 SWA shape)
-        run_attn_nc_fa(96, 400, 8, 4, 256, 128, 1.0, None);
-        // hd512 build (BM=16 tile)
-        run_attn_nc_fa(70, 200, 2, 1, 512, 0, 0.0, None);
-        // RING cache wrapped past capacity (kv_len > ring rows): window 64, ring 192 —
-        // union span (kvend - first tile's window base) = 163 <= 192, the runner's invariant
-        run_attn_nc_fa(100, 260, 4, 2, 128, 64, 0.0, Some(192));
-        // ring + hd256 + gemma scale
-        run_attn_nc_fa(96, 288, 8, 4, 256, 96, 1.0, Some(192));
-        // gemma-4-12b mid-prefill ubatch chunk, EXACT runner shapes (INFR_UBATCH=256): SWA layer
-        // (hd 256, window 1024, ring = round64(window+ubatch) = 1280, wrapped: kv_len 1536)…
-        run_attn_nc_fa(256, 1536, 16, 8, 256, 1024, 1.0, Some(1280));
-        // …and the paired global layer (hd 512, BM=16 build, full-context cache, deep pos)
-        run_attn_nc_fa(256, 1536, 16, 1, 512, 0, 1.0, None);
-    }
-
-    /// Runs one `attn_nc_fa` shape on the `_sg64` twin (where the device takes it) and on the
-    /// base build, checks each against the host, and requires the two to match bit for bit.
-    #[allow(clippy::too_many_arguments)]
-    fn run_attn_nc_fa(
-        q_len: usize,
-        kv_len: usize,
-        nh: usize,
-        nkv: usize,
-        hd: usize,
-        window: usize,
-        scale: f32,
-        ring_rows: Option<usize>,
-    ) {
-        let native = be_with(|v| v.wave64_native = true);
-        let base = be_with(|v| v.wave64_native = false);
-        let args = (q_len, kv_len, nh, nkv, hd, window, scale, ring_rows);
-        let got_native = run_attn_nc_fa_on(&native, args);
-        let got_base = run_attn_nc_fa_on(&base, args);
-        let sg64 = |be: &VulkanBackend| {
-            be.built_kernel_names()
-                .iter()
-                .any(|n| n.starts_with("attn_nc_fa_") && n.ends_with("_sg64"))
-        };
-        assert_eq!(
-            sg64(&native),
-            native.shared.wave64 && native.shared.subgroup_shuffle,
-            "native leg's nc_fa build"
-        );
-        assert!(!sg64(&base), "the base leg built an _sg64 twin");
-        let mismatch = got_native
-            .iter()
-            .zip(&got_base)
-            .position(|(a, b)| a.to_bits() != b.to_bits());
-        assert_eq!(
-            mismatch, None,
-            "attn_nc_fa q={q_len} kv={kv_len} hd={hd}: _sg64 twin differs from the base build"
-        );
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn run_attn_nc_fa_on(
-        be: &VulkanBackend,
-        (q_len, kv_len, nh, nkv, hd, window, scale, ring_rows): (
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            f32,
-            Option<usize>,
-        ),
-    ) -> Vec<f32> {
-        let pos_offset = kv_len - q_len;
     /// The logical (position-ordered) Q, K and V of one [`NcFaShape`], rounded to f16.
     fn nc_fa_inputs((q_len, kv_len, nh, nkv, hd, ..): NcFaShape) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let gen = |n: usize, salt: usize| -> Vec<f32> {
@@ -20092,9 +19429,6 @@ mod tests {
             kr[r * rw..(r + 1) * rw].copy_from_slice(&k[j * rw..(j + 1) * rw]);
             vr[r * rw..(r + 1) * rw].copy_from_slice(&v[j * rw..(j + 1) * rw]);
         }
-        let bq = upf16(be, &q);
-        let bk = upf16(be, &kr);
-        let bv = upf16(be, &vr);
         nc_fa_dispatch_cache(be, shape, q, &kr, &vr, rcap * rw, runs)
     }
 
@@ -20187,8 +19521,6 @@ mod tests {
             err < 5e-3,
             "attn_nc_fa pv_unroll8={pv_unroll8} gqa_heads={gqa_heads}: mismatch: {err}"
         );
-        assert!(err < 5e-3, "attn_nc_fa mismatch: {err}");
-        got
     }
 
     /// The work bound cuts the non-coopmat flash prefill (`attn_nc_fa`, one workgroup per query

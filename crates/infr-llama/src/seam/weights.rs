@@ -1186,7 +1186,7 @@ impl SeamKv {
             mirror: None,
             // Promotion is a property of the shared backend, so a fork carries its source's state.
             moe_promotion: self.moe_promotion.clone(),
-        });
+        };
         if let Some(p) = &child.paged {
             tracing::info!("kv.paged: forked slot with {} shared pages", p.map.len());
         }

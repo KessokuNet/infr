@@ -5,12 +5,11 @@
 //!
 //! Routes (`auth` = gated by `serve.api_key` when one is configured — see `auth_gate`):
 //!   GET  /health                -> 200 OK                                              (open)
-//!   GET  /v1/models             -> { object: "list", data: [{ id, object, owned_by, context_length }] } (auth)
+//!   GET  /v1/models             -> { object: "list", data: [{ id, object, owned_by }] } (auth)
 //!   GET  /metrics               -> Prometheus text exposition (see `metrics`)          (auth)
 //!   GET  /status                -> JSON: per-model backend, device, ctx, slots, memory (auth)
 //!   POST /v1/chat/completions   -> chat.completion | SSE chat.completion.chunk stream   (auth)
 //!   POST /v1/completions        -> text_completion | SSE text_completion stream (raw prompt, no template) (auth)
-//!   POST /v1/embeddings         -> { object: "list", data: [{ object, index, embedding }], usage }   (auth)
 //!
 //! Two process-level limits bound one request's hold on a `--parallel` slot: `serve.max_tokens_cap`
 //! (tokens — see `clamp_max_tokens`) and `serve.request_timeout_secs` (wall clock — see
@@ -43,7 +42,7 @@ use axum::{
         IntoResponse, Response,
     },
     routing::{get, post},
-    Extension, Json, Router,
+    Json, Router,
 };
 use infr_core::config::Config;
 use infr_engine::{ChatMessage, Delta, ToolCall};
@@ -53,19 +52,11 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
 mod completions;
-mod embeddings;
-mod host;
-mod idle;
-#[cfg(test)]
-mod idle_tests;
 mod host;
 mod logprobs;
 mod metrics;
 mod status;
-#[cfg(all(test, unix))]
-mod uds_tests;
 
-pub use status::{DeviceMemory, GeneratorStatus, KvPageStats};
 pub use logprobs::{ChatLogprobs, ChatTokenLogprob, ChatTokenLogprobAlt, LogprobStops, TokenText};
 pub use status::{DeviceMemory, GeneratorStatus};
 
@@ -108,15 +99,6 @@ impl Finish {
 /// today) keeps an internal `Mutex` and is served with `--parallel 1`, which is honest rather than
 /// silently serialising a server the user asked to parallelise.
 pub trait ChatGenerator: Send + Sync {
-    /// Validate backend support, request budgets, and image payloads before HTTP response headers.
-    /// Called on a blocking thread; must not run the vision transformer or acquire a GPU slot.
-    fn validate_images(&self, images: &[Arc<[u8]>]) -> anyhow::Result<()> {
-        if !images.is_empty() {
-            anyhow::bail!("image input is not supported by this model/backend");
-        }
-        Ok(())
-    }
-
     /// Run one chat turn.
     ///
     /// * `tools` is the request's `tools` array as a borrowed [`serde_json::Value`] — passed by
@@ -146,7 +128,6 @@ pub trait ChatGenerator: Send + Sync {
 
     /// Continue `prompt` as raw text — no chat template, no reasoning/tool splitting — streaming the
     /// decoded pieces to `on_text`. Backs `/v1/completions`; `cancel` and the return value behave as
-    /// in [`chat`](Self::chat).
     /// in [`chat`](Self::chat). A prompt that comes to no tokens should fail with
     /// [`ParamError::empty_prompt`], which the server answers as a `400` naming `prompt`, and an
     /// over-long one with a [`ContextLengthExceeded`] naming `prompt`.
@@ -160,7 +141,6 @@ pub trait ChatGenerator: Send + Sync {
         _cancel: &Arc<AtomicBool>,
         _on_text: &mut dyn FnMut(&str),
     ) -> anyhow::Result<ChatOutcome> {
-        anyhow::bail!("this backend does not support text completions")
         Err(ParamError {
             param: "model",
             message: "this model does not support text completions".into(),
@@ -218,24 +198,6 @@ pub trait ChatGenerator: Send + Sync {
     /// computed once rather than counting the vocabulary each time.
     fn vocab_size(&self) -> usize;
 
-    /// Embed one text for `/v1/embeddings`: the pooled vector (already L2-normalized, and
-    /// truncated + renormalized to `dimensions` when given) and the prompt's token count for
-    /// `usage`. The default refuses: a decoder generator has no embedding head, and only the CPU
-    /// dense seam names one (`docs/plan/22-embedding-models.md`).
-    fn embed(&self, _text: &str, _dimensions: Option<usize>) -> anyhow::Result<(Vec<f32>, usize)> {
-        anyhow::bail!("this model does not support embeddings")
-    }
-
-    /// Embed one image (raw PNG/JPEG/GIF/WebP bytes) through the model's `mmproj` vision encoder.
-    /// Default: refuse — a decoder brand has no embeddings at all, and an embedding model without a
-    /// projection refuses here too (`docs/plan/22-embedding-models.md` P4).
-    fn embed_image(
-        &self,
-        _image: &[u8],
-        _dimensions: Option<usize>,
-    ) -> anyhow::Result<(Vec<f32>, usize)> {
-        anyhow::bail!("this model does not support image embeddings")
-    }
     /// Ready a request before it waits for a slot, and before a stream's `200` goes out: render
     /// its prompt, count it, build whatever it needs to generate, and hand all of that back as a
     /// [`PreparedRequest`] the server passes to [`chat_prepared`](Self::chat_prepared), so the
@@ -484,23 +446,6 @@ pub struct ChatRequest {
     /// OpenAI `stream_options`; only `include_usage` is read.
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
-    /// OpenAI: `"none"` turns thinking off; `"minimal"`/`"low"`/`"medium"`/`"high"` turn it on.
-    /// The level also picks the reasoning-token budget (`sampling.think_budget_low` and friends,
-    /// see `docs/config.md`), so `low` and `high` reach the engine as different numbers.
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    /// vLLM/llama.cpp: `{"enable_thinking": bool}`; other keys are ignored.
-    #[serde(default)]
-    pub chat_template_kwargs: Option<serde_json::Value>,
-    /// Ollama: `true`/`false`, or an effort level string (thinking on).
-    #[serde(default)]
-    pub think: Option<serde_json::Value>,
-    /// This request's reasoning-token budget: the engine closes the think block once this many
-    /// reasoning tokens have been emitted, so a long thinker answers a one-line question in
-    /// bounded time. Wins over [`Self::reasoning_effort`]'s level and the process default
-    /// (`sampling.think_budget_tokens`). Positive only; inert for a reply that is not thinking.
-    #[serde(default)]
-    pub think_max_tokens: Option<serde_json::Value>,
     /// OpenAI `response_format`, as sent; validated into [`GenParams::response_format`], so a
     /// malformed one is a `400` naming the field rather than a body rejection.
     #[serde(default)]
@@ -693,30 +638,6 @@ where
     }
 }
 
-/// A reasoning-effort word from the request, resolved to a token count by
-/// [`GenParams::think_budget_tokens`] against the `sampling.think_budget_*` table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThinkLevel {
-    /// OpenAI's `minimal`; shares `low`'s budget — there is no fourth number to keep.
-    Minimal,
-    Low,
-    Medium,
-    High,
-}
-
-/// The reasoning-token budget a request asked for, before the level table turns it into a number.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ThinkBudget {
-    /// The request named no budget: `sampling.think_budget_tokens` decides, and with it unset the
-    /// block ends only when the model ends it.
-    #[default]
-    Unset,
-    /// `reasoning_effort` / `think: "low"`: a level from the process table.
-    Level(ThinkLevel),
-    /// `think_max_tokens`: this many reasoning tokens, whatever the table says.
-    Exact(usize),
-}
-
 /// The validated, per-request generation config handed to [`ChatGenerator::chat`]. `None` fields
 /// mean "the request didn't say" — the generator leaves the process default (`INFR_TEMP` /
 /// `INFR_TOP_K` / `INFR_TOP_P` / `INFR_MAX_NEW`) in charge for exactly those.
@@ -737,21 +658,11 @@ pub struct GenParams {
     /// OpenAI `logprobs`: include each generated token's log probability in the reply.
     pub logprobs: bool,
     /// How many most likely alternatives to include per token. `0` with `logprobs` on reports
-    /// only the chosen token. Defaults to [`MAX_TOP_LOGPROBS`] when `top_logprobs` is absent,
-    /// matching llama.cpp.
     /// only the chosen token. Defaults to 20, OpenAI's upper bound, when `top_logprobs` is
     /// absent, matching llama.cpp.
     pub top_logprobs: usize,
     /// Already normalised: empty strings dropped (an empty stop would fire on the first token).
     pub stop: Vec<String>,
-    /// The request's thinking switch; `None` keeps the server default (`--no-think`/`--think`).
-    pub think: Option<bool>,
-    /// The request's reasoning-token budget; inert unless the reply is thinking.
-    pub think_budget: ThinkBudget,
-    /// The request's images (decoded `image_url` data URIs), in the order their
-    /// [`infr_engine::IMAGE_MARKER`]s appear in the flattened messages. Filled by the
-    /// handler, not by [`GenParams::from_request`] (the messages are flattened separately).
-    pub images: Vec<Arc<[u8]>>,
     /// `None` for free text. Not sampling, but the same "what this request asked for" the rest of
     /// this struct carries to the generator.
     pub response_format: Option<ResponseFormat>,
@@ -776,8 +687,6 @@ impl std::fmt::Display for ParamError {
 
 impl std::error::Error for ParamError {}
 
-/// OpenAI's upper bound for `top_logprobs`.
-pub const MAX_TOP_LOGPROBS: usize = 20;
 impl ParamError {
     /// A `/v1/completions` prompt that comes to no tokens at all — empty text on a model that adds
     /// no BOS — which leaves the model nothing to continue from.
@@ -910,7 +819,6 @@ impl GenParams {
         }
 
         let logit_bias = parse_logit_bias(req.logit_bias.as_ref())?;
-        let ThinkRequest { on, budget } = request_think(req)?;
 
         Ok(Self {
             // OpenAI renamed `max_tokens` -> `max_completion_tokens`; the new name wins.
@@ -927,45 +835,8 @@ impl GenParams {
             logprobs,
             top_logprobs,
             stop,
-            think: on,
-            think_budget: budget,
-            images: Vec::new(),
             response_format: ResponseFormat::from_request(req.response_format.as_ref())?,
         })
-    }
-
-    /// The reasoning-token budget this request resolves to and the knob that set it, or `None` for
-    /// no budget at all.
-    ///
-    /// `thinking` is the request's resolved switch (its own field or the process default): a
-    /// reply that is not thinking has no block to budget. An exact `think_max_tokens` wins, then
-    /// the flat `sampling.think_budget_tokens`, then the level the request named — `minimal` and
-    /// `low` share one number. A level configured to `0` disables the budget for that level rather
-    /// than closing the block on its first token.
-    pub fn think_budget_tokens(
-        &self,
-        thinking: bool,
-        cfg: &infr_core::config::SamplingCfg,
-    ) -> Option<(usize, &'static str)> {
-        if !thinking {
-            return None;
-        }
-        if let ThinkBudget::Exact(tokens) = self.think_budget {
-            return Some((tokens, "exact"));
-        }
-        if let Some(tokens) = cfg.think_budget_tokens.filter(|&n| n > 0) {
-            return Some((tokens, "config"));
-        }
-        let ThinkBudget::Level(level) = self.think_budget else {
-            return None;
-        };
-        let (tokens, knob) = match level {
-            ThinkLevel::Minimal => (cfg.think_budget_low, "minimal"),
-            ThinkLevel::Low => (cfg.think_budget_low, "low"),
-            ThinkLevel::Medium => (cfg.think_budget_medium, "medium"),
-            ThinkLevel::High => (cfg.think_budget_high, "high"),
-        };
-        (tokens > 0).then_some((tokens, knob))
     }
 
     /// The `logit_bias` ids against the routed model's vocabulary: an id at or past `vocab` names
@@ -1064,95 +935,6 @@ fn parse_logit_bias(v: Option<&LogitBiasArg>) -> Result<Vec<(u32, f32)>, ParamEr
         return Err(err(format!("logit_bias names token {} twice", w[0].0)));
     }
     Ok(out)
-}
-
-/// What the request asked about reasoning: the on/off switch and the token budget it wants the
-/// block to fit in.
-struct ThinkRequest {
-    on: Option<bool>,
-    budget: ThinkBudget,
-}
-
-/// The request's thinking switch and budget. Switch precedence: `chat_template_kwargs.
-/// enable_thinking`, then `think`, then `reasoning_effort`. Budget precedence: an exact
-/// `think_max_tokens`, then the level `think` or `reasoning_effort` named.
-fn request_think(req: &ChatRequest) -> Result<ThinkRequest, ParamError> {
-    let kw = req
-        .chat_template_kwargs
-        .as_ref()
-        .and_then(|v| v.get("enable_thinking"));
-    let kw_on = match kw {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::Bool(b)) => Some(*b),
-        Some(_) => {
-            return Err(ParamError {
-                param: "chat_template_kwargs",
-                message: "chat_template_kwargs.enable_thinking must be a boolean".into(),
-            })
-        }
-    };
-    // `think`: a bool names the switch only, a string names the switch and a level.
-    let think_field: Option<(bool, Option<ThinkLevel>)> = match &req.think {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::Bool(b)) => Some((*b, None)),
-        Some(serde_json::Value::String(s)) => Some(effort_switch("think", s)?),
-        Some(_) => {
-            return Err(ParamError {
-                param: "think",
-                message: "think must be a boolean or an effort level string".into(),
-            })
-        }
-    };
-    let effort = match req.reasoning_effort.as_deref() {
-        None => None,
-        Some(s) => Some(effort_switch("reasoning_effort", s)?),
-    };
-
-    let on = kw_on
-        .or(think_field.map(|(on, _)| on))
-        .or(effort.map(|(on, _)| on));
-    // The level travels with whichever field named one; a bool `think` leaves the effort word to
-    // say what budget the client expected.
-    let level = think_field
-        .and_then(|(_, level)| level)
-        .or_else(|| effort.and_then(|(_, level)| level));
-    let budget = match whole_number("think_max_tokens", req.think_max_tokens.as_ref())? {
-        Some(n) if n < 1 => {
-            return Err(ParamError {
-                param: "think_max_tokens",
-                message: format!("think_max_tokens must be >= 1, got {n}"),
-            })
-        }
-        Some(n) => ThinkBudget::Exact(usize::try_from(n).map_err(|_| ParamError {
-            param: "think_max_tokens",
-            message: format!("think_max_tokens is too large, got {n}"),
-        })?),
-        None => level.map_or(ThinkBudget::Unset, ThinkBudget::Level),
-    };
-    Ok(ThinkRequest { on, budget })
-}
-
-/// An effort word as `(thinking on, level)`: `none` is no reasoning, `minimal` shares `low`'s
-/// budget.
-fn effort_switch(
-    param: &'static str,
-    effort: &str,
-) -> Result<(bool, Option<ThinkLevel>), ParamError> {
-    Ok(match effort {
-        "none" => (false, None),
-        "minimal" => (true, Some(ThinkLevel::Minimal)),
-        "low" => (true, Some(ThinkLevel::Low)),
-        "medium" => (true, Some(ThinkLevel::Medium)),
-        "high" => (true, Some(ThinkLevel::High)),
-        other => {
-            return Err(ParamError {
-                param,
-                message: format!(
-                    "{param} must be one of none, minimal, low, medium, high; got {other:?}"
-                ),
-            })
-        }
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1411,8 +1193,6 @@ pub struct ModelCard {
     pub id: String,
     pub object: &'static str,
     pub owned_by: &'static str,
-    /// The per-slot window the server admits, `null` when the generator cannot report it.
-    pub context_length: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,7 +1207,6 @@ pub struct ChatCompletionResponse {
     pub model: String,
     pub choices: Vec<CompletionChoice>,
     pub usage: UsageInfo,
-    pub timings: Timings,
 }
 
 #[derive(Debug, Serialize)]
@@ -1437,59 +1216,6 @@ pub struct CompletionChoice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<ChatLogprobs>,
     pub finish_reason: String,
-}
-
-/// OpenAI's `choice.logprobs` / `choice.delta.logprobs`.
-#[derive(Debug, Clone, Serialize)]
-pub struct ChatLogprobs {
-    pub content: Vec<ChatTokenLogprob>,
-}
-
-/// One token's entry in [`ChatLogprobs::content`]. `id` is a llama.cpp-style extension; OpenAI
-/// clients ignore unknown fields.
-#[derive(Debug, Clone, Serialize)]
-pub struct ChatTokenLogprob {
-    pub id: u32,
-    pub token: String,
-    pub bytes: Vec<u8>,
-    pub logprob: f32,
-    pub top_logprobs: Vec<ChatTokenLogprobAlt>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ChatTokenLogprobAlt {
-    pub id: u32,
-    pub token: String,
-    pub bytes: Vec<u8>,
-    pub logprob: f32,
-}
-
-impl ChatLogprobs {
-    /// The wire shape for a run of generated tokens. Text and bytes come from the backend that
-    /// filled the [`TokenLogprob`](infr_engine::TokenLogprob) entries in.
-    pub fn from_tokens(tokens: &[infr_engine::TokenLogprob]) -> Self {
-        Self {
-            content: tokens
-                .iter()
-                .map(|t| ChatTokenLogprob {
-                    id: t.token,
-                    token: t.text.clone(),
-                    bytes: t.bytes.clone(),
-                    logprob: t.logprob,
-                    top_logprobs: t
-                        .top
-                        .iter()
-                        .map(|a| ChatTokenLogprobAlt {
-                            id: a.token,
-                            token: a.text.clone(),
-                            bytes: a.bytes.clone(),
-                            logprob: a.logprob,
-                        })
-                        .collect(),
-                })
-                .collect(),
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1548,46 +1274,6 @@ impl UsageInfo {
     }
 }
 
-/// Per-request prefill and decode timings in llama.cpp's `timings` shape. `prompt_n` counts the
-/// tokens this request actually prefilled, so a cached prefix is excluded from both the count and
-/// the rate.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
-pub struct Timings {
-    pub prompt_n: u32,
-    pub prompt_ms: f64,
-    pub prompt_per_token_ms: f64,
-    pub prompt_per_second: f64,
-    pub predicted_n: u32,
-    pub predicted_ms: f64,
-    pub predicted_per_token_ms: f64,
-    pub predicted_per_second: f64,
-}
-
-impl Timings {
-    pub(crate) fn from_record(rec: &ReqRecord) -> Self {
-        let prompt_ms = rec.prefill.as_secs_f64() * 1000.0;
-        let predicted_ms = rec.decode.as_secs_f64() * 1000.0;
-        Self {
-            prompt_n: rec.prompt_tokens,
-            prompt_ms,
-            prompt_per_token_ms: per_token_ms(prompt_ms, rec.prompt_tokens),
-            prompt_per_second: rec.prefill_tps(),
-            predicted_n: rec.gen_tokens,
-            predicted_ms,
-            predicted_per_token_ms: per_token_ms(predicted_ms, rec.gen_tokens),
-            predicted_per_second: rec.decode_tps(),
-        }
-    }
-}
-
-fn per_token_ms(total_ms: f64, tokens: u32) -> f64 {
-    if tokens > 0 {
-        total_ms / f64::from(tokens)
-    } else {
-        0.0
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Response DTOs — /v1/chat/completions  (streaming chunks)
 // ---------------------------------------------------------------------------
@@ -1602,8 +1288,6 @@ pub struct ChatCompletionChunk {
     /// Only on the final `stream_options.include_usage` chunk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timings: Option<Timings>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1776,16 +1460,17 @@ struct StatsWindow {
 }
 
 impl StatsWindow {
-    /// Was there anything to report? An interval in which the server did no WORK emits NO line —
-    /// the periodic report is deliberately not a heartbeat, so an idle server leaves a clean log.
-    ///
-    /// `active` and `queued` alone do not count. A request that is only in flight has nothing to
-    /// say yet: prompt tokens are folded at completion, so a long prefill would otherwise emit a
-    /// line of pure zeros every interval — the model's own `prefill progress` line covers that
-    /// wait — and a generation that decoded no token in the interval has no throughput to report
-    /// either. A queued request is by definition blocked, not doing work.
+    /// Was there anything to report? An interval in which the server did nothing at all emits NO
+    /// line — the periodic report is activity-only, deliberately not a heartbeat, so an idle server
+    /// leaves a clean log. A request that is mid-generation counts as activity (`active > 0`) even
+    /// when it has produced no token yet, so a long single request still reports every interval it
+    /// spans.
     fn has_activity(&self) -> bool {
-        self.prompt_tokens > 0 || self.gen_tokens > 0 || self.completed > 0
+        self.prompt_tokens > 0
+            || self.gen_tokens > 0
+            || self.completed > 0
+            || self.active > 0
+            || self.queued > 0
     }
 
     /// Prompt tokens ingested per WALL second of the interval.
@@ -2147,12 +1832,11 @@ pub struct AppState {
     /// [`stats_reporter`] that `serve_state` spawns; a state built for tests simply has no reporter
     /// draining it.
     stats: Arc<ServeStats>,
-    activity: Arc<idle::Activity>,
     /// When this state was built, for `/status`'s uptime.
     started: Instant,
-    /// The listener this server serves, which the `Host` check (`host::host_gate`) reads. `None`
-    /// for a router served some other way, which is then checked only when `serve.allowed_hosts`
-    /// is set.
+    /// The address the listener is bound to, which the `Host` check (`host::host_gate`) reads.
+    /// `None` for a router served some other way, which is then checked only when
+    /// `serve.allowed_hosts` is set.
     bind: Option<host::Bind>,
 }
 
@@ -2174,7 +1858,6 @@ impl AppState {
             )]),
             cfg,
             stats: Arc::default(),
-            activity: Arc::default(),
             started: Instant::now(),
             bind: None,
         }
@@ -2200,7 +1883,6 @@ impl AppState {
             models: Arc::new(models),
             cfg,
             stats: Arc::default(),
-            activity: Arc::default(),
             started: Instant::now(),
             bind: None,
         }
@@ -2214,7 +1896,6 @@ impl AppState {
             models: Arc::new(vec![ModelEntry::new(&model_id.into(), None, 1)]),
             cfg,
             stats: Arc::default(),
-            activity: Arc::default(),
             started: Instant::now(),
             bind: None,
         }
@@ -2251,7 +1932,6 @@ pub fn build_router(state: AppState) -> Router {
     let body_limit = max_body_bytes(&state.cfg);
     Router::new()
         .route("/v1/models", get(models_handler))
-        .route("/health", get(health_handler))
         .route("/metrics", get(metrics::metrics_handler))
         .route("/status", get(status::status_handler))
         .route(
@@ -2264,20 +1944,12 @@ pub fn build_router(state: AppState) -> Router {
             post(completions::completions_handler)
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_auth)),
         )
-        .route(
-            "/v1/embeddings",
-            post(embeddings::embeddings_handler)
-                .route_layer(middleware::from_fn_with_state(state.clone(), require_auth)),
-        )
-        // Images arrive inline as base64 data URIs, so a chat request can be megabytes; axum's
-        // default 2 MB cap would turn one phone photo into a 413.
-        .layer(DefaultBodyLimit::max(body_limit))
-        .layer(middleware::from_fn(idle::track))
-        .layer(Extension(state.activity.clone()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             host::host_gate,
         ))
+        .route("/health", get(health_handler))
+        .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
 
@@ -2324,10 +1996,13 @@ pub async fn serve_multi(
     serve_state(AppState::multi(entries, cfg), addr).await
 }
 
-/// Serve an inherited systemd listener (TCP or Unix) or bind `addr`, draining requests on
-/// shutdown.
+/// Bind + run the axum server over a fully-built [`AppState`] (single- or multi-model). The one
+/// place the listener, the graceful-shutdown latch, and `axum::serve` live.
 async fn serve_state(mut state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
     host::check_allowed_hosts(&state.cfg)?;
+    // Serve an inherited systemd listener (TCP or Unix) when there is one, else bind `addr`.
+    // The bound address, not the requested one, is what the `Host` check reads: with port 0 only
+    // the listener knows the port a client will name.
     match infr_plat::socket::activated_listener()? {
         Some(ActivatedListener::Tcp(listener)) => {
             let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -2345,14 +2020,14 @@ async fn serve_state(mut state: AppState, addr: SocketAddr) -> anyhow::Result<()
         }
         None => {
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            // The bound address, not the requested one: with port 0 only the listener knows the
-            // port a client's `Host` will name.
             state.bind = Some(host::Bind::Tcp(listener.local_addr()?));
             serve_listener(state, listener).await
         }
     }
 }
 
+/// The listener-independent half of [`serve_state`]: the reporter task, the router and the
+/// graceful-shutdown wiring, over any [`axum::serve::Listener`] (TCP or Unix).
 async fn serve_listener<L>(state: AppState, listener: L) -> anyhow::Result<()>
 where
     L: axum::serve::Listener,
@@ -2360,37 +2035,21 @@ where
 {
     let addr = listener.local_addr()?;
     let n_models = state.models.len();
-    let activity = state.activity.clone();
-    let idle_secs = state.cfg.serve.idle_timeout_secs;
-    activity.start_serving();
     // The periodic throughput reporter (B10), unless `serve.stats_interval_secs` is 0. It reads the
     // SAME shutdown latch the drain path does, and it is aborted here as well: whichever way the
     // server ends, no task is left ticking.
     let reporter = stats_interval(&state.cfg)
         .map(|period| tokio::spawn(stats_reporter(state.clone(), period)));
     let router = build_router(state);
-    tracing::info!(?addr, %n_models, %idle_secs, "infr-server listening");
+    tracing::info!(?addr, %n_models, "infr-server listening");
     let served = axum::serve(listener, router)
-        .with_graceful_shutdown(server_shutdown(activity, idle_secs))
+        .with_graceful_shutdown(shutdown_latched())
         .await;
     if let Some(h) = reporter {
         h.abort();
     }
     served?;
     Ok(())
-}
-
-async fn server_shutdown(activity: Arc<idle::Activity>, idle_secs: u64) {
-    if idle_secs == 0 {
-        shutdown_latched().await;
-    } else {
-        tokio::select! {
-            _ = shutdown_latched() => {}
-            _ = activity.wait_idle(Duration::from_secs(idle_secs)) => {
-                tracing::info!(idle_secs, "idle timeout reached — shutting down");
-            }
-        }
-    }
 }
 
 /// Resolves once the process-wide shutdown latch is set (SIGINT/SIGTERM — see
@@ -2449,10 +2108,6 @@ async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
                 id: m.id.to_string(),
                 object: "model",
                 owned_by: "local",
-                context_length: m
-                    .engine
-                    .as_ref()
-                    .and_then(|g| g.status().ctx_per_slot.and_then(|n| u32::try_from(n).ok())),
             })
             .collect(),
     })
@@ -2462,7 +2117,6 @@ async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
 /// Bearer auth for this route is [`require_auth`], layered in front of it by [`build_router`].
 async fn chat_completions_handler(
     State(state): State<AppState>,
-    Extension(activity): Extension<idle::Guard>,
     body: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -2475,18 +2129,7 @@ async fn chat_completions_handler(
     };
     // Cap an absurd explicit budget so one request can't pin a slot forever. Unset stays unset.
     params.max_tokens = clamp_max_tokens(params.max_tokens, max_tokens_cap(&state.cfg));
-    let messages: Vec<ChatMessage> = {
-        let mut images = Vec::new();
-        let mut out = Vec::with_capacity(req.messages.len());
-        for m in &req.messages {
-            match dto_to_engine(m, &mut images) {
-                Ok(m) => out.push(m),
-                Err(e) => return param_error(Some(e.param), e.message),
-            }
-        }
-        params.images = images;
-        out
-    };
+    let messages: Vec<ChatMessage> = req.messages.iter().map(dto_to_engine).collect();
     // Pass the request's `tools` array THROUGH as a Value (moved into the blocking task) — no
     // Value→string→Value round-trip (audit finding 6).
     let tools: Option<serde_json::Value> = req.tools.clone();
@@ -2521,45 +2164,6 @@ async fn chat_completions_handler(
             }
         }
     }
-    if !params.images.is_empty() {
-        let Some(engine) = entry.engine.clone() else {
-            return param_error(
-                Some("messages"),
-                "image input is not supported by this model/backend".into(),
-            );
-        };
-        // Image decoding has its own process-wide admission limit, independent of GPU slots.
-        // Do not queue compressed payloads: reject overload before allocating decoder buffers.
-        // The closure owns the permit so disconnecting/aborting this handler cannot release it
-        // while an uncancellable blocking decoder is still running.
-        static IMAGE_PREFLIGHT_GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-            std::sync::OnceLock::new();
-        let gate = IMAGE_PREFLIGHT_GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)));
-        let Ok(permit) = gate.clone().try_acquire_owned() else {
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "image validation is busy; retry later".into(),
-            );
-        };
-        let images = params.images.clone();
-        let preflight_activity = activity.clone();
-        match tokio::task::spawn_blocking(move || {
-            let _activity = preflight_activity;
-            let _permit = permit;
-            engine.validate_images(&images)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return param_error(Some("messages"), e.to_string()),
-            Err(e) => {
-                return json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("image preflight failed: {e}"),
-                )
-            }
-        }
-    }
     // `logit_bias` ids depend on the model, so they are checked only once it is known, and only
     // when there are any. No engine (a headless state) answers 500 further on, whatever the ids.
     if let (false, Some(engine)) = (params.logit_bias.is_empty(), &entry.engine) {
@@ -2580,7 +2184,6 @@ async fn chat_completions_handler(
         stream: req.stream,
         include_usage: req.stream_options.as_ref().is_some_and(|o| o.include_usage),
         stats: state.stats.clone(),
-        activity,
     };
     let prompt_chars = messages.iter().map(|m| m.content.len()).sum();
     let n_messages = messages.len();
@@ -2673,38 +2276,12 @@ struct ReqCtx {
     /// `stream_options.include_usage`: end the stream with a `usage` chunk.
     include_usage: bool,
     stats: Arc<ServeStats>,
-    activity: idle::Guard,
 }
 
 // ---------------------------------------------------------------------------
 // Admission and the generation runners both routes share
 // ---------------------------------------------------------------------------
 
-async fn non_streaming(
-    entry: ModelEntry,
-    prepared: Option<PreparedRequest>,
-    messages: Vec<ChatMessage>,
-    tools: Option<serde_json::Value>,
-    tool_choice: Option<String>,
-    params: GenParams,
-    ctx: ReqCtx,
-) -> Response {
-    let ReqCtx {
-        id: req_id,
-        cid,
-        model_id,
-        created,
-        deadline,
-        keep_alive: _,
-        stream,
-        include_usage: _,
-        stats,
-        activity,
-    } = ctx;
-    // Wait for a free slot ON THIS MODEL. With `--parallel N`, the (N+1)'th concurrent request to
-    // this model queues HERE — in the async runtime, holding no thread — and is admitted FIFO as
-    // soon as one of that model's generations finishes. A different model's slots are independent.
-    // The guard is what the periodic line's `queued` counts; it drops however the wait ends.
 /// The request field a chat request's prompt comes from, which an over-long prompt's `400` names.
 const CHAT_INPUT: &str = "messages";
 
@@ -2795,57 +2372,7 @@ async fn run_unary<T: Send + 'static>(
     // running to `max_tokens` for nobody. On a normal return it latches a generation that has
     // already ended, which nothing reads.
     let _hangup = CancelOnDrop(cancel.clone());
-    let want_logprobs = params.logprobs;
 
-    let mut handle = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        // The permit is MOVED into the blocking task and dropped when it ends: a slot is held for
-        // exactly the generation, and the next queued request is admitted the moment it frees. The
-        // `active` gauge rides along with it, so the two can never disagree.
-        let _permit = permit;
-        let _active = active;
-        let _activity = activity;
-        let Some(engine) = engine_arc else {
-            anyhow::bail!("no engine loaded");
-        };
-
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut tool_calls: Vec<OAIToolCall> = Vec::new();
-        let mut logprobs: Vec<infr_engine::TokenLogprob> = Vec::new();
-        // Per-request tally: plain locals, folded into the shared counters once at the end.
-        let mut tally = ReqTally::new();
-
-        let outcome = generate(
-            &*engine,
-            prepared,
-            &messages,
-            tools.as_ref(),
-            tool_choice.as_deref(),
-            &params,
-            &cancel_blk,
-            &mut |delta| match delta {
-                Delta::Reasoning(t) => {
-                    tally.on_text_delta(&stats_blk);
-                    reasoning.push_str(&t);
-                }
-                Delta::Content(t) => {
-                    tally.on_text_delta(&stats_blk);
-                    content.push_str(&t);
-                }
-                Delta::ToolCall { name, arguments } => {
-                    let idx = tool_calls.len();
-                    tool_calls.push(OAIToolCall {
-                        index: idx,
-                        id: tool_call_id(&cid_blk, idx),
-                        kind: "function",
-                        function: OAIFunction { name, arguments },
-                    });
-                }
-                Delta::Logprob(t) => logprobs.push(t),
-            },
-        )?;
-
-        Ok((reasoning, content, tool_calls, logprobs, outcome, tally))
     let mut handle = tokio::task::spawn_blocking(move || -> anyhow::Result<T> {
         let _slot = slot;
         let Some(engine) = engine_arc else {
@@ -2853,6 +2380,7 @@ async fn run_unary<T: Send + 'static>(
         };
         job(&*engine, &cancel_blk)
     });
+
     // The deadline, and the ONE thing about it that is easy to get wrong.
     //
     // `tokio::time::timeout(d, handle).await` returning `Err` and being propagated to the client is
@@ -2889,63 +2417,6 @@ async fn run_unary<T: Send + 'static>(
         Err(e) => {
             ctx.stats.fold_failure();
             tracing::warn!(req = req_id, error = %e, "request failed");
-            error_response(&e)
-        }
-        Ok((reasoning, content, tool_calls, logprobs, outcome, tally)) => {
-            // A deadline hit is a TRUNCATION, not a failure: the client keeps the partial reply
-            // (a 500 would throw away work it can use) and `finish_reason` says "length", which is
-            // OpenAI's reason for a completion that ran out of budget.
-            //
-            // It has to be decided here because the generator cannot know. From inside the decode
-            // loop, the latch we set is indistinguishable from any other abort, so it reports a
-            // clean `Finish::Stop` — and "stop" tells the client the model finished its thought,
-            // which would be a lie. Only the handler that armed the deadline knows it fired.
-            //
-            // A tool call still wins, as it does for every other reason: the call was emitted
-            // whole, and a client that gets `tool_calls` can act on it.
-            let finish = if !tool_calls.is_empty() {
-                Finish::ToolCalls
-            } else if deadline_hit {
-                Finish::Length
-            } else {
-                outcome.finish
-            };
-            // Fold the request's tallies in ONCE, here, and log its completion line.
-            let rec = tally.finish(outcome, finish);
-            stats.fold_completion(&rec);
-            log_request_done(req_id, &model_id, stream, &rec);
-            Json(ChatCompletionResponse {
-                id: cid,
-                object: "chat.completion",
-                created,
-                model: model_id,
-                choices: vec![CompletionChoice {
-                    index: 0,
-                    message: AssistantMessage {
-                        role: "assistant",
-                        content: if content.is_empty() {
-                            None
-                        } else {
-                            Some(content.clone())
-                        },
-                        reasoning_content: if reasoning.is_empty() {
-                            None
-                        } else {
-                            Some(reasoning)
-                        },
-                        tool_calls: if tool_calls.is_empty() {
-                            None
-                        } else {
-                            Some(tool_calls)
-                        },
-                    },
-                    logprobs: want_logprobs.then(|| ChatLogprobs::from_tokens(&logprobs)),
-                    finish_reason: finish.as_str().into(),
-                }],
-                usage: UsageInfo::from_outcome(&outcome),
-                timings: Timings::from_record(&rec),
-            })
-            .into_response()
             Err(Box::new(error_response(&e, input)))
         }
     }
@@ -3006,18 +2477,6 @@ async fn run_streamed(
     ctx: &ReqCtx,
     job: impl FnOnce(StreamJob) + Send + 'static,
 ) -> Response {
-    let ReqCtx {
-        id: req_id,
-        cid,
-        model_id,
-        created,
-        deadline,
-        keep_alive,
-        stream,
-        include_usage,
-        stats,
-        activity,
-    } = ctx;
     // UNBOUNDED on purpose. The generator's `on_delta` callback is invoked from inside the decode
     // loop — which, under `--parallel N`, is holding the GPU baton. A bounded channel would make a
     // slow (or stalled) SSE client apply backpressure straight into that callback, so ONE
@@ -3058,9 +2517,6 @@ async fn run_streamed(
     tokio::task::spawn_blocking(move || {
         // Held for exactly this generation; freed for the next queued request on return. The
         // `active` gauge is released by the same return (or unwind).
-        let _permit = permit;
-        let _active = active;
-        let _activity = activity;
         let _slot = slot;
         // Disarms the deadline watchdog when this task ends — see [`arm_deadline`]. `None` when no
         // deadline was configured, in which case there is no watchdog to disarm.
@@ -3263,7 +2719,6 @@ async fn streaming(
             },
             None,
             None,
-        )));
         ));
 
         let Some(engine) = job.engine.clone() else {
@@ -3275,8 +2730,6 @@ async fn streaming(
 
         let mut tc_index = 0usize;
         let mut saw_tool_call = false;
-        // Log probabilities wait here for the text delta they belong to. The decode layer emits
-        // each token's entry just before the piece's text, so a chunk carries both together.
         // Log probabilities wait here for the content delta they belong to. The splitter emits
         // each answer token's entry just before the delta carrying its text, so a chunk carries
         // both together.
@@ -3334,16 +2787,6 @@ async fn streaming(
                         &mut pending_logprobs,
                     )))
                 };
-                // A failed send means the receiver (the client's stream) is gone. Latch the abort so
-                // the decode loop stops at its next poll and returns the slot.
-                if tx_cb
-                    .send(Ok(sse_chunk(
-                        &cid_cb, &model_cb, created, payload, logprobs, None,
-                    )))
-                    .is_err()
-                {
-                    cancel_cb.store(true, Ordering::Relaxed);
-                }
                 job.send(sse_chunk(&cid, &model_id, created, payload, logprobs, None));
             },
         );
@@ -3364,14 +2807,6 @@ async fn streaming(
                 } else {
                     Some(ChatLogprobs::from_tokens(&pending_logprobs))
                 };
-                // Finish chunk: empty delta + finish_reason. Any log probabilities emitted after
-                // the last text piece (a token that decoded to nothing) ride here.
-                let last_logprobs = if pending_logprobs.is_empty() {
-                    None
-                } else {
-                    Some(ChatLogprobs::from_tokens(&pending_logprobs))
-                };
-                let _ = tx.send(Ok(sse_chunk(
                 job.send(sse_chunk(
                     &cid,
                     &model_id,
@@ -3379,10 +2814,6 @@ async fn streaming(
                     DeltaPayload::default(),
                     last_logprobs,
                     Some(finish.as_str().into()),
-                )));
-                // Fold the request's tallies in ONCE, here, and log its completion line. The finish
-                // chunk above IS this stream's terminal frame, so the guard must not also report a
-                // failure when it drops.
                 ));
                 if include_usage {
                     job.send(sse_usage_chunk(&cid, &model_id, created, &outcome));
@@ -3391,11 +2822,6 @@ async fn streaming(
                 // finish chunk above IS this stream's terminal frame, so the guard must not
                 // also report a failure when it drops.
                 let rec = tally.finish(outcome, finish);
-                if include_usage {
-                    let _ = tx.send(Ok(sse_usage_chunk(
-                        &cid, &model_id, created, &outcome, &rec,
-                    )));
-                }
                 stats.fold_completion(&rec);
                 log_request_done(req_id, &model_id, stream, &rec);
                 job.done.settled();
@@ -3520,7 +2946,6 @@ fn sse_chunk(
             finish_reason,
         }],
         usage: None,
-        timings: None,
     };
     Event::default()
         .json_data(chunk)
@@ -3529,13 +2954,7 @@ fn sse_chunk(
 
 /// The `stream_options.include_usage` chunk: the whole request's `usage`, and an empty `choices`
 /// array, sent after the finish chunk and before `[DONE]`.
-fn sse_usage_chunk(
-    cid: &str,
-    model: &str,
-    created: i64,
-    outcome: &ChatOutcome,
-    rec: &ReqRecord,
-) -> Event {
+fn sse_usage_chunk(cid: &str, model: &str, created: i64, outcome: &ChatOutcome) -> Event {
     let chunk = ChatCompletionChunk {
         id: cid.to_owned(),
         object: "chat.completion.chunk",
@@ -3543,7 +2962,6 @@ fn sse_usage_chunk(
         model: model.to_owned(),
         choices: Vec::new(),
         usage: Some(UsageInfo::from_outcome(outcome)),
-        timings: Some(Timings::from_record(rec)),
     };
     Event::default()
         .json_data(chunk)
@@ -3593,15 +3011,6 @@ fn context_length_body(c: &ContextLengthExceeded, input: &str) -> serde_json::Va
 fn request_error_body(e: &anyhow::Error, input: &str) -> Option<serde_json::Value> {
     if let Some(c) = e.downcast_ref::<ContextLengthExceeded>() {
         return Some(context_length_body(c, input));
-    }
-    // The paged KV pool ran out before prefill: the request asked for more pages than the
-    // session's budget holds, which shortening the conversation (or a smaller max_tokens) fixes.
-    if let Some(k) = e.downcast_ref::<infr_core::paging::KvPagesExhausted>() {
-        return Some(invalid_request_body(
-            Some("max_tokens"),
-            Some("kv_pool_exhausted"),
-            &k.to_string(),
-        ));
     }
     e.downcast_ref::<ParamError>()
         .map(|p| invalid_request_body(Some(p.param), None, &p.message))
@@ -3919,93 +3328,14 @@ pub fn flatten_content(v: &Option<serde_json::Value>) -> String {
     }
 }
 
-/// Decode an `image_url` `data:` URI into image bytes, with the size caps every image path shares.
-/// Only `data:` URIs are accepted — the server never fetches a URL on a client's behalf — and the
-/// decoded bytes are checked against [`infr_engine::MAX_IMAGE_BYTES`] after the (4/3) base64 bound.
-pub(crate) fn decode_image_data_uri(
-    url: &str,
-    param: &'static str,
-) -> Result<Arc<[u8]>, ParamError> {
-    use base64::Engine as _;
-    let bad = |message: String| ParamError { param, message };
-    let Some(rest) = url.strip_prefix("data:") else {
-        return Err(bad(
-            "image_url must be a base64 data: URI (remote image URLs are not fetched)".into(),
-        ));
-    };
-    let Some((meta, data)) = rest.split_once(',') else {
-        return Err(bad("malformed image data: URI".into()));
-    };
-    if !meta.ends_with(";base64") {
-        return Err(bad("image data: URI must be base64-encoded".into()));
-    }
-    let data = data.trim();
-    if data.len() > infr_engine::MAX_IMAGE_BYTES.div_ceil(3) * 4 {
-        return Err(bad("image exceeds the 16 MiB encoded size limit".into()));
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|e| bad(format!("image data: URI is not valid base64: {e}")))?;
-    if bytes.len() > infr_engine::MAX_IMAGE_BYTES {
-        return Err(bad("image exceeds the 16 MiB encoded size limit".into()));
-    }
-    Ok(Arc::from(bytes))
-}
-
-/// [`flatten_content`], keeping images: each `image_url` part becomes an
-/// [`infr_engine::IMAGE_MARKER`] in the text and its decoded bytes are appended to `images`,
-/// so the two stay in the same order. Only `data:` URIs are accepted — the server never fetches
-/// URLs on a client's behalf. A marker typed into the text itself is removed, so a user cannot
-/// claim an image slot.
-pub fn flatten_content_media(
-    v: &Option<serde_json::Value>,
-    images: &mut Vec<Arc<[u8]>>,
-) -> Result<String, ParamError> {
-    let marker = infr_engine::IMAGE_MARKER;
-    let strip = |t: &str| t.replace(marker, "");
-    let Some(serde_json::Value::Array(parts)) = v else {
-        return Ok(strip(&flatten_content(v)));
-    };
-    let mut out = String::new();
-    for p in parts {
-        match p.get("type").and_then(|t| t.as_str()) {
-            Some("text") => {
-                if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                    out.push_str(&strip(t));
-                }
-            }
-            Some("image_url") | Some("image") => {
-                let url = p
-                    .get("image_url")
-                    .and_then(|u| u.get("url").or(Some(u)))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or("");
-                if images.len() >= infr_engine::MAX_REQUEST_IMAGES {
-                    return Err(ParamError {
-                        param: "messages",
-                        message: "at most four images are allowed per request".into(),
-                    });
-                }
-                images.push(decode_image_data_uri(url, "messages")?);
-                out.push_str(marker);
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
-fn dto_to_engine(
-    dto: &ChatMessageDto,
-    images: &mut Vec<Arc<[u8]>>,
-) -> Result<ChatMessage, ParamError> {
-    Ok(ChatMessage {
+fn dto_to_engine(dto: &ChatMessageDto) -> ChatMessage {
+    ChatMessage {
         role: dto.role.clone(),
-        content: flatten_content_media(&dto.content, images)?,
+        content: flatten_content(&dto.content),
         tool_calls: dto.tool_calls.as_ref().and_then(parse_oai_tool_calls),
         tool_call_id: dto.tool_call_id.clone(),
         name: dto.name.clone(),
-    })
+    }
 }
 
 /// Convert an inbound OpenAI `tool_calls` array (`[{function:{name, arguments}}]`, where `arguments`
@@ -4056,28 +3386,6 @@ mod tests {
         ))
     }
 
-    /// A spent page budget is the request's to fix (shorter prompt or smaller `max_tokens`), so it
-    /// answers `400` with a code and the page counts instead of a generic `500`.
-    #[test]
-    fn a_spent_kv_page_budget_is_a_400_naming_the_pool() {
-        let e = anyhow::Error::new(infr_core::paging::KvPagesExhausted {
-            need: 40,
-            allocated: 8,
-            free: 3,
-            total: 12,
-        });
-        let body = request_error_body(&e).expect("a request error");
-        assert_eq!(body["error"]["type"], "invalid_request_error");
-        assert_eq!(body["error"]["code"], "kv_pool_exhausted");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("3 free of 12 pages"),
-            "the message names the budget: {body}"
-        );
-    }
-
     // --- HTTP endpoint tests (no Engine required) ---------------------------
 
     #[tokio::test]
@@ -4115,8 +3423,6 @@ mod tests {
         assert_eq!(card["id"], "test-model");
         assert_eq!(card["object"], "model");
         assert_eq!(card["owned_by"], "local");
-        // No engine in the headless state: the honest "unknown", not a made-up window.
-        assert!(card["context_length"].is_null());
     }
 
     /// The vocabulary every test generator reports, for the `logit_bias` id check.
@@ -4212,12 +3518,6 @@ mod tests {
                 text: "hi".into(),
                 bytes: b"hi".to_vec(),
                 logprob: -0.25,
-                top: vec![infr_engine::TokenLogprobAlt {
-                    token: 9,
-                    text: "ho".into(),
-                    bytes: b"ho".to_vec(),
-                    logprob: -1.5,
-                }],
                 top,
             }));
             on_delta(Delta::Content("hi".into()));
@@ -4259,10 +3559,6 @@ mod tests {
             .map(|c| c["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, vec!["alpha", "beta"]);
-        // Each card reports the window its own generator admits (EchoGen: 4096).
-        for card in json["data"].as_array().unwrap() {
-            assert_eq!(card["context_length"], 4096);
-        }
     }
 
     /// A request naming `beta` must be answered by beta's generator; an unknown name falls to the
@@ -4383,12 +3679,7 @@ mod tests {
             {"id":"a1B2c3D4e","type":"function",
              "function":{"name":"bash","arguments":"{\"cmd\":\"ls\"}"}},
             {"type":"function","function":{"name":"noid","arguments":"{}"}}]}"#;
-        let mut images = Vec::new();
-        let msg = dto_to_engine(
-            &serde_json::from_str::<ChatMessageDto>(raw).unwrap(),
-            &mut images,
-        )
-        .unwrap();
+        let msg = dto_to_engine(&serde_json::from_str::<ChatMessageDto>(raw).unwrap());
         let calls = msg.tool_calls.expect("two calls parse");
         assert_eq!(calls[0].id.as_deref(), Some("a1B2c3D4e"));
         assert_eq!(calls[0].arguments, serde_json::json!({"cmd": "ls"}));
@@ -4411,12 +3702,7 @@ mod tests {
                 r#"{{"role":"assistant","content":null,"tool_calls":[
                 {{"type":"function","function":{{"name":"f","arguments":{arguments}}}}}]}}"#
             );
-            let mut images = Vec::new();
-            let msg = dto_to_engine(
-                &serde_json::from_str::<ChatMessageDto>(&raw).unwrap(),
-                &mut images,
-            )
-            .unwrap();
+            let msg = dto_to_engine(&serde_json::from_str::<ChatMessageDto>(&raw).unwrap());
             let a = &msg.tool_calls.expect("one call")[0].arguments;
             let got = [&a["a"], &a["b"], &a["c"][0]].map(|v| v.as_f64().unwrap());
             let want = floats.map(|f| f.parse::<f64>().unwrap());
@@ -4491,7 +3777,6 @@ mod tests {
                 total_tokens: 15,
                 prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
             },
-            timings: Timings::default(),
         };
         let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
         assert_eq!(v["object"], "chat.completion");
@@ -4527,7 +3812,6 @@ mod tests {
                 total_tokens: 0,
                 prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
             },
-            timings: Timings::default(),
         };
         let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
         assert_eq!(
@@ -4569,7 +3853,6 @@ mod tests {
                 total_tokens: 0,
                 prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
             },
-            timings: Timings::default(),
         };
         let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
         assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
@@ -4601,7 +3884,6 @@ mod tests {
                 finish_reason: None,
             }],
             usage: None,
-            timings: None,
         };
         let v: serde_json::Value = serde_json::to_value(&chunk).unwrap();
         assert_eq!(v["object"], "chat.completion.chunk");
@@ -4630,7 +3912,6 @@ mod tests {
                 finish_reason: None,
             }],
             usage: None,
-            timings: None,
         };
         let v: serde_json::Value = serde_json::to_value(&chunk).unwrap();
         assert_eq!(v["choices"][0]["delta"]["content"], "hello");
@@ -4654,7 +3935,6 @@ mod tests {
                 finish_reason: None,
             }],
             usage: None,
-            timings: None,
         };
         let v: serde_json::Value = serde_json::to_value(&chunk).unwrap();
         assert_eq!(v["choices"][0]["delta"]["reasoning_content"], "thinking...");
@@ -4686,7 +3966,6 @@ mod tests {
                 finish_reason: None,
             }],
             usage: None,
-            timings: None,
         };
         let v: serde_json::Value = serde_json::to_value(&chunk).unwrap();
         let tc = &v["choices"][0]["delta"]["tool_calls"][0];
@@ -4709,7 +3988,6 @@ mod tests {
                 finish_reason: Some("stop".into()),
             }],
             usage: None,
-            timings: None,
         };
         let v: serde_json::Value = serde_json::to_value(&chunk).unwrap();
         assert_eq!(v["choices"][0]["finish_reason"], "stop");
@@ -4728,7 +4006,6 @@ mod tests {
                 id: "my-model".into(),
                 object: "model",
                 owned_by: "local",
-                context_length: Some(4096),
             }],
         };
         let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
@@ -4736,7 +4013,6 @@ mod tests {
         assert_eq!(v["data"][0]["id"], "my-model");
         assert_eq!(v["data"][0]["object"], "model");
         assert_eq!(v["data"][0]["owned_by"], "local");
-        assert_eq!(v["data"][0]["context_length"], 4096);
     }
 
     // --- sampling param plumbing -------------------------------------------
@@ -4846,103 +4122,6 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(p.max_tokens, Some(20));
-    }
-
-    #[test]
-    fn thinking_switch_parses_every_spelling() {
-        let think = |body: &str| {
-            GenParams::from_request(&req(&format!(r#"{{"model":"m","messages":[]{body}}}"#)))
-                .unwrap()
-                .think
-        };
-        assert_eq!(think(""), None);
-        assert_eq!(think(r#","reasoning_effort":"none""#), Some(false));
-        assert_eq!(think(r#","reasoning_effort":"high""#), Some(true));
-        assert_eq!(think(r#","think":false"#), Some(false));
-        assert_eq!(think(r#","think":"low""#), Some(true));
-        assert_eq!(
-            think(r#","chat_template_kwargs":{"enable_thinking":false}"#),
-            Some(false)
-        );
-        assert_eq!(think(r#","chat_template_kwargs":{"other":1}"#), None);
-        assert_eq!(
-            think(
-                r#","chat_template_kwargs":{"enable_thinking":true},"think":false,"reasoning_effort":"none""#
-            ),
-            Some(true)
-        );
-        assert_eq!(
-            think(r#","think":true,"reasoning_effort":"none""#),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn invalid_thinking_values_are_a_400() {
-        for (body, param) in [
-            (r#","reasoning_effort":"max""#, "reasoning_effort"),
-            (r#","think":3"#, "think"),
-            (
-                r#","chat_template_kwargs":{"enable_thinking":"no"}"#,
-                "chat_template_kwargs",
-            ),
-        ] {
-            let e =
-                GenParams::from_request(&req(&format!(r#"{{"model":"m","messages":[]{body}}}"#)))
-                    .unwrap_err();
-            assert_eq!(e.param, param);
-        }
-    }
-
-    #[test]
-    fn the_effort_levels_reach_the_generator_as_different_budgets() {
-        let cfg = infr_core::config::SamplingCfg::default();
-        let budget = |body: &str| {
-            GenParams::from_request(&req(&format!(r#"{{"model":"m","messages":[]{body}}}"#)))
-                .unwrap()
-                .think_budget_tokens(true, &cfg)
-        };
-        let low = budget(r#","reasoning_effort":"low""#);
-        let high = budget(r#","reasoning_effort":"high""#);
-        assert_eq!(low, Some((cfg.think_budget_low, "low")));
-        assert_eq!(
-            budget(r#","reasoning_effort":"medium""#),
-            Some((cfg.think_budget_medium, "medium"))
-        );
-        assert_eq!(high, Some((cfg.think_budget_high, "high")));
-        assert_ne!(low, high, "the levels must not flatten into one number");
-        // An exact count wins over the level it arrives with, and `none` is still off rather than
-        // a budget of zero.
-        assert_eq!(
-            budget(r#","reasoning_effort":"high","think_max_tokens":64"#),
-            Some((64, "exact"))
-        );
-        assert_eq!(budget(r#","reasoning_effort":"none""#), None);
-        let p = GenParams::from_request(&req(
-            r#"{"model":"m","messages":[],"reasoning_effort":"high"}"#,
-        ))
-        .unwrap();
-        assert_eq!(
-            p.think_budget_tokens(false, &cfg),
-            None,
-            "a reply that is not thinking has no block to budget"
-        );
-    }
-
-    #[test]
-    fn an_invalid_think_budget_is_a_400() {
-        for (body, message) in [
-            (r#","think_max_tokens":0"#, "must be >= 1"),
-            (r#","think_max_tokens":-4"#, "must be >= 1"),
-            (r#","think_max_tokens":1.5"#, "must be an integer"),
-            (r#","think_max_tokens":"64""#, "must be an integer"),
-        ] {
-            let e =
-                GenParams::from_request(&req(&format!(r#"{{"model":"m","messages":[]{body}}}"#)))
-                    .unwrap_err();
-            assert_eq!(e.param, "think_max_tokens", "{body}");
-            assert!(e.message.contains(message), "{}: {}", e.message, message);
-        }
     }
 
     #[test]
@@ -5237,89 +4416,6 @@ mod tests {
             {"type": "text",      "text": " world"}
         ]));
         assert_eq!(flatten_content(&v), "hello world");
-    }
-
-    #[test]
-    fn flatten_content_media_turns_data_uris_into_markers() {
-        let m = infr_engine::IMAGE_MARKER;
-        let uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC";
-        let v = Some(serde_json::json!([
-            {"type": "text", "text": "look "},
-            {"type": "image_url", "image_url": {"url": uri}},
-            {"type": "text", "text": "and"},
-            {"type": "image_url", "image_url": {"url": uri}}
-        ]));
-        let mut images = Vec::new();
-        let text = flatten_content_media(&v, &mut images).unwrap();
-        assert_eq!(text, format!("look {m}and{m}"));
-        assert_eq!(images.len(), 2);
-        assert_eq!(&images[0][..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(images[0], images[1]);
-    }
-
-    #[test]
-    fn flatten_content_media_rejects_remote_and_bad_uris() {
-        let mut images = Vec::new();
-        for url in [
-            "http://x/a.png",
-            "data:image/png,raw",
-            "data:image/png;base64,!!!",
-        ] {
-            let v = Some(serde_json::json!([{"type": "image_url", "image_url": {"url": url}}]));
-            assert!(flatten_content_media(&v, &mut images).is_err(), "{url}");
-        }
-        assert!(images.is_empty());
-    }
-
-    #[test]
-    fn flatten_content_media_enforces_count_and_encoded_size() {
-        let mut images = vec![Arc::<[u8]>::from([0u8]); infr_engine::MAX_REQUEST_IMAGES];
-        let v = Some(
-            serde_json::json!([{"type":"image_url", "image_url":{"url":"data:image/png;base64,AQID"}}]),
-        );
-        assert!(flatten_content_media(&v, &mut images)
-            .unwrap_err()
-            .message
-            .contains("four images"));
-        let v = Some(
-            serde_json::json!([{"type":"image_url", "image_url":{"url":format!("data:image/png;base64,{}", "A".repeat(infr_engine::MAX_IMAGE_BYTES.div_ceil(3)*4+1))}}]),
-        );
-        assert!(flatten_content_media(&v, &mut Vec::new())
-            .unwrap_err()
-            .message
-            .contains("16 MiB"));
-    }
-
-    #[tokio::test]
-    async fn unsupported_images_are_json_400_even_when_streaming() {
-        for stream in [false, true] {
-            let resp = multi_router().oneshot(Request::builder()
-                .method("POST").uri("/v1/chat/completions").header("content-type", "application/json")
-                .body(Body::from(serde_json::json!({"model":"alpha", "stream":stream, "messages":[{"role":"user", "content":[{"type":"image_url", "image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC"}}]}]}).to_string())).unwrap()).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-            assert!(resp.headers()["content-type"]
-                .to_str()
-                .unwrap()
-                .starts_with("application/json"));
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("not supported"));
-        }
-    }
-
-    #[test]
-    fn flatten_content_media_strips_typed_markers() {
-        // A user cannot claim an image slot by typing the marker into plain text.
-        let m = infr_engine::IMAGE_MARKER;
-        let mut images = Vec::new();
-        let s = Some(serde_json::Value::String(format!("a{m}b")));
-        assert_eq!(flatten_content_media(&s, &mut images).unwrap(), "ab");
-        let arr = Some(serde_json::json!([{"type": "text", "text": format!("c{m}d")}]));
-        assert_eq!(flatten_content_media(&arr, &mut images).unwrap(), "cd");
-        assert!(images.is_empty());
     }
 
     #[test]
@@ -5793,7 +4889,6 @@ mod tests {
             stream,
             include_usage: false,
             stats: Arc::default(),
-            activity: Arc::new(idle::Activity::default()).enter().unwrap(),
         }
     }
 
@@ -6178,19 +5273,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn timings_report_the_request_prefill_and_decode() {
-        let timings = Timings::from_record(&rec(100, 20, 2));
-        assert_eq!(timings.prompt_n, 100);
-        assert_eq!(timings.predicted_n, 20);
-        assert!((timings.prompt_ms - 100.0).abs() < 1e-9);
-        assert!((timings.predicted_ms - 400.0).abs() < 1e-9);
-        assert!((timings.prompt_per_token_ms - 1.0).abs() < 1e-9);
-        assert!((timings.predicted_per_token_ms - 20.0).abs() < 1e-9);
-        assert!((timings.prompt_per_second - 1000.0).abs() < 1e-9);
-        assert!((timings.predicted_per_second - 50.0).abs() < 1e-9);
-    }
-
     /// **The whole point of the periodic line.** Its numbers must describe the INTERVAL, so a drain
     /// has to leave the counters at zero — a cumulative counter would turn every rate into an
     /// average-since-boot, which looks plausible and is useless.
@@ -6353,35 +5435,31 @@ mod tests {
         );
     }
 
-    /// Activity means WORK, not a request merely being present. A prefill folds its prompt tokens
-    /// only at completion, so a single long prefill must log nothing but the model's own `prefill
-    /// progress` line — a `serve stats` line of all zeros adds no information. Decoded tokens and
-    /// finished requests are the two things that do.
+    /// Activity-only, and what counts as activity. A request that is mid-generation has produced no
+    /// completed tokens yet, but the server is plainly busy — so `active`/`queued` alone must be
+    /// enough to emit a line, or a single long generation would log nothing until it ended. An
+    /// interval with none of it emits nothing: there is no idle heartbeat, by decision.
     #[test]
-    fn only_work_is_activity_and_an_empty_interval_is_not() {
+    fn in_flight_requests_are_activity_and_an_empty_interval_is_not() {
         let stats = Arc::new(ServeStats::default());
         let w = Duration::from_secs(1);
         assert!(!stats.drain(w).has_activity(), "idle must be silent");
 
         let generating = ActiveGuard::new(stats.clone());
         assert!(
-            !stats.drain(w).has_activity(),
-            "a prefill in flight has produced nothing to report yet"
+            stats.drain(w).has_activity(),
+            "a generation in flight is activity even before it yields a token"
         );
-        let waiting = QueuedGuard::new(stats.clone());
-        assert!(
-            !stats.drain(w).has_activity(),
-            "a request queued for a slot is blocked, not work"
-        );
-        drop(waiting);
         drop(generating);
         assert!(!stats.drain(w).has_activity());
 
-        stats.bump_gen(1);
+        let waiting = QueuedGuard::new(stats.clone());
         assert!(
             stats.drain(w).has_activity(),
-            "a decoded token is work even with no request finished"
+            "a request queued for a slot is activity"
         );
+        drop(waiting);
+        assert!(!stats.drain(w).has_activity());
     }
 
     /// The gauges are RAII, so the interesting case is the abnormal exit: a guard dropped while
@@ -6854,7 +5932,7 @@ mod tests {
     async fn oversized_and_untyped_bodies_keep_their_status() {
         let huge = format!(
             r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}]}}"#,
-            "x".repeat(max_body_bytes(&Config::default()) + 1024)
+            "x".repeat(3 << 20)
         );
         let resp = post_chat(router_for(Arc::new(EchoGen("a"))), &huge).await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);

@@ -510,6 +510,7 @@ mod tests {
                 device: None,
                 ctx_per_slot: None,
                 memory: None,
+                kv_pages: None,
             }
         }
         fn vocab_size(&self) -> usize {
@@ -558,6 +559,7 @@ mod tests {
                 device: None,
                 ctx_per_slot: None,
                 memory: None,
+                kv_pages: None,
             }
         }
         fn vocab_size(&self) -> usize {

@@ -417,40 +417,6 @@ pub(crate) fn native_sg_streamed_build_spv(
     }
 }
 
-/// Wave64-NATIVE twin of [`native_sg_streamed_build_spv`] (`-DSG=64` builds): one full wave64
-/// per workgroup, plain subgroup ops (`W64=false` at pipeline time). Same (dtype, res, nr)
-/// coverage — Q6_K × {2,4,8} × {plain,res} — and the same reassociation-tolerant (NOT
-/// bit-identical) accumulation-order caveat. Selected by `Recorder::sg64`
-/// (`kernels.vulkan.wave64_native` on wave64 devices); `None` for everything else.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn native_sg64_streamed_build_spv(
-    dtype: infr_core::DType,
-    res: bool,
-    nr: u32,
-) -> Option<(&'static str, &'static [u32])> {
-    use infr_core::DType::*;
-    macro_rules! v {
-        ($name:literal) => {{
-            static S: OnceLock<Vec<u32>> = OnceLock::new();
-            let s = S
-                .get_or_init(|| {
-                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
-                })
-                .as_slice();
-            Some(($name, s))
-        }};
-    }
-    match (dtype, res, nr) {
-        (Q6K, false, 2) => v!("native_q6k_sg2_sg64"),
-        (Q6K, true, 2) => v!("native_q6k_sg2_res_sg64"),
-        (Q6K, false, 4) => v!("native_q6k_sg4_sg64"),
-        (Q6K, true, 4) => v!("native_q6k_sg4_res_sg64"),
-        (Q6K, false, 8) => v!("native_q6k_sg8_sg64"),
-        (Q6K, true, 8) => v!("native_q6k_sg8_res_sg64"),
-        _ => None,
-    }
-}
-
 /// Paged variant of the id-indexed native GEMV (`infr_vulkan::pager`) — one extra LUT-buffer
 /// binding. (The old bound-SSBO resident id GEMV is gone; STREAMED / this paged build are the
 /// only weight builds.)
@@ -772,38 +738,6 @@ pub(crate) fn native_mmv_spv(
         _ => None,
     }
 }
-/// Packed-header twins for Q4_K OUTS4. Only metadata loads/unpacking differ;
-/// the dot products, row/K lane layout and reduction tree stay unchanged.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn native_mmv_mrow_q4k_meta_spv(
-    m4: bool,
-    res: bool,
-) -> Option<(&'static str, &'static [u32])> {
-    macro_rules! v {
-        ($suffix:literal) => {{
-            static S: OnceLock<Vec<u32>> = OnceLock::new();
-            Some((
-                concat!("native_mmv_mrow_q4k", $suffix, "_packed_meta"),
-                S.get_or_init(|| {
-                    spv_words(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/native_mmv_mrow_q4k",
-                        $suffix,
-                        "_packed_meta.spv"
-                    )))
-                })
-                .as_slice(),
-            ))
-        }};
-    }
-    match (m4, res) {
-        (false, false) => v!("_o4"),
-        (true, false) => v!("_o4_m4"),
-        (true, true) => v!("_o4_m4_res"),
-        (false, true) => None,
-    }
-}
-
 /// SPIR-V (kernel-cache name + words) for a multi-row int8 dp4a GEMV layout variant, covering the
 /// rows<=8 layout matrix: `o4` = the small-in_f 4-outputs × 16-K-lanes workgroup split
 /// (-DOUTS4), `m4` = the rows<=4 MR specialization (-DMRV=4), `res` = the fused-residual decode
@@ -1255,14 +1189,13 @@ pub(crate) fn native_gemm_fma_spv(
 }
 
 /// SPIR-V (kernel-cache name + words) for the fp32 K-quant decode GEMV (`native_gemv_kq_fma.comp`),
-/// with or without the fused residual add, at `nr` (4 or 8) rows per workgroup, reading the weight
-/// by device address or (`ssbo`) from binding 3; `None` for dtypes without a build.
+/// with or without the fused residual add, at `nr` (4 or 8) rows per workgroup; `None` for dtypes
+/// without a build.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_gemv_kq_fma_spv(
     dtype: infr_core::DType,
     res: bool,
     nr: usize,
-    ssbo: bool,
 ) -> Option<(&'static str, &'static [u32])> {
     macro_rules! spv {
         ($name:literal) => {{
@@ -1272,23 +1205,15 @@ pub(crate) fn native_gemv_kq_fma_spv(
         }};
     }
     use infr_core::DType::*;
-    Some(match (dtype, res, nr, ssbo) {
-        (Q4K, false, 8, false) => spv!("native_gemv_kq_fma_q4k"),
-        (Q4K, true, 8, false) => spv!("native_gemv_kq_fma_q4k_res"),
-        (Q6K, false, 8, false) => spv!("native_gemv_kq_fma_q6k"),
-        (Q6K, true, 8, false) => spv!("native_gemv_kq_fma_q6k_res"),
-        (Q4K, false, 4, false) => spv!("native_gemv_kq_fma_q4k_nr4"),
-        (Q4K, true, 4, false) => spv!("native_gemv_kq_fma_q4k_res_nr4"),
-        (Q6K, false, 4, false) => spv!("native_gemv_kq_fma_q6k_nr4"),
-        (Q6K, true, 4, false) => spv!("native_gemv_kq_fma_q6k_res_nr4"),
-        (Q4K, false, 8, true) => spv!("native_gemv_kq_fma_q4k_ssbo"),
-        (Q4K, true, 8, true) => spv!("native_gemv_kq_fma_q4k_res_ssbo"),
-        (Q6K, false, 8, true) => spv!("native_gemv_kq_fma_q6k_ssbo"),
-        (Q6K, true, 8, true) => spv!("native_gemv_kq_fma_q6k_res_ssbo"),
-        (Q4K, false, 4, true) => spv!("native_gemv_kq_fma_q4k_nr4_ssbo"),
-        (Q4K, true, 4, true) => spv!("native_gemv_kq_fma_q4k_res_nr4_ssbo"),
-        (Q6K, false, 4, true) => spv!("native_gemv_kq_fma_q6k_nr4_ssbo"),
-        (Q6K, true, 4, true) => spv!("native_gemv_kq_fma_q6k_res_nr4_ssbo"),
+    Some(match (dtype, res, nr) {
+        (Q4K, false, 8) => spv!("native_gemv_kq_fma_q4k"),
+        (Q4K, true, 8) => spv!("native_gemv_kq_fma_q4k_res"),
+        (Q6K, false, 8) => spv!("native_gemv_kq_fma_q6k"),
+        (Q6K, true, 8) => spv!("native_gemv_kq_fma_q6k_res"),
+        (Q4K, false, 4) => spv!("native_gemv_kq_fma_q4k_nr4"),
+        (Q4K, true, 4) => spv!("native_gemv_kq_fma_q4k_res_nr4"),
+        (Q6K, false, 4) => spv!("native_gemv_kq_fma_q6k_nr4"),
+        (Q6K, true, 4) => spv!("native_gemv_kq_fma_q6k_res_nr4"),
         _ => return None,
     })
 }
@@ -1317,9 +1242,6 @@ pub(crate) fn native_gemv_kq_fma_mrow_spv(
         _ => return None,
     })
 }
-/// SPIR-V (kernel-cache name + words) for the fp32 K-quant prefill GEMM
-/// (`native_gemm_kq_fma.comp`), tiled `128 x bn`, weights dequantized in-shader; `None` for
-/// dtypes or tile widths without a build.
 /// SPIR-V (kernel-cache name + words) for the 1-warp fp32 K-quant decode GEMV
 /// (`native_gemv_kq_warp.comp`), with or without the fused residual add, at `nr` (2 or 4) rows per
 /// workgroup; `None` for dtypes or row counts without a build.
@@ -1511,7 +1433,6 @@ pub(crate) fn native_gemm_kq_fma_spv(
         _ => return None,
     })
 }
-/// Whether `native_gemm_kq_fma` has a build for `dtype`.
 /// Whether `native_gemm_kq_fma` has a build for `dtype` at every tile width; linear.rs's
 /// `kernel_name_gate_matches_spv_source` holds it to [`native_gemm_kq_fma_spv`].
 pub(crate) fn native_gemm_kq_fma_supported(dtype: infr_core::DType) -> bool {
@@ -1532,14 +1453,6 @@ pub(crate) fn native_gemm_fma_kernel_name(dtype: infr_core::DType) -> Option<&'s
 }
 /// SPIR-V for the non-coopmat shared-memory fma flash-attention prefill (the "nc_fa" tier, see
 /// `attn_nc_fa.comp`): fused QK^T → online softmax → PV for devices without a usable f16 coopmat
-/// (adapter.rs `nc_fa_ok`). Three builds by widest head; returns the smallest that fits `hd` as
-/// `(kernel_cache_name, spv, BM row tile)`, or `None` for hd > 512. `sg64` picks the `_sg64` twin
-/// (softmax rows reduced with subgroup ops), which needs a pinned full wave64
-/// (`VulkanBackend::kernel_sg64_native`).
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn attn_nc_fa_spv(
-    hd: usize,
-    sg64: bool,
 /// (adapter.rs `nc_fa_ok`). One build per head-dim ceiling, each in two P·V loop shapes:
 /// `pv_unroll8` (`attn_nc_fa.pv_unroll8`) takes the loop unrolled `PV_UNROLL` keys at a time, else
 /// the `-DPV_FULL_UNROLL` twin whose plain loop the driver may unroll whole. `gqa_heads` is the
@@ -1561,13 +1474,6 @@ pub(crate) fn attn_nc_fa_spv(
             ($name, S.get_or_init(|| spv_words(BYTES)).as_slice(), $bm)
         }};
     }
-    Some(match (hd, sg64) {
-        (0..=128, false) => spv!("attn_nc_fa_hd128", 32),
-        (0..=128, true) => spv!("attn_nc_fa_hd128_sg64", 32),
-        (129..=256, false) => spv!("attn_nc_fa_hd256", 32),
-        (129..=256, true) => spv!("attn_nc_fa_hd256_sg64", 32),
-        (257..=512, false) => spv!("attn_nc_fa_hd512", 16),
-        (257..=512, true) => spv!("attn_nc_fa_hd512_sg64", 16),
     Some(match (hd, pv_unroll8, gqa_heads) {
         (..=128, true, 1) => spv!("attn_nc_fa_hd128", 32),
         (..=128, false, 1) => spv!("attn_nc_fa_hd128_pvfull", 32),
@@ -4374,7 +4280,6 @@ dyn_spv!(store_kv_bf16_from_f16_spv, "store_kv_bf16_from_f16");
 // dequant_q8_f16/dequant_kv_f16 kernels went BDA-only (slice 5): their base getters below now yield
 // the (unconditional) BDA build and their bound twins/`*_bda` getters were deleted.
 dyn_spv!(store_f16_bda_spv, "store_f16_bda");
-dyn_spv!(store_f16_f16_bda_spv, "store_f16_f16_bda");
 dyn_spv!(store_f16_dyn_bda_spv, "store_f16_dyn_bda");
 dyn_spv!(rope_f16_bda_spv, "rope_f16_bda");
 dyn_spv!(rope_f16_dyn_bda_spv, "rope_f16_dyn_bda");
@@ -4594,40 +4499,6 @@ pub(crate) fn attn_decode_kernel(
         _ => return None,
     })
 }
-/// The GQA-batched decode pass-1 build (`attn_decode_gqa.comp`) for `(hd, g, swa, dynac)`, where
-/// `g` is query heads per kv head, or `None` when no build covers the shape.
-pub(crate) fn attn_decode_gqa_kernel(
-    hd: usize,
-    g: usize,
-    swa: bool,
-    dynac: bool,
-) -> Option<(&'static str, &'static [u32])> {
-    macro_rules! spv {
-        ($name:expr) => {{
-            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
-            static S: OnceLock<Vec<u32>> = OnceLock::new();
-            ($name, S.get_or_init(|| spv_words(BYTES)).as_slice())
-        }};
-    }
-    macro_rules! variants {
-        ($hd:literal, $g:literal) => {
-            match (swa, dynac) {
-                (false, false) => spv!(concat!("attn_decode_gqa_hd", $hd, "_g", $g)),
-                (false, true) => spv!(concat!("attn_decode_gqa_hd", $hd, "_g", $g, "_dynac")),
-                (true, false) => spv!(concat!("attn_decode_gqa_hd", $hd, "_g", $g, "_swa")),
-                (true, true) => spv!(concat!("attn_decode_gqa_hd", $hd, "_g", $g, "_swa_dynac")),
-            }
-        };
-    }
-    Some(match (hd, g) {
-        (128, 4) => variants!(128, 4),
-        (128, 8) => variants!(128, 8),
-        (256, 4) => variants!(256, 4),
-        (256, 8) => variants!(256, 8),
-        (512, 4) => variants!(512, 4),
-        (512, 8) => variants!(512, 8),
-        _ => return None,
-    })
 /// The query heads one `attn_decode` workgroup takes for a layer of `nh` heads over `nkv` kv heads
 /// when `attn_split.decode_gqa_heads` is `want`: its step for the layer's K/V size, [`attn_gqa_heads`]
 /// narrowing it to a count that divides the heads per kv head. Only hd 128 without a window has

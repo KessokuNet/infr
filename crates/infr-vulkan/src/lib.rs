@@ -1406,7 +1406,20 @@ fn probe_uma_overflow_type(mp: &vk::PhysicalDeviceMemoryProperties) -> Option<u3
 /// Read off the backend's `Config`, not the process environment; `budget::flag_from`'s grammar
 /// (empty and `"0"` are OFF, unlike every `is_ok()` knob) is preserved by the config layer.
 fn kv_overflow_enabled(cfg: &infr_core::config::Config) -> bool {
-    cfg.kv.overflow
+    matches!(kv_spill_plan(cfg), Ok(Some(_)))
+}
+
+/// The `[[kv.window]]` placement this session asked for, or `None` when the config leaves it at
+/// the default (one implicit `vram` window filling the device room the fit leaves).
+fn kv_spill_plan(
+    cfg: &infr_core::config::Config,
+) -> Result<Option<infr_core::config::WindowPlan>> {
+    cfg.kv
+        .layout()
+        .map(|layout| {
+            Some(layout.placement()).filter(|plan| *plan != infr_core::config::WindowPlan::default())
+        })
+        .map_err(|e| be(format!("kv window: {e}")))
 }
 
 /// Whether `INFR_KV_OVERFLOW` can spill on a device: the flag is on, the device is not
@@ -1455,7 +1468,10 @@ const KV_SPILL: SpillNouns<'static> = SpillNouns {
 /// where the model would otherwise fit — i.e. what lets a placement bug be re-created on a machine
 /// that is not the one that hit it. The feature it serves is opt-in either way.
 pub fn kv_overflow_vram_cap(cfg: &infr_core::config::Config) -> Option<u64> {
-    infr_core::budget::mib_bytes(cfg.kv.overflow_vram_mb)
+    kv_spill_plan(cfg)
+        .ok()
+        .flatten()
+        .and_then(|plan| plan.device_cap)
 }
 
 /// `INFR_KV_OVERFLOW`'s placement rule for one KV buffer of `bytes`: it goes to device memory when
@@ -4052,6 +4068,9 @@ impl VulkanBackend {
             // The tuning was resolved from facts that do not include this capability
             // (`DeviceFacts::dot_accelerated` is the driver's report), so no cycle.
             i8_dot: i8_dot_in_use(has_i8_dot, &tuned),
+            // The hardware-accelerated packed dot apart from the tuning switch: what the fp32
+            // K-quant FMA tiers key off, since an emulated dp4a loses to native float.
+            i8_dot_fast: i8_dot_detected,
             coopmat_i8,
             bf16: has_bf16,
             bf16_dot: has_bf16_dot,
@@ -4091,6 +4110,14 @@ impl VulkanBackend {
             // Every KV write/read kernel maps position -> row modulo the cache's row capacity
             // (identity on full-context caches), so SWA layers may get window-sized ring caches.
             kv_swa_ring: true,
+            // The KV kernels resolve a row through `TensorDesc::pages` when a cache carries a page
+            // map (see the adapter's paged read and store paths).
+            //
+            // OFF until the fork's page-table plumbing is re-ported into the upstream recorder and
+            // adapter: the pool, the page tables and the seam's sizing are in the tree, but the
+            // dispatch does not carry `pages` yet, so advertising it would build a pool the
+            // kernels index by position.
+            kv_paging: false,
             // `execute_static`/the replay tape dispatch straight against the bound buffers (only
             // `Internal` handles get backend scratch — see `alloc_scratch`), so an op writing a
             // bound `Input` writes the caller's memory and the next execute sees it.
