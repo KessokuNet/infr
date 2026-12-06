@@ -33,6 +33,39 @@ mod weights;
 mod wshape;
 
 pub(crate) use embed::{embed_cpu, embed_on};
+
+/// [`embed_on`] over the production Vulkan seam: the reference `mmproj`-less embedding pass, which
+/// is the same batched all-rows forward every backend runs.
+pub(crate) fn embed_vulkan(
+    vk: &infr_vulkan::VulkanBackend,
+    g: &infr_gguf::Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    token_embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    tokens: &[u32],
+    dimensions: Option<usize>,
+) -> AResult<Vec<f32>> {
+    let bind = vulkan_upload_bind(vk);
+    embed_on(vk, &bind, g, cfg, ec, token_embd, ple, tokens, dimensions)
+}
+
+/// [`embed_vulkan`]'s Metal twin: the reference Metal backend drives the same forward, so this is
+/// the bind plus a call.
+#[cfg(target_os = "macos")]
+pub(crate) fn embed_metal(
+    mtl: &infr_metal::MetalBackend,
+    g: &infr_gguf::Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    token_embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    tokens: &[u32],
+    dimensions: Option<usize>,
+) -> AResult<Vec<f32>> {
+    let bind = metal_upload_bind(mtl);
+    embed_on(mtl, &bind, g, cfg, ec, token_embd, ple, tokens, dimensions)
+}
 pub(crate) use kv_store::{capture_upto, prefix_store_for, store_key, BlockCache};
 pub(crate) use kv_tier::{KvStore, NoStore};
 pub(crate) use mirror::{attach as attach_mirror, LiveWindow};

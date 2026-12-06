@@ -17,7 +17,7 @@ use crate::Config;
 use anyhow::{anyhow, ensure, Result};
 use infr_core::backend::Backend;
 use infr_core::config::KvBackend;
-use infr_core::{DType, Metadata, TensorInfo};
+use infr_core::{DType, Metadata, TensorInfo, WeightSource};
 use std::collections::HashMap;
 use std::sync::Arc;
 

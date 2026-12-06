@@ -669,8 +669,6 @@ pub(crate) fn generate_spec(
         Some(&mut h),
         None,
         None,
-        None, // paged_blocks
-        1,    // slot_copies
     )?;
     let prompt_secs = t_prompt.elapsed().as_secs_f64();
     anyhow::ensure!(
@@ -739,8 +737,6 @@ pub(crate) fn generate_spec(
             Some(&mut vh),
             None,
             None,
-            None, // paged_blocks
-            1,    // slot_copies
         )?;
         if vids.is_empty() {
             vids = logits
@@ -799,6 +795,9 @@ pub(crate) fn generate_spec(
             n_cached: 0,
             natural_stop: false,
             n_chained: 0,
+            // The MTP draft loop drives the chain itself; a caller's decode-chain limit does not
+            // reach it.
+            decode_chain_allowed: None,
         },
         stats,
     ))

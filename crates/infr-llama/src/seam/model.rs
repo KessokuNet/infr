@@ -4,6 +4,7 @@ use crate::*;
 use anyhow::{anyhow, Result};
 use infr_chat::{render_chat_jinja, render_chat_user};
 use infr_core::backend::Backend;
+use infr_core::WeightSource;
 use infr_core::DType;
 use infr_cpu::CpuBackend;
 use infr_gguf::Gguf;
@@ -12,6 +13,75 @@ use tokenizers::Tokenizer;
 
 mod bench;
 pub use bench::{BenchWorkload, BENCH_TEXT_BUILTIN};
+
+/// Accumulated negative log-likelihoods from [`SeamModel::perplexity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PplReport {
+    pub nll_sum: f64,
+    pub nll_sq: f64,
+    pub count: usize,
+    pub chunks: usize,
+}
+
+impl PplReport {
+    pub fn ppl(&self) -> f64 {
+        // f64 accumulation, f32 exponential: perplexity is accumulated in f64 while every
+        // exponential in the tree goes through `infr_core::math` (see docs/math.md).
+        infr_core::math::exp((self.nll_sum / self.count.max(1) as f64) as f32) as f64
+    }
+
+    /// `llama-perplexity`'s `+/-` figure.
+    pub fn uncertainty(&self) -> Option<f64> {
+        if self.count < 2 {
+            return None;
+        }
+        let n = self.count as f64;
+        let mean = self.nll_sum / n;
+        let var = self.nll_sq / n - mean * mean;
+        (var > 0.0).then(|| self.ppl() * (var / (n - 1.0)).sqrt())
+    }
+}
+
+/// Which backend an embedding pass runs on (`docs/plan/22-embedding-models.md`): all of them reach
+/// the same batched all-rows forward, and the pooling stays on the host either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedBackend {
+    Cpu,
+    Vulkan,
+    /// macOS only; refuses elsewhere.
+    Metal,
+}
+
+/// The BOS a GGUF asks a generic (non-chat) tokenizer to add: `tokenizer.ggml.add_bos_token`,
+/// defaulting to true for the SentencePiece (`tokenizer.ggml.model == "llama"`) family — the same
+/// rule llama.cpp's vocabulary applies. `None` when the file has no BOS or forbids adding it.
+fn special_bos(md: &infr_core::loader::Metadata) -> Option<u32> {
+    use infr_core::loader::MetaValue;
+    let add = match md.get("tokenizer.ggml.add_bos_token") {
+        Some(MetaValue::Bool(b)) => *b,
+        _ => md.str("tokenizer.ggml.model") == Some("llama"),
+    };
+    add.then(|| {
+        md.u64("tokenizer.ggml.bos_token_id")
+            .and_then(|n| u32::try_from(n).ok())
+    })
+    .flatten()
+}
+
+/// The EOS half of [`special_bos`]: `tokenizer.ggml.add_eos_token`, defaulting to false (llama.cpp
+/// adds an EOS only when the file says so).
+fn special_eos(md: &infr_core::loader::Metadata) -> Option<u32> {
+    use infr_core::loader::MetaValue;
+    let add = matches!(
+        md.get("tokenizer.ggml.add_eos_token"),
+        Some(MetaValue::Bool(true))
+    );
+    add.then(|| {
+        md.u64("tokenizer.ggml.eos_token_id")
+            .and_then(|n| u32::try_from(n).ok())
+    })
+    .flatten()
+}
 
 /// The placement/dispatch choices a Vulkan bench run actually settled on — reported next to the
 /// throughput figure by [`SeamModel::bench_vulkan`]'s caller.
@@ -1439,6 +1509,124 @@ impl SeamModel {
         &self.gguf
     }
 
+    /// The GGUF file this model was loaded from (the first shard of a split set).
+    pub fn path(&self) -> &std::path::Path {
+        let handles = self.gguf.shard_handles();
+        handles
+            .first()
+            .map(|h| h.path)
+            .expect("a loaded GGUF always has at least one shard")
+    }
+
+    /// Tokenize for an embedding pass: the model's BOS and EOS are part of the pooled rows, exactly
+    /// as the reference embedding tool's `common_tokenize(vocab, text, true, true)` does.
+    fn embedding_tokens(&self, prompt: &str) -> Result<Vec<u32>> {
+        let md = self.gguf.metadata();
+        let mut tokens = Vec::new();
+        tokens.extend(special_bos(md));
+        tokens.extend(self.encode(prompt)?);
+        tokens.extend(special_eos(md));
+        Ok(tokens)
+    }
+
+    /// Embed one text (`POST /v1/embeddings`, `infr embed`): the pooled vector and the prompt's
+    /// token count. `dimensions` truncates the pooled vector (Matryoshka) and renormalizes.
+    pub fn embed(
+        &self,
+        prompt: &str,
+        dimensions: Option<usize>,
+        backend: EmbedBackend,
+    ) -> Result<(Vec<f32>, usize)> {
+        let tokens = self.embedding_tokens(prompt)?;
+        let vector = self.embed_tokens(&tokens, dimensions, backend)?;
+        Ok((vector, tokens.len()))
+    }
+
+    /// Validate an image request before the server commits to it. The `mmproj` vision tower is the
+    /// fork's embedding P4 and is not ported onto this seam yet, so this refuses with the reason
+    /// rather than pretending the model has no image path at all.
+    pub fn preflight_images(&self, images: &[std::sync::Arc<[u8]>]) -> Result<()> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        for bytes in images {
+            crate::vision::validate_image(bytes)?;
+        }
+        anyhow::bail!(
+            "image input needs the mmproj vision tower, which is not wired into this seam build \
+             yet; text embeddings work"
+        )
+    }
+
+    /// Embed one image through the `mmproj` vision encoder: refuses until that tower is ported
+    /// (see [`preflight_images`](Self::preflight_images)).
+    pub fn embed_image(
+        &self,
+        _image: &[u8],
+        _dimensions: Option<usize>,
+        _backend: EmbedBackend,
+    ) -> Result<(Vec<f32>, usize)> {
+        anyhow::bail!(
+            "image embeddings need the mmproj vision tower, which is not wired into this seam \
+             build yet"
+        )
+    }
+
+    /// The batched all-rows forward itself, on the backend the caller named.
+    fn embed_tokens(
+        &self,
+        tokens: &[u32],
+        dimensions: Option<usize>,
+        backend: EmbedBackend,
+    ) -> Result<Vec<f32>> {
+        match backend {
+            EmbedBackend::Cpu => crate::seam::embed_cpu(
+                &self.gguf,
+                &self.cfg,
+                &self.ecfg,
+                self.embd(),
+                self.per_layer_embd(),
+                tokens,
+                dimensions,
+            ),
+            EmbedBackend::Vulkan => {
+                let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
+                    .map_err(|e| anyhow!("vulkan init: {e}"))?;
+                crate::seam::embed_vulkan(
+                    &vk,
+                    &self.gguf,
+                    &self.cfg,
+                    &self.ecfg,
+                    self.embd(),
+                    self.per_layer_embd(),
+                    tokens,
+                    dimensions,
+                )
+            }
+            EmbedBackend::Metal => {
+                #[cfg(target_os = "macos")]
+                {
+                    let mtl = infr_metal::MetalBackend::new_with(self.ecfg.clone())
+                        .map_err(|e| anyhow!("metal init: {e}"))?;
+                    crate::seam::embed_metal(
+                        &mtl,
+                        &self.gguf,
+                        &self.cfg,
+                        &self.ecfg,
+                        self.embd(),
+                        self.per_layer_embd(),
+                        tokens,
+                        dimensions,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    anyhow::bail!("embedding on Metal is macOS-only")
+                }
+            }
+        }
+    }
+
     /// The host f32 token-embedding table (`token_embd.weight`), dequantized ONCE on first call
     /// and cached — MTP Phase 2 (issue #33) gathers embedding rows from this on the host,
     /// mirroring every other embed-gather call site on this seam (see `crate::mtp::MtpHeadSession`).
@@ -1469,6 +1657,28 @@ impl SeamModel {
             .map_err(|e| anyhow!("encode: {e}"))?
             .get_ids()
             .to_vec())
+    }
+
+    /// The prompt encoder every serve path runs: token ids plus the media override the runner
+    /// reads for an image prompt.
+    ///
+    /// An image placeholder needs the `mmproj` vision tower, which is not wired into this seam
+    /// build yet, so it refuses by name rather than tokenizing a placeholder the runner cannot
+    /// resolve. A text prompt takes the plain tokenizer.
+    pub(crate) fn encode_prompt(
+        &self,
+        prompt: &str,
+        _max_ctx: usize,
+        _req: Option<&crate::sampling::RequestCtx>,
+        _frame: bool,
+    ) -> Result<(Vec<u32>, Option<crate::media::OverrideScope>)> {
+        if prompt.contains(crate::media::IMAGE_MARKER) {
+            anyhow::bail!(
+                "image input needs the mmproj vision tower, which is not wired into this seam \
+                 build yet"
+            );
+        }
+        Ok((self.encode(prompt)?, None))
     }
 
     /// Raw tokenizer accessor for callers outside this module that need incremental detok (the

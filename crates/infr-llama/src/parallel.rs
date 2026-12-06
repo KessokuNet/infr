@@ -881,8 +881,6 @@ impl ParallelSeam {
                 self.max_ctx,
                 constraint.as_deref_mut(),
                 Some(req),
-                None, // paged_blocks
-                1,    // slot_copies
             );
             match run {
                 Ok((_ids, stats)) => break stats,

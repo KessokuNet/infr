@@ -2107,7 +2107,7 @@ pub const DEFAULT_N_MAX: usize = 6;
 fn run_verify(
     be: &dyn Backend,
     bind: &BindWeightFn,
-    g: &dyn WeightSource,
+    g: &infr_gguf::Gguf,
     cfg: &crate::Config,
     ec: &crate::EngineConfig,
     token_embd: crate::seam::TokenEmbd<'_>,
@@ -2138,8 +2138,6 @@ fn run_verify(
         Some(&mut h),
         None,
         None,
-        None, // paged_blocks
-        1,    // slot_copies
     )?;
     if ids.is_empty() {
         // Host fallback: the runner downloaded the m×vocab logits instead (see this fn's doc).
@@ -2172,7 +2170,7 @@ fn run_verify(
 fn run_verify_full(
     be: &dyn Backend,
     bind: &BindWeightFn,
-    g: &dyn WeightSource,
+    g: &infr_gguf::Gguf,
     cfg: &crate::Config,
     ec: &crate::EngineConfig,
     token_embd: crate::seam::TokenEmbd<'_>,
@@ -2202,8 +2200,6 @@ fn run_verify_full(
         Some(&mut h),
         None,
         None,
-        None, // paged_blocks
-        1,    // slot_copies
     )?;
     Ok((logits, h))
 }
@@ -2233,7 +2229,7 @@ fn run_verify_full(
 fn run_prime_last(
     be: &dyn Backend,
     bind: &BindWeightFn,
-    g: &dyn WeightSource,
+    g: &infr_gguf::Gguf,
     cfg: &crate::Config,
     ec: &crate::EngineConfig,
     token_embd: crate::seam::TokenEmbd<'_>,
@@ -2264,8 +2260,6 @@ fn run_prime_last(
         Some(&mut h),
         None,
         None,
-        None, // paged_blocks
-        1,    // slot_copies
     )?;
     anyhow::ensure!(
         ids.len() == 1 && h.len() == cfg.n_embd,
