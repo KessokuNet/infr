@@ -143,8 +143,8 @@ fn bind_layer_io<'a>(
     n_layer: usize,
     rf_buf: &'a Option<(Box<dyn Buffer>, usize)>,
     yff_buf: &'a Option<(Box<dyn Buffer>, usize)>,
-    kbufs: &'a [Box<dyn Buffer>],
-    vbufs: &'a [Box<dyn Buffer>],
+    kbufs: &'a [std::sync::Arc<dyn Buffer>],
+    vbufs: &'a [std::sync::Arc<dyn Buffer>],
     cbufs: &'a [Vec<Box<dyn Buffer>>],
     step_bufs: &'a [Box<dyn Buffer>],
     wbufs: &'a [Box<dyn Buffer>],
@@ -540,8 +540,8 @@ fn zero_unrewindable_state(
     c: &Config,
     max_ctx: usize,
     k_fmt: DType,
-    kbufs: &[Box<dyn Buffer>],
-    vbufs: &[Box<dyn Buffer>],
+    kbufs: &[std::sync::Arc<dyn Buffer>],
+    vbufs: &[std::sync::Arc<dyn Buffer>],
     cbufs: &[Vec<Box<dyn Buffer>>],
 ) -> AResult<()> {
     for l in 0..c.n_layer {

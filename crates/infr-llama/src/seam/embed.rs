@@ -13,7 +13,7 @@ use super::{cpu_upload_bind, BindWeight, TokenEmbd};
 use crate::{Config, EngineConfig, PerLayerEmbd};
 use anyhow::{bail, Result as AResult};
 use infr_core::backend::Backend;
-use infr_core::WeightSource;
+use infr_gguf::Gguf;
 use infr_cpu::CpuBackend;
 
 /// Embed `tokens` with the model's own pooling and normalization, on the CPU reference backend.
@@ -21,7 +21,7 @@ use infr_cpu::CpuBackend;
 /// `dimensions` truncates the pooled vector to its leading entries (Matryoshka, which is what
 /// OpenAI's `dimensions` field asks for) and renormalizes afterwards; `None` keeps the native width.
 pub(crate) fn embed_cpu(
-    g: &dyn WeightSource,
+    g: &Gguf,
     cfg: &Config,
     ec: &std::sync::Arc<EngineConfig>,
     token_embd: TokenEmbd<'_>,
@@ -42,7 +42,7 @@ pub(crate) fn embed_cpu(
 pub(crate) fn embed_on(
     be: &dyn Backend,
     bind: &BindWeight<'_>,
-    g: &dyn WeightSource,
+    g: &Gguf,
     cfg: &Config,
     ec: &EngineConfig,
     token_embd: TokenEmbd<'_>,
@@ -89,8 +89,6 @@ pub(crate) fn embed_on(
         None,            // req
         None,            // prefill_logits
         None,            // route
-        None,            // paged_blocks
-        1,               // slot_copies
     )?;
     let dim = cfg.head_rows();
     if rows.len() != tokens.len() * dim {

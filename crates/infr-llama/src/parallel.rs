@@ -434,8 +434,6 @@ impl ParallelSeam {
                 self.max_ctx,
                 None, // constraint
                 None, // req: startup, not a request — env sampling, no gate
-                paged_blocks,
-                n_slots,
             )
         })?;
         let mut slot0 = slot0.ok_or_else(|| anyhow!("warmup did not initialize a KV slot"))?;

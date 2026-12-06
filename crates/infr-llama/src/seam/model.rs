@@ -1076,7 +1076,7 @@ impl SeamModel {
     /// rung is the reader of that. `None` for a pure recurrent-state arch (no per-token KV).
     /// Extra KV slots (INFR_KV_SLOTS forks) aren't modeled — the alloc-time budget guard remains
     /// the backstop.
-    fn kv_fit_ctx(&self, vk: &infr_vulkan::VulkanBackend) -> Option<usize> {
+    pub(crate) fn kv_fit_ctx(&self, vk: &infr_vulkan::VulkanBackend) -> Option<usize> {
         // Price whatever the runner will actually allocate: the auto-q8 pin (if the placement
         // ladder set it earlier in this process) or the plain env-driven formats.
         self.kv_fit_ctx_fmt(vk, crate::seam::kv_auto_q8())
@@ -1435,7 +1435,7 @@ impl SeamModel {
 
     /// The model's weights as the `WeightSource` the loaders take: the GGUF, which is the only
     /// source a seam session loads from.
-    pub fn weights(&self) -> &dyn infr_core::WeightSource {
+    pub fn weights(&self) -> &Gguf {
         &self.gguf
     }
 
