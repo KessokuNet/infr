@@ -3,6 +3,7 @@
 use crate::*;
 use anyhow::{anyhow, Result};
 use infr_core::WeightSource;
+use infr_gguf::Gguf;
 use tokenizers::Tokenizer;
 
 /// Qwen2/Qwen3 pre-tokenizer regex (same string the HF `tokenizer.json` uses) — applied via a

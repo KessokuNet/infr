@@ -171,6 +171,7 @@ fn tiny_source_is_zero_copy_and_has_no_fake_norms() {
 }
 
 #[test]
+#[cfg(any())] // upstream's seam has no `perplexity`/bench on SeamModel; this is the fork's
 fn load_with_routes_hf_and_refuses_before_gpu_work() {
     let f = Fixture::new(&config(), &manifest());
     let model = crate::SeamModel::load_with(

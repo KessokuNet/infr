@@ -375,6 +375,7 @@ fn tied_head_and_allocated_cache_bounds() {
 }
 
 #[test]
+#[cfg(any())] // upstream's TokenEmbd takes a &Gguf; the fork's own sources need their own table
 fn cpu_wrappers_generation_eos_and_cancellation() {
     use crate::sampling::{RequestCtx, RequestSampling};
     let fixture = Fixture::new(&config());

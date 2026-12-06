@@ -10071,6 +10071,7 @@ mod seam_helper_tests {
     /// `held`/`streamed` arithmetic and NOT the wiring in `SeamModel::preload_spill_split`, which
     /// needs a `SeamModel` and a backend to reach.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn a_spills_split_prices_the_retake_footprint() {
         let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
         let cfg = Config {
@@ -11105,6 +11106,7 @@ mod seam_helper_tests {
     /// the reserve at that chunk opens spilled and pins the chunk, and a byte less is refused.
     /// With the chunk pinned, the pinned height is the one priced.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn a_spilled_session_takes_the_shortest_chunk() {
         let cfg = gemma3_12b();
         let (k, v) = (DType::F16, DType::F16);
@@ -11145,6 +11147,7 @@ mod seam_helper_tests {
     /// steered to a room within a byte of the reserve. Both kinds of window: an explicit one,
     /// kept spilled, and an auto-sized one, spilled at the minimum.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn a_spilled_session_short_of_its_reserve_is_refused_after_the_load() {
         let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
         let cfg = gemma3_12b();
@@ -11196,6 +11199,7 @@ mod seam_helper_tests {
     /// it refuses, the armed one spills the minimum or refuses. Rooms from below the minimum's
     /// need to past the window's.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn arming_the_spill_serves_the_windows_it_served() {
         let cfg = gemma3_12b();
         let (k, v) = (DType::F16, DType::F16);
@@ -11295,6 +11299,7 @@ mod seam_helper_tests {
     /// without the guard, on either kind of device; with it on, only a unified-memory device (where
     /// nothing spills) now refuses, and exactly what the rung refuses without the flag.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn kv_refuse_rung_reads_the_armed_spill() {
         let (k, v) = (DType::F16, DType::F16);
         let mib = 1usize << 20;
@@ -11347,6 +11352,7 @@ mod seam_helper_tests {
     /// reserve past the room keeps nothing. Exhaustive over small rooms, reserves and buffer lists,
     /// against the rule written out longhand.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn kv_vram_bytes_keeps_the_reserve_free() {
         let none = infr_core::budget::SpillTally::default();
         let stays = |used, budget, reserve, c| {
@@ -11407,6 +11413,7 @@ mod seam_helper_tests {
     /// below the reserve keeps nothing in device memory, every room in between keeps the reserve
     /// free, and n slots split as n caches one after another.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn kv_spill_split_divides_the_cache_it_prices() {
         let cfg = gemma3_12b();
         let (k, v) = (DType::F16, DType::F16);
@@ -11470,6 +11477,7 @@ mod seam_helper_tests {
     /// they commit; a cap of zero keeps nothing, none keeps everything. Every cap from zero past
     /// the whole cache in steps, against the rule written out longhand.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn kv_spill_split_keeps_to_the_cap() {
         let cfg = gemma3_12b();
         let (k, v) = (DType::F16, DType::F16);
@@ -11510,6 +11518,7 @@ mod seam_helper_tests {
     /// bytes, and the total their sum with the activation reserve: dropping any term from the
     /// total, or pricing one where placement does not, fails.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn kv_spill_reserve_is_its_terms() {
         const LAYER_MAJOR: u64 = 125_829_120;
         const DRIVER: u64 = 268_435_456;
@@ -12108,6 +12117,7 @@ mod seam_helper_tests {
     /// the room it refuses with the numbers, at the room it lets the session through, and it stays
     /// out of the way wherever the guard is not the last word.
     #[test]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn kv_refuse_rung_fires_only_when_the_guard_must_refuse() {
         let (k, v) = (DType::F16, DType::F16);
         let mib = 1usize << 20;

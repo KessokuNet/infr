@@ -372,6 +372,12 @@ pub(crate) struct SeamKv {
     /// `crate::seam::reclamp_ctx_to_live_room`), which is why callers holding a `want_ctx` of
     /// their own read it back from here ([`SeamKv::max_ctx`]) once the first generation returns.
     pub(super) max_ctx: usize,
+    /// Test-only: the device bytes committed to this session's KV at allocation, and the room the
+    /// device reported free once the weights were resident. The VRAM-limit tests read both.
+    #[cfg(test)]
+    pub(super) kv_committed: Option<u64>,
+    #[cfg(test)]
+    pub(super) room_after_weights: Option<u64>,
     /// Whether this session's SWA layers were allocated as window-sized RINGS (see
     /// `crate::seam::kv_rows_at`): fork must size its buffers identically, and seed must respect
     /// that a wrapped ring no longer retains the early prefix rows a seed would copy.
@@ -881,6 +887,8 @@ impl SeamKv {
             }),
             stable: std::sync::Arc::new(SessionStable {
                 has_wv: Vec::new(),
+                has_wk: Vec::new(),
+                has_k_norm: Vec::new(),
                 out_scale: Vec::new(),
                 dec_out_scale: Vec::new(),
                 rope_freqs: None,
@@ -914,6 +922,11 @@ impl SeamKv {
             delta_snapshot_refused: false,
             recurrent_snaps: Vec::new(),
             mirror: None,
+            moe_promotion: None,
+            #[cfg(test)]
+            kv_committed: None,
+            #[cfg(test)]
+            room_after_weights: None,
         })
     }
 
@@ -1190,6 +1203,10 @@ impl SeamKv {
             mirror: None,
             // Promotion is a property of the shared backend, so a fork carries its source's state.
             moe_promotion: self.moe_promotion.clone(),
+            #[cfg(test)]
+            kv_committed: None,
+            #[cfg(test)]
+            room_after_weights: None,
         };
         if let Some(p) = &child.paged {
             tracing::info!("kv.paged: forked slot with {} shared pages", p.map.len());

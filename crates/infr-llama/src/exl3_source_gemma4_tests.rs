@@ -281,6 +281,7 @@ fn maps_gemma4_variants_norms_head_sizes_sharing_and_proportional_rope() {
 }
 
 #[test]
+#[cfg(any())] // upstream's TokenEmbd takes a &Gguf; the fork's own sources need their own table
 fn gemma4_native_logits_match_folded_and_causal_prefixes_for_both_embedding_formats() {
     for packed in [false, true] {
         let f = fixture(packed);

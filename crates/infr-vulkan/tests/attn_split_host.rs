@@ -148,7 +148,6 @@ fn check(be: &VulkanBackend, kv_len: usize, chunk: usize) {
         0,     // cap
         false, // batched
         None,  // kv_ml
-        None,  // pages
     );
     rec.finish().unwrap();
     assert_close(
@@ -188,7 +187,6 @@ fn check(be: &VulkanBackend, kv_len: usize, chunk: usize) {
         0,
         false, // q8
         0,     // cap
-        0,     // page_rows
     );
     rec.finish().unwrap();
     // The replay kernels re-derive the chunk from the live span, never below the baked floor.

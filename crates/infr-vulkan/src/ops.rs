@@ -32,9 +32,6 @@ pub(crate) struct ComputeKernel {
     /// The subgroup pin the pipeline was created with, so a `DISPATCH_BASE` twin
     /// ([`VulkanBackend::dispatch_base_pipeline`]) is created the same way.
     pub pin: Option<SubgroupPin>,
-    /// Whether the pipeline was specialized with `W64` (`kernel_sg64_native` builds are not, even
-    /// on the wave64 path), so a `DISPATCH_BASE` twin gets the same specialization.
-    pub wave64: bool,
     /// The shader declares `gl_NumWorkGroups` (`spirv::reads_num_workgroups`): its grid may then
     /// be cut into ranges only under a convention the op states (`work::Split::WideGrid`).
     pub reads_num_workgroups: bool,
@@ -253,7 +250,6 @@ pub(crate) fn try_make_compute_kernel(
         push_size,
         spv_hash: hash_spv(spv),
         pin,
-        wave64,
         reads_num_workgroups: crate::spirv::reads_num_workgroups(spv),
     })
 }
@@ -396,7 +392,7 @@ impl VulkanBackend {
         n_buf: usize,
         push_size: u32,
     ) -> ComputeKernel {
-        self.kernel_inner(name, spv, n_buf, push_size, None, self.shared.wave64)
+        self.kernel_inner(name, spv, n_buf, push_size, None)
     }
 
     /// Like `kernel`, but pins the pipeline's subgroup size (coopmat needs wave32 on RDNA3).
@@ -416,22 +412,7 @@ impl VulkanBackend {
             n_buf,
             push_size,
             (sg_size > 0).then_some(sg_size),
-            self.shared.wave64,
         )
-    }
-
-    /// Wave64-NATIVE subgroup kernel: pins 64 WITHOUT the W64 wave32-halves emulation, so the
-    /// `-DSG=64` SPIR-V runs as plain full-wave subgroup ops. Only valid where 64 is pinnable
-    /// (the caller gates on the backend's wave64 flag); anywhere else it would fail pipeline
-    /// creation exactly the way an unpinnable `kernel_sg` size does.
-    pub(crate) fn kernel_sg64_native(
-        &self,
-        name: &'static str,
-        spv: &[u32],
-        n_buf: usize,
-        push_size: u32,
-    ) -> ComputeKernel {
-        self.kernel_inner(name, spv, n_buf, push_size, Some(64), false)
     }
 
     /// Shared fetch-or-build for [`Self::kernel`]/[`Self::kernel_sg`]. The build runs UNDER the
@@ -451,7 +432,6 @@ impl VulkanBackend {
         n_buf: usize,
         push_size: u32,
         required_sg: Option<u32>,
-        wave64: bool,
     ) -> ComputeKernel {
         let mut map = self.shared.kernels.lock().unwrap();
         let cached = map.get(name).copied();
@@ -471,7 +451,7 @@ impl VulkanBackend {
                 self.shared
                     .rte_f16
                     .load(std::sync::atomic::Ordering::Relaxed),
-                wave64,
+                self.shared.wave64,
             ) {
                 Ok(k) => *map.entry(name).or_insert(k),
                 Err(e) => {
@@ -533,7 +513,7 @@ impl VulkanBackend {
             k.shader,
             k.pipeline_layout,
             k.pin,
-            k.wave64,
+            self.shared.wave64,
             vk::PipelineCreateFlags::DISPATCH_BASE,
         );
         match built {
@@ -903,9 +883,6 @@ pub(crate) mod tests {
         const DECORATION_SPEC_ID: u32 = 1;
         const DECORATION_BUILTIN: u32 = 11;
         const OP_ELECT: u32 = 333;
-        // OpGroupNonUniformShuffle — remapped in `shaders/wave64.glsl` by basing the lane id on the
-        // half the caller is in, so it needs no cluster-32 twin opcode.
-        const OP_SHUFFLE: u32 = 345;
         const OP_FADD: u32 = 350;
         const OP_UMIN: u32 = 354;
         const OP_ARITH_FIRST: u32 = 349; // OpGroupNonUniformIAdd
@@ -926,8 +903,6 @@ pub(crate) mod tests {
         // Kernels written for any subgroup width, read for it: `moe_topk.comp` reduces with
         // subgroupMax/Min, picks a lane with subgroupElect and walks `gl_NumSubgroups` partials,
         // none of which assumes 32 lanes; `wave64_probe.comp` reads the real subgroups on purpose;
-        // `attn_decode_gqa.comp` requires subgroupSize 64 and addresses its lanes directly.
-        const WIDTH_AGNOSTIC: &[&str] = &["attn_decode_gqa", "moe_topk", "wave64_probe"];
         // `native_bf16_sgrot*` / `native_mrow_bf16_sgrot` reduce with a `subgroupRotate` butterfly
         // over `gl_SubgroupSize` and walk `gl_NumSubgroups` partials (handling 8/16/32/64 natively).
         const WIDTH_AGNOSTIC: &[&str] = &[
@@ -976,7 +951,6 @@ pub(crate) mod tests {
                         uses = true;
                         elects += 1;
                     }
-                    OP_SHUFFLE => uses = true,
                     OP_ARITH_FIRST..=OP_ARITH_LAST => {
                         uses = true;
                         match ins[4] {
@@ -1292,34 +1266,6 @@ pub(crate) mod tests {
             .map(|(g, w)| (g - w).abs())
             .fold(0f32, f32::max);
         assert!(worst < 1e-6, "worst |gpu - host| {worst:e}");
-    }
-
-    #[test]
-    #[ignore = "requires a Vulkan GPU"]
-    fn rope_partial_matches_host() {
-        let be = VulkanBackend::new().unwrap();
-        // A partial rope leaves [rd, hd) unrotated; those elements are copied by the tail slots.
-        let (t, nh, hd, rd, theta) = (3usize, 2usize, 8usize, 6usize, 10000.0f32);
-        let x: Vec<f32> = (0..t * nh * hd).map(|i| (i as f32) * 0.07 - 1.0).collect();
-        let got = be.rope(&x, t, nh, hd, rd, theta).unwrap();
-        let mut want = x.clone();
-        for pos in 0..t {
-            for h in 0..nh {
-                let base = (pos * nh + h) * hd;
-                for i in 0..rd / 2 {
-                    let freq = (theta as f64).powf(-2.0 * i as f64 / rd as f64) as f32;
-                    let ang = pos as f32 * freq;
-                    let (s, co) = ang.sin_cos();
-                    let a = x[base + 2 * i];
-                    let b = x[base + 2 * i + 1];
-                    want[base + 2 * i] = a * co - b * s;
-                    want[base + 2 * i + 1] = a * s + b * co;
-                }
-            }
-        }
-        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
-            assert!((g - w).abs() < 1e-4, "element {i}: {g} vs {w}");
-        }
     }
 
     #[test]

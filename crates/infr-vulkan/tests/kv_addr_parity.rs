@@ -456,7 +456,6 @@ fn run_split(be: &VulkanBackend, c: &SplitCase, k_q8: bool, v_q8: bool) -> Legs 
                 cap,
                 batched,
                 None,
-                None,
             ),
             None => rec.attn_kv_split(
                 q_buf.as_ref(),
@@ -774,7 +773,6 @@ fn run_mainline(
             cap,
             false,
             Some(dt),
-            None,
         );
         rec.finish().unwrap();
         let mut out = vec![0u8; o_bytes];
@@ -1207,7 +1205,6 @@ fn qk_norm_rope_bda_matches_bound() {
             0,
             0,
             1e-6,
-            None,
             None,
         ),
         None => rec.qk_norm_rope(

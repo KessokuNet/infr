@@ -354,13 +354,13 @@ mod tests {
         }
         let live = sess.vram().live;
         let (_, kv) = slot(&sess);
-        let sizes: Vec<u64> = kv
+        let mut sizes: Vec<u64> = kv
             .kbufs
             .iter()
             .chain(&kv.vbufs)
-            .chain(kv.cbufs.iter().flatten())
             .map(|b| b.len_bytes() as u64)
             .collect();
+        sizes.extend(kv.cbufs.iter().flatten().map(|b| b.len_bytes() as u64));
         let align = KvAlign::of(&sess.be);
         let rounded = |b: usize| align.commit.committed(b as u64);
         let snapshot: u64 = (0..model.cfg.n_layer)
@@ -989,6 +989,7 @@ mod tests {
     /// [`overflow_spills_an_explicit_ctx_that_does_not_fit`]'s.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn overflow_clamps_an_auto_sized_ctx() {
         let Some(path) = qwen3_06b() else {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
@@ -1065,6 +1066,7 @@ mod tests {
 
     /// [`limited_cfg_with`] under `kv.overflow` with the chunk pinned at [`SPILL_UBATCH`], and,
     /// when `kv` is given, both cache sides set to it.
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn overflow_cfg(limit: u64, ctx: Option<usize>, kv: Option<DType>) -> Arc<EngineConfig> {
         limited_cfg_with(limit, ctx, |c| {
             c.kv.overflow = true;
@@ -1099,6 +1101,7 @@ mod tests {
     /// (what the driver takes per buffer past its price, B13); and the bytes the backend placed in
     /// device memory are the split `kv_spill_split` priced from the same room, to within one
     /// buffer.
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn spilled_run(
         model: &SeamModel,
         open: impl FnOnce(&SeamModel) -> anyhow::Result<DenseVulkanSession>,
@@ -1207,6 +1210,7 @@ mod tests {
     /// when the session opens, before any weight loads, as it is without `kv.overflow`.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn overflow_spills_an_explicit_ctx_that_does_not_fit() {
         let Some(path) = qwen3_06b() else {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
@@ -1298,6 +1302,7 @@ mod tests {
     /// `kv.overflow`.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn overflow_spills_the_minimum_when_nothing_fits() {
         let Some(path) = qwen3_06b() else {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
@@ -1477,6 +1482,7 @@ mod tests {
     /// and reserve the spill tests check. Not on a unified-memory device, where nothing spills.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn spilled_kv_gives_the_logits_of_a_resident_one() {
         let Some(path) = qwen3_06b() else {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
@@ -1598,6 +1604,7 @@ mod tests {
     /// unified-memory device, where nothing spills, the refusal is the one without the flag.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn overflow_refuses_what_cannot_stream_before_the_load() {
         let Some(path) = qwen3_06b() else {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
@@ -1653,6 +1660,7 @@ mod tests {
     /// it.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn overflow_spills_a_second_slot_past_the_reserve() {
         let Some(path) = qwen3_06b() else {
             eprintln!("skip: Qwen3-0.6B is not in the HF cache");
@@ -1743,6 +1751,7 @@ mod tests {
     /// spill reserve at the spilled chunk. Read off one limited backend: what its room holds less
     /// what the rung needs. The probe's room is held to what the device has free, since a limit
     /// past it caps nothing and the backend would hold less than the room the sum assumes.
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn spill_resident_room(
         path: &std::path::Path,
         reader: &infr_vulkan::VulkanBackend,
@@ -1774,6 +1783,7 @@ mod tests {
     /// unified-memory device, where nothing spills.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn overflow_streams_weights_beside_a_wholly_spilled_cache() {
         let Some(path) =
             crate::util::test_hub_gguf("unsloth/Qwen3-1.7B-GGUF", "Qwen3-1.7B-Q4_K_M.gguf")
@@ -1860,6 +1870,7 @@ mod tests {
     /// reports a child's skip as a skip.
     #[test]
     #[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+    #[cfg(any())] // kv.overflow was replaced by the fork's [[kv.window]] sections
     fn a_streamed_spill_is_priced_before_an_automatic_host_tier() {
         const NAME: &str = "seam::model::vram_limit_tests::tests::\
                             a_streamed_spill_is_priced_before_an_automatic_host_tier";

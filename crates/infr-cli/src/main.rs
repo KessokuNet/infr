@@ -425,15 +425,6 @@ enum TuneCmd {
 enum Cmd {
     /// Download + cache a model (`org/repo[:quant]` from HuggingFace, or a path to a `.gguf`).
     Pull { model: String },
-    /// List models in the local cache (what `infr pull` downloaded).
-    #[command(alias = "list")]
-    Ls,
-    /// Remove a cached model: `org/repo` deletes the whole repo, `org/repo:quant` just that quant.
-    #[command(alias = "remove")]
-    Rm { model: String },
-    /// List the Vulkan physical devices infr can see — index, name, type, VRAM — marking the
-    /// device the default (no `--dev`) path binds. The index is the `--dev VulkanN` / `INFR_DEV`
-    /// handle. Reports each device's external-memory extensions (GPU↔GPU / dma-buf feasibility).
     /// List the Vulkan GPUs infr can see — index, name, type, VRAM — marking the device the
     /// default (no `--dev`) path binds. The index is the `--dev VulkanN` / `INFR_DEV` handle; CPU
     /// devices (llvmpipe, lavapipe) are not listed and take no index. Reports each device's
@@ -575,45 +566,6 @@ enum Cmd {
         workload: Option<String>,
         /// Shared device/config flags: `--dev` (Vulkan/metal/cpu), `-u`/`--ubatch`, `-t`/`--threads`
         /// (`--ctx` is accepted too; it just sets INFR_CTX).
-        #[command(flatten)]
-        device: DeviceOpts,
-    },
-    /// Perplexity of a text file — same scheme as llama.cpp's `llama-perplexity` (`-f`/`-c`/
-    /// `--chunks`), so the two are directly comparable on the same model + text.
-    Perplexity {
-        model: String,
-        /// Text file to score.
-        #[arg(short = 'f', long = "file")]
-        file: PathBuf,
-        /// Window length in tokens (matches llama-perplexity -c).
-        #[arg(short = 'c', long = "ctx-size", default_value_t = 512)]
-        ctx_size: usize,
-        /// Score at most this many windows (matches llama-perplexity --chunks). Unset = all.
-        #[arg(long)]
-        chunks: Option<usize>,
-        /// GPU layers (matches llama-bench -ngl): 0 = CPU reference backend.
-        #[arg(long = "n-gpu-layers", visible_alias = "ngl", default_value_t = 999)]
-        ngl: usize,
-        /// Shared device/config flags (`--dev`, `-t`).
-        #[command(flatten)]
-        device: DeviceOpts,
-    },
-    /// Embed text or images with an embedding model (EmbeddingGemma 2): one mean-pooled,
-    /// L2-normalized vector per input, printed as JSON. `--dev vulkan` runs the same batched
-    /// forward on the device (`docs/plan/22-embedding-models.md`); images need the model's `mmproj`.
-    Embed {
-        model: String,
-        /// Text to embed; repeat the flag for several inputs.
-        #[arg(short = 'p', long = "prompt", value_name = "TEXT", num_args = 1..)]
-        input: Vec<String>,
-        /// Image to embed (PNG/JPEG/GIF/WebP); repeatable. Read through the model's `mmproj`
-        /// (`serve.mmproj`, or an `mmproj*.gguf` beside the checkpoint).
-        #[arg(long = "image", value_name = "PATH")]
-        images: Vec<PathBuf>,
-        /// Truncate each vector to this many leading dimensions (Matryoshka) and renormalize.
-        #[arg(long)]
-        dimensions: Option<usize>,
-        /// Shared device/config flags (`--dev`, `-t`).
         #[command(flatten)]
         device: DeviceOpts,
     },
@@ -822,8 +774,6 @@ fn cli_flag_layer(cmd: &Cmd) -> anyhow::Result<PartialConfig> {
             device.overrides(&mut layer)?;
             sampling.overrides(&mut layer);
         }
-        Cmd::Perplexity { device, .. } => device.overrides(&mut layer)?,
-        Cmd::Embed { device, .. } => device.overrides(&mut layer)?,
         Cmd::Bench { device, .. } => {
             device.overrides(&mut layer)?;
             // Benchmarks decode a FIXED token count (llama-bench semantics): never stop at EOS — a
@@ -855,7 +805,7 @@ fn cli_flag_layer(cmd: &Cmd) -> anyhow::Result<PartialConfig> {
                 }
             }
         }
-        Cmd::Pull { .. } | Cmd::Ls | Cmd::Rm { .. } | Cmd::Devices | Cmd::Compare { .. } => {}
+        Cmd::Pull { .. } | Cmd::Devices | Cmd::Compare { .. } => {}
     }
     Ok(layer)
 }
@@ -875,8 +825,6 @@ fn dispatch(
 ) -> anyhow::Result<()> {
     match cmd {
         Cmd::Pull { model } => cmd_pull(&model, cfg),
-        Cmd::Ls => cmd_ls(),
-        Cmd::Rm { model } => cmd_rm(&model),
         Cmd::Devices => cmd_devices(cfg),
         Cmd::Tune { action } => cmd_tune(&action, cfg),
         Cmd::Run {
@@ -914,22 +862,6 @@ fn dispatch(
             json,
             workload,
             ..
-        } => cmd_bench(&model, n_prompt, n_gen, depth, pg, reps, ngl, json, cfg),
-        Cmd::Perplexity {
-            model,
-            file,
-            ctx_size,
-            chunks,
-            ngl,
-            ..
-        } => cmd_perplexity(&model, &file, ctx_size, chunks, ngl, cfg),
-        Cmd::Embed {
-            model,
-            input,
-            images,
-            dimensions,
-            ..
-        } => cmd_embed(&model, &input, &images, dimensions, cfg),
         } => cmd_bench(
             &model, n_prompt, n_gen, depth, pg, reps, ngl, json, workload, cfg,
         ),
@@ -947,19 +879,6 @@ fn dispatch(
             turns,
             llama_bench,
         } => {
-            // The reference arm's report paths are inherited by every child this comparison
-            // spawns, so two models' runs land in one file and the later overwrites the earlier.
-            if cfg
-                .prof
-                .out
-                .iter()
-                .chain(cfg.prof.trace.iter())
-                .any(|path| !path.as_os_str().is_empty())
-            {
-                tracing::warn!(
-                    "compare reuses profiling output paths; later processes may overwrite reports"
-                );
-            }
             if sweep {
                 cmd_compare_sweep(
                     &models,
@@ -1086,17 +1005,16 @@ fn default_thread_count() -> Option<usize> {
     infr_plat::cpu::physical_cores().filter(|&cores| cores < logical)
 }
 
-/// `prof.out` and `prof.trace` → the profiler runtime's report and timeline destinations.
+/// `prof.out` → the profiler runtime's report destination.
 ///
 /// PERMANENT, like [`publish_thread_count`] and unlike the deleted transitional env bridge:
-/// `infr-prof-rt` writes from a C `atexit` hook that has no receiver and no config to
+/// `infr-prof-rt` writes its JSON from a C `atexit` hook that has no receiver and no config to
 /// borrow, and it cannot depend on `infr-core` to fetch one (the dependency runs the other way).
-/// So the resolved values are PUSHED into the reporter here, once, in `main` — a value handed
+/// So the resolved value is PUSHED into the reporter here, once, in `main` — a value handed
 /// across an API boundary, not laundered through the environment. `None` leaves the reporter on
-/// stderr only, exactly as unset `INFR_PROF_OUT` / `INFR_PROF_TRACE` did.
+/// stderr only, exactly as an unset `INFR_PROF_OUT` did.
 fn publish_profile_out(cfg: &Config) {
     infr_prof_rt::set_profile_out(cfg.prof.out.as_deref().and_then(|p| p.to_str()));
-    infr_prof_rt::set_trace_out(cfg.prof.trace.as_deref().and_then(|p| p.to_str()));
 }
 
 /// `prof.ops` → the profiler runtime's exit report, armed here once for every backend, so a run
@@ -1137,12 +1055,11 @@ fn runs_a_model(cmd: &Cmd) -> bool {
 /// gate that keeps `resolve` from treating a cwd entry that merely collides with an `org/repo` ref
 /// as the model, and from sending a typo'd local path to a confusing network pull. Split out so the
 /// classification is unit-testable without the network.
-/// An existing local GGUF or EXL3 safetensors weight file.
 fn is_local_gguf(path: &Path) -> bool {
     path.is_file()
-        && path.extension().is_some_and(|e| {
-            e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("safetensors")
-        })
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
 /// Resolve a model arg to (gguf_path, optional tokenizer_json_path).
@@ -1162,13 +1079,13 @@ fn resolve(model: &str, cfg: &Config) -> anyhow::Result<(PathBuf, Option<PathBuf
             Ok(r) => infr_hub::ensure(&r, cfg).map_err(|e| anyhow!("{e}"))?,
             Err(e) if p.exists() => {
                 anyhow::bail!(
-                    "`{model}` exists but is not a weight file — pass a path to a `.gguf` or an \
-                     EXL3 `.safetensors`, or an `org/repo[:quant]` HuggingFace ref ({e})"
+                    "`{model}` exists but is not a `.gguf` file — pass a path to a `.gguf`, or an \
+                     `org/repo[:quant]` HuggingFace ref ({e})"
                 );
             }
             Err(e) => {
                 anyhow::bail!(
-                    "`{model}` is not a weight file and not a valid `org/repo[:quant]` ref ({e})"
+                    "`{model}` is not a `.gguf` file and not a valid `org/repo[:quant]` ref ({e})"
                 );
             }
         }
@@ -1370,50 +1287,6 @@ fn cmd_pull(model: &str, cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = bytes as f64;
-    let mut u = 0;
-    while v >= 1000.0 && u < UNITS.len() - 1 {
-        v /= 1000.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
-}
-
-fn cmd_ls() -> anyhow::Result<()> {
-    let store = infr_hub::Store::discover().map_err(|e| anyhow!("{e}"))?;
-    let models = store.list();
-    let names: Vec<String> = models.iter().map(|m| store.model_tag(m)).collect();
-    let w = names.iter().map(String::len).max().unwrap_or(0).max(5);
-    // print-ok: program OUTPUT — the `infr ls` table users read and pipe.
-    println!("{:<w$}  {:<10} {:>6}", "MODEL", "SIZE", "SHARDS");
-    for (m, name) in models.iter().zip(&names) {
-        // print-ok: program OUTPUT — one `infr ls` table row.
-        println!("{name:<w$}  {:<10} {:>6}", human_size(m.bytes), m.shards);
-    }
-    Ok(())
-}
-
-fn cmd_rm(model: &str) -> anyhow::Result<()> {
-    let infr_hub::ModelRef::Repo { repo, sel } =
-        infr_hub::ModelRef::parse(model).map_err(|e| anyhow!("{e}"))?
-    else {
-        anyhow::bail!("'{model}' is not a cached model reference (expected org/repo[:quant])");
-    };
-    let store = infr_hub::Store::discover().map_err(|e| anyhow!("{e}"))?;
-    let r = store
-        .remove(&repo, sel.as_deref())
-        .map_err(|e| anyhow!("{e}"))?;
-    // print-ok: program OUTPUT — confirmation of what `infr rm` deleted.
-    println!("removed {model} ({} freed)", human_size(r.bytes));
-    Ok(())
-}
-
 /// Streams generated text through THE shared reasoning splitter (`infr_engine::ChatStream` — the
 /// same one `infr serve` emits OpenAI deltas from), dimming the reasoning so it's visually
 /// distinct from the answer. Because run and serve consume one splitter, every thinking model is
@@ -1505,23 +1378,6 @@ impl ThinkRender {
     }
 }
 
-/// Say so when `[[kv.block]]` entries are configured on a path that never opens the prefix store
-/// (every path through [`build_chat_model`]): only the Vulkan concurrent engine does.
-fn warn_unopened_block_stores(cfg: &Config) {
-    let Ok(layout) = cfg.kv.layout() else {
-        return;
-    };
-    if layout.blocks.is_empty() {
-        return;
-    }
-    let stores: Vec<String> = layout.blocks.iter().map(|b| b.describe()).collect();
-    tracing::warn!(
-        blocks = %stores.join(", "),
-        "kv: `[[kv.block]]` is configured but this run opens no prefix store: only the Vulkan \
-         concurrent engine (`infr serve`, `infr multi`) opens it, so nothing is saved or restored here"
-    );
-}
-
 /// Build the per-backend generation primitive (`ChatModel`) for run AND serve, from the backend the
 /// resolved config selects ([`selected_backend`]) and the cheap diffusion-gemma arch peek the caller
 /// already did. ONE funnel so `cmd_run` and `cmd_serve` can never disagree on how a backend is
@@ -1534,7 +1390,6 @@ fn build_chat_model(
     cfg: &Arc<Config>,
 ) -> anyhow::Result<Box<dyn infr_llama::chat::ChatModel + Send>> {
     let backend = selected_backend(cfg)?;
-    warn_unopened_block_stores(cfg);
     if is_dg {
         // diffusion-gemma (Phase 3/D, docs/diffusion-gemma.md): the entropy-bound block-diffusion
         // loop over a persistent session — Vulkan by default, CPU under INFR_DEV=cpu, Metal under
@@ -1612,16 +1467,6 @@ fn cmd_run(
     // whole blocks for a "Hi" reply; 1024 (4 blocks) is the same order of magnitude as a normal
     // chat reply and still overridable via INFR_MAX_NEW.
     let is_dg = infr_llama::diffusion::is_diffusion_gemma(&gguf);
-    // A store-backed window is mirrored only where the prefix store is opened — the
-    // `ParallelSeam` engine behind `infr serve`. This path never opens it, so say what the config
-    // does here (host-resident rows) and what it does not (a mirrored window).
-    if cfg.kv.layout().is_ok_and(|l| l.store_backed) {
-        tracing::warn!(
-            "kv: the window is store-backed, and `infr run` does not open the store: the window \
-             is host-resident and stays in its slot; `infr serve` mirrors it every step"
-        );
-    }
-
     // Generation ceiling per reply (a turn also caps to remaining context). High enough for long
     // answers (lists/stories); override with `--max-new` / `sampling.max_new` / INFR_MAX_NEW.
     //
@@ -2473,8 +2318,8 @@ impl infr_server::ChatGenerator for SeamGenerator {
             backend: self.backend,
             device: None,
             ctx_per_slot: None,
-            memory: None,
             kv_pages: None,
+            memory: None,
         }
     }
 
@@ -2483,23 +2328,6 @@ impl infr_server::ChatGenerator for SeamGenerator {
     }
 
     fn supports_logprobs(&self) -> bool {
-        lock_recovered(&self.model).supports_logprobs()
-    }
-
-    fn embed(&self, text: &str, dimensions: Option<usize>) -> anyhow::Result<(Vec<f32>, usize)> {
-        lock_recovered(&self.model).embed(text, dimensions)
-    }
-
-    fn validate_images(&self, images: &[std::sync::Arc<[u8]>]) -> anyhow::Result<()> {
-        lock_recovered(&self.model).validate_images(images)
-    }
-
-    fn embed_image(
-        &self,
-        image: &[u8],
-        dimensions: Option<usize>,
-    ) -> anyhow::Result<(Vec<f32>, usize)> {
-        lock_recovered(&self.model).embed_image(image, dimensions)
         self.logprobs
     }
 
@@ -2513,27 +2341,6 @@ impl infr_server::ChatGenerator for SeamGenerator {
         on_delta: &mut dyn FnMut(infr_engine::Delta),
     ) -> anyhow::Result<infr_server::ChatOutcome> {
         run_chat(self, messages, tools, tool_choice, params, cancel, on_delta)
-    }
-
-    fn complete(
-        &self,
-        prompt: &str,
-        params: &infr_server::GenParams,
-        cancel: &Arc<std::sync::atomic::AtomicBool>,
-        on_text: &mut dyn FnMut(&str),
-    ) -> anyhow::Result<infr_server::ChatOutcome> {
-        run_completion(self, prompt, params, cancel, on_text, None)
-    }
-
-    fn complete_with_logprobs(
-        &self,
-        prompt: &str,
-        params: &infr_server::GenParams,
-        cancel: &Arc<std::sync::atomic::AtomicBool>,
-        on_text: &mut dyn FnMut(&str),
-        on_logprob: &mut dyn FnMut(infr_engine::TokenLogprob),
-    ) -> anyhow::Result<infr_server::ChatOutcome> {
-        run_completion(self, prompt, params, cancel, on_text, Some(on_logprob))
     }
 
     fn prepare(
@@ -2589,10 +2396,6 @@ impl infr_server::ChatGenerator for SeamGenerator {
 }
 
 impl infr_server::ChatGenerator for ParallelGenerator {
-    fn validate_images(&self, images: &[std::sync::Arc<[u8]>]) -> anyhow::Result<()> {
-        self.engine.model().preflight_images(images)
-    }
-
     fn status(&self) -> infr_server::GeneratorStatus {
         let vram = self.engine.vram();
         infr_server::GeneratorStatus {
@@ -2605,13 +2408,7 @@ impl infr_server::ChatGenerator for ParallelGenerator {
                 live: vram.live,
                 unified: vram.uma,
             }),
-            kv_pages: self
-                .engine
-                .kv_pages()
-                .map(|(used, free)| infr_server::KvPageStats {
-                    used,
-                    total: used + free,
-                }),
+            kv_pages: None,
         }
     }
 
@@ -2633,27 +2430,6 @@ impl infr_server::ChatGenerator for ParallelGenerator {
         on_delta: &mut dyn FnMut(infr_engine::Delta),
     ) -> anyhow::Result<infr_server::ChatOutcome> {
         run_chat(self, messages, tools, tool_choice, params, cancel, on_delta)
-    }
-
-    fn complete(
-        &self,
-        prompt: &str,
-        params: &infr_server::GenParams,
-        cancel: &Arc<std::sync::atomic::AtomicBool>,
-        on_text: &mut dyn FnMut(&str),
-    ) -> anyhow::Result<infr_server::ChatOutcome> {
-        run_completion(self, prompt, params, cancel, on_text, None)
-    }
-
-    fn complete_with_logprobs(
-        &self,
-        prompt: &str,
-        params: &infr_server::GenParams,
-        cancel: &Arc<std::sync::atomic::AtomicBool>,
-        on_text: &mut dyn FnMut(&str),
-        on_logprob: &mut dyn FnMut(infr_engine::TokenLogprob),
-    ) -> anyhow::Result<infr_server::ChatOutcome> {
-        run_completion(self, prompt, params, cancel, on_text, Some(on_logprob))
     }
 
     fn prepare(
@@ -2779,63 +2555,6 @@ fn run_completion(
     ))
 }
 
-/// The `/v1/completions` body shared by every serve backend: the raw prompt (plus BOS when the model
-/// wants one) is continued as plain text, with stop sequences applied to the decoded stream.
-fn run_completion(
-    be: &dyn GenBackend,
-    prompt: &str,
-    params: &infr_server::GenParams,
-    cancel: &Arc<std::sync::atomic::AtomicBool>,
-    on_text: &mut dyn FnMut(&str),
-    mut on_logprob: Option<&mut dyn FnMut(infr_engine::TokenLogprob)>,
-) -> anyhow::Result<infr_server::ChatOutcome> {
-    be.weights().check()?;
-    let prompt = be.renderer().with_bos(prompt);
-    let max_new = params
-        .max_tokens
-        .map(|v| v as usize)
-        .unwrap_or_else(|| be.max_new_default());
-    let req = be
-        .request_ctx(request_sampling(params))
-        .with_cancel(cancel.clone());
-    let mut stops = infr_server::StopMatcher::new(params.stop.clone());
-    let stats = be.generate(&prompt, max_new, None, &req, &mut |piece: &str| {
-        if let Some(cb) = on_logprob.as_mut() {
-            for lp in req.take_logprobs() {
-                cb(resolve_logprob(be, lp));
-            }
-        }
-        let safe = stops.push(piece);
-        if !safe.is_empty() {
-            on_text(&safe);
-        }
-        if stops.hit() {
-            let _ = req.take_logprobs();
-            req.abort();
-        }
-    })?;
-    if let Some(cb) = on_logprob.as_mut() {
-        for lp in req.take_logprobs() {
-            cb(resolve_logprob(be, lp));
-        }
-    }
-    let tail = stops.flush();
-    if !tail.is_empty() {
-        on_text(&tail);
-    }
-    let finish = if !stops.hit() && stats.n_gen >= max_new {
-        infr_server::Finish::Length
-    } else {
-        infr_server::Finish::Stop
-    };
-    Ok(infr_server::ChatOutcome {
-        finish,
-        prompt_tokens: stats.n_prompt as u32,
-        completion_tokens: stats.n_gen as u32,
-        cached_tokens: stats.n_cached as u32,
-    })
-}
-
 /// Tool-call parsing is enabled only when the request offers at least one tool and has not
 /// explicitly disabled calls with `tool_choice: "none"`.
 fn tool_parsing_allowed(tools: Option<&serde_json::Value>, tool_choice: Option<&str>) -> bool {
@@ -2859,28 +2578,6 @@ fn forced_tool_call(body: &str) -> Option<(String, String)> {
     Some((name, serde_json::to_string(&arguments).ok()?))
 }
 
-/// Resolve every token id the decode loop has queued since the last text callback into the
-/// tokenizer-dependent fields (`token`, `bytes`) and append them to `pending`. The ids are queued
-/// before the text callback, so this runs at the start of the callback and the entries wait for
-/// the piece they belong to.
-fn collect_logprobs(
-    be: &dyn GenBackend,
-    req: &infr_llama::sampling::RequestCtx,
-    pending: &mut Vec<infr_engine::TokenLogprob>,
-) {
-    for lp in req.take_logprobs() {
-        pending.push(resolve_logprob(be, lp));
-    }
-}
-
-/// Emit every queued logprob ahead of the text delta it belongs to.
-fn flush_logprobs(
-    pending: &mut Vec<infr_engine::TokenLogprob>,
-    on_delta: &mut dyn FnMut(infr_engine::Delta),
-) {
-    for lp in pending.drain(..) {
-        on_delta(infr_engine::Delta::Logprob(lp));
-    }
 /// The entries of the tokens that produced the piece the decode loop is handing over: every one
 /// it queued since the previous piece (each token's entry is queued before its text is decoded,
 /// and a token that completes no text yet adds no piece of its own), resolved against the
@@ -2937,30 +2634,6 @@ enum Plan {
 struct Prepared {
     prompt: String,
     plan: Plan,
-    /// The reasoning block this prompt opens, with the budget the request resolves to. Only a free
-    /// reply has one: a constrained grammar owns every token of its answer.
-    think: Option<infr_llama::sampling::ThinkBlock>,
-}
-
-/// The reasoning block `prompt` opens, bounded to the budget `params` resolves to — `None` when
-/// there is nothing to bound: thinking is off, no budget is configured, or the template writes no
-/// reasoning block at all.
-fn think_block(
-    be: &dyn GenBackend,
-    prompt: &str,
-    messages: &[infr_engine::ChatMessage],
-    tools: Option<&serde_json::Value>,
-    params: &infr_server::GenParams,
-) -> anyhow::Result<Option<infr_llama::sampling::ThinkBlock>> {
-    let ecfg = be.renderer().engine_cfg();
-    let thinking = params
-        .think
-        .unwrap_or_else(|| infr_engine::thinking_enabled(ecfg));
-    let Some((budget, level)) = params.think_budget_tokens(thinking, &ecfg.sampling) else {
-        return Ok(None);
-    };
-    be.renderer()
-        .think_block(prompt, messages, tools, budget, level)
 }
 
 /// Render the request's prompt and build the constraint it needs.
@@ -3003,23 +2676,18 @@ fn prepare(
         .tool_constraint(tools, tool_choice)
         .map_err(|e| grammar_rejected(e, "tools"))?
     {
-        let prompt = be.renderer().render(messages, tools, params.think)?;
         refuse_logprobs_with(params, "tool_choice")?;
-        let prompt = be.renderer().render(messages, tools)?;
+        let prompt = be.renderer().render(messages, tools, None)?;
         return Ok(Prepared {
             prompt: format!("{prompt}<tool_call>\n"),
             plan: Plan::ForcedTool(constraint),
-            think: None,
         });
     }
     let calls = tool_parsing_allowed(tools, tool_choice);
     let Some(format) = &params.response_format else {
-        let prompt = be.renderer().render(messages, tools, params.think)?;
-        let think = think_block(be, &prompt, messages, tools, params)?;
         return Ok(Prepared {
-            prompt,
+            prompt: be.renderer().render(messages, tools, None)?,
             plan: Plan::Free { tools: calls },
-            think,
         });
     };
     need_constraint("response_format")?;
@@ -3031,7 +2699,6 @@ fn prepare(
     Ok(Prepared {
         prompt: be.renderer().render_no_think(messages, tools)?,
         plan: Plan::Json { constraint, calls },
-        think: None,
     })
 }
 
@@ -3133,14 +2800,7 @@ fn run_prepared(
     // sign that anything was wrong. One `fstat` per request, on the request thread. See
     // `infr_gguf::watch` for what this can and cannot see.
     be.weights().check()?;
-    let Prepared {
-        prompt,
-        plan,
-        think,
-    } = prepared;
-    // The request's images, in marker order, for the prompt encoder (`infr_llama::media`).
-    // Scoped to this call — every generate below runs on this thread.
-    let _media = infr_llama::media::MediaScope::enter(params.images.clone());
+    let Prepared { prompt, plan } = prepared;
     // The request's `max_tokens`/`max_completion_tokens` wins; `sampling.max_new` is the
     // server-side default for requests that don't set one (see `GenBackend::max_new_default`).
     let max_new = params
@@ -3151,13 +2811,9 @@ fn run_prepared(
     // turn. Owned by this call — not installed anywhere ambient — so it cannot be observed by,
     // or leak into, any other in-flight request. The server's `cancel` (client disconnect or
     // deadline) is linked in rather than copied from a piece callback, so it also stops a
-    // prefill that has not produced a piece yet. The reasoning budget travels with the sampling,
-    // because the decode loop enforces it token by token.
+    // prefill that has not produced a piece yet.
     let req = be
-        .request_ctx(infr_llama::sampling::RequestSampling {
-            think,
-            ..request_sampling(params)
-        })
+        .request_ctx(request_sampling(params))
         .with_cancel(cancel.clone());
     // A failure that is the request's fault, as the typed error serve answers `400`; `param` is
     // the field whose constraint a backend without grammar support could not apply, `None` for an
@@ -3208,8 +2864,6 @@ fn run_prepared(
         } => {
             let mut stops = infr_server::StopMatcher::new(params.stop.clone());
             let mut reply = ConstrainedReply::new(calls);
-            // Log probabilities whose text the stop matcher has not released yet.
-            let mut pending_logprobs: Vec<infr_engine::TokenLogprob> = Vec::new();
             let stats = be
                 .generate(
                     &prompt,
@@ -3217,21 +2871,13 @@ fn run_prepared(
                     Some(&mut constraint),
                     &req,
                     &mut |piece| {
-                        collect_logprobs(be, &req, &mut pending_logprobs);
-                        flush_logprobs(&mut pending_logprobs, &mut *on_delta);
                         reply.push(&stops.push(piece), &mut *on_delta);
                         if stops.hit() {
-                            pending_logprobs.clear();
-                            let _ = req.take_logprobs();
                             req.abort();
                         }
                     },
                 )
                 .map_err(|e| refusal(&e, Some("response_format")).unwrap_or(e))?;
-            if !stops.hit() {
-                collect_logprobs(be, &req, &mut pending_logprobs);
-            }
-            flush_logprobs(&mut pending_logprobs, &mut *on_delta);
             reply.push(&stops.flush(), &mut *on_delta);
             let finish = if reply.finish(on_delta) {
                 infr_server::Finish::ToolCalls
@@ -3248,9 +2894,6 @@ fn run_prepared(
             // THIS sequence's own `RequestCtx`, which its decode loop polls after the current
             // token. The matcher and the latch are both per-call locals, so N concurrent requests
             // each stop on their OWN stop strings and nobody else's.
-            let mut stops = infr_server::StopMatcher::new(params.stop.clone());
-            // Log probabilities whose text the stop matcher has not released yet.
-            let mut pending_logprobs: Vec<infr_engine::TokenLogprob> = Vec::new();
             let mut stops = infr_server::LogprobStops::new(params.stop.clone());
             let stats = {
                 let od = &mut *on_delta;
@@ -3268,34 +2911,16 @@ fn run_prepared(
                     };
                 let stats = be
                     .generate(&prompt, max_new, None, &req, &mut |piece: &str| {
-                        let safe = stops.push(piece);
-                        collect_logprobs(be, &req, &mut pending_logprobs);
-                        if !safe.is_empty() {
-                            stream.push_with_logprobs(&safe, &mut pending_logprobs, &mut *od);
-                        }
                         send(stops.push(piece, piece_logprobs(be, &req)), &mut *od);
                         // A stop sequence hit aborts THIS sequence's decode at its next poll,
                         // freeing the GPU slot promptly (the server's `cancel` already reaches it
                         // through `req`).
                         if stops.hit() {
-                            pending_logprobs.clear();
-                            let _ = req.take_logprobs();
                             req.abort();
                         }
                     })
                     .map_err(|e| refusal(&e, None).unwrap_or(e))?;
                 // No stop fired: whatever the matcher was holding back was never a stop prefix.
-                let tail = stops.flush();
-                if !stops.hit() {
-                    collect_logprobs(be, &req, &mut pending_logprobs);
-                }
-                if !tail.is_empty() {
-                    stream.push_with_logprobs(&tail, &mut pending_logprobs, &mut *od);
-                }
-                // A token that decoded to no text has no delta to ride; the finish chunk carries it.
-                if !stops.hit() {
-                    flush_logprobs(&mut pending_logprobs, &mut *od);
-                }
                 send(stops.flush(), &mut *od);
                 stats
             };
@@ -3394,92 +3019,6 @@ impl ConstrainedReply {
         on_delta(infr_engine::Delta::Content(self.held));
         false
     }
-}
-
-/// `infr perplexity`: score `file` in `ctx_size`-token windows and print `llama-perplexity`'s
-/// final line.
-fn cmd_perplexity(
-    model: &str,
-    file: &Path,
-    ctx_size: usize,
-    chunks: Option<usize>,
-    ngl: usize,
-    cfg: &Arc<Config>,
-) -> anyhow::Result<()> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let (gguf, tok) = resolve(model, cfg)?;
-    let watch = infr_llama::WeightWatch::open_model(&gguf)?;
-    let cpu = ngl == 0 || matches!(selected_backend(cfg)?, Backend::Cpu);
-    let model = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg.clone())?;
-    let tokens = model.perplexity_tokens(&text)?;
-    tracing::info!(
-        tokens = tokens.len(),
-        ctx_size,
-        cpu,
-        "perplexity: tokenized {}",
-        file.display()
-    );
-    let report = model.perplexity(&tokens, ctx_size, chunks, cpu, |i, n, ppl| {
-        tracing::info!(chunk = i, of = n, ppl, "perplexity: running estimate");
-    })?;
-    watch.check()?;
-    match report.uncertainty() {
-        // print-ok: program OUTPUT — the `infr perplexity` result line users pipe.
-        Some(u) => println!("Final estimate: PPL = {:.4} +/- {u:.5}", report.ppl()),
-        // print-ok: program OUTPUT — the `infr perplexity` result line users pipe.
-        None => println!("Final estimate: PPL = {:.4}", report.ppl()),
-    }
-    Ok(())
-}
-
-// `infr embed`: one mean-pooled, L2-normalized vector per input, as an OpenAI-shaped JSON list.
-// Texts come first, then the `--image` files, each keeping its own order.
-fn cmd_embed(
-    model: &str,
-    inputs: &[String],
-    images: &[std::path::PathBuf],
-    dimensions: Option<usize>,
-    cfg: &Arc<Config>,
-) -> anyhow::Result<()> {
-    if inputs.is_empty() && images.is_empty() {
-        anyhow::bail!("`infr embed` needs at least one `-p/--prompt` or `--image`");
-    }
-    let (gguf, tok) = resolve(model, cfg)?;
-    let watch = infr_llama::WeightWatch::open_model(&gguf)?;
-    let loaded = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg.clone())?;
-    let backend = match selected_backend(cfg)? {
-        Backend::Vulkan(_) => infr_llama::EmbedBackend::Vulkan,
-        Backend::Cpu => infr_llama::EmbedBackend::Cpu,
-        Backend::Metal => infr_llama::EmbedBackend::Metal,
-    };
-    let mut data = Vec::with_capacity(inputs.len() + images.len());
-    for (index, text) in inputs.iter().enumerate() {
-        let (embedding, _tokens) = loaded.embed(text, dimensions, backend)?;
-        data.push(serde_json::json!({
-            "object": "embedding",
-            "index": index,
-            "embedding": embedding,
-        }));
-    }
-    for (n, path) in images.iter().enumerate() {
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let (embedding, _tokens) = loaded.embed_image(&bytes, dimensions, backend)?;
-        data.push(serde_json::json!({
-            "object": "embedding",
-            "index": inputs.len() + n,
-            "embedding": embedding,
-        }));
-    }
-    watch.check()?;
-    let out = serde_json::json!({
-        "object": "list",
-        "model": model,
-        "data": data,
-    });
-    // print-ok: program OUTPUT — the JSON `infr embed` prints for scripts to pipe.
-    println!("{}", serde_json::to_string(&out)?);
-    Ok(())
 }
 
 /// Why an unforced reply ended. A stop sequence is `stop`; a reply that used its whole budget is
@@ -3801,7 +3340,7 @@ fn bench_mtp_tg(
     reps: usize,
     cfg: &Config,
 ) -> anyhow::Result<MtpBenchStats> {
-    let head = infr_llama::mtp::load_mtp_head(model.weights(), model.config())?;
+    let head = infr_llama::mtp::load_mtp_head(model.gguf(), model.config())?;
     let want = (n_prompt + depth).max(1);
     let prompt = MTP_SENTENCE.repeat(want.div_ceil(10));
     let mut samples = Vec::with_capacity(reps.max(1));
@@ -5716,13 +5255,7 @@ fn cmd_serve(
     // the resolved config and divides it across the slots. One grammar, one meaning
     // (`infr_core::parse_size`, which is also what the `INFR_CTX` env layer parses).
     let is_dg = infr_llama::diffusion::is_diffusion_gemma(&gguf);
-    // An embedding model serves through the SERIALISED seam (`DenseSeamChat`), whose `embed`
-    // reaches the same batched forward on whichever backend it owns — the concurrent slot engine
-    // has no embeddings pass yet (`docs/plan/22-embedding-models.md` P3).
-    let is_embedding_model =
-        infr_llama::arch::arch_of(&gguf).as_deref() == Some(infr_llama::arch::GEMMA_EMBEDDING2);
-    let is_vulkan =
-        !is_dg && !is_embedding_model && matches!(selected_backend(cfg)?, Backend::Vulkan(_));
+    let is_vulkan = !is_dg && matches!(selected_backend(cfg)?, Backend::Vulkan(_));
 
     let cfg = &apply_model_sampling_defaults(cfg, specified, &gguf);
 
@@ -6520,7 +6053,7 @@ mod tests {
 
     // ── finding 3: local `.gguf` FILE vs HF ref classifier ──────────────────────────────────────
     #[test]
-    fn local_weights_require_an_existing_supported_file() {
+    fn is_local_gguf_requires_an_existing_gguf_file() {
         // Unique scratch dir (no tempfile dep); cleaned at the end.
         let dir = std::env::temp_dir().join(format!(
             "infr-cli-test-{}-{}",
@@ -6539,11 +6072,6 @@ mod tests {
         let gguf_up = dir.join("model.GGUF");
         std::fs::write(&gguf_up, b"x").unwrap();
         assert!(is_local_gguf(&gguf_up));
-        for filename in ["model.safetensors", "model.SAFETENSORS"] {
-            let path = dir.join(filename);
-            std::fs::write(&path, b"x").unwrap();
-            assert!(is_local_gguf(&path));
-        }
 
         // A directory (even named `*.gguf`) is NOT local → falls through to the HF ref path.
         let dir_gguf = dir.join("weights.gguf");
