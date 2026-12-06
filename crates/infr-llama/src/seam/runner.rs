@@ -1662,6 +1662,9 @@ pub(crate) fn generate_dense_backend_bound(
                 std::sync::Arc::new(SeamWeights {
                     wbufs,
                     wspecs,
+                    // EXL3's per-projection specs are collected on the fork's own load path; the
+                    // generic GGUF loader has no trellis projections, so this stays empty here.
+                    exl3_specs: std::collections::HashMap::new(),
                     rf_buf,
                     yff_buf,
                     layer_has_epb,
@@ -1686,6 +1689,12 @@ pub(crate) fn generate_dense_backend_bound(
         let logits_buf = be
             .alloc(c.vocab * 4, BufferUsage::Readback)
             .map_err(|e| anyhow!("{e}"))?;
+        // The session shares its KV buffers by `Arc`: a fork's mirror and the snapshot paths hold
+        // them beside the slot that owns the allocation.
+        let kbufs: Vec<std::sync::Arc<dyn Buffer>> =
+            kbufs.into_iter().map(std::sync::Arc::from).collect();
+        let vbufs: Vec<std::sync::Arc<dyn Buffer>> =
+            vbufs.into_iter().map(std::sync::Arc::from).collect();
         *state = Some(SeamKv {
             weights,
             stable: std::sync::Arc::clone(&stable),
@@ -1716,6 +1725,12 @@ pub(crate) fn generate_dense_backend_bound(
             sc_temp_inv_buf: None,
             mtp_delta_ckpt: None,
             moe_promotion: crate::seam::MoePromotion::load(be, ec),
+            // The fork's paged KV pool, recurrent resume points and store-backed window are built
+            // by the paging path (`crate::seam::session_pages`); a session that does not page
+            // starts linear, with no snapshots and no mirror.
+            paged: None,
+            recurrent_snaps: Vec::new(),
+            mirror: None,
         });
     }
     let SeamKv {
@@ -1747,6 +1762,11 @@ pub(crate) fn generate_dense_backend_bound(
         sc_temp_inv_buf,
         mtp_delta_ckpt,
         delta_snapshot_refused,
+        // Not read on this path: the paged pool, the recurrent resume points and the store-backed
+        // window are built by the paging paths, which this one does not take.
+        paged: _,
+        recurrent_snaps: _,
+        mirror: _,
         // The env-derived local `kv_ring` above is this same value on every call (stable env),
         // so the struct field is only read by fork/seed (which have no backend caps at hand).
         kv_ring: _,
@@ -1761,6 +1781,7 @@ pub(crate) fn generate_dense_backend_bound(
     let SeamWeights {
         wbufs,
         wspecs,
+        exl3_specs: _,
         rf_buf,
         yff_buf,
         layer_has_epb,

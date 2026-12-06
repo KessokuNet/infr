@@ -3,6 +3,7 @@ use crate::{meta_f64, meta_u64, MoeConfig};
 use anyhow::{bail, Context, Result};
 use infr_core::loader::MetaValue;
 use infr_core::WeightSource;
+use infr_gguf::Gguf;
 
 /// llama4's attention chunk: the `n_swa` its rope layers attend within and the
 /// `n_attn_temp_floor_scale` of its NoPE temperature — both hardcoded in

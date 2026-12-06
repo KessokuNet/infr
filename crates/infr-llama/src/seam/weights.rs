@@ -321,6 +321,10 @@ pub(super) struct LayerW {
 pub(crate) struct SessionStable {
     /// Per-layer presence of an explicit V projection (gemma4 full-attention layers omit it).
     pub(super) has_wv: Vec<bool>,
+    /// Per-layer presence of an explicit K projection (a gemma4 shared layer keeps only Q and V).
+    pub(super) has_wk: Vec<bool>,
+    /// Per-layer presence of the per-head QK norm (gemma4 shared layers carry no `k_norm`).
+    pub(super) has_k_norm: Vec<bool>,
     /// gemma4 per-layer output scalar (`layer_output_scale` / `enc_layer_output_scale`), dequanted.
     pub(super) out_scale: Vec<Option<f32>>,
     /// diffusion-gemma DECODER per-layer output scalar (`layer_output_scale`), dequanted.
