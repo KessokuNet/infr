@@ -52,6 +52,9 @@ struct DenseSpec {
     cache: OnceLock<std::result::Result<Vec<u8>, String>>,
 }
 
+// The fork's EXL3 source: its seam path (load + build) is not ported, so the parts that path
+// reaches are complete but unused in this build.
+#[allow(dead_code)]
 enum EmbeddingSpec {
     Packed {
         hf_prefix: String,
@@ -91,6 +94,7 @@ fn dense_size(shape: &[usize], width: usize) -> Result<usize> {
         .ok_or_else(|| anyhow!("exl3: tensor size overflows usize: {shape:?}"))
 }
 
+#[allow(dead_code)]
 impl Exl3Source {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let st = infr_safetensors::Safetensors::open(path)?;

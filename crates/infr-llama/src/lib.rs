@@ -52,10 +52,17 @@ pub use weights::{weight_footprint, WeightFootprint};
 /// depending on `infr-gguf` directly, and a watch is opened beside each model load.
 pub use infr_gguf::watch::WeightWatch;
 mod exl3_source;
+// The fork's own source formats (EXL3, qwen4-exp) and its multimodal plumbing: their seam paths
+// (load, build, the vision tower) are not ported onto upstream's seam yet, so the parts those
+// paths reach are complete but unused in this build.
+#[allow(dead_code)]
 pub mod media;
 pub mod mtp;
+#[allow(dead_code)]
 pub mod qwen4_exp;
+#[allow(dead_code)]
 mod qwen4_exp_cpu;
+#[allow(dead_code)]
 mod qwen4_exp_source;
 pub mod vision;
 pub(crate) use exl3_source::Exl3Source;

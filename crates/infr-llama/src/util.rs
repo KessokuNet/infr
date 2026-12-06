@@ -3,7 +3,6 @@
 use crate::*;
 use anyhow::{anyhow, Result};
 use infr_core::WeightSource;
-use infr_gguf::Gguf;
 use tokenizers::Tokenizer;
 
 /// Qwen2/Qwen3 pre-tokenizer regex (same string the HF `tokenizer.json` uses) — applied via a
@@ -147,14 +146,14 @@ mod per_layer_embd_tests {
             ..Config::default()
         };
         let full = per_layer_table_gguf(npl * n_layer, vocab);
-        let g = Gguf::open(full.path()).expect("open GGUF fixture");
+        let g = infr_gguf::Gguf::open(full.path()).expect("open GGUF fixture");
         let ple = build_per_layer_embd(&g, &cfg)
             .expect("a full table loads")
             .expect("gemma4 E2B has a per-layer table");
         assert_eq!(ple.tok_embd_row_bytes, npl * n_layer * 4);
 
         let short = per_layer_table_gguf(npl * n_layer, vocab - 1);
-        let g = Gguf::open(short.path()).expect("open GGUF fixture");
+        let g = infr_gguf::Gguf::open(short.path()).expect("open GGUF fixture");
         let Err(e) = build_per_layer_embd(&g, &cfg) else {
             panic!("a short per-layer table loaded");
         };

@@ -463,6 +463,7 @@ pub(crate) struct SeamKv {
 }
 /// Host memory one slot may spend on [`SeamKv::recurrent_snaps`]. The prefix store keeps its own
 /// copies under its tier sizes; this budget only covers the live slot's resume points.
+#[allow(dead_code)] // the resume path is built once the paged dispatch is ported
 pub(super) const RECURRENT_SNAP_CAP_BYTES: usize = 512 << 20;
 
 /// One host copy of every recurrent layer's state at token position `pos`.
@@ -476,6 +477,7 @@ pub(crate) struct RecurrentSnap {
 }
 
 /// The newest snapshot at or before `limit`, ignoring position 0 (a freshly reset state).
+#[allow(dead_code)] // the resume path is built once the paged dispatch is ported
 pub(super) fn snap_at_or_before(snaps: &[RecurrentSnap], limit: usize) -> Option<usize> {
     snaps
         .iter()
@@ -485,6 +487,7 @@ pub(super) fn snap_at_or_before(snaps: &[RecurrentSnap], limit: usize) -> Option
 }
 
 /// Copy every recurrent layer's live state to host RAM as a snapshot at `pos`.
+#[allow(dead_code)] // the resume path is built once the paged dispatch is ported
 pub(super) fn snapshot_recurrent(
     be: &dyn Backend,
     cfg: &Config,
@@ -526,6 +529,7 @@ pub(super) fn snapshot_recurrent(
 
 /// Upload the snapshot at `pos` over every recurrent layer's live state. Returns the position,
 /// or `None` when there is no snapshot there.
+#[allow(dead_code)] // the resume path is built once the paged dispatch is ported
 pub(super) fn restore_recurrent(
     be: &dyn Backend,
     snaps: &[RecurrentSnap],
@@ -693,6 +697,9 @@ pub(super) fn alloc_dsv4_comp_bufs(
 pub(crate) struct SeamWeights {
     pub(super) wbufs: Vec<Box<dyn Buffer>>,
     pub(super) wspecs: Vec<(DType, usize)>,
+    /// EXL3's per-projection specs: collected by the fork's load path, unread until the paged
+    /// dispatch and the EXL3-through-seam path are ported.
+    #[allow(dead_code)]
     pub(super) exl3_specs: std::collections::HashMap<usize, infr_core::Exl3Spec>,
     pub(super) rf_buf: Option<(Box<dyn Buffer>, usize)>,
     /// DeepSeek V2+ YaRN per-pair frequency divisors (`yarn_ff`), uploaded once like `rf_buf`.
@@ -974,6 +981,7 @@ impl SeamKv {
     }
 
     /// The (K, V) dtypes this slot's cache uses — what a session pool must be built with.
+    #[allow(dead_code)] // read by the paging path this build does not take
     pub(crate) fn kv_fmts(&self) -> (DType, DType) {
         (self.k_fmt, self.v_fmt)
     }
@@ -996,6 +1004,7 @@ impl SeamKv {
     /// Turn this slot's pooled layers into blocks of `pool`: move the rows it already holds into
     /// its block, point the layer buffers at the pool, and materialize the table. Linear layers
     /// keep their private buffers.
+    #[allow(dead_code)] // the paging path this build does not take
     pub(crate) fn attach_paged(
         &mut self,
         be: &dyn Backend,

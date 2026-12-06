@@ -1103,10 +1103,7 @@ fn metal_device_time_is_named_modes_not_a_level() {
 fn migrated_keys_are_exactly_the_landed_slices() {
     /// S2 — `infr-core`'s own knobs: the two `tier::EnvRows` tables, the six `budget` spill knobs,
     /// the pager ring, and the three `fusion` escape hatches.
-    const S2: &[&str] = &[
-        "INFR_NO_FUSE_ADD",
-        "INFR_PAGER_RING",
-    ];
+    const S2: &[&str] = &["INFR_NO_FUSE_ADD", "INFR_PAGER_RING"];
 
     /// S3 — `infr-cpu`: the `kernels.cpu` knobs plus the diagnostics its interpreter
     /// gates. (`kernels.cpu.reference` is on the same struct but has no env key — it was never a

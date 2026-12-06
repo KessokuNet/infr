@@ -407,7 +407,9 @@ impl ParallelSeam {
                 );
             }
         }
-        let paged_blocks = crate::seam::paged_pages_for(
+        // The paged pool is not built in this build (the paged dispatch is not ported), so the
+        // pool's page count is priced only to keep the fit math honest.
+        let _paged_blocks = crate::seam::paged_pages_for(
             n_slots,
             crate::seam::session_pages(cfg, ec, &caps, n_slots),
             &caps,

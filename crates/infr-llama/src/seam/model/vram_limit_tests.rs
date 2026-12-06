@@ -15,6 +15,7 @@ mod vram_settle;
 // Wrapped in its own `#[cfg(test)]` module, like every in-crate test, so the bare-print guard
 // (`infr-core/tests/no_bare_print.rs`) reads its per-run notices as test output.
 #[cfg(test)]
+#[allow(dead_code)] // the kv.overflow spill tests are gated until that surface is ported
 mod tests {
     use std::sync::Arc;
 
@@ -25,8 +26,8 @@ mod tests {
     use super::super::{open_backend, DenseVulkanSession, SeamModel};
     use super::vram_settle::settled_use;
     use crate::seam::{
-        dense_act_reserve_at, kv_bytes_estimate_fmt, kv_recurrent_alloc_bytes, kv_spill_reserve,
-        kv_spill_split, KvAlign, SeamKv, MIN_SESSION_CTX,
+        dense_act_reserve_at, kv_bytes_estimate_fmt, kv_recurrent_alloc_bytes, KvAlign, SeamKv,
+        MIN_SESSION_CTX,
     };
     use crate::EngineConfig;
     use infr_testkit::settle::SETTLE_SLACK;
@@ -1055,13 +1056,16 @@ mod tests {
 
     /// The prefill chunk the spill tests pin, so their prompts run several chunks on either device
     /// and the chunk cannot move between the runs one test compares.
+    #[allow(dead_code)] // the tests that pin these are gated with kv.overflow
     const SPILL_UBATCH: usize = 256;
 
     /// Words in the spill tests' prompt: more than two [`SPILL_UBATCH`] chunks of Qwen3-0.6B
     /// tokens and under [`MIN_SESSION_CTX`] with the decode, which the tests check.
+    #[allow(dead_code)] // the tests that pin these are gated with kv.overflow
     const SPILL_PROMPT_WORDS: usize = 640;
 
     /// Tokens the spill tests decode after the prompt.
+    #[allow(dead_code)] // the tests that pin these are gated with kv.overflow
     const SPILL_DECODE: usize = 8;
 
     /// [`limited_cfg_with`] under `kv.overflow` with the chunk pinned at [`SPILL_UBATCH`], and,
@@ -1082,6 +1086,7 @@ mod tests {
     }
 
     /// What one spilled run allocated, as the backend placed it.
+    #[allow(dead_code)] // built and read by the gated kv.overflow tests
     struct SpilledRun {
         ctx: usize,
         k_fmt: DType,
@@ -1274,6 +1279,7 @@ mod tests {
     /// minimum session context beside its weights under `cfg_at`'s configuration: where the
     /// auto-sized window has nothing usable to clamp to, and a spill at the minimum keeps part of
     /// it in device memory.
+    #[allow(dead_code)] // the gated kv.overflow tests
     fn half_minimum_room(
         path: &std::path::Path,
         reader: &infr_vulkan::VulkanBackend,
@@ -1426,6 +1432,7 @@ mod tests {
     }
 
     /// A change to a test's configuration.
+    #[allow(dead_code)] // the gated kv.overflow tests
     type ConfigEdit = Box<dyn Fn(&mut EngineConfig)>;
 
     /// Qwen3-0.6B's trained window under `cfg`'s device, generated straight through the runner for

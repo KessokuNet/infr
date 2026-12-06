@@ -640,6 +640,7 @@ fn qwen35_recurrent_block(il: usize, n_layer: usize, full_attn_interval: usize) 
     il < n_layer && full_attn_interval > 0 && !(il + 1).is_multiple_of(full_attn_interval)
 }
 
+#[allow(dead_code)] // the per-layer array path this fork added is not called by this tree
 fn qwen35_kv_heads(
     g: &dyn WeightSource,
     key: &str,

@@ -13,8 +13,8 @@ use super::{cpu_upload_bind, BindWeight, TokenEmbd};
 use crate::{Config, EngineConfig, PerLayerEmbd};
 use anyhow::{bail, Result as AResult};
 use infr_core::backend::Backend;
-use infr_gguf::Gguf;
 use infr_cpu::CpuBackend;
+use infr_gguf::Gguf;
 
 /// Embed `tokens` with the model's own pooling and normalization, on the CPU reference backend.
 ///

@@ -1411,13 +1411,12 @@ fn kv_overflow_enabled(cfg: &infr_core::config::Config) -> bool {
 
 /// The `[[kv.window]]` placement this session asked for, or `None` when the config leaves it at
 /// the default (one implicit `vram` window filling the device room the fit leaves).
-fn kv_spill_plan(
-    cfg: &infr_core::config::Config,
-) -> Result<Option<infr_core::config::WindowPlan>> {
+fn kv_spill_plan(cfg: &infr_core::config::Config) -> Result<Option<infr_core::config::WindowPlan>> {
     cfg.kv
         .layout()
         .map(|layout| {
-            Some(layout.placement()).filter(|plan| *plan != infr_core::config::WindowPlan::default())
+            Some(layout.placement())
+                .filter(|plan| *plan != infr_core::config::WindowPlan::default())
         })
         .map_err(|e| be(format!("kv window: {e}")))
 }

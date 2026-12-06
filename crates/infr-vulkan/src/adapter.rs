@@ -879,7 +879,7 @@ fn kq_warp_choice(
     } else if m == 1 {
         Some(KqFma::Decode)
     } else if mtp_verify && m <= MROW_BANDS[MROW16_BAND].max_m {
-        Some(KqFma::Verify)
+        Some(KqFma::MultiRow)
     } else {
         None
     }
@@ -7206,7 +7206,7 @@ fn quant_linear(
                 rec.linear_kq_warp(dt, wb, w_off, xb, None, y, in_f, out_f);
                 return Ok(());
             }
-            Some(KqFma::Verify) => {
+            Some(KqFma::MultiRow) => {
                 rec.linear_kq_warp_mrow(dt, wb, w_off, xb, y, m, in_f, out_f);
                 return Ok(());
             }
@@ -9835,7 +9835,7 @@ mod tests {
                             for m in 2..=max_verify + 2 {
                                 let verify =
                                     kq_warp_choice(true, nr, dt, m, in_f, w_off, true, breaches);
-                                let want = (takes && m <= max_verify).then_some(KqFma::Verify);
+                                let want = (takes && m <= max_verify).then_some(KqFma::MultiRow);
                                 assert_eq!(verify, want, "{what} m {m}");
                                 assert_eq!(
                                     kq_warp_choice(true, nr, dt, m, in_f, w_off, false, breaches),

@@ -59,17 +59,22 @@ impl Drop for MediaScope {
     }
 }
 
+// The fork's multimodal plumbing: the vision tower is not ported onto upstream's seam yet, so the
+// media scope and its row overrides are complete but unused in this build.
+#[allow(dead_code)]
 pub(crate) fn current_media() -> Option<Images> {
     MEDIA.with(|m| m.borrow().clone())
 }
 
 /// Embedding rows that replace the token embedding at given prompt positions.
+#[allow(dead_code)] // the vision/override path is not wired into this build yet
 pub(crate) struct EmbedOverride {
     pub(crate) n_embd: usize,
     /// `(first position, rows [len * n_embd])`, sorted by position, non-overlapping.
     pub(crate) spans: Vec<(usize, Arc<Vec<f32>>)>,
 }
 
+#[allow(dead_code)]
 impl EmbedOverride {
     fn span_len(&self, rows: &[f32]) -> usize {
         rows.len() / self.n_embd
@@ -98,6 +103,7 @@ pub(crate) struct OverrideScope {
     prev: Option<Arc<EmbedOverride>>,
 }
 
+#[allow(dead_code)]
 impl OverrideScope {
     pub(crate) fn enter(o: EmbedOverride) -> Self {
         let prev = OVERRIDE.with(|c| c.borrow_mut().replace(Arc::new(o)));
@@ -111,6 +117,7 @@ impl Drop for OverrideScope {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn current_override() -> Option<Arc<EmbedOverride>> {
     OVERRIDE.with(|c| c.borrow().clone())
 }

@@ -21,9 +21,15 @@ mod dsv4_emit;
 mod dsv4_plan;
 mod embed;
 mod kv_store;
+// The fork's KV paging and tier modules: their entry points are reached once the paged dispatch
+// is ported onto upstream's recorder, so their items are complete but unused in this build.
+#[allow(dead_code)]
 mod kv_tier;
+#[allow(dead_code)]
 mod mirror;
 pub mod model;
+// See the note on `kv_tier`: the page pool is built by the paging path this build does not take.
+#[allow(dead_code)]
 mod pool;
 mod routing;
 mod rows;
@@ -69,9 +75,7 @@ pub(crate) fn embed_metal(
 pub(crate) use kv_store::{capture_upto, prefix_store_for, store_key, BlockCache};
 pub(crate) use kv_tier::{KvStore, NoStore};
 pub(crate) use mirror::{attach as attach_mirror, LiveWindow};
-pub(crate) use pool::{
-    no_poolable_layer, paged_layer, retention_refusal, KvPool, PagedSlot, POOL_BLOCKS,
-};
+pub(crate) use pool::{no_poolable_layer, paged_layer, retention_refusal, KvPool, PagedSlot};
 
 pub use routing::Routing;
 pub(crate) use runner::generate_dense_backend;
@@ -7355,7 +7359,8 @@ impl WBytes {
 /// GPU binder may convert float weights to f16), so the graph declares the handle to match. The
 /// tensor NAME lets a binder place specific tensors differently (the Vulkan binder puts
 /// auto-fit-offloaded MoE expert banks in host-visible memory instead of VRAM).
-pub(crate) type BindWeight<'a> = dyn Fn(&str, WBytes, DType, usize) -> AResult<(Box<dyn Buffer>, DType)> + 'a;
+pub(crate) type BindWeight<'a> =
+    dyn Fn(&str, WBytes, DType, usize) -> AResult<(Box<dyn Buffer>, DType)> + 'a;
 
 /// Persistent per-session seam state: the uploaded weights, the KV cache (sized to `max_ctx`
 /// once), the per-step IO buffers, and the token ids currently MATERIALIZED in the cache. A caller
@@ -7641,6 +7646,7 @@ mod bda_cap_tests {
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // the kv.overflow spill tests inside are gated until that surface is ported
 mod seam_helper_tests {
     use super::{
         cpu_repack_reserve, Config, DType, EngineConfig, Gguf, PagedMoeLayer, PlacementPins,
