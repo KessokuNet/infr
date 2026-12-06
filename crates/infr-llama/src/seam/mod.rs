@@ -3809,7 +3809,10 @@ pub(crate) fn kv_spill_reserve_terms(
         activations: dense_act_reserve_at(cfg, ctx, ubatch),
         layer_major,
         driver: POST_KV_DEVICE_RESERVE,
-        margin: infr_core::budget::reserve_bytes(ec.kv.overflow_reserve_mb),
+        // No user margin: the fork's config replaced `kv.overflow_reserve_mb` with the window and
+        // pages sections, and its replacement states that the key never reached the VRAM guard's
+        // headroom, so the reserve carries no extra.
+        margin: 0,
     }
 }
 
