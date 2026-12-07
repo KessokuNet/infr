@@ -1363,6 +1363,12 @@ pub struct ModelCard {
     pub id: String,
     pub object: &'static str,
     pub owned_by: &'static str,
+    /// The context window this model is actually served at, in tokens: the slot's window after the
+    /// fit, not the model's trained maximum. `None` when the generator cannot say (a `--cpu` stub
+    /// or another host without a fixed window). OpenAI clients read `max_model_len`-style fields
+    /// to size their requests, and `context_length` is the name llama.cpp's server uses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2277,6 +2283,10 @@ async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
                 id: m.id.to_string(),
                 object: "model",
                 owned_by: "local",
+                context_length: m
+                    .engine
+                    .as_ref()
+                    .and_then(|g| g.status().ctx_per_slot.and_then(|n| u32::try_from(n).ok())),
             })
             .collect(),
     })
@@ -4175,6 +4185,7 @@ mod tests {
                 id: "my-model".into(),
                 object: "model",
                 owned_by: "local",
+                context_length: Some(16384),
             }],
         };
         let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
@@ -4182,6 +4193,22 @@ mod tests {
         assert_eq!(v["data"][0]["id"], "my-model");
         assert_eq!(v["data"][0]["object"], "model");
         assert_eq!(v["data"][0]["owned_by"], "local");
+        assert_eq!(
+            v["data"][0]["context_length"], 16384,
+            "the served window is what a client sizes its requests against"
+        );
+        // A generator that cannot name its window omits the field rather than sending null.
+        let resp = ModelsResponse {
+            object: "list",
+            data: vec![ModelCard {
+                id: "stub".into(),
+                object: "model",
+                owned_by: "local",
+                context_length: None,
+            }],
+        };
+        let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert!(v["data"][0].get("context_length").is_none());
     }
 
     // --- sampling param plumbing -------------------------------------------
