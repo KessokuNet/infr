@@ -4037,7 +4037,7 @@ pub(crate) fn refuse_unpriced_kv(
     };
     Err(anyhow!(
         "context {ctx} cannot be served even with its KV cache spilled to system RAM \
-         (INFR_KV_OVERFLOW): {:.2} GiB of its {k_fmt:?}/{v_fmt:?} cache does not fit the device \
+         ([[kv.window]] with `backend = \"host\"`): {:.2} GiB of its {k_fmt:?}/{v_fmt:?} cache does not fit the device \
          ({:.2} GiB does){beyond}, and of the {:.2} GiB the host reports it could commit, {:.2} \
          GiB is left for it after the {:.2} GiB the weights' host tier takes{priced_held} and the \
          {:.2} GiB kept for the rest of the machine. Ask for a smaller window (--ctx N / \
@@ -4315,7 +4315,7 @@ fn reclamp_ctx_with_host(
             if room < reserve {
                 return Err(anyhow!(
                     "context {ctx} cannot be served on this device even with its KV cache in \
-                     system RAM (INFR_KV_OVERFLOW): after its weights are resident the device \
+                     system RAM ([[kv.window]] with `backend = \"host\"`): after its weights are resident the device \
                      reports {:.2} GiB allocatable, and the run needs {:.2} GiB of it after the \
                      cache ({:.2} GiB of activations at a {ubatch}-row chunk, {:.2} GiB of \
                      layer-major prefill, {:.2} GiB held for the driver's own later allocations, \
@@ -4351,7 +4351,7 @@ fn reclamp_ctx_with_host(
                     .sum::<u64>(),
                 "ctx overflow (measured): only {fit} tokens fit the {:.2} GiB the device reports \
                  free after the weights; keeping a {ctx}-token context with {:.2} GiB of its KV \
-                 cache in VRAM and {:.2} GiB in system RAM (INFR_KV_OVERFLOW), read over PCIe, \
+                 cache in VRAM and {:.2} GiB in system RAM ([[kv.window]] with `backend = \"host\"`), read over PCIe, \
                  leaving {:.2} GiB free for the activations and the driver's own later \
                  allocations (a recurrent-state snapshot is priced last and placed when first \
                  taken, which can move it to system RAM)",
@@ -4379,9 +4379,10 @@ fn reclamp_ctx_with_host(
                  {:.2} GiB of activations at a {ubatch}-row chunk, and {:.2} GiB held for the \
                  driver's own later allocations), {:.2} GiB more than is left. What fits: {fit} \
                  tokens in {k_fmt:?}/{v_fmt:?}{}. Free device memory held by other applications, \
-                 ask for a smaller window (--ctx N / INFR_CTX=N), {}use INFR_KV_OVERFLOW=1 to \
-                 place the cache in system RAM, cap the expert cache (INFR_CACHE / \
-                 paging.cache), or use a smaller quant of the model.",
+                 ask for a smaller window (--ctx N / INFR_CTX=N), {}add a host window \
+                 ([[kv.window]] with `backend = \"host\"`) to place the cache in system RAM, \
+                 cap the expert cache (INFR_CACHE / paging.cache), or use a smaller quant of the \
+                 model.",
                 gib(room),
                 gib(need),
                 gib(kv),
@@ -4648,8 +4649,8 @@ pub(crate) fn dsv4_comp_allocs(
 
 /// The KV allocations of `sizes` the Vulkan VRAM guard will check, summed — `None` when nothing can
 /// be proven: no budget to compare against, or a configuration where the guard is not the last word
-/// (`spill`, `Backend::kv_spill_armed`: `INFR_KV_OVERFLOW` places what does not fit in system RAM;
-/// `INFR_NO_VRAM_GUARD` turns the guard off).
+/// (`spill`, `Backend::kv_spill_armed`: a `[[kv.window]]` host entry places what does not fit in
+/// system RAM; `INFR_NO_VRAM_GUARD` turns the guard off).
 ///
 /// A LOWER bound on what the guard will see, never an over-estimate: a sub-MiB request is skipped
 /// even though its aligned size may reach the guard, and the guard checks `requirements.size`,
@@ -5496,7 +5497,7 @@ pub(crate) fn vulkan_moe_binder<'a>(
                     return Err(anyhow!(
                         "context {want_ctx} cannot be served on this device: even with its whole \
                          KV cache ({:.2} GiB in {k:?}/{v:?}, each buffer priced by {price:?}) in \
-                         system RAM (INFR_KV_OVERFLOW), the activation reserve and the driver's \
+                         system RAM (a [[kv.window]] host entry), the activation reserve and the driver's \
                          own later allocations leave {:.2} GiB for streaming the {:.2} GiB of \
                          dense weights, below the streaming floor ({:.2} GiB) — use a smaller \
                          quant of the model, free device memory, or run on the CPU backend \
@@ -5511,8 +5512,9 @@ pub(crate) fn vulkan_moe_binder<'a>(
                     "context {want_ctx} does not fit this device: after its KV cache ({:.2} GB in \
                      {k:?}/{v:?}, each buffer priced by {price:?}) and the activation reserve, \
                      {:.2} GB is left for streaming the {:.2} GB of dense weights, below the \
-                     streaming floor ({:.2} GB) — reduce ctx (--ctx N / INFR_CTX=N), quantize the \
-                     cache (INFR_KV_TYPE_K/V=q8_0), or run on the CPU backend (INFR_DEV=cpu)",
+                     streaming floor ({:.2} GB) — add a host window ([[kv.window]] with \
+                     `backend = \"host\"`) to place the cache in system RAM, reduce ctx (--ctx N / \
+                     INFR_CTX=N), or run on the CPU backend (INFR_DEV=cpu)",
                     kv as f64 / 1e9,
                     budget as f64 / 1e9,
                     fp.total() as f64 / 1e9,
