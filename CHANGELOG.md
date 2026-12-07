@@ -653,6 +653,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Release binaries carry no debug info.** `[profile.release] debug` is `false`
+  rather than `"line-tables-only"`: the line tables cost ~170 MB of debug
+  sections in a 224 MB `infr` binary, and every parallel link held ~1.5 GB
+  resident, which is what made a release build need more memory than a
+  workstation with a browser on it has. Codegen is unchanged, so release numbers
+  and the bit-exact goldens are untouched. A sampled profile wants them back:
+  `cargo build --release --config 'profile.release.debug="line-tables-only"'`
+  (`docs/perf/playbook.md`).
+
 - **Optimized `FMT_IQ4XS` and `FMT_IQ4NL` in `native_mmv_mrow.comp` with an LDS
   codebook LUT and fused header loads**:
   - Staged the 16-entry `KV_IQ4NL` codebook once per workgroup into

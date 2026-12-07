@@ -139,8 +139,10 @@ opt-level = 3
 [profile.dev.package.half]
 opt-level = 3
 
-# Line tables (not full debug info) in release so sampling profilers (samply/perf — see
-# docs/perf/playbook.md) can attribute samples into inlined kernels. Debug info never affects codegen,
-# so release perf and the bit-exact goldens are unchanged; only the binary grows.
+# No debug info in release. Line tables were kept for sampling profilers (samply/perf — see
+# docs/perf/playbook.md), but they cost ~170 MB of debug sections in a 224 MB binary and push the
+# linker to ~1.5 GB of resident memory per parallel link, which is what makes a release build need
+# more memory than the box has. Profile a `--profile profiling` build (or a release with
+# `debug = "line-tables-only"` added back locally) when a sampled profile is wanted.
 [profile.release]
-debug = "line-tables-only"
+debug = false

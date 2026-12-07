@@ -418,9 +418,12 @@ reverted. A profile answers the same question per-function, per-line, with zero
 code changes, and keeps stack context the timers throw away.
 
 Tooling: [`samply`](https://github.com/mstange/samply) (`cargo install samply`),
-no root needed. `[profile.release] debug = "line-tables-only"` in the workspace
-`Cargo.toml` gives it symbols + line numbers; debug info never affects codegen,
-so release numbers and the bit-exact goldens are unchanged.
+no root needed. A release build carries no debug info, so a profile of it has
+symbols but no line numbers; build once with line tables when a sampled profile
+is what you are after — `cargo build --release --config 'profile.release.debug="line-tables-only"'`
+— which costs ~170 MB of debug sections and a ~1.5 GB linker peak, and nothing
+at run time (debug info never affects codegen, so release numbers and the
+bit-exact goldens are unchanged).
 
 ```bash
 # Interactive: records, then opens the Firefox Profiler UI (flame graph,
