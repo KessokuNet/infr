@@ -43,7 +43,7 @@ pub(crate) static SHADER_CLASSES: &[(&str, ShaderClass)] = &[
     ("attn_ktile", C1),
     ("attn_kv", C5b),
     ("attn_live", C3),
-    ("attn_nc_fa", C2),
+    ("attn_nc_fa", C5b),
     ("attn_decode_gqa", C1),
     ("attn_partial", C3),
     ("attn_partial_dsplit", C1),

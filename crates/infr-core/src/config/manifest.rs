@@ -389,11 +389,12 @@ pub const NOT_MIGRATED: &[(&str, &str)] = &[
 ///   left is `config::tests::removed_dp4a_kq_spellings_are_not_read`, which holds both unread. Do
 ///   not add either to `Config`.
 /// - `INFR_NO_I8CM_KQ`, `INFR_MMV_Q4K_META`, `INFR_GFX_QUEUE` — DEAD, never
-///   released: aliases of the Vulkan tuning parameters `gemm_i8cm_kq.enabled`,
-///   `mmv_mrow.q4k_packed_meta` and `queue.family`, removed with their `kernels.vulkan.*` keys
-///   (`i8cm_kq`, `mmv_q4k_meta`, `gfx_queue`). The only reference left is
-///   `config::tests::removed_unreleased_tuning_aliases_are_not_read`, which holds them unread. Do
-///   not add them to `Config`.
+///   released: aliases of the Vulkan tuning parameters `gemm_i8cm_kq.enabled` and
+///   `queue.family`, removed with their `kernels.vulkan.*` keys (`i8cm_kq`, `gfx_queue`).
+///   `INFR_MMV_Q4K_META` went the same way and its `kernels.vulkan.mmv_q4k_meta` key was later
+///   restored as the `INFR_NO_MMV_Q4K_META` switch, so only the positive spelling is dead. The
+///   only reference left is `config::tests::removed_unreleased_tuning_aliases_are_not_read`,
+///   which holds them unread. Do not add them to `Config`.
 /// - `INFR_MMV_MW_WARPS` — DEAD, removed after v0.3.0: the alias of the Vulkan tuning parameter
 ///   `mmv_mw.warps` (itself removed since), removed with `kernels.vulkan.mmv_mw_warps`. The only
 ///   reference left is `config::tests::removed_mmv_mw_warps_spellings_are_not_read`, which holds

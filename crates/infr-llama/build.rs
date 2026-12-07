@@ -18,6 +18,7 @@ const REFERENCE_CRATES: &[&str] = &[
     "infr-core",
     "infr-cpu",
     "infr-gguf",
+    "infr-safetensors",
     "infr-llama",
     "infr-chat",
     "infr-plat",

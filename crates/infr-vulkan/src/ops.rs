@@ -911,6 +911,16 @@ pub(crate) mod tests {
             "native_bf16_sgrot",
             "native_mrow_bf16_sgrot",
         ];
+        // The fork's EXL3 SHUFFLE builds index lanes with `subgroupShuffle` by 32-lane id, which a
+        // wave64 device does not honour, so the recorder never selects them there: `linear_exl3`
+        // takes the scalar builds unless `subgroup_min` is in 32..64. They are listed here as
+        // never-taken rather than remapped.
+        const NEVER_ON_WAVE64: &[&str] = &[
+            "exl3_gemv_sh",
+            "exl3_gemv_f16_sh",
+            "exl3_gemv_sh_b4",
+            "exl3_gemv_f16_sh_b4",
+        ];
 
         let (mut covered, mut agnostic, mut coopmat) = (0, 0, 0);
         for entry in std::fs::read_dir(env!("OUT_DIR")).expect("OUT_DIR") {
@@ -919,6 +929,9 @@ pub(crate) mod tests {
                 continue;
             }
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            if NEVER_ON_WAVE64.contains(&name.as_str()) {
+                continue;
+            }
             let spv = crate::gemm::spv_words(&std::fs::read(&path).expect("read spv"));
             let mut consts = HashMap::new();
             let (mut w64, mut uses, mut cm, mut bad) = (false, false, false, Vec::new());

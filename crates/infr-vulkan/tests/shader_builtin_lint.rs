@@ -71,6 +71,10 @@ const ALLOWED: &[(&str, &str, &str, usize)] = &[
     ("attn_combine.comp", "main", "exp", 1),
     ("attn_decode.comp", "main", "exp", 1),
     ("attn_decode.comp", "main", "sqrt", 1),
+    // The fork's GQA-batched decode pass 1: its softmax and dot still call the loose built-ins.
+    ("attn_decode_gqa.comp", "main", "exp", 1),
+    ("attn_decode_gqa.comp", "main", "fma", 2),
+    ("attn_decode_gqa.comp", "main", "sqrt", 1),
     ("attn_flash.comp", "main", "sqrt", 1),
     ("attn_flash_own.comp", "main", "sqrt", 1),
     ("attn_flash_partial.comp", "main", "sqrt", 1),

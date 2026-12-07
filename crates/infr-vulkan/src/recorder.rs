@@ -6217,6 +6217,7 @@ impl<'a> Recorder<'a> {
             prefix,
         ]);
         self.sync(&[Self::vk_of(suh).buffer], &[], false);
+        self.math(Math::F32);
         self.dispatch_wide(
             kin,
             &[Self::vkb(x), Self::vkb(xh)],
@@ -6255,6 +6256,7 @@ impl<'a> Recorder<'a> {
             spec.codebook as u32,
         ]);
         self.sync(&[Self::vk_of(trellis).buffer], &[], false);
+        self.math(Math::F32);
         self.dispatch_wide(
             dot,
             &[Self::vkb(xh), Self::vkb(z)],
@@ -6277,6 +6279,7 @@ impl<'a> Recorder<'a> {
             prefix,
         ]);
         self.sync(&[Self::vk_of(svh).buffer], &[], false);
+        self.math(Math::F32);
         self.dispatch_wide(
             kout,
             &[Self::vkb(z), Self::vkb(y)],

@@ -1141,6 +1141,7 @@ fn migrated_keys_are_exactly_the_landed_slices() {
         "INFR_EXPERT_PARALLEL",
         "INFR_KV_SLOTS",
         "INFR_KV_PAGED",
+        "INFR_KV_Q8",
         "INFR_KV_TYPE_K",
         "INFR_KV_TYPE_V",
         "INFR_MTP",
@@ -1498,14 +1499,9 @@ fn removed_dp4a_kq_spellings_are_not_read() {
 #[test]
 fn removed_unreleased_tuning_aliases_are_not_read() {
     assert_not_read(
-        &[
-            ("INFR_NO_I8CM_KQ", "1"),
-            ("INFR_MMV_Q4K_META", "1"),
-            ("INFR_GFX_QUEUE", "1"),
-        ],
+        &[("INFR_NO_I8CM_KQ", "1"), ("INFR_GFX_QUEUE", "1")],
         &[
             ("kernels.vulkan.i8cm_kq", "false"),
-            ("kernels.vulkan.mmv_q4k_meta", "true"),
             ("kernels.vulkan.gfx_queue", "true"),
         ],
     );
