@@ -14,7 +14,9 @@ use tokenizers::Tokenizer;
 mod bench;
 pub use bench::{BenchWorkload, BENCH_TEXT_BUILTIN};
 
-/// Accumulated negative log-likelihoods from [`SeamModel::perplexity`].
+/// Accumulated negative log-likelihoods from a perplexity run (`infr perplexity`): the CPU
+/// reference accumulates them; the seam's own `perplexity` entry point is the fork's and lives
+/// behind the harness that drives it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PplReport {
     pub nll_sum: f64,
