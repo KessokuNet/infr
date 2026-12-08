@@ -197,6 +197,14 @@ curl -s localhost:8080/v1/chat/completions -d '{
 [`docs/server.md`](docs/server.md); the `[serve]` keys are in
 [`docs/config.md`](docs/config.md).
 
+The thinking switches are `reasoning_effort`
+(`none` / `minimal` / `low` / `medium` / `high`), `chat_template_kwargs`
+(`{"enable_thinking": bool}`), and `think` (`true`/`false` or a level). Above
+`none` each level is a token budget the engine enforces: it counts the think
+block's tokens and forces the template's own close when they run out, so `low`
+really is shorter than `high`. `think_max_tokens` overrides the number for one
+request; with thinking off there is no block and no budget.
+
 ## Performance
 
 Measured against llama.cpp on an **AMD Radeon RX 7900 XTX** (RDNA3, 24 GB) on
