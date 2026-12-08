@@ -41,6 +41,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Idle exit and systemd socket activation for `infr serve`.**
+  `serve.idle_timeout_secs` / `INFR_SERVE_IDLE_SECS` exits the server cleanly
+  after that many seconds with no request in flight (`0`, the default, never
+  exits), and an inherited systemd listener (`LISTEN_FDS`, TCP or Unix) is
+  served instead of binding `--addr`, so the next connection starts the process
+  again. `pkg/systemd/infr@.service` / `infr@.socket` and `docs/systemd.md`
+  describe the contract.
 - **Known-defects list and staleness enforcement for the shadow GPU tolerance
   gate (plan 23 S8):**
   - `infr_llama::tolerance::known_defects` (`KnownDefect`, `KNOWN_DEFECTS`,
