@@ -22,7 +22,7 @@ mod tool_schemas;
 mod tools;
 
 pub use logprob::{TokenLogprob, TokenLogprobAlt};
-pub use stream::{prompt_prefills_think, ChatStream, Delta};
+pub use stream::{prompt_prefills_think, think_markers, ChatStream, Delta, ThinkMarkers};
 pub use template::{
     render_chat_jinja, render_chat_oai, render_chat_oai_thinking, render_chat_user,
     render_template, thinking_enabled, TemplateError,

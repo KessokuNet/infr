@@ -218,6 +218,14 @@ part too) or `null`; an `image_url`, `input_audio` or `file` part, any other
 part type, and a `content` that is a number, a boolean or an object answer `400`
 naming `messages` and saying the input is not supported yet.
 
+The thinking switches are `reasoning_effort`
+(`none` / `minimal` / `low` / `medium` / `high`), `chat_template_kwargs`
+(`{"enable_thinking": bool}`), and `think` (`true`/`false` or a level). Above
+`none` each level is a token budget the engine enforces: it counts the think
+block's tokens and forces the template's own close when they run out, so `low`
+really is shorter than `high`. `think_max_tokens` overrides the number for one
+request; with thinking off there is no block and no budget.
+
 A message that contains the text of a control token (`<|im_start|>`,
 `<|eot_id|>`, …) is tokenized as that token, not as plain text: the rendered
 chat prompt is encoded with special-token parsing on, as llama.cpp's server

@@ -13,7 +13,7 @@ use crate::tool_schemas::{ParamTypes, ToolSchemas};
 // ---------------------------------------------------------------------------
 
 /// The marker that begins the final-answer channel.
-const FINAL_MARK: &str = "<channel|>";
+pub(crate) const FINAL_MARK: &str = "<channel|>";
 
 /// All marker substrings that should be stripped when cleaning channel text.
 const MARKERS: &[&str] = &[
@@ -877,7 +877,7 @@ pub(crate) fn parse_bare_json_call(text: &str, tools: &ToolSchemas) -> Option<To
 use crate::stream::think_gate::{leading_think, LeadingThink};
 
 const THINK_OPEN: &str = "<think>";
-const THINK_CLOSE: &str = "</think>";
+pub(crate) const THINK_CLOSE: &str = "</think>";
 
 /// Format-aware reasoning split: channel-marker output (E2B/gpt-oss `<|channel>thought…<channel|>`)
 /// goes through [`split_channels`], everything else through [`split_think`]. THE one entry point
