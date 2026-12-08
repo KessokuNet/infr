@@ -41,6 +41,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Per-request thinking switch.** `/v1/chat/completions` accepts
+  `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`),
+  `chat_template_kwargs.enable_thinking`, `think` and `think_max_tokens`. The
+  levels resolve to the `sampling.think_budget_*` table (512/2048/8192, `0`
+  disables a level; `think_budget_tokens` overrides all three), and the decode
+  loop enforces the budget by emitting the template's own think-block close at
+  the limit instead of sampling. `infr run` renders with the request's switch
+  too.
 - **Idle exit and systemd socket activation for `infr serve`.**
   `serve.idle_timeout_secs` / `INFR_SERVE_IDLE_SECS` exits the server cleanly
   after that many seconds with no request in flight (`0`, the default, never

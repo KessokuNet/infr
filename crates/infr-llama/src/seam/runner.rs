@@ -2197,6 +2197,12 @@ pub(crate) fn generate_dense_backend_bound(
         p.seed_prompt(prompt);
     }
     let penalize = penalties.is_some();
+    // The request's reasoning budget, advanced with every id the loop emits. It is what turns the
+    // chained decode off below: a chain hands the host no point at which to take an id away from the
+    // model.
+    let mut think = req
+        .and_then(|r| r.sampling().think.as_ref())
+        .map(crate::sampling::ThinkBlock::tracker);
     // `infr bench`'s llama-bench workload: the ids each decode step feeds, in place of the
     // sampled ones (`RequestCtx::with_decode_feed`). A grammar forces the tokens it emits, which a
     // feed would override, so the two are never combined.
@@ -6876,6 +6882,9 @@ pub(crate) fn generate_dense_backend_bound(
         && ipl_buf.is_none()
         // A chain feeds each step the id the device sampled; a decode feed replaces that id.
         && decode_feed.is_none()
+        // A reasoning budget has to inspect every id to know when the block has ended, and a
+        // chain hands the host no such point.
+        && req.is_none_or(|r| r.sampling().think.is_none())
         && ec.kernels.vulkan.gpu_pos;
     // A recurrent model (qwen35, LFM3): a chain runs every one of its steps on the device, so a turn
     // that stops partway leaves the recurrent state past what `cached` will record. Snapshot it
@@ -7267,22 +7276,32 @@ pub(crate) fn generate_dense_backend_bound(
                     break;
                 }
             } else {
-                let next = if gpu_argmax || gpu_sample {
-                    // Device-side sampling (Op::Argmax / Op::Sample): read back the 4-byte id.
-                    let mut idb = [0u8; 4];
-                    be.download(id_out, &mut idb).map_err(|e| anyhow!("{e}"))?;
-                    u32::from_le_bytes(idb)
-                } else {
-                    // Serve-only: logit_bias and repetition penalties patch the row in place (no-op
-                    // allocation-wise — `penalties` is `None` on every other path, so this is one
-                    // branch per token).
-                    if let Some(p) = penalties.as_ref() {
-                        p.apply(&mut logits);
+                let forced = think.as_mut().and_then(|t| t.forced());
+                let next = match forced {
+                    // The reasoning budget decided this id: written without sampling, so it spends
+                    // no RNG draw. A logprobs request still reports it below, from the same row.
+                    Some(id) => id,
+                    None if gpu_argmax || gpu_sample => {
+                        // Device-side sampling (Op::Argmax / Op::Sample): read back the 4-byte id.
+                        let mut idb = [0u8; 4];
+                        be.download(id_out, &mut idb).map_err(|e| anyhow!("{e}"))?;
+                        u32::from_le_bytes(idb)
                     }
-                    crate::sampling::sample_logits(&logits, sampler, &mut rng)
+                    None => {
+                        // Serve-only: logit_bias and repetition penalties patch the row in place
+                        // (no-op allocation-wise — `penalties` is `None` on every other path, so
+                        // this is one branch per token).
+                        if let Some(p) = penalties.as_ref() {
+                            p.apply(&mut logits);
+                        }
+                        crate::sampling::sample_logits(&logits, sampler, &mut rng)
+                    }
                 };
                 if let Some(p) = penalties.as_mut() {
                     p.observe(next);
+                }
+                if let Some(t) = think.as_mut() {
+                    t.observe(next);
                 }
                 // A fed decode's length is the feed's, not the model's: its sampled ids are only
                 // read, never fed, so an EOS among them ends nothing.

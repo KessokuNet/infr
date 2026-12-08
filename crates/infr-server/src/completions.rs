@@ -120,6 +120,10 @@ impl CompletionRequest {
             logprobs,
             top_logprobs,
             stream_options: None,
+            reasoning_effort: None,
+            chat_template_kwargs: None,
+            think: None,
+            think_max_tokens: None,
             response_format: None,
         }
     }
