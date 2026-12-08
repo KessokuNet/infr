@@ -1,0 +1,114 @@
+# Re-landing the fork's features
+
+The fork's `main` carries features upstream does not have. While
+`reconcile/20261208` re-expresses them on `kryptic/main`, this file is the list of
+record: one bullet per feature, and a greppable marker for every feature that is
+actually on the branch. `main` stays untouched until the reconcile branch is
+green.
+
+The 2026-11-17 sync (`092c6ff2`) had made `main` byte-identical to
+`kryptic-sh/infr`, which dropped every fork-only feature from the tree. They live
+in `backup/pre-upstream-merge-1117` (`ae92380b`) and the fork's branches. To see
+what is still missing, compare patches:
+
+    git cherry HEAD backup/pre-upstream-merge-1117
+
+A `+` line is a commit whose patch is not in `HEAD` by patch id. Resolutions
+that differ from the original commit also show as `+`, so check the subject
+before re-applying one.
+
+## Server — re-landed on `reconcile/20261208` (2026-12-08)
+
+- **Idle exit and systemd socket activation** — `serve.idle_timeout_secs` /
+  `INFR_SERVE_IDLE_SECS` ends the process cleanly after a quiet interval, and
+  `serve_state` imports the one systemd TCP or Unix listener from `LISTEN_FDS`
+  instead of binding `--addr`. **Dropped by `a590feb6` on 2026-12-06** ("port
+  the fork's surface onto upstream's rewritten vulkan and server"), which removed
+  `mod idle`, the activity middleware, `server_shutdown` and the `ReqCtx` lease
+  from `lib.rs`, leaving `idle.rs`, `idle_tests.rs` and `uds_tests.rs` dead files.
+  Re-landed on upstream's router/serve loop; the two test modules are back in the
+  build.
+  <!-- wired: sym:INFR_SERVE_IDLE_SECS sym:serve.idle_timeout_secs file:pkg/systemd/infr@.socket file:pkg/systemd/infr@.service test:listener_exits_on_idle_and_closes_unused_keepalive test:systemd_socket_activation_serves_and_exits -->
+- **Per-request thinking switch** — `reasoning_effort`
+  (`none`/`minimal`/`low`/`medium`/`high`), `chat_template_kwargs`
+  (`enable_thinking`), `think` and `think_max_tokens`. The effort levels resolve
+  to the `sampling.think_budget_*` table, and the decode loop enforces the
+  budget with `ThinkBlock`/`ThinkTracker`: at the limit it emits the template's
+  own close sequence instead of sampling.
+  <!-- wired: sym:reasoning_effort sym:think_max_tokens sym:ThinkBlock test:thinking_switch_parses_every_spelling test:the_effort_levels_reach_the_generator_as_different_budgets test:budget_forces_the_close_after_exactly_the_allowed_tokens -->
+- **`/v1/completions` with request-level `logit_bias`** — already upstream
+  at the cut; kept here as a marker so a later merge cannot drop it silently.
+  <!-- wired: sym:logit_bias test:returns_a_text_completion test:a_token_array_prompt_says_token_arrays_are_unsupported -->
+- **Body limit sized for inline images** — `serve.max_body_bytes` /
+  `INFR_SERVE_MAX_BODY_BYTES`; already upstream at the cut.
+  <!-- wired: sym:max_body_bytes test:the_body_limit_is_configurable -->
+- **`§auth` on the headers** — the bearer check is a `require_auth` layer, so an
+  unauthenticated request is refused before its body is buffered; already
+  upstream at the cut.
+  <!-- wired: sym:require_auth test:the_bearer_check_does_not_wait_for_the_body -->
+
+## Still on `main`, waiting for its reconcile slice
+
+Once re-expressed on upstream's code (against `SeamModel` over
+`Box<dyn WeightSource>`, the `Linear`/`Op` enums, `Recorder` kernel tables and
+the BDA-only KV stores):
+
+- **EXL3** — the scalar trellis oracle, `DType::I16` + `infr-safetensors`,
+  `Exl3Source` behind `WeightSource`, the native compressed projection paths
+  (`Op::LinearExl3`), Qwen2/Qwen3.5/Qwen4-Exp/Gemma4 loaders, and the
+  `exl3_*` shaders with the fp16 decode GEMV.
+- **Vulkan** — `linear_f32_mo` + `float_gemv_bw`, `native_gemv_kq_fma` decode
+  and its multi-row verify twin, wave64-native `SG=64` subgroup decode GEMV,
+  the fp32 K-quant prefill GEMM (`NcGemm::KqFma`, split-K included),
+  `weights_as_ssbo`, the spv-hoard build cache, the `bw_scan` bandwidth test,
+  Chrome-trace timeline, GQA decode pass 1, KV paged reads (`kv.store_mb`),
+  forward paged attention in the seam (`kv.paged`: `KvPool`/`PagedSlot`, a
+  pool at the first fork or at boot, page-mapped caches in every graph).
+- **Models** — Gemma 4 MTP draft, Gemma 4 text + row embeddings, Gemma 4
+  vision (`serve.mmproj`, `serve.image_max_tokens`), Qwen4 reference path,
+  Seed-Coder pre-tokenizer.
+- **CLI / docs** — `infr perplexity`, `infr ls` / `infr rm`, copyable quant
+  tags, `docs/legacy-gpus.md`, the README fork section, `justfile`.
+
+## Skipped as superseded by upstream
+
+- `feat(vulkan): split the first forward on slow discrete GPUs` — upstream has
+  its own decode/prefill submit caps and `EarlySubmit`.
+- `refactor(vulkan): generic kq_fma names` / `style: cargo fmt the wave64-native
+  SG64 twin generation` / `fix(core): keep the norm's input unchanged...` —
+  the latter targets the rmsnorm fusion pattern upstream removed.
+- `feat(llama): support per-layer-missing attn_k/attn_k_norm`,
+  `fix(llama): don't hard-error on missing attn_k for KV-owning layers` —
+  upstream loads `attn_k` behind `has_wk[l]`.
+- `feat(vulkan): fp32 Q4_0 prefill GEMM` — upstream's `quant_linear` covers it.
+
+## Not re-landed
+
+See `docs/backlog.md` (B-RELAND) for what each one needs:
+
+- the store kernels' params-based row base (`p_rb`).
+- split-K prefill attention (`22a2c948`), small-turn attention + K-quant
+  linears (`05eb5b55`), mmv OUTS4 K-tail (`eea45032`), compare benchmark
+  overrides (`c79c4034`), fused RmsNorm consumers (the `plan_rmsnorm_linear`
+  planner no longer exists in core).
+
+## Landed in this pass but not yet exercised on hardware
+
+The GCN tiers (`kq_fma_gemv`, `wave64_native`) build and pass the host-side
+tests; they still need the RX 580 run that `docs/legacy-gpus.md` documents.
+
+## Feature markers
+
+`scripts/check-fork-markers.sh` runs in CI. It reads every `wired:` comment
+above and fails when:
+
+- a `sym:` does not appear, as a fixed string, anywhere under `crates/` or
+  `pkg/`;
+- a `file:` does not exist;
+- a `test:` function (`fn NAME(`) does not exist under `crates/`.
+
+A marker is proof that the feature is wired, not merely that a file survived: a
+symbol in a file upstream owns is exactly how idle exit disappeared, so the
+`test:` beside it is the real check. Add markers when a feature is re-landed,
+and only then. A doc claim CI does not check is the failure this section exists
+to prevent.

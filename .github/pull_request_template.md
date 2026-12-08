@@ -40,6 +40,7 @@ after it: an unticked box means work still owed.
 - [ ] Every site with the same defect is fixed, and shared code is reused
       instead of copied
 - [ ] Comments say why; measurements are here and in the changelog, not in code
+- [ ] Merging upstream: no fork feature or test was dropped silently — or they are listed above
 - [ ] No new dependency without an agreed issue, and it is an optional feature
 - [ ] New model work goes through the seam (CPU, Vulkan and Metal)
 - [ ] `cargo fmt --all -- --check`,

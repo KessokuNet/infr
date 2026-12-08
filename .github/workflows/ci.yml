@@ -52,6 +52,13 @@ jobs:
       - run: rustup update --no-self-update stable
       - run: cargo fmt --all -- --check
 
+  fork-markers:
+    name: fork feature markers
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/check-fork-markers.sh
+
   clippy:
     name: cargo clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
