@@ -90,6 +90,15 @@ at that index. It holds:
   not fit; phase 4 (Metal) unbuilt; open items in `backlog.md` B35/B36.
 - [train.md](train.md) — LLM training support plan (not yet built).
 
+## Building
+
+- [spv-hoard.md](spv-hoard.md) — the build-time SPIR-V cache `infr-vulkan/build.rs`
+  compiles its ~950 shader variants through, now its own repository at
+  `git.cappuchino.xyz/KessokuNet/spv-hoard` with infr pinning a tag. Why it is out
+  of tree (a rebase dropped crate and call site twice), the local `[patch]` stanza
+  for hacking on both at once, how to cut a release, and what the git dependency
+  costs the crates.io publish job.
+
 ## Testing & CI
 
 - [synthetic-models.md](synthetic-models.md) — plan to give every architecture a
