@@ -68,6 +68,22 @@ on every command. Run GPU commands one at a time.
 - Wrap heavy runs in `gatr job` and timings in `gatr perf` (the global rules say
   how).
 
+## Merging upstream
+
+Upstream (`kryptic-sh/infr`) may rewrite a file rather than edit it. The fork's
+behaviour wins over upstream's shape: "take theirs and re-add what compiles" is
+not a resolution. If a fork behaviour cannot be re-expressed on upstream's code,
+stop and ask; do not substitute a plan for it.
+
+A test that fails after a merge is a finding, never an obstacle. Deleting,
+skipping or `#[ignore]`-ing a fork test to get a green build is forbidden: the
+failure goes in the pull request's description.
+
+Every fork feature dropped or changed in a merge is listed in the pull request by
+name, with the reason. `docs/plan/reland-fork-features.md` is the list of record;
+a merge that removes a feature updates it in the same commit, and the `wired:`
+markers it carries are checked by `scripts/check-fork-markers.sh` in CI.
+
 ## Branch and delivery
 
 - Keep all work on `main`.
