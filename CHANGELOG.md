@@ -105,6 +105,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Idle exit and systemd socket activation are back.** `serve.idle_timeout_secs`
+  / `INFR_SERVE_IDLE_SECS` exits `infr serve` cleanly after that many seconds
+  with no request in flight, and an inherited systemd listener (`LISTEN_FDS`,
+  TCP or Unix) is served instead of binding `--addr`, so the next connection
+  starts the process again. The 2026-12-06 upstream port (`a590feb6`) removed
+  the wiring and left `idle.rs`, `idle_tests.rs` and `uds_tests.rs` dead; all
+  three are back, with `pkg/systemd/infr@.service` / `infr@.socket` and
+  `docs/systemd.md` describing the contract.
 - **EXL3 models run on the CPU backend** (plan 31 S7c). An ExLlamaV3 directory
   no longer stops at load on the CPU backend: each EXL3 linear is dequantized
   once at load (`infr_gguf::exl3::dequant_exl3`) into a dense F16 weight, and a
