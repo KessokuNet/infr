@@ -398,7 +398,7 @@ impl VulkanBackend {
         n_buf: usize,
         push_size: u32,
     ) -> ComputeKernel {
-        self.kernel_inner(name, spv, n_buf, push_size, None)
+        self.kernel_inner(name, spv, n_buf, push_size, None, self.shared.wave64)
     }
 
     /// Like `kernel`, but pins the pipeline's subgroup size (coopmat needs wave32 on RDNA3).
@@ -418,7 +418,21 @@ impl VulkanBackend {
             n_buf,
             push_size,
             (sg_size > 0).then_some(sg_size),
+            self.shared.wave64,
         )
+    }
+
+    /// A `-DSG=64` build pinned to subgroup 64 without `wave64.glsl`'s 32-lane halves, so its
+    /// subgroup ops span the whole wave. Only valid where 64 can be pinned: the caller gates on
+    /// the backend's wave64 flag.
+    pub(crate) fn kernel_sg64_native(
+        &self,
+        name: &'static str,
+        spv: &[u32],
+        n_buf: usize,
+        push_size: u32,
+    ) -> ComputeKernel {
+        self.kernel_inner(name, spv, n_buf, push_size, Some(64), false)
     }
 
     /// Shared fetch-or-build for [`Self::kernel`]/[`Self::kernel_sg`]. The build runs UNDER the
@@ -438,6 +452,7 @@ impl VulkanBackend {
         n_buf: usize,
         push_size: u32,
         required_sg: Option<u32>,
+        wave64: bool,
     ) -> ComputeKernel {
         let mut map = self.shared.kernels.lock().unwrap();
         let cached = map.get(name).copied();
@@ -457,7 +472,7 @@ impl VulkanBackend {
                 self.shared
                     .rte_f16
                     .load(std::sync::atomic::Ordering::Relaxed),
-                self.shared.wave64,
+                wave64,
             ) {
                 Ok(k) => *map.entry(name).or_insert(k),
                 Err(e) => {

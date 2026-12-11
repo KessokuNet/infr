@@ -94,8 +94,11 @@ See `docs/backlog.md` (B-RELAND) for what each one needs:
 
 ## Landed in this pass but not yet exercised on hardware
 
-The GCN tiers (`kq_fma_gemv`, `wave64_native`) build and pass the host-side
-tests; they still need the RX 580 run that `docs/legacy-gpus.md` documents.
+- **Wave64-native subgroup GEMV** (`gemv_sg.wave64_native`, default off): the
+  `-DSG=64` Q6_K decode GEMV twins, re-expressed as a tuning parameter. Builds
+  and passes the host-side tests; the RX 580 parity and bandwidth run
+  (`wave64_sg64_parity.rs`) is still owed before the default can move.
+  <!-- wired: sym:gemv_sg.wave64_native sym:native_sg64_streamed_build_spv test:wave64_native_sg_gemv_matches_the_host_reference -->
 
 ## Feature markers
 
