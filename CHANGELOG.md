@@ -77,6 +77,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   or `org/repo:<file>` when a quant would resolve to a different cached file.
   `infr rm org/repo[:quant]` (alias `remove`) deletes one quant's links and the
   blobs nothing else references, or the whole repo directory.
+- **Span timeline as Chrome Trace JSON.** `prof.trace` / `INFR_PROF_TRACE`
+  names a file that a `--features profile` build writes at exit: one `"ph":"X"`
+  slice per instrumented span of 5 µs or more, on one track per thread, for
+  `ui.perfetto.dev`. A 1.5M-event ring drops the oldest half on overflow, so a
+  long run keeps its tail.
 - **Per-request thinking switch.** `/v1/chat/completions` accepts
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`),
   `chat_template_kwargs.enable_thinking`, `think` and `think_max_tokens`. The

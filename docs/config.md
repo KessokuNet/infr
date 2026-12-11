@@ -467,6 +467,7 @@ RAM: sharing memory across drivers is refused.
 | `stages`            | host-side stage timing: throughput, decode setup-vs-execute, prefill build/compile/execute, MTP verify, diffusion steps |
 | `vram`              | log live VRAM in use after the session init, and Vulkan memory checkpoints (below)                                      |
 | `out`               | ALSO write the exit report as JSON to this path                                                                         |
+| `trace`             | write the span timeline as Chrome Trace JSON to this path (host spans need a `--features profile` build)                |
 | `diffusion_trace`   | per-step schedule/entropy trace for diffusion models                                                                    |
 | `metal_device_time` | `off` / `flush` / `counters` — how Metal obtains per-op device time                                                     |
 | `metal_debug`       | extra Metal profiler output                                                                                             |

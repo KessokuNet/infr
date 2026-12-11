@@ -1471,6 +1471,7 @@ fn every_prof_knob_is_reachable_by_set() {
         "prof.vram=true",
         "prof.diffusion_trace=true",
         "prof.out=/tmp/p.json",
+        "prof.trace=/tmp/t.json",
         "prof.metal_device_time=counters",
         "prof.metal_debug=true",
     ])]);
@@ -1480,6 +1481,7 @@ fn every_prof_knob_is_reachable_by_set() {
     assert!(cfg.prof.vram);
     assert!(cfg.prof.diffusion_trace);
     assert_eq!(cfg.prof.out.as_deref(), Some(Path::new("/tmp/p.json")));
+    assert_eq!(cfg.prof.trace.as_deref(), Some(Path::new("/tmp/t.json")));
     assert_eq!(cfg.prof.metal_device_time, MetalDeviceTime::Counters);
     assert!(cfg.prof.metal_debug);
 }
@@ -1725,6 +1727,7 @@ fn migrated_keys_are_exactly_the_landed_slices() {
         "INFR_MAX_TOKENS_CAP",
         "INFR_NO_THINK",
         "INFR_PROF_OUT",
+        "INFR_PROF_TRACE",
         "INFR_REQUEST_TIMEOUT_SECS",
         "INFR_SERVE_STATS_SECS",
         "INFR_SERVE_IDLE_SECS",

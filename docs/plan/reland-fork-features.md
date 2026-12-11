@@ -102,6 +102,10 @@ Not carried, with the reason:
   wiring had been dropped on the fork's own `main` by `bceb2d33`; restored from
   `04343797` / `4ac946cb`.
   <!-- wired: sym:cmd_ls sym:cmd_rm sym:model_tag file:crates/infr-hub/src/manage.rs test:model_tags_resolve_to_the_listed_files test:remove_one_quant_keeps_the_others test:explicit_filename_prefers_the_full_path_over_a_basename_match -->
+- **Chrome-trace span timeline** — `prof.trace` / `INFR_PROF_TRACE`, recorded
+  by `infr-prof-rt`'s span guard and published from the CLI beside `prof.out`.
+  Re-expressed from `2a16ca43` on upstream's poison-tolerant reporter.
+  <!-- wired: sym:INFR_PROF_TRACE sym:set_trace_out file:crates/infr-prof-rt/src/timeline.rs test:the_timeline_is_chrome_trace_json_with_one_slice_per_span test:trim_keeps_the_tail -->
 
 ## Still on `main`, waiting for its reconcile slice
 
@@ -117,7 +121,7 @@ the BDA-only KV stores):
   and its multi-row verify twin, wave64-native `SG=64` subgroup decode GEMV,
   the fp32 K-quant prefill GEMM (`NcGemm::KqFma`, split-K included),
   `weights_as_ssbo`, the spv-hoard build cache, the `bw_scan` bandwidth test,
-  Chrome-trace timeline, GQA decode pass 1, KV paged reads (`kv.store_mb`),
+  GQA decode pass 1, KV paged reads (`kv.store_mb`),
   forward paged attention in the seam (`kv.paged`: `KvPool`/`PagedSlot`, a
   pool at the first fork or at boot, page-mapped caches in every graph).
 - **Models** — Gemma 4 MTP draft, Gemma 4 text + row embeddings, Gemma 4

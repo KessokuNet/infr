@@ -545,6 +545,10 @@ stages = false
 vram = false
 diffusion_trace = false
 # out = "/tmp/infr-profile.json"   # ALSO write the exit report as JSON
+# The span timeline as Chrome Trace JSON for ui.perfetto.dev: one slice per
+# instrumented span (>= 5 us) per thread. Host spans need a `--features profile`
+# build.
+# trace = "/tmp/infr-trace.json"
 # How Metal obtains per-op DEVICE time (it is never free there — its ops batch
 # into one command buffer). Named modes, not a level.
 # metal_device_time = "counters"   # off (default) | flush | counters

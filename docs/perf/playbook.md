@@ -198,7 +198,7 @@ the exit report says how many replayed forwards it is missing.
 
 Every `prof.*` knob is settable three ways — `INFR_PROF_*` in the environment,
 `--set prof.<name>=<value>` on any command, or a `[prof]` section in
-`infr.toml`. There are eight, all prefixed `INFR_PROF_`:
+`infr.toml`. There are nine, all prefixed `INFR_PROF_`:
 
 | knob                | what it does                                               |
 | ------------------- | ---------------------------------------------------------- |
@@ -207,6 +207,7 @@ Every `prof.*` knob is settable three ways — `INFR_PROF_*` in the environment,
 | `stages`            | host-side stage timing (see below)                         |
 | `vram`              | live VRAM in use after weight load                         |
 | `out`               | also write the exit report as JSON to this path            |
+| `trace`             | write the span timeline (Chrome Trace JSON) to this path   |
 | `diffusion_trace`   | per-step schedule/entropy trace for diffusion models       |
 | `metal_device_time` | `off`/`flush`/`counters` — how Metal gets device time      |
 | `metal_debug`       | extra Metal profiler output                                |
@@ -218,6 +219,20 @@ its pipeline ran. That used to be five separate knobs (`INFR_PROF`,
 `INFR_PROF_DEC`, `INFR_PROF_PF`, `INFR_MTP_TIME`, `INFR_DIFFUSION_TIME`), so
 "where does the wall time go" meant discovering four more switches after you
 found the first.
+
+`trace` is the sequence where every other knob is an aggregate: one `"ph":"X"`
+slice per instrumented span, on one track per thread, timestamped from the
+profiling epoch. `ui.perfetto.dev` (or `chrome://tracing`) then shows gaps,
+ordering and per-token shape, which a process-wide total cannot. Host spans
+exist only in a `--features profile` build, so a default build records nothing.
+Spans under 5 µs are skipped, and recording keeps a 1.5M-event ring that drops
+the oldest half on overflow, so a long `serve` keeps what you were looking at
+rather than the warmup:
+
+```bash
+cargo build --release -p infr-cli --features profile
+INFR_PROF_TRACE=/tmp/t.json ./target/release/infr bench "$M" -p 0 -n 32 -d 16 -r 1
+```
 
 Every backend prints the same table, tagged with its name, sorted by total time:
 

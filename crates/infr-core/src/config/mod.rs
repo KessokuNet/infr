@@ -739,6 +739,12 @@ cfg_struct! {
         /// `INFR_PROF_OUT`: write the exit report as JSON to this path, in addition to stderr.
         /// (The BUILD-time host instrumentation is the `profile` cargo feature, not config.)
         out: Option<PathBuf> = None,
+        /// `INFR_PROF_TRACE`: write the span TIMELINE as Chrome Trace Event JSON to this path —
+        /// one `"ph":"X"` slice per instrumented span on per-thread tracks, loadable in
+        /// `ui.perfetto.dev`. Where [`out`](Self::out) is a process-wide aggregate, this keeps the
+        /// sequence and the gaps. Host spans exist only in a `--features profile` build; an empty
+        /// path means off.
+        trace: Option<PathBuf> = None,
         /// `INFR_PROF_METAL_DEVICE_TIME`: how Metal obtains per-op DEVICE time. See
         /// [`MetalDeviceTime`].
         metal_device_time: MetalDeviceTime = MetalDeviceTime::Off,
