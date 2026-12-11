@@ -61,6 +61,18 @@
 - When the board's actionable items run out, have a reviewer read a part of the
   codebase no earlier pass covered and file what it finds as tasks.
 
+## Out-of-tree crates
+
+`spv-hoard` — the content-addressed `glslc` cache `infr-vulkan/build.rs` compiles
+every shader variant through — is not a workspace member. It lives at
+<https://git.cappuchino.xyz/KessokuNet/spv-hoard> and infr pins a tag, because an
+upstream rebase dropped the crate (and, once, its call site in `build.rs`) twice.
+Do not move it back under `crates/`. Hacking on both at once, the local `[patch]`
+stanza and the release steps are in [docs/spv-hoard.md](docs/spv-hoard.md). If a
+rebase leaves `crates/infr-vulkan/Cargo.toml` without the `spv-hoard` git
+dependency, or `build.rs` without a `spv_hoard::Cache`, that is the feature
+dying silently — restore both.
+
 ## Where findings go
 
 The tracker is Vikunja, project `Kessoku` → sub-project `infr` (id 7, instance

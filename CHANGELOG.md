@@ -1288,6 +1288,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The build-time SPIR-V cache is live again, and `spv-hoard` is no longer a
+  workspace member.** An upstream rebase dropped the `spv_hoard::Cache` call in
+  `crates/infr-vulkan/build.rs` while keeping the build-dependency line, so every
+  build-script rerun recompiled all ~950 shader variants and nothing read the
+  cache. `compile_parallel` routes through the cache again — a hit is copied out
+  of `<target>/shader-cache/v3`, a miss is compiled and published — and the crate
+  now lives at `git.cappuchino.xyz/KessokuNet/spv-hoard` (`v0.2.3`) as a tagged
+  git dependency, so a rebase conflicts on the manifest instead of deleting files
+  (`docs/spv-hoard.md`). The entry key is SHA-256 over the compiler's identity,
+  the flags and defines, the source and every file in `glslc -MD`'s dependency
+  list with its content hash: editing, deleting or making an include unreadable
+  is a miss, never a stale `.spv`. A cold build still compiles every variant;
+  after a shader is touched with no content change, the next build compiles none
+  (`SPV_HOARD_STATS=1` prints the counts).
 - **Vulkan `VK_KHR_shader_bfloat16` / `VK_EXT_shader_float8` device enablement
   and E4M3-only `coopmat_f8` selection (`infr-vulkan`)**: decoupled
   `VK_KHR_shader_bfloat16` and `VK_EXT_shader_float8` extension + feature-struct
