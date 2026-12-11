@@ -92,12 +92,16 @@ See `docs/backlog.md` (B-RELAND) for what each one needs:
   overrides (`c79c4034`), fused RmsNorm consumers (the `plan_rmsnorm_linear`
   planner no longer exists in core).
 
-## Landed in this pass but not yet exercised on hardware
+## Landed in the squashed re-land onto `kryptic/main` (2026-12-11)
 
 - **Wave64-native subgroup GEMV** (`gemv_sg.wave64_native`, default off): the
-  `-DSG=64` Q6_K decode GEMV twins, re-expressed as a tuning parameter. Builds
-  and passes the host-side tests; the RX 580 parity and bandwidth run
-  (`wave64_sg64_parity.rs`) is still owed before the default can move.
+  `-DSG=64` Q6_K decode GEMV twins, re-expressed as a tuning parameter.
+  Measured on the RX 580 (RADV POLARIS10) against Qwen3-4B `Q4_K_M` `tg128`, two
+  rounds: the twin takes its own kernel from 48-56 GB/s to 88-97 GB/s, but the
+  subgroup GEMV family loses to the fp32 `gemv.kq_fma` GEMV upstream picks on
+  that card (27.9-29.8 against 62.4-64.2 t/s at depth 0, 19.8-22.7 against
+  39.3-41.0 at 4096), so the default stays off and `kq_fma` supersedes it on
+  GCN. The build remains for a wave64 device where `kq_fma` is not the choice.
   <!-- wired: sym:gemv_sg.wave64_native sym:native_sg64_streamed_build_spv test:wave64_native_sg_gemv_matches_the_host_reference -->
 
 ## Feature markers

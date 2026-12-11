@@ -217,8 +217,16 @@ one full wave64 per workgroup with native subgroup ops, instead of the SG=32
 builds run as two 32-lane halves through `wave64.glsl`. Every other device
 ignores it. The two builds sum in a different order, so the output is not
 bit-identical; `tests/wave64_sg64_parity.rs` holds both to a host f64 reference
-and has the bandwidth A/B (`wave64_sg64_bw`). It stays off until that A/B is
-recorded on GCN hardware.
+and has the bandwidth A/B (`wave64_sg64_bw`).
+
+Measured on an RX 580 (RADV POLARIS10), Qwen3-4B `Q4_K_M`, `tg128`, three reps
+per cell, two rounds: the twin nearly doubles its own kernel's bandwidth (88-97
+GB/s against 48-56 GB/s for the SG=32 build), but the subgroup GEMV family as a
+whole is beaten on this card by the fp32 `gemv.kq_fma` GEMV upstream selects
+there: 62.4-64.2 t/s at depth 0 against 27.9-29.8 for the native twin and
+26.6-27.6 for the emulated one, and 39.3-41.0 against 22.7 and 19.8-22.4 at
+depth 4096. The default stays `false`; the build remains for a wave64 device
+where `gemv.kq_fma` is not the choice.
 
 `mmv_mw.fuse_quant` (default `false`) has the one-row int8 decode GEMV quantize
 its activations inline (the `_fuseq` builds) instead of a separate `quant_q8`
