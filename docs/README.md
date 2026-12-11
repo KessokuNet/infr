@@ -76,6 +76,15 @@ the deeper reference.
 - [internals/infr-plat.md](internals/infr-plat.md): the platform seam, the one
   crate allowed to touch the operating system directly.
 
+## Building
+
+- [spv-hoard.md](spv-hoard.md): the build-time SPIR-V cache
+  `infr-vulkan/build.rs` compiles its shader variants through, its own
+  repository at `git.cappuchino.xyz/KessokuNet/spv-hoard` with infr pinning a
+  tag. Why it is out of tree, the local `[patch]` stanza for hacking on both at
+  once, how to cut a release, and what the git dependency costs the crates.io
+  publish job.
+
 ## Plans and backlog
 
 - [plan/00-index.md](plan/00-index.md): the phase plans, one file per phase,

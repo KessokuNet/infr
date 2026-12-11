@@ -5021,6 +5021,9 @@ The build runs the glslc on PATH, else the Vulkan SDK's ($VULKAN_SDK/Bin, or bin
 enum GlslcError {
     /// The process could not be started at all.
     Spawn(std::io::Error),
+    /// The cache could not key this job: one of its inputs is unreadable, or the
+    /// compiler left no dependency file. The message says which.
+    Cache(String),
     /// It ran and exited unsuccessfully, printing `stderr`.
     Failed {
         status: std::process::ExitStatus,
@@ -5045,8 +5048,17 @@ fn compile_shaders(glslc: &Path, out: &str, builds: &[Build]) -> Result<(), Stri
             "canary build `{name}` is not in the build list; update CANARIES"
         );
     }
-    compile_parallel(glslc, out, &canaries)?;
-    compile_parallel(glslc, out, &rest)
+    // Every variant is content-addressed: an unchanged shader and define set reuses the SPIR-V a
+    // previous build produced, so a one-shader edit no longer recompiles the whole set. The cache
+    // lives in `<target>/shader-cache/v3`, shared by every profile and by every crate that builds
+    // with it; deleting it is always safe. One cache for the whole build script, so its stats are
+    // the run's, not one line per thread pool.
+    let cache = spv_hoard::Cache::new(glslc, spv_hoard::default_cache_dir(Path::new(out)))
+        .map_err(|e| format!("cannot run {}: {e}\n{GLSLC_HELP}", glslc_display(glslc)))?
+        .flags(GLSLC_FLAGS.map(String::from))
+        .include(out);
+    compile_parallel(&cache, glslc, out, &canaries)?;
+    compile_parallel(&cache, glslc, out, &rest)
 }
 
 /// Compile `builds`, spread over the build script's job allowance (`NUM_JOBS`, which cargo sets
@@ -5058,7 +5070,12 @@ fn compile_shaders(glslc: &Path, out: &str, builds: &[Build]) -> Result<(), Stri
 /// the outputs back in list order, so completion order is irrelevant. The first failure wins:
 /// workers start no new compile once one has failed, and failures already in flight are only
 /// counted, so the build stops with one message rather than one per worker.
-fn compile_parallel(glslc: &Path, out: &str, builds: &[&Build]) -> Result<(), String> {
+fn compile_parallel(
+    cache: &spv_hoard::Cache,
+    glslc: &Path,
+    out: &str,
+    builds: &[&Build],
+) -> Result<(), String> {
     let jobs = std::env::var("NUM_JOBS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
@@ -5078,18 +5095,20 @@ fn compile_parallel(glslc: &Path, out: &str, builds: &[&Build]) -> Result<(), St
                         break;
                     };
                     let src = format!("shaders/{src_stem}.comp");
-                    let run = Command::new(glslc)
-                        .args(glslc_args(out, src_stem, defines))
-                        .arg("-o")
-                        .arg(format!("{out}/{dst_stem}.spv"))
-                        .output();
-                    let err = match run {
-                        Ok(o) if o.status.success() => continue,
-                        Ok(o) => GlslcError::Failed {
-                            status: o.status,
-                            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-                        },
-                        Err(e) => GlslcError::Spawn(e),
+                    let job = spv_hoard::Job {
+                        src: PathBuf::from(&src),
+                        defines: defines.clone(),
+                        out: PathBuf::from(format!("{out}/{dst_stem}.spv")),
+                    };
+                    let err = match cache.compile(&job) {
+                        Ok(_) => continue,
+                        Err(spv_hoard::Error::Glslc { status, stderr, .. }) => {
+                            GlslcError::Failed { status, stderr }
+                        }
+                        Err(spv_hoard::Error::Io(e)) => GlslcError::Spawn(e),
+                        // The cache refused an input it has to hash (an unreadable source or include),
+                        // or glslc left no dependency file: the message already names the file.
+                        Err(other) => GlslcError::Cache(other.to_string()),
                     };
                     failed.store(true, Ordering::Relaxed);
                     let mut first = first.lock().unwrap_or_else(|e| e.into_inner());
@@ -5126,6 +5145,7 @@ fn glslc_failure(glslc: &Path, what: &str, err: GlslcError) -> String {
     let shown = glslc_display(glslc);
     let (status, stderr) = match err {
         GlslcError::Spawn(e) => return format!("cannot run {shown}: {e}\n{GLSLC_HELP}"),
+        GlslcError::Cache(message) => return message,
         GlslcError::Failed { status, stderr } => (status, stderr),
     };
     let version = Command::new(glslc)
