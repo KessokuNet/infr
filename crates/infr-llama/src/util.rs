@@ -85,11 +85,16 @@ pub(crate) fn build_per_layer_embd(g: &Gguf, cfg: &Config) -> Result<Option<PerL
     if cfg.n_embd_per_layer == 0 {
         return Ok(None);
     }
-    let te = g
+    // Projection-only per-layer inputs (embeddinggemma-2) carry no token table: the per-layer
+    // vector is `per_layer_model_proj` alone, so there is nothing to gather per token and the
+    // caller's PLE prologue skips the combine.
+    let Some(te) = g
         .tensors()
         .iter()
         .find(|t| t.name == "per_layer_token_embd.weight")
-        .ok_or_else(|| anyhow!("per_layer_token_embd.weight not found"))?;
+    else {
+        return Ok(None);
+    };
     // Bytes per token row = total bytes / vocab (te shape is GGUF [npl*n_layer, vocab]).
     let [te_width, te_vocab] = te.shape.as_slice() else {
         anyhow::bail!(

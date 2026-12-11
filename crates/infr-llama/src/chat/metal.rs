@@ -78,7 +78,16 @@ impl ChatModel for MetalSeamChat {
         super::reset_session(&mut self.session);
     }
 
+    fn embed(&self, text: &str, dimensions: Option<usize>) -> Result<(Vec<f32>, usize)> {
+        self.model
+            .embed(text, dimensions, crate::EmbedBackend::Metal)
+    }
+
     fn warmup(&mut self) -> Result<()> {
+        // An embedding model has nothing to warm (and no decode path to warm it with).
+        if self.model.config().non_causal {
+            return Ok(());
+        }
         // The shared session warmup, UNWRAPPED — no `with_profiling_suppressed` here, unlike the
         // vulkan/diffusion paths. The Metal backend resolves `prof.ops` at CONSTRUCTION, which
         // happens inside this first generate, so wrapping the call would resolve `profiling: false`
@@ -97,6 +106,12 @@ impl ChatModel for MetalSeamChat {
         req: Option<&crate::sampling::RequestCtx>,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
+        if self.model.config().non_causal {
+            anyhow::bail!(
+                "this is an embedding model — it has no decode path; use `infr embed` or \
+                 POST /v1/embeddings"
+            );
+        }
         // MTP (INFR_MTP=1 on a qwen35 head-bearing GGUF): the draft-verify-catchup loop over the
         // Metal trunk + head, instead of the plain session decode. The committed stream is the
         // target's greedy stream (the same invariant Vulkan MTP holds), so the two are
@@ -199,6 +214,11 @@ impl ChatModel for SpecMetalChat {
     /// The draft/verify loop has no grammar path.
     fn supports_constraint(&self) -> bool {
         false
+    }
+
+    fn embed(&self, text: &str, dimensions: Option<usize>) -> Result<(Vec<f32>, usize)> {
+        self.target
+            .embed(text, dimensions, crate::EmbedBackend::Metal)
     }
 
     fn warmup(&mut self) -> Result<()> {

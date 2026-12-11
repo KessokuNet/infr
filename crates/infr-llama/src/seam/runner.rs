@@ -931,8 +931,15 @@ pub(crate) fn generate_dense_backend_bound(
     // Op::EmbedGather, table = per_layer_token_embd, scale = sqrt(npl)) — the last host-side
     // per-token gather. Costs the quantized table's on-disk size in VRAM (uploaded once);
     // unlocks the chained decode for E2B (its host ipl gather was the stale-rows blocker).
+    // The per-layer TOKEN table gemma4 E2B gathers from. EmbeddingGemma 2 has the same per-layer
+    // inputs (`n_embd_per_layer`) but no table: its per-layer input is the model-level projection
+    // alone, so every gather and upload below gates on the table, not on the width.
+    let ple_table = e2b
+        && g.tensors()
+            .iter()
+            .any(|t| t.name == "per_layer_token_embd.weight");
     let gpu_ple = gpu_embed
-        && e2b
+        && ple_table
         && (c.n_layer * npl).is_multiple_of(32)
         && g.tensors()
             .iter()
@@ -1875,7 +1882,7 @@ pub(crate) fn generate_dense_backend_bound(
         };
         // gemma4 E2B per-(token,layer) input vector `[n_layer*npl]`, recomputed + re-uploaded each step.
         // (Host path only — `gpu_ple` gathers it on-device from the resident table.)
-        let ipl_buf = if e2b && !gpu_ple {
+        let ipl_buf = if ple_table && !gpu_ple {
             Some(
                 be.alloc(c.n_layer * npl * 4, BufferUsage::Staging)
                     .map_err(|e| anyhow!("{e}"))?,
@@ -1885,7 +1892,7 @@ pub(crate) fn generate_dense_backend_bound(
         };
         // Its device buffer, where it has one, is priced in the activation reserve
         // (`dense_act_reserve_at`'s `logits_row_bytes` term).
-        let logits = super::logits::HostLogits::session_row(be, c.vocab * 4)?;
+        let logits = super::logits::HostLogits::session_row(be, c.head_rows() * 4)?;
         // `prof.vram`: the device once a fresh load's session init is done — its weights, KV
         // cache and step buffers allocated. Through a weight buffer, as the checkpoint above.
         if ec.prof.vram && prebound.is_none() {
@@ -2415,7 +2422,7 @@ pub(crate) fn generate_dense_backend_bound(
         // Internal filled by an Op::EmbedGather from the resident table — `pl_gathered` marks
         // that the driver must NOT bind it (DecodeHandles.pl_tok_in goes out as None).
         let pl_gathered = use_ids && gpu_ple;
-        let pl_tok_in = if e2b {
+        let pl_tok_in = if ple_table {
             Some(if pl_gathered {
                 g.internal(f32d(batch * c.n_layer * npl))
             } else {
@@ -2953,7 +2960,7 @@ pub(crate) fn generate_dense_backend_bound(
         // No logits Output is declared and the whole LM-head tail (output_norm RmsNorm over the
         // chunk, last-row Copy, vocab-wide Linear, Softcap, sampling ops) is skipped — the
         // graph's effect is purely its KV writes.
-        let logits = (logits_rows > 0).then(|| g.output(f32d(c.vocab * logits_rows)));
+        let logits = (logits_rows > 0).then(|| g.output(f32d(c.head_rows() * logits_rows)));
 
         // scratch (sized to the per-layer max × batch; ops reallocate dst, so these are upper bounds)
         let hn = g.internal(f32d(batch * ne));
@@ -3257,8 +3264,10 @@ pub(crate) fn generate_dense_backend_bound(
         // model_proj GEMV + RMSNorm + combine). `hidden` here is already the scaled token
         // embedding (`emb = token_embd[tok] * embed_scale`), so it IS the `emb` the host version
         // used to dot against `model_proj`.
-        let per_layer_inp =
-            if let (Some(mp_w), Some(pn_w), Some(pl_tok_in)) = (mp_w, pn_w, pl_tok_in) {
+        // EmbeddingGemma 2 ships no per-layer token table (`pl_tok_in` is `None`): its per-layer
+        // inputs are the projection alone, with no `(proj + emb)/√2` combine.
+        let per_layer_inp = match (mp_w, pn_w) {
+            (Some(mp_w), Some(pn_w)) => {
                 let nlnpl = c.n_layer * npl;
                 let acc = g.internal(f32d(batch * nlnpl));
                 g.push(Op::Linear {
@@ -3285,23 +3294,28 @@ pub(crate) fn generate_dense_backend_bound(
                     dim: npl as u32,
                     eps,
                 });
-                let ipl = g.internal(f32d(batch * nlnpl));
-                g.push(Op::Add {
-                    a: normed,
-                    b: pl_tok_in,
-                    dst: ipl,
-                    n: (batch * nlnpl) as u32,
-                });
-                g.push(Op::Scale {
-                    x: ipl,
-                    dst: ipl,
-                    s: 1.0 / 2f32.sqrt(),
-                    n: (batch * nlnpl) as u32,
-                });
-                Some(ipl)
-            } else {
-                None
-            };
+                match pl_tok_in {
+                    Some(pl_tok_in) => {
+                        let ipl = g.internal(f32d(batch * nlnpl));
+                        g.push(Op::Add {
+                            a: normed,
+                            b: pl_tok_in,
+                            dst: ipl,
+                            n: (batch * nlnpl) as u32,
+                        });
+                        g.push(Op::Scale {
+                            x: ipl,
+                            dst: ipl,
+                            s: 1.0 / 2f32.sqrt(),
+                            n: (batch * nlnpl) as u32,
+                        });
+                        Some(ipl)
+                    }
+                    None => Some(normed),
+                }
+            }
+            _ => None,
+        };
 
         // Phase-B perf: DiffusionGemma in-graph canvas embedding (ported from the reference's
         // `dg_canvas_embed` in diffusion-gemma.cpp — see docs/models/diffusion-gemma.md's Phase-B).
@@ -3488,6 +3502,17 @@ pub(crate) fn generate_dense_backend_bound(
                     0
                 };
                 AttnMask::Canvas { lo }
+            } else if c.non_causal {
+                // EmbeddingGemma 2 is bidirectional: a full-attention layer sees the whole prompt
+                // (`Canvas` with `lo = 0`), a sliding-window layer the SYMMETRIC window a
+                // non-causal model masks with, `|p0 - p1| <= n_swa / 2`.
+                if swa {
+                    AttnMask::Banded {
+                        half: c.swa_window / 2,
+                    }
+                } else {
+                    AttnMask::Canvas { lo: 0 }
+                }
             } else if swa {
                 AttnMask::SlidingWindow(c.swa_window)
             } else {
@@ -5489,7 +5514,7 @@ pub(crate) fn generate_dense_backend_bound(
                 dst: logits,
                 m: logits_rows as u32,
                 in_f: ne as u32,
-                out_f: c.vocab as u32,
+                out_f: c.head_rows() as u32,
                 w_off: 0,
             });
             if c.final_softcap > 0.0 {
@@ -5497,7 +5522,7 @@ pub(crate) fn generate_dense_backend_bound(
                     x: logits,
                     dst: logits,
                     cap: c.final_softcap,
-                    n: (c.vocab * logits_rows) as u32,
+                    n: (c.head_rows() * logits_rows) as u32,
                 });
             }
             // GPU-resident sampling: pick the token ON the device so only the 4-byte id crosses
@@ -5511,7 +5536,7 @@ pub(crate) fn generate_dense_backend_bound(
                 g.push(Op::Argmax {
                     x: logits,
                     dst: tid,
-                    n: c.vocab as u32,
+                    n: c.head_rows() as u32,
                     rows: logits_rows as u32,
                 });
                 (Some(tid), None)
@@ -5522,7 +5547,7 @@ pub(crate) fn generate_dense_backend_bound(
                     x: logits,
                     u: uin,
                     dst: tid,
-                    n: c.vocab as u32,
+                    n: c.head_rows() as u32,
                     top_k: sampler.top_k as u32,
                     temp: sampler.temp,
                     top_p: sampler.top_p,
@@ -6040,7 +6065,7 @@ pub(crate) fn generate_dense_backend_bound(
             .map_err(|e| anyhow!("{e}"))?;
         // Written directly: `m` is the whole history on a full reprefill, and no reserve prices a
         // device buffer that size. Bounded device-side staging is in the backlog.
-        let vf_logits = super::logits::HostLogits::direct(be, m * c.vocab * 4)?;
+        let vf_logits = super::logits::HostLogits::direct(be, m * c.head_rows() * 4)?;
         be.upload(vf_hidden_buf.as_ref(), bytemuck::cast_slice(&vf_hidden))
             .map_err(|e| anyhow!("{e}"))?;
         be.upload(vf_pos_buf.as_ref(), bytemuck::cast_slice(&vf_positions))
@@ -6079,7 +6104,10 @@ pub(crate) fn generate_dense_backend_bound(
             gpu_verify_ids,
             false,
             false,
-            true, // mtp_verify: this IS the speculative-VERIFY batched forward
+            // mtp_verify: this IS the speculative-VERIFY batched forward, except on a non-causal
+            // (embedding) model, whose batched pass is a plain prefill: the MTP-verify tier masks
+            // each row at its own causal end, the window a bidirectional pass must not have.
+            !c.non_causal,
             None, // span: the whole model in one graph
         );
         let vbuild_secs = t_vbuild0.elapsed().as_secs_f64();
@@ -6142,7 +6170,7 @@ pub(crate) fn generate_dense_backend_bound(
             be.download(ib.as_ref(), bytemuck::cast_slice_mut(out_ids))
                 .map_err(|e| anyhow!("{e}"))?;
         } else {
-            out_logits.resize(m * c.vocab, 0.0);
+            out_logits.resize(m * c.head_rows(), 0.0);
             vf_logits.read(be, out_logits)?;
         }
         if let (Some(out), Some(hb)) = (h_out.take(), &vf_h_buf) {
@@ -6247,7 +6275,7 @@ pub(crate) fn generate_dense_backend_bound(
     let embed_scale = if gemma { (ne as f32).sqrt() } else { 1.0 };
     let mut out = Vec::new();
     let mut cur = prompt.to_vec();
-    let mut logits = vec![0f32; c.vocab];
+    let mut logits = vec![0f32; c.head_rows()];
     // INFR_PROF_STAGES=1: report prompt-ingest + decode tok/s to stderr (CPU perf iteration).
     let prof = ec.prof.stages;
     let mut prompt_t = std::time::Duration::ZERO;
@@ -6654,7 +6682,7 @@ pub(crate) fn generate_dense_backend_bound(
                     let pf_logits = match pf_h.logits {
                         Some(lg) => Some((
                             lg,
-                            super::logits::HostLogits::direct(be, head_rows * c.vocab * 4)?,
+                            super::logits::HostLogits::direct(be, head_rows * c.head_rows() * 4)?,
                         )),
                         None => None,
                     };
@@ -6670,7 +6698,7 @@ pub(crate) fn generate_dense_backend_bound(
                     if let (Some(tap), Some((_, out))) = (prefill_logits.as_deref_mut(), &pf_logits)
                     {
                         let at = tap.logits.len();
-                        tap.logits.resize(at + head_rows * c.vocab, 0.0);
+                        tap.logits.resize(at + head_rows * c.head_rows(), 0.0);
                         out.read(be, &mut tap.logits[at..])?;
                         tap.positions
                             .extend(cstart + ch.m - head_rows..cstart + ch.m);

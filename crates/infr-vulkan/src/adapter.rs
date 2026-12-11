@@ -1251,6 +1251,9 @@ pub(crate) const ATTN_MAX_CHUNKS: usize = 1024;
 /// `ATTN_PARTIAL_MAX_CHUNK * ATTN_MAX_CHUNKS` keys fits neither cap and does not take the split-K
 /// kernel. `attn_partial_chunk_bound_matches_host` keeps the shader's copy in step.
 pub(crate) const ATTN_PARTIAL_MAX_CHUNK: usize = 1024;
+/// `AttnMask::Banded`'s marker in the `window` push constant's high bit: the low bits are the band
+/// half-width. Mirrors `BANDED_FLAG` in `attn_partial.comp`.
+const BANDED_WINDOW_FLAG: usize = 1 << 31;
 
 /// The rows-batched split-K tier (`attn_partial_mrows_c256`) stages its chunk scores in a shared
 /// array sized by its `-DSC_MAX` build define (`build.rs`): its fixed chunk, and its bound.
@@ -2911,6 +2914,13 @@ fn lower_op(
             // only coupled K==V==Q8 (or no Q8 at all).
             let k_q8 = matches!(graph.desc(*k_cache).dtype, infr_core::DType::Q8_0);
             let v_q8 = matches!(graph.desc(*v_cache).dtype, infr_core::DType::Q8_0);
+            // The embedding-model symmetric band rides `attn_partial`, the only tier with a per-row
+            // softmax range rather than a causal-only mask; its half-width travels in the high bits
+            // of the `window` push constant, and every flash/coopmat tier is excluded from it.
+            let banded = match mask {
+                AttnMask::Banded { half } => Some(*half),
+                _ => None,
+            };
             let kv_q8 = k_q8 && v_q8; // coupled (the Dynamic-branch kernels' q8 variant)
                                       // Planar Q8 scales region base = total cache elements (K and V caches share numel).
             let cap = graph.desc(*k_cache).numel();
@@ -2947,8 +2957,8 @@ fn lower_op(
                 }
                 let window = match mask {
                     AttnMask::SlidingWindow(w) => *w,
-                    // `check_attention` refused a canvas mask.
-                    AttnMask::Causal | AttnMask::Canvas { .. } => 0,
+                    // `check_attention` refused a bidirectional mask.
+                    AttnMask::Causal | AttnMask::Canvas { .. } | AttnMask::Banded { .. } => 0,
                 };
                 let sk = sinks.map(r).transpose()?;
                 let cb = c.bias.map(r).transpose()?;
@@ -3000,10 +3010,10 @@ fn lower_op(
                 let window = match mask {
                     AttnMask::Causal => 0,
                     AttnMask::SlidingWindow(w) => *w,
-                    AttnMask::Canvas { .. } => {
+                    AttnMask::Canvas { .. } | AttnMask::Banded { .. } => {
                         return Err(be(
-                            "vulkan adapter: Op::Attention with sinks/key_bias under \
-                             AttnMask::Canvas has no kernel — the scalar path carries no \
+                            "vulkan adapter: Op::Attention with sinks/key_bias under a \
+                             bidirectional mask has no kernel — the scalar path carries no \
                              bidirectional `lo`",
                         ));
                     }
@@ -3073,6 +3083,12 @@ fn lower_op(
                     // denoise is a rows=C static forward, never eligible for this path) — never
                     // actually reached with Canvas; 0 is an arbitrary but harmless placeholder.
                     AttnMask::Canvas { .. } => 0usize,
+                    AttnMask::Banded { .. } => {
+                        return Err(be(
+                            "vulkan adapter: AttnMask::Banded is a prefill-only mask — the decode \
+                             replay kernels carry no symmetric window",
+                        ));
+                    }
                 };
                 let def_scale = (*scale - 1.0 / (hd as f32).sqrt()).abs() < 1e-6;
                 let pscale = if def_scale { 0.0 } else { *scale };
@@ -3407,6 +3423,7 @@ fn lower_op(
                 };
                 let nonfa_ok = !flash_ok
                     && canvas_lo.is_none()
+                    && banded.is_none()
                     && rows >= 64
                     // attn_qk reads K tiles up to ceil(kv_len/256)*256 rows (masked in softmax) —
                     // a ring cache past its wrap has neither those rows nor a direct position →
@@ -3503,7 +3520,7 @@ fn lower_op(
                         hd,
                         kv_len,
                         be_.caps().f16_coopmat(),
-                        canvas_lo.is_some(),
+                        canvas_lo.is_some() || banded.is_some(),
                         k_q8_eff || v_q8_eff,
                         be_.cfg().kernels.vulkan.nc_fa,
                         be_.tuning(),
@@ -3531,7 +3548,7 @@ fn lower_op(
                     hd,
                     kv_len,
                     att_cap_rows,
-                    canvas_lo.is_some(),
+                    canvas_lo.is_some() || banded.is_some(),
                     k_q8_eff || v_q8_eff,
                     be_.tuning(),
                 );
@@ -3571,6 +3588,23 @@ fn lower_op(
                     AttnMask::SlidingWindow(w) => *w,
                     _ => 0,
                 };
+                // A banded row reaches FORWARD (`+half`), so a ring-wrapped SWA cache would have
+                // overwritten keys this pass still has to read: refuse instead of reading the
+                // wrong rows. The embedding pass is one batch, so the only way here is a prompt
+                // longer than the window's ring.
+                if banded.is_some() && kv_len > att_cap_rows {
+                    return Err(be(format!(
+                        "vulkan adapter: AttnMask::Banded needs {kv_len} KV rows (a symmetric band \
+                         reads forward), but the SWA ring cache holds {att_cap_rows} — shorten the \
+                         input or run it on the CPU backend"
+                    )));
+                }
+                if banded.is_some() && rows < 2 {
+                    return Err(be(
+                        "vulkan adapter: AttnMask::Banded needs a prefill batch (rows >= 2) — the \
+                         decode kernels carry no symmetric window",
+                    ));
+                }
                 let swa_base = if swa_window > 0 && !batched_attn && canvas_lo.is_none() {
                     (pos + 1).saturating_sub(swa_window)
                 } else {
@@ -3625,6 +3659,13 @@ fn lower_op(
                 // span span.div_ceil(1024) <= the branch value above, so `chunk` — and the recorded
                 // dispatch — is byte-identical. (The Dynamic path caps count the same way, ~2531.)
                 let chunk = split_k_chunk_count_cap(span, chunk);
+                // A banded mask may only use the split path, so the span has to be splittable:
+                // leave it above one chunk even at a handful of rows (n_chunks 1 is fine).
+                let chunk = if banded.is_some() {
+                    chunk.min(span.saturating_sub(1).max(1))
+                } else {
+                    chunk
+                };
                 // ...and the chunk SIZE: a span past both caps (more than a million keys) would
                 // need a chunk the partial kernel cannot stage, so it does not take split-K.
                 let chunk_max = if batched_attn {
@@ -3634,7 +3675,11 @@ fn lower_op(
                 };
                 // Canvas forces the split-K tier regardless of row count (see `canvas_lo` above) —
                 // `attn_partial` carries the fixed `lo` override this mask needs; flash/nonfa don't.
-                let split_ok = (rows < 64 || canvas_lo.is_some() || ring_past || cap_short)
+                let split_ok = (rows < 64
+                    || canvas_lo.is_some()
+                    || banded.is_some()
+                    || ring_past
+                    || cap_short)
                     && chunk <= chunk_max
                     && span > chunk
                     && hd % 4 == 0
@@ -3708,6 +3753,7 @@ fn lower_op(
                         AttnMask::Causal => 0,
                         AttnMask::SlidingWindow(w) => *w,
                         AttnMask::Canvas { .. } => unreachable!("nonfa_ok excludes Canvas"),
+                        AttnMask::Banded { .. } => unreachable!("nonfa_ok excludes Banded"),
                     };
                     let mpad = rows.div_ceil(64) * 64;
                     let kv_pad = kv_len.div_ceil(256) * 256;
@@ -3751,6 +3797,7 @@ fn lower_op(
                         AttnMask::Causal => 0,
                         AttnMask::SlidingWindow(w) => *w,
                         AttnMask::Canvas { .. } => unreachable!("nc_fa_ok excludes Canvas"),
+                        AttnMask::Banded { .. } => unreachable!("nc_fa_ok excludes Banded"),
                     };
                     let kcb = match &kc_key {
                         Some(k) => pool[k].as_ref(),
@@ -3783,6 +3830,8 @@ fn lower_op(
                         AttnMask::Causal => 0,
                         AttnMask::SlidingWindow(w) => *w,
                         AttnMask::Canvas { .. } => 0,
+                        // High bit = banded, low bits = `half` (attn_partial.comp's BANDED_FLAG).
+                        AttnMask::Banded { half } => *half | BANDED_WINDOW_FLAG,
                     };
                     let n_chunks = span.div_ceil(chunk);
                     // Scratch scales with rows (rows*nh partial planes); rows==1 keeps the old
@@ -3870,6 +3919,13 @@ fn lower_op(
                                 "vulkan adapter: AttnMask::Canvas requires the split-K attention \
                                  path (split_ok) — the scalar attn_kv fallback doesn't carry \
                                  a bidirectional `lo` override",
+                            ));
+                        }
+                        AttnMask::Banded { .. } => {
+                            return Err(be(
+                                "vulkan adapter: AttnMask::Banded requires the split-K attention \
+                                 path (split_ok) — the scalar attn_kv fallback carries no \
+                                 symmetric window",
                             ));
                         }
                     };
@@ -5280,6 +5336,12 @@ fn lower_op(
                 AttnMask::Causal => (0u32, 0u32, 0u32),
                 AttnMask::SlidingWindow(w) => (1u32, *w as u32, 0u32),
                 AttnMask::Canvas { lo } => (2u32, 0u32, *lo as u32),
+                AttnMask::Banded { .. } => {
+                    return Err(be(
+                        "vulkan adapter: Op::Mla with AttnMask::Banded — the MLA kernels carry no \
+                         symmetric-window mode",
+                    ));
+                }
             };
             let ff = freq_factors.map(r).transpose()?;
             let kbias = key_bias.map(r).transpose()?;

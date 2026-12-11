@@ -10,6 +10,7 @@
 //!   GET  /status                -> JSON: per-model backend, device, ctx, slots, memory (auth)
 //!   POST /v1/chat/completions   -> chat.completion | SSE chat.completion.chunk stream   (auth)
 //!   POST /v1/completions        -> text_completion | SSE text_completion stream (raw prompt, no template) (auth)
+//!   POST /v1/embeddings         -> { object: "list", data: [{ object, index, embedding }], usage } (auth)
 //!
 //! Two process-level limits bound a request: `serve.max_tokens_cap` (tokens per reply — see
 //! `clamp_max_tokens`) and `serve.request_timeout_secs` (per-request wall-clock deadline, covering
@@ -53,6 +54,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
 mod completions;
+mod embeddings;
 mod host;
 mod idle;
 mod logprobs;
@@ -213,6 +215,14 @@ pub trait ChatGenerator: Send + Sync {
     /// goes out before generation starts. It is read on the request path, so return a value
     /// computed once rather than counting the vocabulary each time.
     fn vocab_size(&self) -> usize;
+
+    /// Embed one text for `/v1/embeddings`: the pooled vector (already L2-normalized, and
+    /// truncated and renormalized to `dimensions` when given) and the input's token count for
+    /// `usage`. The default refuses: a decoder has no embedding head
+    /// (`docs/plan/37-embedding-models.md`).
+    fn embed(&self, _text: &str, _dimensions: Option<usize>) -> anyhow::Result<(Vec<f32>, usize)> {
+        anyhow::bail!("this model does not support embeddings")
+    }
 
     /// Ready a request before it waits for a slot, and before a stream's `200` goes out: render
     /// its prompt, count it, build whatever it needs to generate, and hand all of that back as a
@@ -2198,6 +2208,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/completions",
             post(completions::completions_handler)
+                .route_layer(middleware::from_fn_with_state(state.clone(), require_auth)),
+        )
+        .route(
+            "/v1/embeddings",
+            post(embeddings::embeddings_handler)
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_auth)),
         )
         .layer(middleware::from_fn_with_state(

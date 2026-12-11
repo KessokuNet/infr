@@ -305,6 +305,15 @@ answers `400` naming `prompt`. `suffix`, token-array prompts, `n` above 1 and
 route is always registered: no configuration key turns it off, and it sits
 behind the same API key, `Host` check and body limit as the chat route.
 
+`POST /v1/embeddings` serves an embedding model (EmbeddingGemma 2 so far, see
+[`docs/embeddings.md`](docs/embeddings.md)). It takes `input` as a string or an
+array of up to 256 strings, `dimensions` (a Matryoshka truncation, renormalized)
+and `encoding_format` (`float`, the default, or `base64`), and answers the
+OpenAI list shape with `usage`. Token-id arrays answer `400` naming `input`. A
+model without an embedding head fails the route, and an embedding model fails
+the chat and completion routes. It sits behind the same API key, `Host` check and body limit
+as the other routes.
+
 Set `serve.api_keys` (`INFR_API_KEYS`, comma-separated) to require
 `Authorization: Bearer <key>` with any one of the listed keys on every route but
 `/health`; unset or empty means no auth. `/health` has an empty body and needs

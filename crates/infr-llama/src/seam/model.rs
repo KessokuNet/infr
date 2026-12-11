@@ -13,6 +13,16 @@ use tokenizers::Tokenizer;
 mod bench;
 pub use bench::{BenchWorkload, BENCH_TEXT_BUILTIN};
 
+/// Which backend an embedding pass runs on (`docs/plan/37-embedding-models.md`): all of them reach
+/// the same batched all-rows forward, and the pooling stays on the host either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedBackend {
+    Cpu,
+    Vulkan,
+    /// macOS only; refuses elsewhere.
+    Metal,
+}
+
 /// The placement/dispatch choices a Vulkan bench run actually settled on — reported next to the
 /// throughput figure by [`SeamModel::bench_vulkan`]'s caller.
 ///
@@ -1648,6 +1658,78 @@ impl SeamModel {
         self.tokenizer
             .decode(ids, true)
             .map_err(|e| anyhow!("decode: {e}"))
+    }
+
+    /// Tokenize for an embedding pass: the model's BOS and EOS are part of the pooled rows, exactly
+    /// as the reference embedding tool's `common_tokenize(vocab, text, true, true)` does. Leaving
+    /// the EOS out moves the vector by about 0.1 cosine.
+    fn embedding_tokens(&self, text: &str) -> Result<Vec<u32>> {
+        let mut tokens = Vec::new();
+        tokens.extend(special_bos(&self.gguf)?);
+        tokens.extend(self.encode(text)?);
+        tokens.extend(special_eos(&self.gguf)?);
+        Ok(tokens)
+    }
+
+    /// Embed one text (`POST /v1/embeddings`, `infr embed`) on `backend`: one bidirectional
+    /// forward over the whole input and the model's own pooling (mean, then L2 normalize).
+    /// `dimensions` truncates the pooled vector (Matryoshka) and renormalizes. Returns the vector
+    /// and the number of tokens it was pooled over, for the server's `usage`. See
+    /// `docs/plan/37-embedding-models.md`.
+    pub fn embed(
+        &self,
+        text: &str,
+        dimensions: Option<usize>,
+        backend: EmbedBackend,
+    ) -> Result<(Vec<f32>, usize)> {
+        let tokens = self.embedding_tokens(text)?;
+        let vector = match backend {
+            EmbedBackend::Cpu => crate::seam::embed_cpu(
+                &self.gguf,
+                &self.cfg,
+                &self.ecfg,
+                self.embd(),
+                self.per_layer_embd(),
+                &tokens,
+                dimensions,
+            )?,
+            EmbedBackend::Vulkan => {
+                let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
+                    .map_err(|e| anyhow!("vulkan init: {e}"))?;
+                crate::seam::embed_vulkan(
+                    &vk,
+                    &self.gguf,
+                    &self.cfg,
+                    &self.ecfg,
+                    self.embd(),
+                    self.per_layer_embd(),
+                    &tokens,
+                    dimensions,
+                )?
+            }
+            EmbedBackend::Metal => {
+                #[cfg(target_os = "macos")]
+                {
+                    let mtl = infr_metal::MetalBackend::new_with(self.ecfg.clone())
+                        .map_err(|e| anyhow!("metal init: {e}"))?;
+                    crate::seam::embed_metal(
+                        &mtl,
+                        &self.gguf,
+                        &self.cfg,
+                        &self.ecfg,
+                        self.embd(),
+                        self.per_layer_embd(),
+                        &tokens,
+                        dimensions,
+                    )?
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    anyhow::bail!("embedding on Metal is macOS-only")
+                }
+            }
+        };
+        Ok((vector, tokens.len()))
     }
 
     /// DiffusionGemma Phase-1 validation: a causal prefill of `tokens` on the CPU reference
@@ -4242,4 +4324,28 @@ mod bench_placement_tests {
             "session.max_ctx must refresh to the allocated slot's max_ctx even on error"
         );
     }
+}
+
+/// The BOS a GGUF asks a generic (non-chat) tokenizer to add: `tokenizer.ggml.add_bos_token`,
+/// defaulting to true for the SentencePiece (`tokenizer.ggml.model == "llama"`) family, as the chat
+/// renderer decides it. `None` when the file has no BOS or does not add one.
+fn special_bos(g: &Gguf) -> Result<Option<u32>> {
+    use infr_core::WeightSource;
+    let add = match crate::meta_bool(g, "tokenizer.ggml.add_bos_token")? {
+        Some(b) => b,
+        None => crate::md_str(g.metadata(), "tokenizer.ggml.model")? == Some("llama"),
+    };
+    if !add {
+        return Ok(None);
+    }
+    crate::meta_u32(g, "tokenizer.ggml.bos_token_id")
+}
+
+/// The EOS half of [`special_bos`]: `tokenizer.ggml.add_eos_token`, defaulting to false (llama.cpp
+/// adds an EOS only when the file says so).
+fn special_eos(g: &Gguf) -> Result<Option<u32>> {
+    if crate::meta_bool(g, "tokenizer.ggml.add_eos_token")? != Some(true) {
+        return Ok(None);
+    }
+    crate::meta_u32(g, "tokenizer.ggml.eos_token_id")
 }

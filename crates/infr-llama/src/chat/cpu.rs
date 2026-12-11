@@ -39,6 +39,12 @@ impl ChatModel for CpuDenseChat {
         true
     }
 
+    fn embed(&self, text: &str, dimensions: Option<usize>) -> Result<(Vec<f32>, usize)> {
+        // The CPU reference forward even when `metal` drives generation: the embedding pass is one
+        // batched forward, and the Metal one belongs to `MetalSeamChat`.
+        self.model.embed(text, dimensions, crate::EmbedBackend::Cpu)
+    }
+
     fn generate(
         &mut self,
         prompt: &str,
@@ -46,6 +52,12 @@ impl ChatModel for CpuDenseChat {
         req: Option<&crate::sampling::RequestCtx>,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
+        if self.model.config().non_causal {
+            anyhow::bail!(
+                "this is an embedding model — it has no decode path; use `infr embed` or \
+                 POST /v1/embeddings"
+            );
+        }
         if self.metal {
             #[cfg(target_os = "macos")]
             return self

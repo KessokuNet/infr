@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking
 
+- **Embedding models:** `infr_core::graph::AttnMask` gains `Banded { half }`;
+  `infr_llama::Config` gains `pub n_embd_out: usize` and
+  `pub non_causal: bool`; `infr_llama::ChatModel` and
+  `infr_server::ChatGenerator` gain a defaulted `embed` method; and
+  `infr_llama::EmbedBackend` is new.
+
 - **Plan 23 S8 known-defects and device-fact fields on tolerance/seam structs:**
   `infr_llama::seam::ForcedLogits` gains `pub f16_coopmat: bool`,
   `pub device_arch: Option<&'static str>`, and
@@ -89,6 +95,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   slice per instrumented span of 5 µs or more, on one track per thread, for
   `ui.perfetto.dev`. A 1.5M-event ring drops the oldest half on overflow, so a
   long run keeps its tail.
+- **Text embeddings.** `infr embed <model> -p <text> [--dimensions N]` prints an
+  OpenAI-shaped JSON list, and `POST /v1/embeddings` serves the same (`input` as
+  a string or up to 256 strings, `dimensions`, `encoding_format`
+  `float`/`base64`, behind the API key). The first model is EmbeddingGemma 2
+  (`gemma-embedding2`): bidirectional attention with a symmetric sliding window
+  (`AttnMask::Banded`) on the CPU, Vulkan (`attn_partial`) and Metal, the
+  `embedding_length_out` projection as the head, mean pooling, L2 normalization
+  and Matryoshka truncation. Chat routes refuse an embedding model. See
+  `docs/embeddings.md` and plan 37.
+
 - **Per-request thinking switch.** `/v1/chat/completions` accepts
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`),
   `chat_template_kwargs.enable_thinking`, `think` and `think_max_tokens`. The
