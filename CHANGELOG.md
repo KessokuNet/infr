@@ -158,6 +158,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   content change, the next build compiles none (`SPV_HOARD_STATS=1` prints the
   counts). See `docs/spv-hoard.md`.
 
+### Fixed
+
+- **`tokenizer.ggml.pre = "seed-coder"` gets its own split.** Seed-Coder 8B and
+  Zeta 2/2.1 GGUFs fell through to the GPT-2 regex, which grouped digits in
+  threes and split a leading `_` from its word, so identifiers and numbers
+  tokenized to ids the model was never trained on. The pre-type now uses
+  llama.cpp's `SEED_CODER` regex (one digit at a time).
+
 ## [0.6.0] - 2026-12-11
 
 ### Breaking

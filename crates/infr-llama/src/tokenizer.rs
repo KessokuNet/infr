@@ -2,7 +2,7 @@
 //! picks between it and a `tokenizer.json` sidecar ([`load_tokenizer`]).
 use crate::{
     DEEPSEEK_CODER_PRE_RES, DEEPSEEK_LLM_PRE_RES, DEEPSEEK_V3_PRE_RES, LLAMA3_PRE_RE,
-    LLAMA4_PRE_RE, QWEN2_PRE_RE, QWEN35_PRE_RE, TEKKEN_PRE_RE,
+    LLAMA4_PRE_RE, QWEN2_PRE_RE, QWEN35_PRE_RE, SEED_CODER_PRE_RE, TEKKEN_PRE_RE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use infr_core::loader::{MetaValue, Metadata};
@@ -332,6 +332,8 @@ const BPE_PRE_TYPES: &[(&str, PreSplit, bool)] = &[
     ("hunyuan", PreSplit::One(QWEN2_PRE_RE), false),
     ("solar-open", PreSplit::One(QWEN2_PRE_RE), false),
     ("qwen35", PreSplit::One(QWEN35_PRE_RE), false),
+    // Seed-Coder 8B and Zeta 2/2.1: one digit at a time, and newlines never trail punctuation.
+    ("seed-coder", PreSplit::One(SEED_CODER_PRE_RE), false),
     ("qwen4", PreSplit::One(QWEN35_PRE_RE), true),
     // GPT-4o's regex (`LLAMA4_PRE_RE`) also serves `MINIMAX_M2`.
     ("llama4", PreSplit::One(LLAMA4_PRE_RE), false),
@@ -777,6 +779,32 @@ mod tokenizer_tests {
                 ),
             ],
         );
+    }
+
+    /// `seed-coder` chunks digits one at a time and keeps a leading `_` with the next word; the
+    /// GPT-2 fallback does neither, and every Seed-Coder/Zeta prompt tokenizes through this split.
+    #[test]
+    fn seed_coder_pre_split_boundaries_match_the_reference_regex() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "let x = 1234;",
+                &["let", " x", " =", " ", "1", "2", "3", "4", ";"],
+            ),
+            (
+                "fn foo_bar() -> u32 {",
+                &["fn", " foo", "_bar", "()", " ->", " u", "3", "2", " {"],
+            ),
+            ("100 000\n\n", &["1", "0", "0", " ", "0", "0", "0", "\n\n"]),
+            ("don't", &["don", "'t"]),
+            ("a  \u{00A0}. b", &["a", "  ", "\u{00A0}", ".", " b"]),
+        ];
+        for (text, want) in cases {
+            let got = pre_chunks(&[SEED_CODER_PRE_RE], text);
+            assert_eq!(
+                got, *want,
+                "seed-coder chunk boundaries moved for {text:?}\n  got  {got:?}\n  want {want:?}"
+            );
+        }
     }
 
     /// The SPM merge ranking, pinned in both halves and made NaN-proof.
@@ -1391,6 +1419,7 @@ mod tokenizer_tests {
                 &MERGED,
             ),
             (&["qwen35"], QWEN35, &SINGLES, &MERGED),
+            (&["seed-coder"], QWEN2, &SINGLES, &MERGED),
             (&["qwen4"], QWEN35, &SINGLES, &IGNORED),
             (&["tekken", "pixtral"], TEKKEN, &SINGLES, &IGNORED),
             (

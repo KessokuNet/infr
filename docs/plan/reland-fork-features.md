@@ -89,6 +89,12 @@ Not carried, with the reason:
   `moe_kv_estimate` and `paging.release_uploaded`.
 - **Plans 14, 16, 18, 19, 20** (paged boot, dynamic KV, tiers, KV anywhere, cold
   format): they plan the paging and window work above, so they wait for it.
+## Models and CLI — re-landed on `reland/models-cli` (2026-12-11)
+
+- **Seed-Coder pre-tokenizer** — `tokenizer.ggml.pre = "seed-coder"` (Seed-Coder
+  8B, Zeta 2/2.1) splits with llama.cpp's `SEED_CODER` regex instead of the
+  GPT-2 fallback. Re-expressed as a row of upstream's `BPE_PRE_TYPES` table.
+  <!-- wired: sym:SEED_CODER_PRE_RE sym:"seed-coder" test:seed_coder_pre_split_boundaries_match_the_reference_regex test:mapped_pre_types_split_like_the_reference -->
 
 ## Still on `main`, waiting for its reconcile slice
 
@@ -108,8 +114,7 @@ the BDA-only KV stores):
   forward paged attention in the seam (`kv.paged`: `KvPool`/`PagedSlot`, a
   pool at the first fork or at boot, page-mapped caches in every graph).
 - **Models** — Gemma 4 MTP draft, Gemma 4 text + row embeddings, Gemma 4
-  vision (`serve.mmproj`, `serve.image_max_tokens`), Qwen4 reference path,
-  Seed-Coder pre-tokenizer.
+  vision (`serve.mmproj`, `serve.image_max_tokens`), Qwen4 reference path.
 - **CLI / docs** — `infr perplexity`, `infr ls` / `infr rm`, copyable quant
   tags, `docs/legacy-gpus.md`, the README fork section, `justfile`.
 
