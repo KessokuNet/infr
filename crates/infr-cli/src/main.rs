@@ -448,6 +448,21 @@ enum Cmd {
         #[command(subcommand)]
         action: TuneCmd,
     },
+    /// Embed text with an embedding model (EmbeddingGemma 2): one mean-pooled, L2-normalized
+    /// vector per input, printed as OpenAI-shaped JSON. `--dev` picks the backend the batched
+    /// forward runs on (`docs/embeddings.md`).
+    Embed {
+        model: String,
+        /// Text to embed; repeat the flag for several inputs.
+        #[arg(short = 'p', long = "prompt", value_name = "TEXT", num_args = 1.., required = true)]
+        input: Vec<String>,
+        /// Truncate each vector to this many leading dimensions (Matryoshka) and renormalize.
+        #[arg(long)]
+        dimensions: Option<usize>,
+        /// Shared device/config flags (`--dev`, `-t`).
+        #[command(flatten)]
+        device: DeviceOpts,
+    },
     /// Interactive terminal chat (auto-pulls if missing).
     Run {
         model: String,
@@ -782,6 +797,7 @@ fn cli_flag_layer(cmd: &Cmd) -> anyhow::Result<PartialConfig> {
             device.overrides(&mut layer)?;
             sampling.overrides(&mut layer);
         }
+        Cmd::Embed { device, .. } => device.overrides(&mut layer)?,
         Cmd::Bench { device, .. } => {
             device.overrides(&mut layer)?;
             // Benchmarks decode a FIXED token count (llama-bench semantics): never stop at EOS — a
@@ -855,6 +871,12 @@ fn dispatch(
             parallel,
             ..
         } => cmd_serve(&model, &addr, parallel, cfg, specified),
+        Cmd::Embed {
+            model,
+            input,
+            dimensions,
+            ..
+        } => cmd_embed(&model, &input, dimensions, cfg),
         Cmd::Multi {
             models,
             addr,
@@ -1053,7 +1075,11 @@ fn wants_device_report(cfg: &Config, cmd: &Cmd) -> bool {
 /// is armed and its exit report still overwrites the last child's file (backlog B-PROF-SWEEP-OUT).
 fn runs_a_model(cmd: &Cmd) -> bool {
     match cmd {
-        Cmd::Run { .. } | Cmd::Serve { .. } | Cmd::Multi { .. } | Cmd::Bench { .. } => true,
+        Cmd::Run { .. }
+        | Cmd::Serve { .. }
+        | Cmd::Multi { .. }
+        | Cmd::Bench { .. }
+        | Cmd::Embed { .. } => true,
         Cmd::Tune { action } => match action {
             TuneCmd::Check { .. } => true,
             TuneCmd::Show { .. } | TuneCmd::List { .. } | TuneCmd::Audit => false,
@@ -1624,6 +1650,42 @@ fn build_chat_model(
             )))
         }
     }
+}
+
+/// `infr embed`: one mean-pooled, L2-normalized vector per input, as an OpenAI-shaped JSON list
+/// on stdout.
+fn cmd_embed(
+    model: &str,
+    inputs: &[String],
+    dimensions: Option<usize>,
+    cfg: &Arc<Config>,
+) -> anyhow::Result<()> {
+    let (gguf, tok) = resolve(model, cfg)?;
+    let watch = infr_llama::WeightWatch::open_model(&gguf)?;
+    let loaded = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg.clone())?;
+    let backend = match selected_backend(cfg)? {
+        Backend::Vulkan(_) => infr_llama::EmbedBackend::Vulkan,
+        Backend::Metal => infr_llama::EmbedBackend::Metal,
+        Backend::Cpu => infr_llama::EmbedBackend::Cpu,
+    };
+    let mut data = Vec::with_capacity(inputs.len());
+    for (index, text) in inputs.iter().enumerate() {
+        let (embedding, _tokens) = loaded.embed(text, dimensions, backend)?;
+        data.push(serde_json::json!({
+            "object": "embedding",
+            "index": index,
+            "embedding": embedding,
+        }));
+    }
+    watch.check()?;
+    let out = serde_json::json!({
+        "object": "list",
+        "model": model,
+        "data": data,
+    });
+    // print-ok: program OUTPUT — the JSON `infr embed` prints for scripts to pipe.
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(())
 }
 
 fn cmd_run(
@@ -2529,6 +2591,10 @@ impl infr_server::ChatGenerator for SeamGenerator {
 
     fn supports_logprobs(&self) -> bool {
         self.logprobs
+    }
+
+    fn embed(&self, text: &str, dimensions: Option<usize>) -> anyhow::Result<(Vec<f32>, usize)> {
+        lock_recovered(&self.model).embed(text, dimensions)
     }
 
     fn chat(
@@ -5663,7 +5729,13 @@ fn cmd_serve(
     // the resolved config and divides it across the slots. One grammar, one meaning
     // (`infr_core::parse_size`, which is also what the `INFR_CTX` env layer parses).
     let is_dg = infr_llama::diffusion::is_diffusion_gemma(&gguf);
-    let is_vulkan = !is_dg && matches!(selected_backend(cfg)?, Backend::Vulkan(_));
+    // An embedding model serves through the serialised seam (`DenseSeamChat`), whose `embed`
+    // reaches the same batched forward on whichever backend it owns; the concurrent slot engine
+    // has no embedding pass.
+    let is_embedding_model =
+        infr_llama::arch::arch_of(&gguf).as_deref() == Some(infr_llama::arch::GEMMA_EMBEDDING2);
+    let is_vulkan =
+        !is_dg && !is_embedding_model && matches!(selected_backend(cfg)?, Backend::Vulkan(_));
 
     let cfg = &apply_model_sampling_defaults(cfg, specified, &gguf);
 

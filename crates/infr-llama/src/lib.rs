@@ -18,7 +18,7 @@ pub mod chat;
 mod config;
 mod hadamard;
 pub mod seam;
-pub use seam::model::{BenchPlacement, BenchWorkload, SeamModel, BENCH_TEXT_BUILTIN};
+pub use seam::model::{BenchPlacement, BenchWorkload, EmbedBackend, SeamModel, BENCH_TEXT_BUILTIN};
 pub mod diffusion;
 mod util;
 pub(crate) use util::*;

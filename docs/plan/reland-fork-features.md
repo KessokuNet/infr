@@ -17,7 +17,7 @@ A `+` line is a commit whose patch is not in `HEAD` by patch id. Resolutions
 that differ from the original commit also show as `+`, so check the subject
 before re-applying one.
 
-## Server — re-landed on `reconcile/20261208` (2026-12-08)
+## Server
 
 - **Idle exit and systemd socket activation** — `serve.idle_timeout_secs` /
   `INFR_SERVE_IDLE_SECS` ends the process cleanly after a quiet interval, and
@@ -47,7 +47,7 @@ before re-applying one.
   upstream at the cut.
   <!-- wired: sym:require_auth test:the_bearer_check_does_not_wait_for_the_body -->
 
-## KV — re-landed on `reland/kv` (2026-12-11)
+## KV — the cross-conversation prefix store
 
 - **Cross-conversation prefix store** — `[[kv.block]]` entries (`redb` in a
   file or in memory, `redis`/`valkey` behind the `kv-redis` cargo feature) keep
@@ -89,7 +89,8 @@ Not carried, with the reason:
   `moe_kv_estimate` and `paging.release_uploaded`.
 - **Plans 14, 16, 18, 19, 20** (paged boot, dynamic KV, tiers, KV anywhere, cold
   format): they plan the paging and window work above, so they wait for it.
-## Models and CLI — re-landed on `reland/models-cli` (2026-12-11)
+
+## Models and CLI
 
 - **Seed-Coder pre-tokenizer** — `tokenizer.ggml.pre = "seed-coder"` (Seed-Coder
   8B, Zeta 2/2.1) splits with llama.cpp's `SEED_CODER` regex instead of the
@@ -115,30 +116,48 @@ Not carried, with the reason:
   Re-expressed from `2a16ca43` on upstream's poison-tolerant reporter.
   <!-- wired: sym:INFR_PROF_TRACE sym:set_trace_out file:crates/infr-prof-rt/src/timeline.rs test:the_timeline_is_chrome_trace_json_with_one_slice_per_span test:trim_keeps_the_tail -->
 
-## Still on `main`, waiting for its reconcile slice
+## Embeddings — the text tower
 
-Once re-expressed on upstream's code (against `SeamModel` over
-`Box<dyn WeightSource>`, the `Linear`/`Op` enums, `Recorder` kernel tables and
-the BDA-only KV stores):
+- **EmbeddingGemma 2, `infr embed` and `POST /v1/embeddings`** — the
+  `gemma-embedding2` text tower on the CPU, Vulkan and Metal, with
+  `AttnMask::Banded` for its symmetric sliding window, mean pooling and
+  Matryoshka `dimensions`. **Dropped by `a590feb6` and `bceb2d33`**: the fork
+  tip still parsed the arch but had lost the CLI command, the route, the
+  runner's mask and the head width. Re-landed from `04612345`, `36a2362c`,
+  `f6bde6c0` and `ea49af21`; plan 22 became
+  [plan 37](37-embedding-models.md). The Metal half is not compiled on Linux.
+  <!-- wired: sym:GEMMA_EMBEDDING2 sym:BANDED_WINDOW_FLAG sym:ATTNSPLIT_BAND_KERNEL sym:embeddings_handler file:crates/infr-llama/src/seam/embed.rs file:crates/infr-server/src/embeddings.rs file:docs/embeddings.md test:banded_attention_matches_f64_reference test:a_string_input_is_one_embedding_with_usage test:mean_pool_averages_and_normalizes test:embeddinggemma_ranks_a_paraphrase_above_an_unrelated_text test:attention_banded_matches_reference -->
 
-- **EXL3** — the scalar trellis oracle, `DType::I16` + `infr-safetensors`,
-  `Exl3Source` behind `WeightSource`, the native compressed projection paths
-  (`Op::LinearExl3`), Qwen2/Qwen3.5/Qwen4-Exp/Gemma4 loaders, and the
-  `exl3_*` shaders with the fp16 decode GEMV.
-- **Vulkan** — `linear_f32_mo` + `float_gemv_bw`, `native_gemv_kq_fma` decode
-  and its multi-row verify twin, wave64-native `SG=64` subgroup decode GEMV,
-  the fp32 K-quant prefill GEMM (`NcGemm::KqFma`, split-K included),
-  `weights_as_ssbo`, the spv-hoard build cache, the `bw_scan` bandwidth test,
-  GQA decode pass 1, KV paged reads (`kv.store_mb`),
-  forward paged attention in the seam (`kv.paged`: `KvPool`/`PagedSlot`, a
-  pool at the first fork or at boot, page-mapped caches in every graph).
-- **Models** — Gemma 4 text + row embeddings, Gemma 4
-  vision (`serve.mmproj`, `serve.image_max_tokens`), Qwen4 reference path.
-- **CLI / docs** — `infr perplexity`, `docs/legacy-gpus.md`, the README fork
-  section, `justfile`.
+## Still on `main`, waiting for a later slice
+
+- **Image input and the mmproj vision tower** — `serve.mmproj` /
+  `INFR_MMPROJ`, `serve.image_max_tokens`, `seam/vision.rs`, the encoder and the
+  chat path's `image_url` parts. The text embedding tower landed on its own (see
+  the Embeddings section); the image half was still being ported when the slice
+  stopped, so nothing in the tree names `INFR_MMPROJ` yet.
+- **Qwen4-Exp reference path** — the CPU reference implementation, its fixtures
+  and `docs/qwen4-exp.md`. Upstream carries `qwen4` only as a tokenizer
+  pre-type mapping, so this is still fork-only work.
+- **`infr perplexity`**, `docs/legacy-gpus.md`, the fork's README section and the
+  `justfile` — CLI and doc conveniences, not yet re-landed.
+- **Forward paging and the KV paged reads** (`kv.paged`, `KvPool`/`PagedSlot`,
+  `seam/pool.rs`, `infr-vulkan/src/paged.rs`, `kv.store_mb`): see "Not carried,
+  with the reason" in the KV section above.
 
 ## Skipped as superseded by upstream
 
+- **EXL3** — the fork's own `Exl3Source`, `Op::LinearExl3`, `infr-safetensors`,
+  `exl3_*` shaders and Gemma 4 / Qwen3.5 loaders are dropped in favour of
+  upstream's EXL3 (`DType::Exl3`, native trellis GEMV and dequant, the Hadamard
+  fold, `exl3.native` / `exl3_mmv.*` tuning). Upstream loads EXL3 directories for
+  `qwen2`, `qwen3` and `lfm3` only, so the fork's Gemma 4 and Qwen3.5 EXL3
+  loaders are lost rather than re-expressed.
+- **Vulkan kernels** — upstream already carries the fork's `native_gemv_kq_fma`
+  decode and verify, the fp32 K-quant prefill GEMM (`NcGemm::KqFma`), GQA decode
+  as the `attn_decode_gqa_heads` schedule, the compute-only queue family, OUTS4,
+  the Q4_K metadata packing, the decode-chunk floor, `linear_f32_mo` and the
+  bandwidth tests. What remains of the fork's shader diffs is 2-12 lines each.
+  `weights_as_ssbo` is dropped: it was measured as a loss on the RX 580.
 - `feat(vulkan): split the first forward on slow discrete GPUs` — upstream has
   its own decode/prefill submit caps and `EarlySubmit`.
 - `refactor(vulkan): generic kq_fma names` / `style: cargo fmt the wave64-native
@@ -158,8 +177,14 @@ See `docs/backlog.md` (B-RELAND) for what each one needs:
   linears (`05eb5b55`), mmv OUTS4 K-tail (`eea45032`), compare benchmark
   overrides (`c79c4034`), fused RmsNorm consumers (the `plan_rmsnorm_linear`
   planner no longer exists in core).
+- Gemma 4 vision chat input and image embeddings (`serve.mmproj`,
+  `serve.image_max_tokens`, `media.rs`, `vision.rs`, `4c5f1002`): the fork
+  ran the `mmproj` tower as a separate CPU forward on the `gemm`, `image` and
+  `base64` crates, the design upstream declined in `docs/backlog.md`
+  B-IMAGE-INPUT, and at the fork tip both paths bailed as "not wired into this
+  seam build yet". Image input waits on [plan 29](29-image-input.md).
 
-## Landed in the squashed re-land onto `kryptic/main` (2026-12-11)
+## Vulkan — wave64-native subgroup GEMV
 
 - **Wave64-native subgroup GEMV** (`gemv_sg.wave64_native`, default off): the
   `-DSG=64` Q6_K decode GEMV twins, re-expressed as a tuning parameter.

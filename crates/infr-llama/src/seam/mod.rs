@@ -19,6 +19,7 @@ use infr_gguf::{Gguf, TensorBytes};
 
 mod dsv4_emit;
 mod dsv4_plan;
+mod embed;
 mod exl3;
 mod kv_store;
 mod kv_tier;
@@ -39,6 +40,42 @@ pub(crate) use runner::{is_norm_weight, widen_to_f32_bytes};
 pub(crate) use sc::DenoiseReq;
 pub use sc::{DenoiseOutcome, EbReduced};
 pub(crate) use weights::SeamKv;
+
+pub(crate) use embed::embed_cpu;
+
+/// [`embed::embed_on`] over the Vulkan backend: the same batched all-rows forward every backend
+/// runs, pooled on the host.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn embed_vulkan(
+    vk: &infr_vulkan::VulkanBackend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    token_embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    tokens: &[u32],
+    dimensions: Option<usize>,
+) -> AResult<Vec<f32>> {
+    let bind = vulkan_upload_bind(vk);
+    embed::embed_on(vk, &bind, g, cfg, ec, token_embd, ple, tokens, dimensions)
+}
+
+/// [`embed_vulkan`]'s Metal twin: the bind plus a call.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn embed_metal(
+    mtl: &infr_metal::MetalBackend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    token_embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    tokens: &[u32],
+    dimensions: Option<usize>,
+) -> AResult<Vec<f32>> {
+    let bind = metal_upload_bind(mtl);
+    embed::embed_on(mtl, &bind, g, cfg, ec, token_embd, ple, tokens, dimensions)
+}
 
 /// A LAZILY-dequantized host f32 token-embedding table, threaded through the seam runners in place
 /// of a `&[f32]`.

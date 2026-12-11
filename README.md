@@ -207,6 +207,15 @@ block's tokens and forces the template's own close when they run out, so `low`
 really is shorter than `high`. `think_max_tokens` overrides the number for one
 request; with thinking off there is no block and no budget.
 
+`POST /v1/embeddings` serves an embedding model (EmbeddingGemma 2 so far, see
+[`docs/embeddings.md`](docs/embeddings.md)). It takes `input` as a string or an
+array of up to 256 strings, `dimensions` (a Matryoshka truncation, renormalized)
+and `encoding_format` (`float`, the default, or `base64`), and answers the
+OpenAI list shape with `usage`. Token-id arrays answer `400` naming `input`. A
+model without an embedding head fails the route, and an embedding model fails
+the chat and completion routes. It sits behind the same API key, `Host` check and body limit
+as the other routes.
+
 ## Performance
 
 Measured against llama.cpp on an **AMD Radeon RX 7900 XTX** (RDNA3, 24 GB) on

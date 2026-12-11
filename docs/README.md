@@ -59,6 +59,8 @@ backends), `testing/` (the tolerance gate, fixtures, oracles, CI), `plan/`
   text-diffusion on the unified seam.
 - [models/mtp.md](models/mtp.md): multi-token prediction speculative decoding
   for qwen35, built and then parked.
+- [embeddings.md](embeddings.md): text embeddings with `infr embed` and
+  `POST /v1/embeddings` (EmbeddingGemma 2).
 
 ## Backends
 
