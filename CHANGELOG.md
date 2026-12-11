@@ -77,6 +77,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   or `org/repo:<file>` when a quant would resolve to a different cached file.
   `infr rm org/repo[:quant]` (alias `remove`) deletes one quant's links and the
   blobs nothing else references, or the whole repo directory.
+- **Gemma 4 MTP through the `gemma4-assistant` draft model (Vulkan).**
+  `INFR_MTP=1` on a gemma4 target loads `spec.draft` / `INFR_SPEC_DRAFT`, or
+  else the first `mtp-*.gguf` beside the target, and runs greedy draft/verify
+  with the assistant's Q-only layers attending the target's KV; the target
+  session and both models' weights persist across turns. Opt-in and separate
+  from the parked qwen35 head; dense non-PLE gemma4 targets only (the verify
+  path refuses E2B/E4B and MoE). `SeamModel::path` is new public API.
 - **Span timeline as Chrome Trace JSON.** `prof.trace` / `INFR_PROF_TRACE`
   names a file that a `--features profile` build writes at exit: one `"ph":"X"`
   slice per instrumented span of 5 µs or more, on one track per thread, for

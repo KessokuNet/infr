@@ -638,8 +638,29 @@ impl BoundWeights {
     }
 }
 
+/// A borrowed view of one layer's KV cache (see [`SeamKv::kv_layer`]).
+pub(crate) struct KvLayerView<'a> {
+    pub(crate) k: &'a dyn Buffer,
+    pub(crate) v: &'a dyn Buffer,
+    pub(crate) k_fmt: DType,
+    pub(crate) v_fmt: DType,
+    pub(crate) ring: bool,
+}
+
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl SeamKv {
+    /// Layer `l`'s K and V cache buffers, their formats, and whether SWA layers use ring rows —
+    /// what a draft model that attends this cache must declare to read it.
+    pub(crate) fn kv_layer(&self, l: usize) -> KvLayerView<'_> {
+        KvLayerView {
+            k: self.kbufs[l].as_ref(),
+            v: self.vbufs[l].as_ref(),
+            k_fmt: self.k_fmt,
+            v_fmt: self.v_fmt,
+            ring: self.kv_ring,
+        }
+    }
+
     /// The context this slot's KV cache was allocated for — the AUTHORITY on a session's window,
     /// because the cold init may have re-clamped the caller's `want_ctx` against the device's live
     /// free memory (`crate::seam::reclamp_ctx_to_live_room`). A caller that keeps its own copy

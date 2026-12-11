@@ -102,6 +102,14 @@ Not carried, with the reason:
   wiring had been dropped on the fork's own `main` by `bceb2d33`; restored from
   `04343797` / `4ac946cb`.
   <!-- wired: sym:cmd_ls sym:cmd_rm sym:model_tag file:crates/infr-hub/src/manage.rs test:model_tags_resolve_to_the_listed_files test:remove_one_quant_keeps_the_others test:explicit_filename_prefers_the_full_path_over_a_basename_match -->
+- **Gemma 4 MTP draft** — `crate::mtp::gemma4` (`Gemma4Assistant`,
+  `Gemma4Mtp`, `generate_vulkan`) wired into `DenseSeamChat::generate` ahead of
+  the qwen35 head, with `SeamKv::kv_layer` and `SeamModel::path` beside it.
+  Re-expressed from `cc656b6d` on upstream's `Gguf`-only seam; the fork's
+  `kv.paged` refusal went with paging (another slice), and the driver gained
+  upstream's placement scope and request cancellation. As on the fork's tip,
+  speculative verify still refuses PLE (E2B/E4B) and MoE targets.
+  <!-- wired: sym:wants_gemma4_mtp sym:Gemma4Assistant sym:kv_layer file:crates/infr-llama/src/mtp/gemma4.rs test:the_sibling_draft_model_is_the_first_mtp_gguf_beside_the_target -->
 - **Chrome-trace span timeline** — `prof.trace` / `INFR_PROF_TRACE`, recorded
   by `infr-prof-rt`'s span guard and published from the CLI beside `prof.out`.
   Re-expressed from `2a16ca43` on upstream's poison-tolerant reporter.
@@ -124,7 +132,7 @@ the BDA-only KV stores):
   GQA decode pass 1, KV paged reads (`kv.store_mb`),
   forward paged attention in the seam (`kv.paged`: `KvPool`/`PagedSlot`, a
   pool at the first fork or at boot, page-mapped caches in every graph).
-- **Models** — Gemma 4 MTP draft, Gemma 4 text + row embeddings, Gemma 4
+- **Models** — Gemma 4 text + row embeddings, Gemma 4
   vision (`serve.mmproj`, `serve.image_max_tokens`), Qwen4 reference path.
 - **CLI / docs** — `infr perplexity`, `docs/legacy-gpus.md`, the README fork
   section, `justfile`.

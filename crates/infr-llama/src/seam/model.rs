@@ -1521,6 +1521,15 @@ impl SeamModel {
         &self.gguf
     }
 
+    /// The GGUF file this model was loaded from (the first shard of a split set).
+    pub fn path(&self) -> &std::path::Path {
+        self.gguf
+            .shard_handles()
+            .first()
+            .map(|h| h.path)
+            .expect("a loaded GGUF always has at least one shard")
+    }
+
     /// The host f32 token-embedding table (`token_embd.weight`), dequantized ONCE on first call
     /// and cached — MTP (issue #33) gathers embedding rows from this on the host,
     /// mirroring every other embed-gather call site on this seam (see `crate::mtp::MtpHeadSession`).

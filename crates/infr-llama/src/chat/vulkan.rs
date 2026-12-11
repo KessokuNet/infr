@@ -29,6 +29,11 @@ pub struct DenseSeamChat {
     /// turn on the SAME VkDevice/allocator/pipeline-cache instead of constructing a new one each
     /// time (previously: two full Vulkan backends for a single-turn `INFR_MTP=1` run).
     mtp_vk: Option<infr_vulkan::VulkanBackend>,
+    /// Gemma 4 MTP draft model (`gemma4-assistant`), loaded on the first `generate` under
+    /// `INFR_MTP=1`.
+    gemma4_asst: Option<crate::mtp::gemma4::Gemma4Assistant>,
+    /// The Gemma 4 MTP target session and assistant weights, kept across turns.
+    gemma4_mtp: crate::mtp::gemma4::Gemma4Mtp,
     /// Physical device this chat's session pins: `Some(idx)` = `VulkanN` (the multi-device path,
     /// `new_on`), `None` = the default device (`new`, byte-identical to before). Threaded into
     /// [`ensure_session`](Self::ensure_session) and [`ensure_mtp_backend`](Self::ensure_mtp_backend)
@@ -45,6 +50,8 @@ impl DenseSeamChat {
             mtp_head: None,
             mtp_checked: false,
             mtp_vk: None,
+            gemma4_asst: None,
+            gemma4_mtp: Default::default(),
             dev: None,
         }
     }
@@ -59,8 +66,43 @@ impl DenseSeamChat {
             mtp_head: None,
             mtp_checked: false,
             mtp_vk: None,
+            gemma4_asst: None,
+            gemma4_mtp: Default::default(),
             dev: Some(idx),
         }
+    }
+
+    /// `INFR_MTP=1` on a gemma4 target: load its `gemma4-assistant` draft model (`spec.draft`, else
+    /// the sibling `mtp-*.gguf`). Memoized through `mtp_checked`. Not behind [`crate::mtp::mtp_enabled`]:
+    /// that parks the qwen35 head, and this draft model is a separate opt-in.
+    fn wants_gemma4_mtp(&mut self) -> Result<bool> {
+        if self.gemma4_asst.is_some() {
+            return Ok(true);
+        }
+        let ec = self.model.engine_cfg();
+        if self.mtp_checked || !ec.spec.mtp || !self.model.config().gemma4 {
+            return Ok(false);
+        }
+        self.mtp_checked = true;
+        let path = match ec.spec.draft.clone() {
+            Some(p) => p,
+            None => match crate::mtp::gemma4::Gemma4Assistant::sibling_of(self.model.path()) {
+                Some(p) => p,
+                None => {
+                    tracing::warn!(
+                        "INFR_MTP=1: no mtp-*.gguf beside {} and no INFR_SPEC_DRAFT; decoding without MTP",
+                        self.model.path().display()
+                    );
+                    return Ok(false);
+                }
+            },
+        };
+        tracing::info!("[gemma4 mtp — draft model {}]", path.display());
+        self.gemma4_asst = Some(crate::mtp::gemma4::Gemma4Assistant::open(
+            &path,
+            self.model.config(),
+        )?);
+        Ok(true)
     }
 
     /// MTP mode is opt-in (`INFR_MTP=1`) and, in this session, runs on Vulkan (`DenseSeamChat` IS always
@@ -134,6 +176,7 @@ impl ChatModel for DenseSeamChat {
 
     fn reset_kv(&mut self) {
         super::reset_session(&mut self.session);
+        self.gemma4_mtp.reset();
     }
 
     fn warmup(&mut self) -> Result<()> {
@@ -154,6 +197,25 @@ impl ChatModel for DenseSeamChat {
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
         let mtp_ok = !crate::sampling::adjusts_logits(req);
+        if mtp_ok && self.wants_gemma4_mtp()? {
+            self.ensure_mtp_backend()?;
+            let asst = self
+                .gemma4_asst
+                .as_ref()
+                .expect("wants_gemma4_mtp loaded it");
+            let vk = self.mtp_vk.as_ref().expect("ensure_mtp_backend set it");
+            return crate::mtp::gemma4::generate_vulkan(
+                vk,
+                &self.model,
+                asst,
+                &mut self.gemma4_mtp,
+                prompt,
+                max_new,
+                req,
+                |p| on_piece(p),
+            )
+            .map(|(stats, _)| stats);
+        }
         if mtp_ok && self.wants_mtp()? {
             self.ensure_mtp_backend()?;
             let head = self.mtp_head.as_ref().expect("wants_mtp loaded it");
