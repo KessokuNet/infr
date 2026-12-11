@@ -132,6 +132,29 @@ fn walk(
             }
             continue;
         }
+        // `[[path]]`: an array of tables is a list of entries, addressed as `path.<i>.<key>`. Only
+        // a known leaf takes one, so an unknown `[[...]]` still warns once.
+        if let toml::Value::Array(items) = value {
+            if !items.is_empty() && items.iter().all(toml::Value::is_table) {
+                if known.contains(&path) {
+                    for (i, item) in items.iter().enumerate() {
+                        let sub = item.as_table().expect("checked above");
+                        // A table with no keys sets no path, so it would vanish from the list and
+                        // shift every entry after it.
+                        if sub.is_empty() {
+                            return Err(ConfigError::Value {
+                                path: format!("{path}.{i}"),
+                                message: format!("an empty `[[{path}]]` entry; name its fields"),
+                            });
+                        }
+                        walk(sub, &format!("{path}.{i}."), known, out, warnings)?;
+                    }
+                } else {
+                    warnings.push(unknown_line(&path));
+                }
+                continue;
+            }
+        }
         let raw = match scalar(value) {
             Some(s) => s,
             None => {

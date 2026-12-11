@@ -47,6 +47,49 @@ before re-applying one.
   upstream at the cut.
   <!-- wired: sym:require_auth test:the_bearer_check_does_not_wait_for_the_body -->
 
+## KV — re-landed on `reland/kv` (2026-12-11)
+
+- **Cross-conversation prefix store** — `[[kv.block]]` entries (`redb` in a
+  file or in memory, `redis`/`valkey` behind the `kv-redis` cargo feature) keep
+  128-token blocks of captured K/V; `ParallelSeam` restores the longest stored
+  prefix before prefill and captures new blocks after the reply. Ring layers
+  carry the rows past the prompt so a restore seeds the window. Re-expressed on
+  upstream's `SeamKv`, with ranged `Backend::upload_at`/`download_at` and the
+  planar q8 conversion in `seam/rows.rs`. A request with a tenant, and a model
+  with unrewindable recurrent state, skip it. See
+  `docs/internals/kv-prefix-store.md`.
+  <!-- wired: sym:BlockCache sym:prefix_store_for sym:kv_store_stats sym:kv-redis sym:upload_at file:crates/infr-llama/src/seam/kv_store.rs file:crates/infr-llama/src/seam/kv_tier.rs file:crates/infr-llama/src/seam/rows.rs file:crates/infr-core/src/config/kv.rs test:a_linear_slot_round_trips_through_the_cache test:a_wrapped_ring_round_trips_its_window test:tiered_demotes_on_overflow_and_promotes_on_read test:a_recurrent_model_skips_the_cache test:block_chains_keep_the_store_rules test:ranged_transfers_default_to_the_named_bytes_only -->
+- **Push-constant block guard** (`7d2b4341`) — pipeline creation refuses a
+  shader whose declared push block is larger than what its call site pushes, so
+  an unpushed tail can no longer be read from driver memory. Upstream's call
+  sites over-push in places, which Vulkan allows, so the guard refuses only the
+  under-fill.
+  <!-- wired: sym:check_push_constant_block sym:push_block_bytes test:a_push_block_the_call_site_under_fills_is_refused test:kv_and_attention_shaders_declare_the_block_their_call_site_pushes -->
+
+Not carried, with the reason:
+
+- **Forward paging** (`kv.paged`/`INFR_KV_PAGED`, `[kv.pages]`,
+  `KvPool`/`PagedSlot`, `seam/pool.rs`, `infr-vulkan/src/paged.rs`, the
+  `kv_paged_session`, `kv_paged_graph` and `attn_paged_pool` tests): disabled at
+  the fork tip (`Capabilities::kv_paging` false, the pool never built, the
+  Vulkan paged dispatch lost in the fork's own merge). The working version is
+  `cb700481`, against an upstream 762 commits older; re-porting its page-table
+  reads onto upstream's reworked attention needs a GPU to verify.
+- **`[[kv.window]]`**: at the fork tip it re-spelled `kv.overflow`,
+  `overflow_vram_mb` and `overflow_reserve_mb`, and its host cap was never read.
+  Upstream's `kv.overflow` stays the placement knob, unchanged; the
+  `kv_host_tier` tests and the spill messages of `0a4186f6` went with it.
+- **Store-backed window** (`store_backed`, `seam/mirror.rs`, the
+  `kv_store_backed` and `kv_tier_latency` tests): the mirror's per-step hook was
+  never wired, and the fork's own measurement showed a 5–10× decode loss.
+- **Recurrent snapshots in the store** (`d91e072f`): no producer at the fork
+  tip; recurrent models skip the store instead.
+- **MoE expert budget at the configured KV pair** (`56510c86`) and **releasing
+  uploaded weight pages** (`bbd5ce64`): superseded by upstream's
+  `moe_kv_estimate` and `paging.release_uploaded`.
+- **Plans 14, 16, 18, 19, 20** (paged boot, dynamic KV, tiers, KV anywhere, cold
+  format): they plan the paging and window work above, so they wait for it.
+
 ## Still on `main`, waiting for its reconcile slice
 
 Once re-expressed on upstream's code (against `SeamModel` over
@@ -75,7 +118,7 @@ the BDA-only KV stores):
 - `feat(vulkan): split the first forward on slow discrete GPUs` — upstream has
   its own decode/prefill submit caps and `EarlySubmit`.
 - `refactor(vulkan): generic kq_fma names` / `style: cargo fmt the wave64-native
-  SG64 twin generation` / `fix(core): keep the norm's input unchanged...` —
+SG64 twin generation` / `fix(core): keep the norm's input unchanged...` —
   the latter targets the rmsnorm fusion pattern upstream removed.
 - `feat(llama): support per-layer-missing attn_k/attn_k_norm`,
   `fix(llama): don't hard-error on missing attn_k for KV-owning layers` —

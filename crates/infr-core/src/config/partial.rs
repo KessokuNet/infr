@@ -214,6 +214,48 @@ impl ConfigValue for Vec<usize> {
     }
 }
 
+impl ConfigValue for Vec<super::KvBlock> {
+    /// `--set`'s shorthand: backend names, comma separated, each entry with no other field
+    /// (`--set kv.block=redb` is one in-memory redb store). A config file's `[[kv.block]]` tables
+    /// arrive through [`ConfigValue::set_below`] instead, field by field.
+    fn parse_set(raw: &str) -> Result<Self, String> {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|backend| {
+                Ok(super::KvBlock {
+                    backend: Some(backend.parse()?),
+                    ..Default::default()
+                })
+            })
+            .collect()
+    }
+    fn to_display(&self) -> String {
+        self.iter()
+            .map(|e| e.backend.map(|b| b.to_string()).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    /// `kv.block.<i>.<field>`: the entry's index, then one of `backend`, `size`, `path`, `url`.
+    fn set_below(slot: &mut Option<Self>, rest: &str, raw: &str) -> Result<(), SetPathError> {
+        let (index, field) = rest.split_once('.').ok_or(SetPathError::Unknown)?;
+        let index: usize = index.parse().map_err(|_| SetPathError::Unknown)?;
+        let list = slot.get_or_insert_with(Vec::new);
+        if list.len() <= index {
+            list.resize_with(index + 1, Default::default);
+        }
+        let entry = &mut list[index];
+        match field {
+            "backend" => entry.backend = Some(raw.parse().map_err(SetPathError::Value)?),
+            "size" => entry.size = Some(SizeSpec::parse_set(raw).map_err(SetPathError::Value)?),
+            "path" => entry.path = Some(PathBuf::parse_set(raw).map_err(SetPathError::Value)?),
+            "url" => entry.url = Some(raw.to_string()),
+            _ => return Err(SetPathError::Unknown),
+        }
+        Ok(())
+    }
+}
+
 impl<T: ConfigValue> ConfigValue for Option<T> {
     fn parse_set(raw: &str) -> Result<Self, String> {
         if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
