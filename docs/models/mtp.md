@@ -141,10 +141,32 @@ and probabilities against the llama.cpp oracle on fixed prompts (greedy), with
 CPU == Vulkan; and acceptance rate and tok/s against non-speculative decode in
 `infr bench`.
 
+## Gemma 4: the `gemma4-assistant` draft model
+
+Gemma 4 ships its MTP as a separate GGUF (`mtp-gemma-4-*.gguf`, architecture
+`gemma4-assistant`), not as a head inside the target. `crate::mtp::gemma4` runs
+it on Vulkan when `INFR_MTP=1` is set on a gemma4 target: the draft model is
+`spec.draft` (`INFR_SPEC_DRAFT`), or else the first `mtp-*.gguf` beside the
+target. Its layers project Q only and attend the target's own cache (SWA layers
+read the target's last SWA layer, full layers its last full layer, as
+llama.cpp's memory sharing does), so a draft step is one single-row forward at
+the current position. Each cycle drafts `spec.k` tokens greedily and verifies
+them in one batched target forward; the target's KV and both models' weights
+stay resident across turns.
+
+It is a separate opt-in from the qwen35 head and is not behind `mtp_enabled`
+below, so the same caveat applies without the kill switch: the int8 verify
+kernels can flip a near-tie greedy token against plain decode. It decodes
+greedily (`sampling.temp` is ignored with a warning), skips requests that adjust
+logits, and runs only where speculative verify does: dense gemma4 without
+per-layer embeddings (the E2B/E4B variants and the MoE variant are refused by
+the verify path).
+
 ## Not built
 
-- gemma4 mem-shared mode (no separate KV, one graph), a qwen35moe MTP head (the
-  arch has landed; its head has not) and chained-head models (step35).
+- gemma4 mem-shared mode for the qwen35-style head path (the assistant above
+  covers Gemma 4), a qwen35moe MTP head (the arch has landed; its head has not)
+  and chained-head models (step35).
 - `h` for the batched chunked-prefill path. Priming a long prompt through it
   needs `logits_rows == pf_m` on demand; the alternative is lazy priming, since
   MTP attention over a partial-history KV degrades gracefully.
