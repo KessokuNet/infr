@@ -52,6 +52,13 @@ const ALLOWED: &[Allowed] = &[
                  refuses a batch over MAX_DISPATCHES, sizes batches by BATCH_BUDGET and runs one \
                  op per batch on an integrated GPU",
     },
+    Allowed {
+        file: "tests/wave64_sg64_parity.rs",
+        item: "wave64_sg64_bw",
+        reason: "a cold-weight bandwidth micro-bench: one timed submit holds at most ~96 \
+                 dispatches of a one-row GEMV over a 200 MiB working set, which the integrated \
+                 GPU it also runs on finishes well inside the submit budget",
+    },
 ];
 
 /// This file: its detector test holds a raw timed submit as sample text.
