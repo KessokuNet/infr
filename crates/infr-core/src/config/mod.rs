@@ -39,14 +39,18 @@ use crate::{DType, SizeSpec};
 pub mod cli;
 pub mod env;
 pub mod file;
+mod kv;
 pub mod manifest;
 pub mod partial;
 pub mod tune;
 
 #[cfg(test)]
+mod kv_tests;
+#[cfg(test)]
 mod tests;
 
 pub use cli::ConfigOverrides;
+pub use kv::{redact_url, KvBackend, KvBlock, KV_REDB_DEFAULT_BYTES};
 pub use partial::{ConfigValue, SetPathError};
 pub use tune::{TuneEntry, TuneLevel, TuneMap};
 
@@ -160,6 +164,10 @@ cfg_struct! {
         /// beyond what the run is priced to need after its cache (`budget::reserve_bytes`).
         /// `None` = no extra.
         overflow_reserve_mb: Option<u64> = None,
+        /// `[[kv.block]]`: where the cross-conversation prefix cache keeps its 128-token blocks,
+        /// fastest first. Empty = no prefix store. Config file and `--set` only (`--set
+        /// kv.block=redb` is one in-memory redb entry), no `INFR_*` key. See [`KvBlock`].
+        block: Vec<KvBlock> = Vec::new(),
     }
 }
 
@@ -1125,6 +1133,7 @@ impl Config {
     pub fn resolve(layers: &[PartialConfig]) -> Result<Config, ConfigError> {
         let cfg = Config::load_from_layers(layers);
         cfg.sampling.validate()?;
+        cfg.kv.check()?;
         Ok(cfg)
     }
 

@@ -16,6 +16,8 @@ path = "src/main.rs"
 # Host instrumentation: turns the build-time profiler on in every crate that has it
 # (`docs/perf/playbook.md`). Off by default: a normal build has no profiling code.
 profile = ["infr-core/profile", "infr-vulkan/profile", "infr-llama/profile"]
+# `[[kv.block]]` entries with `backend = "redis"` (`infr-llama`'s feature of the same name).
+kv-redis = ["infr-llama/kv-redis"]
 
 [dependencies]
 infr-core.workspace = true

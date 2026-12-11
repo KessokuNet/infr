@@ -8,11 +8,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking
 
-- **Push-constant block guard on Vulkan pipeline creation.**
-  `caps::check_push_constant_block` reads the block a kernel's SPIR-V declares
-  and refuses a call site that pushes fewer bytes, naming both sizes, instead of
-  letting the shader read the unpushed tail from driver memory.
-
 - **Plan 23 S8 known-defects and device-fact fields on tolerance/seam structs:**
   `infr_llama::seam::ForcedLogits` gains `pub f16_coopmat: bool`,
   `pub device_arch: Option<&'static str>`, and
@@ -43,6 +38,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Result<EmulatedOutcome>`; and `Reference::emulated_scored` adds
   `reference_run: &ForcedLogits`, changes `near` from `(f64, f64)` to
   `(f64, f64, f64)`, and adds `route_share: f64`.
+- **`infr_core::config::KvCfg` gains `pub block: Vec<KvBlock>`** (the
+  `[[kv.block]]` list, with the new `KvBlock`, `KvBackend`,
+  `KV_REDB_DEFAULT_BYTES` and `redact_url`), and `Config::resolve` now runs
+  `KvCfg::check`, so a malformed `[[kv.block]]` entry is a load error naming
+  `kv.block.<i>.<field>`. Code building `KvCfg` field by field needs the new
+  field. `infr_core::backend::Backend` gains `upload_at`, `download_at`,
+  `copy_buffer_at` (byte-range transfers, with host-bounce defaults) and
+  `kv_q8_planar` (default `false`; the Vulkan backend overrides all four).
 
 ### Added
 
@@ -53,6 +56,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   native full-wave subgroup ops instead of emulated 32-lane halves. Not
   bit-identical to the SG=32 build; `tests/wave64_sg64_parity.rs` checks both
   against a host reference. Every tuning hash and snapshot gains the new key.
+- **Cross-conversation KV prefix store, `[[kv.block]]`.** `infr serve` keeps the
+  K/V rows of every finished request in 128-token blocks, chained by a hash of
+  the block's tokens and its predecessor and keyed by the model's tensor table,
+  metadata and rope settings, and a later request that starts with at least 256
+  of the same tokens uploads them instead of prefilling, even after the slot was
+  recycled or the server restarted. Entries are stores, fastest first, each
+  demoting into the next: `backend = "redb"` (in memory, or a file with `path`;
+  `size` default 1 GiB) and `backend = "redis"` (`url`; last entry only; built
+  with the new optional `kv-redis` feature of `infr-llama` and `infr-cli`). A
+  sliding-window ring is restored at each block's own ring position, with the
+  rows a prefill wrote past the prompt, and a restore that cannot fill the ring
+  it needs is a miss. Off by default and for models whose cache holds state its
+  rows do not (recurrent layers, DeepSeek V4's compressor rings); a request with
+  a tenant neither reads nor feeds it. `ParallelSeam::kv_store_stats` reports
+  restores, restored tokens and captures. See `docs/config.md`.
 - **Per-request thinking switch.** `/v1/chat/completions` accepts
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`),
   `chat_template_kwargs.enable_thinking`, `think` and `think_max_tokens`. The

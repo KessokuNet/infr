@@ -200,6 +200,11 @@ pub struct ParallelSeam {
     /// The GPU baton. `None` when `n_slots == 1`: a lone sequence must not pay even a mutex per
     /// token, and single-request decode speed is a hard non-regression requirement.
     gate: Option<Arc<StepGate>>,
+    /// The cross-conversation KV prefix cache shared by every conversation on this engine (see
+    /// [`crate::seam::BlockCache`]). Empty and inert unless `[[kv.block]]` names a store.
+    store: Mutex<crate::seam::BlockCache<Box<dyn crate::seam::KvStore>>>,
+    /// Whether `store` opened, so a request skips its lock and its turn on the baton otherwise.
+    store_on: bool,
     max_ctx: usize,
     /// This model's OWN placement pins (pinned prefill chunk / auto-q8 KV — see
     /// [`crate::seam::PlacementPins`]). Per-engine so a multi-model host (`infr multi` runs N of
@@ -251,6 +256,22 @@ impl ParallelSeam {
         );
         let scope = crate::seam::PlacementScope::enter(pins.clone());
         let max_ctx = model.vulkan_slot_ctx(&vk, n_slots, want_ctx)?;
+        // One store per `[[kv.block]]` entry, fastest first. A model whose cache carries state its
+        // rows do not (a recurrent layer, a compressor ring) cannot resume from rows alone.
+        let store = if model.config().has_unrewindable_state() {
+            if !model.engine_cfg().kv.block.is_empty() {
+                tracing::warn!(
+                    "kv store: this model's cache carries state its rows do not, so [[kv.block]] \
+                     is ignored for it"
+                );
+            }
+            None
+        } else {
+            crate::seam::prefix_store_for(model.engine_cfg(), crate::seam::store_key(&model))?
+        };
+        let enabled = store.is_some();
+        let store: Box<dyn crate::seam::KvStore> =
+            store.unwrap_or_else(|| Box::new(crate::seam::NoStore));
         let mut engine = Self {
             model,
             vk,
@@ -262,6 +283,8 @@ impl ParallelSeam {
             // A 1-slot server has nothing to take turns with — keep it on the exact uncontended
             // path `infr run` takes (see `RequestCtx::gate_pass`: `None` constructs nothing).
             gate: (n_slots > 1).then(|| Arc::new(StepGate::new())),
+            store: Mutex::new(crate::seam::BlockCache::new(store, enabled)),
+            store_on: enabled,
             max_ctx,
             pins,
         };
@@ -365,6 +388,16 @@ impl ParallelSeam {
 
     pub fn max_ctx(&self) -> usize {
         self.max_ctx
+    }
+
+    /// The prefix cache's `(restores, restored tokens, captures)`. A restore counts here only when
+    /// it read rows out of the store.
+    pub fn kv_store_stats(&self) -> (u64, u64, u64) {
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (store.restores, store.restored_tokens, store.captures)
     }
 
     /// The physical device this engine's backend bound (e.g. the discrete GPU or the iGPU). Used by
@@ -546,6 +579,24 @@ impl ParallelSeam {
         // Resolve `ubatch_rows`/`kv_auto_q8` against THIS engine's pins for the decode (warm calls
         // must agree with the buffers placement sized). Concurrent requests share the one cell.
         let _scope = crate::seam::PlacementScope::enter(self.pins.clone());
+        // The store is shared by every caller, so a tenant's request neither reads nor feeds it:
+        // a hit would tell one tenant that another's prompt started the same way.
+        let shared_store = self.store_on && req.tenant().is_none();
+        // A prefix this engine already materialized, possibly another conversation's, costs one
+        // upload here and is then skipped by the prefill, like a seed from a sibling slot. A failed
+        // restore leaves the slot empty, so it costs only the reuse.
+        if let (true, Some(kv)) = (shared_store, guard.kv.as_mut()) {
+            let _gp = req.gate_pass();
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match store.restore(&self.vk, self.model.config(), kv, &prompt_tokens) {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!(tokens = n, "kv store: restored a stored prefix"),
+                Err(e) => tracing::warn!(error = %e, "kv store: restore failed; re-prefilling"),
+            }
+        }
         let (_ids, mut stats) = crate::seam::generate_dense_vulkan_session(
             &self.vk,
             self.model.gguf(),
@@ -576,6 +627,18 @@ impl ParallelSeam {
             crate::tail_flush(Some(req)),
             &mut on_piece,
         );
+        // Keep this turn's rows, prompt and reply, for whoever asks the adjacent question next. A
+        // failure here is a cache miss on the next request, never a failed request.
+        if let (true, Some(kv)) = (shared_store, guard.kv.as_ref()) {
+            let _gp = req.gate_pass();
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(e) = store.capture(&self.vk, self.model.config(), kv, kv.cached_len()) {
+                tracing::warn!(error = %e, "kv store: capture failed");
+            }
+        }
         stats.ctx_full = crate::ran_out_of_context(max_new, budget, &stats);
         Ok(stats)
     }

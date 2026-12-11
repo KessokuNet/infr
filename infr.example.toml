@@ -128,6 +128,22 @@ overflow = false
 # to need after it. Default: unset = none.
 # overflow_reserve_mb = 256
 
+# Cross-conversation prefix store (`infr serve`): the K/V rows of finished
+# requests, kept in 128-token blocks that a later request starting with the
+# same tokens uploads instead of prefilling. One entry per store, fastest first;
+# a block that no longer fits demotes to the next entry. Off unless an entry is
+# given, and config-file only (no INFR_* variable). See docs/config.md.
+# [[kv.block]]
+# backend = "redb"        # in memory without `path`; default size 1 GiB
+# size = "2g"
+# [[kv.block]]
+# backend = "redb"
+# path = "/var/cache/infr/kv.redb"
+# size = "20g"
+# [[kv.block]]            # last only; needs a build with `--features kv-redis`
+# backend = "redis"
+# url = "redis://cache.internal:6379/0"
+
 # ── paging (MoE expert cache + dense layer streaming) ────────────────────────
 
 [paging]

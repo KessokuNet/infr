@@ -16,6 +16,9 @@ profile = ["dep:infr-prof", "infr-core/profile", "infr-gguf/profile", "infr-cpu/
 # (`docs/testing/gpu-tolerance.md`, "Mutations"). Off by default: a normal build has no trace of them.
 # Run the demonstrations with `--features mutations` (the doc gives the command).
 mutations = []
+# A `[[kv.block]]` entry with `backend = "redis"`: the prefix store on a Redis or Valkey server.
+# Off by default; without it such an entry is refused at open with a message naming the feature.
+kv-redis = ["dep:redis"]
 
 [dependencies]
 infr-prof = { workspace = true, optional = true }
@@ -40,6 +43,9 @@ tokenizers = { workspace = true }
 sha2.workspace = true
 # Generated data-type offset report (`tolerance::offsets`, Plan 23 S6).
 toml.workspace = true
+# The `[[kv.block]]` prefix store's local backend (`seam::kv_tier::RedbKv`).
+redb.workspace = true
+redis = { workspace = true, optional = true }
 
 [build-dependencies]
 # The reference cache's code fingerprint (`build.rs`), over the sources the CPU reference runs.
@@ -48,6 +54,7 @@ sha2.workspace = true
 [dev-dependencies]
 infr-hub.workspace = true
 infr-testkit.workspace = true
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 infr-metal.workspace = true

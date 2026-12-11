@@ -69,6 +69,9 @@ the deeper reference.
 
 - [internals/disk-streaming.md](internals/disk-streaming.md): tiered weight
   paging (VRAM, DRAM, disk) for models that do not fit.
+- [internals/kv-prefix-store.md](internals/kv-prefix-store.md): the
+  `[[kv.block]]` store that reuses prefilled K/V across conversations, and what
+  a restore costs.
 - [internals/cpu-activations.md](internals/cpu-activations.md): the CPU int8
   activation quantization and the first-token defect it fixed.
 - [internals/math.md](internals/math.md): `infr_core::math`, the correctly

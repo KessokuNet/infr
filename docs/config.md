@@ -259,6 +259,43 @@ measured after the load does not see what infr has allocated (on a discrete GPU
 without `VK_EXT_memory_budget`, startup logs a one-line warning that the flag
 has no effect and why).
 
+**`[[kv.block]]`** is the cross-conversation prefix store of `infr serve`: after
+each request the K/V rows of its prompt and reply are kept in 128-token blocks,
+chained so a block only matches at the position it was written at, and a later
+request that starts with the same tokens (at least 256 of them) uploads those
+rows instead of prefilling them again, even after the slot that wrote them was
+recycled or the server restarted. One entry per store, fastest first: a block
+that no longer fits a store is demoted to the next, and a read promotes it back.
+
+```toml
+[[kv.block]]
+backend = "redb"          # in memory: no `path`
+size = "2g"               # default 1 GiB
+
+[[kv.block]]
+backend = "redb"
+path = "/var/cache/infr/kv.redb"   # survives a restart
+size = "20g"
+
+[[kv.block]]              # needs a build with `--features kv-redis`
+backend = "redis"         # `valkey` is accepted too
+url = "redis://cache.internal:6379/0"
+```
+
+A `redb` entry takes `size` (bytes, more than zero) and an optional `path`; a
+`redis` entry takes only `url`, its budget is the server's `maxmemory`, and
+since it cannot demote it has to be the last entry. A malformed entry is a load
+error naming `kv.block.<i>.<field>`; a store that fails to open is logged and
+left out of the chain. Blocks are keyed by the model's tensor table, metadata
+and rope settings plus the KV formats, so another model or `type_k`/`type_v`
+never reads them. The store is off for a model whose cache holds state its rows
+do not (a recurrent layer, DeepSeek V4's compressor rings), and a request that
+carries a tenant neither reads nor feeds it. A block list is written in the
+config file (`--set kv.block=redb` gives a single in-memory store, and
+`--set kv.block.0.size=4g` edits one field); there is no `INFR_*` variable,
+because the store keeps prompt-derived data and turning it on should be
+deliberate.
+
 **`[paging]`** — the MoE expert cache and dense layer streaming: `cache` sizes
 the paged VRAM budget (and forces paging even when the weights would have fit),
 `ring` overrides the upload staging ring, `dram` (`INFR_DRAM_CACHE`) sizes the

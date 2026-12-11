@@ -701,6 +701,53 @@ pub trait Backend: Send + Sync {
     }
     fn upload(&self, dst: &dyn Buffer, src: &[u8]) -> Result<()>;
     fn download(&self, src: &dyn Buffer, dst: &mut [u8]) -> Result<()>;
+    /// [`upload`](Self::upload) into `dst` from byte `offset` on: the KV prefix store writes a
+    /// restored run of rows into the middle of a cache. The default bounces the whole buffer
+    /// through the host, which is correct but moves `len_bytes()` each way; a backend that can
+    /// address the range directly overrides it.
+    fn upload_at(&self, dst: &dyn Buffer, offset: usize, src: &[u8]) -> Result<()> {
+        if offset == 0 && src.len() == dst.len_bytes() {
+            return self.upload(dst, src);
+        }
+        let end = offset
+            .checked_add(src.len())
+            .filter(|end| *end <= dst.len_bytes())
+            .ok_or_else(|| Error::backend("upload_at: the range runs past the buffer"))?;
+        let mut whole = vec![0u8; dst.len_bytes()];
+        self.download(dst, &mut whole)?;
+        whole[offset..end].copy_from_slice(src);
+        self.upload(dst, &whole)
+    }
+    /// [`download`](Self::download) from `src` starting at byte `offset`. The default reads the
+    /// whole buffer, as [`upload_at`](Self::upload_at)'s does.
+    fn download_at(&self, src: &dyn Buffer, offset: usize, dst: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(dst.len())
+            .filter(|end| *end <= src.len_bytes())
+            .ok_or_else(|| Error::backend("download_at: the range runs past the buffer"))?;
+        if offset == 0 {
+            return self.download(src, dst);
+        }
+        let mut whole = vec![0u8; src.len_bytes()];
+        self.download(src, &mut whole)?;
+        dst.copy_from_slice(&whole[offset..end]);
+        Ok(())
+    }
+    /// Copy `bytes` from `src` at `src_offset` into `dst` at `dst_offset`. The default goes
+    /// through the host with [`download_at`](Self::download_at) and
+    /// [`upload_at`](Self::upload_at).
+    fn copy_buffer_at(
+        &self,
+        src: &dyn Buffer,
+        src_offset: usize,
+        dst: &dyn Buffer,
+        dst_offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        let mut tmp = vec![0u8; bytes];
+        self.download_at(src, src_offset, &mut tmp)?;
+        self.upload_at(dst, dst_offset, &tmp)
+    }
     /// Emit the one-shot KV-cache placement summary for a VRAM-first spill backend (the Vulkan
     /// `INFR_KV_OVERFLOW` path): how many `BufferUsage::KvCache` buffers landed in device-local VRAM
     /// vs spilled to system RAM. The runner calls this ONCE, right after the per-layer KV allocation
@@ -955,6 +1002,14 @@ pub trait Backend: Send + Sync {
     /// unless a backend says otherwise.
     fn kv_row_align(&self) -> KvRowAlign {
         KvRowAlign::NONE
+    }
+
+    /// Whether a Q8_0 KV side is laid out planar — every int8 code, then every 32-element block's
+    /// f16 scale in a second region — instead of packed in GGUF blocks. A planar side has no
+    /// byte-contiguous rows, so a row-addressed transfer has to move its codes and its scales
+    /// separately. `false` unless a backend says otherwise.
+    fn kv_q8_planar(&self) -> bool {
+        false
     }
 
     /// What one `BufferUsage::KvCache` buffer commits on this backend's device, as a function of
@@ -1260,6 +1315,26 @@ mod tests {
         // Re-binding an id overwrites (identical to the old HashMap::insert semantics).
         binds.bind(TensorId(5), &c);
         assert_eq!(binds.get(TensorId(5)).unwrap().len_bytes(), 16);
+    }
+
+    /// The default ranged transfers touch exactly the range they name, and refuse one that runs
+    /// past the buffer instead of panicking.
+    #[test]
+    fn ranged_transfers_default_to_the_named_bytes_only() {
+        let be = MockBackend {
+            last_download_len: std::sync::Mutex::new(0),
+        };
+        let buf = MockBuffer(std::sync::Mutex::new((0u8..32).collect()));
+        be.upload_at(&buf, 4, &[0xEE; 3]).unwrap();
+        let mut out = [0u8; 5];
+        be.download_at(&buf, 3, &mut out).unwrap();
+        assert_eq!(out, [3, 0xEE, 0xEE, 0xEE, 7]);
+        let dst = MockBuffer(std::sync::Mutex::new(vec![0u8; 8]));
+        be.copy_buffer_at(&buf, 4, &dst, 2, 3).unwrap();
+        assert_eq!(*dst.0.lock().unwrap(), [0, 0, 0xEE, 0xEE, 0xEE, 0, 0, 0]);
+        assert!(be.upload_at(&buf, 30, &[0; 3]).is_err());
+        assert!(be.download_at(&buf, usize::MAX, &mut out).is_err());
+        assert!(be.copy_buffer_at(&buf, 0, &dst, 6, 3).is_err());
     }
 
     #[test]
