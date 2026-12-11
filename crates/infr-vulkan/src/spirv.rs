@@ -123,6 +123,146 @@ pub(crate) fn local_size(spv: &[u32]) -> Option<[u32; 3]> {
     None
 }
 
+/// Opcodes and enums the push-constant block reader below walks (SPIR-V 1.6 unified
+/// specification §3). `OpTypeFloat` is already named by the rounding-mode patch.
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_MATRIX: u32 = 24;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT: u32 = 43;
+const OP_VARIABLE: u32 = 59;
+const OP_MEMBER_DECORATE: u32 = 72;
+const DECORATION_OFFSET: u32 = 35;
+const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9;
+
+/// Type id to its opcode and operands.
+type TypeMap<'a> = std::collections::HashMap<u32, (u32, &'a [u32])>;
+
+/// The byte size of the `push_constant` block `spv` declares, or `None` when it declares none (or
+/// is too malformed to read).
+///
+/// Vulkan requires the pipeline layout's push-constant range to cover the block the shader
+/// declares (VUID-VkComputePipelineCreateInfo-layout-10069), so a host that pushes fewer bytes
+/// leaves the tail of the block reading driver-owned memory. This reader is what lets
+/// [`crate::caps::check_push_constant_block`] refuse that at pipeline creation.
+pub(crate) fn push_block_bytes(spv: &[u32]) -> Option<u32> {
+    if spv.len() < HEADER_WORDS || spv[0] != MAGIC {
+        return None;
+    }
+    let mut types: TypeMap<'_> = std::collections::HashMap::new();
+    let mut consts: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut member_offsets: std::collections::HashMap<(u32, u32), u32> =
+        std::collections::HashMap::new();
+    let mut push_constant_ptrs: Vec<u32> = Vec::new();
+    let mut at = HEADER_WORDS;
+    while at < spv.len() {
+        let word_count = (spv[at] >> 16) as usize;
+        let opcode = spv[at] & 0xffff;
+        if word_count == 0 || at + word_count > spv.len() {
+            return None;
+        }
+        let operands = &spv[at + 1..at + word_count];
+        match opcode {
+            OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_VECTOR | OP_TYPE_MATRIX | OP_TYPE_ARRAY
+            | OP_TYPE_STRUCT | OP_TYPE_POINTER => {
+                if let Some(&id) = operands.first() {
+                    types.insert(id, (opcode, operands));
+                }
+            }
+            // Operands: result type, result <id>, then the value (one word for our widths).
+            OP_CONSTANT => {
+                if let (Some(&id), Some(&value)) = (operands.get(1), operands.get(2)) {
+                    consts.insert(id, u64::from(value));
+                }
+            }
+            // Operands: type, result <id>, storage class.
+            OP_VARIABLE => {
+                if operands.get(2) == Some(&STORAGE_CLASS_PUSH_CONSTANT) {
+                    if let Some(&ty) = operands.first() {
+                        push_constant_ptrs.push(ty);
+                    }
+                }
+            }
+            // Operands: structure type, member index, decoration, then its literals.
+            OP_MEMBER_DECORATE => {
+                if let [structure, member, DECORATION_OFFSET, offset, ..] = *operands {
+                    member_offsets.insert((structure, member), offset);
+                }
+            }
+            _ => {}
+        }
+        at += word_count;
+    }
+    let mut best = None::<u32>;
+    for ty in push_constant_ptrs {
+        // The variable's type is a pointer to the block struct.
+        let (op, ops) = *types.get(&ty)?;
+        if op != OP_TYPE_POINTER {
+            return None;
+        }
+        let end = struct_bytes(&types, &consts, &member_offsets, *ops.get(2)?, 0)?;
+        best = Some(best.map_or(end, |b| b.max(end)));
+    }
+    best
+}
+
+/// The end offset (bytes) of `structure`: the largest member offset plus that member's size.
+fn struct_bytes(
+    types: &TypeMap<'_>,
+    consts: &std::collections::HashMap<u32, u64>,
+    offsets: &std::collections::HashMap<(u32, u32), u32>,
+    structure: u32,
+    depth: usize,
+) -> Option<u32> {
+    // A malformed or cyclic type graph reads as "cannot tell", which the caller passes.
+    if depth > 8 {
+        return None;
+    }
+    let (op, ops) = *types.get(&structure)?;
+    if op != OP_TYPE_STRUCT {
+        return None;
+    }
+    let mut end = 0u32;
+    for (i, &member) in ops.iter().enumerate().skip(1) {
+        let offset = *offsets.get(&(structure, i as u32 - 1)).unwrap_or(&0);
+        let size = type_bytes(types, consts, offsets, member, depth + 1)?;
+        end = end.max(offset + size);
+    }
+    Some(end)
+}
+
+/// The byte size of the plain type `id`.
+fn type_bytes(
+    types: &TypeMap<'_>,
+    consts: &std::collections::HashMap<u32, u64>,
+    offsets: &std::collections::HashMap<(u32, u32), u32>,
+    id: u32,
+    depth: usize,
+) -> Option<u32> {
+    if depth > 8 {
+        return None;
+    }
+    let (op, ops) = *types.get(&id)?;
+    let bytes = match op {
+        // Operands: result <id>, width.
+        OP_TYPE_INT | OP_TYPE_FLOAT => ops.get(1).copied()? / 8,
+        // Operands: result <id>, component (or column) type, count.
+        OP_TYPE_VECTOR | OP_TYPE_MATRIX => {
+            ops.get(2).copied()? * type_bytes(types, consts, offsets, *ops.get(1)?, depth + 1)?
+        }
+        // Operands: result <id>, element type, length <id>.
+        OP_TYPE_ARRAY => {
+            let len = u32::try_from(*consts.get(ops.get(2)?)?).ok()?;
+            len * type_bytes(types, consts, offsets, *ops.get(1)?, depth + 1)?
+        }
+        OP_TYPE_STRUCT => struct_bytes(types, consts, offsets, id, depth + 1)?,
+        _ => return None,
+    };
+    Some(bytes)
+}
+
 /// The first word of a `LocalSize` instruction: six words, `OpExecutionMode`.
 const OP_EXECUTION_MODE_WORD: u32 = inst_word(6, OP_EXECUTION_MODE);
 
@@ -298,5 +438,79 @@ mod tests {
         let spv = crate::gemm::store_f16_spv();
         let got = with_rte_f16(spv).expect("store_f16 (the KV-cache store) has an f16 type");
         assert_eq!(got.len(), spv.len() + 6);
+    }
+
+    /// The push-constant block a KV-store or attention shader declares is the block its recorder
+    /// call site pushes. A shader that declared more (page-table words left behind in
+    /// `store_f16_dyn_bda` and `attn_partial_bda`) read the tail from driver memory and wrote the
+    /// KV row wherever those words pointed. The pushed sizes are the `push` arrays the recorder's
+    /// `store_*` / `quant_kv` / `attn_*` methods fill: 60 bytes for an attention pass that reads the
+    /// cache by device address, 44 for the bound one.
+    #[test]
+    fn kv_and_attention_shaders_declare_the_block_their_call_site_pushes() {
+        use crate::gemm::*;
+        let all: [(&str, &[u32], u32); 46] = [
+            ("store_q8", store_q8_spv(), 24),
+            ("store_q8_f16", store_q8_f16_spv(), 24),
+            ("store_q8_dyn", store_q8_dyn_spv(), 24),
+            ("store_q8_f16_dyn", store_q8_f16_dyn_spv(), 24),
+            ("store_f16", store_f16_spv(), 16),
+            ("store_f16_dyn", store_f16_dyn_spv(), 16),
+            ("store_f16_bda", store_f16_bda_spv(), 24),
+            ("store_f16_dyn_bda", store_f16_dyn_bda_spv(), 24),
+            ("store_kv_f32", store_kv_f32_spv(), 16),
+            ("store_kv_bf16", store_kv_bf16_spv(), 16),
+            ("quant_kv_q4_0", quant_kv_q4_0_spv(), 16),
+            ("quant_kv_q4_0_f16", quant_kv_q4_0_f16_spv(), 16),
+            ("dequant_q8_f16", dequant_q8_f16_spv(), 16),
+            ("attn_decode", attn_decode_spv(), 60),
+            ("attn_decode_swa", attn_decode_swa_spv(), 60),
+            ("attn_decode_dynac", attn_decode_dynac_spv(), 60),
+            ("attn_decode_swa_dynac", attn_decode_swa_dynac_spv(), 60),
+            ("attn_decode_g2", attn_decode_g2_spv(), 60),
+            ("attn_decode_g2_dynac", attn_decode_g2_dynac_spv(), 60),
+            ("attn_decode_g4", attn_decode_g4_spv(), 60),
+            ("attn_decode_g4_dynac", attn_decode_g4_dynac_spv(), 60),
+            ("attn_decode_hd256", attn_decode_hd256_spv(), 60),
+            ("attn_decode_hd256_swa", attn_decode_hd256_swa_spv(), 60),
+            ("attn_decode_hd256_dynac", attn_decode_hd256_dynac_spv(), 60),
+            ("attn_decode_hd512", attn_decode_hd512_spv(), 60),
+            ("attn_decode_hd512_swa", attn_decode_hd512_swa_spv(), 60),
+            ("attn_decode_hd512_dynac", attn_decode_hd512_dynac_spv(), 60),
+            ("attn_partial", attn_partial_spv(), 44),
+            ("attn_partial_bda", attn_partial_bda_spv(), 60),
+            ("attn_partial_nohd", attn_partial_nohd_spv(), 44),
+            ("attn_partial_nohd_bda", attn_partial_nohd_bda_spv(), 60),
+            ("attn_partial_kq8", attn_partial_kq8_spv(), 44),
+            ("attn_partial_kq8_bda", attn_partial_kq8_bda_spv(), 60),
+            ("attn_partial_vq8", attn_partial_vq8_spv(), 44),
+            ("attn_partial_vq8_bda", attn_partial_vq8_bda_spv(), 60),
+            ("attn_partial_q8", attn_partial_q8_spv(), 44),
+            ("attn_partial_q8_bda", attn_partial_q8_bda_spv(), 60),
+            ("attn_partial_dyn", attn_partial_dyn_spv(), 44),
+            ("attn_partial_dyn_bda", attn_partial_dyn_bda_spv(), 60),
+            ("attn_partial_dyn_nohd", attn_partial_dyn_nohd_spv(), 44),
+            (
+                "attn_partial_dyn_nohd_bda",
+                attn_partial_dyn_nohd_bda_spv(),
+                60,
+            ),
+            ("attn_partial_dyn_q8", attn_partial_dyn_q8_spv(), 44),
+            ("attn_partial_dynac_nohd", attn_partial_dynac_nohd_spv(), 44),
+            ("attn_partial_dynac_q8", attn_partial_dynac_q8_spv(), 44),
+            ("attn_partial_dynac_bda", attn_partial_dynac_bda_spv(), 60),
+            (
+                "attn_partial_dynac_q8_bda",
+                attn_partial_dynac_q8_bda_spv(),
+                60,
+            ),
+        ];
+        for (name, spv, pushed) in all {
+            assert_eq!(
+                push_block_bytes(spv),
+                Some(pushed),
+                "{name}: the shader's declared push block must equal what its call site pushes"
+            );
+        }
     }
 }

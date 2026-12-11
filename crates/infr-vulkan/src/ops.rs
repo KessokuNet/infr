@@ -116,6 +116,9 @@ pub(crate) fn try_make_compute_kernel(
     // block here was sized against that floor by inspection. Checked before the layout is built so
     // an oversize block names itself instead of surfacing as a driver-side VUID.
     crate::caps::check_push_constant_size(name, push_size, limits.push_constants).map_err(be)?;
+    // The block the shader declares must be covered by what the host pushes; the two live in
+    // different languages (see `caps::check_push_constant_block`).
+    crate::caps::check_push_constant_block(name, spv, push_size).map_err(be)?;
     // Same for the workgroup size baked into the module.
     crate::caps::check_kernel_workgroup(name, spv, &limits).map_err(be)?;
     // `spv` itself stays the kernel's identity (`spv_hash` below): the patch is a function of the

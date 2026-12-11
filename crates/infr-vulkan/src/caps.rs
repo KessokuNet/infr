@@ -978,6 +978,27 @@ pub(crate) fn check_push_constant_size(
     Ok(())
 }
 
+/// Refuse a kernel whose SPIR-V declares a larger push-constant block than the host supplies.
+/// Vulkan requires the pipeline layout's push-constant range to cover the block the shader
+/// declares (VUID-VkComputePipelineCreateInfo-layout-10069); a host that pushes fewer bytes leaves
+/// the rest of the block reading driver-owned memory, which is undefined behaviour that produces
+/// plausible-looking wrong numbers instead of an error. A host that pushes more is legal and
+/// passes, as does a module whose block cannot be read (the driver still validates that case).
+pub(crate) fn check_push_constant_block(
+    name: &str,
+    spv: &[u32],
+    push_size: u32,
+) -> Result<(), String> {
+    match crate::spirv::push_block_bytes(spv) {
+        Some(declared) if declared > push_size => Err(format!(
+            "kernel {name:?} declares {declared} bytes of push constants but its call site pushes \
+             {push_size}: the shader and the host must agree on the whole block, since Vulkan only \
+             guarantees the layout's range covers the declared block"
+        )),
+        _ => Ok(()),
+    }
+}
+
 // ── subgroup width ───────────────────────────────────────────────────────────────────────────────
 
 /// What a device reports about its subgroups, as [`subgroup_mode`] needs it.
@@ -2773,6 +2794,27 @@ mod tests {
                 (0, 16, 32, CT_E2M1, CT_E2M1, f32c, f32c, sg),
             ]),
             None
+        );
+    }
+
+    /// The push-block guard refuses a shader block the call site under-fills and names both sizes,
+    /// so a shader that grows its block without its call site is a load-time error rather than
+    /// numbers that look plausible and are wrong. Pushing more than the block is legal.
+    #[test]
+    fn a_push_block_the_call_site_under_fills_is_refused() {
+        let spv = crate::gemm::store_f16_dyn_bda_spv();
+        let declared = crate::spirv::push_block_bytes(spv).expect("the store declares a block");
+        assert!(check_push_constant_block("store_f16_dyn_bda", spv, declared).is_ok());
+        assert!(check_push_constant_block("store_f16_dyn_bda", spv, declared + 8).is_ok());
+        let err = check_push_constant_block("store_f16_dyn_bda", spv, declared - 20)
+            .expect_err("a short push must be refused");
+        assert!(
+            err.contains(&declared.to_string()),
+            "names the declared size: {err}"
+        );
+        assert!(
+            err.contains(&(declared - 20).to_string()),
+            "names the pushed size: {err}"
         );
     }
 }

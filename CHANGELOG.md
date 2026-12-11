@@ -174,6 +174,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reference runs (`tolerance::oracle::reference_compute_time`), so a cold cache
   can fill without tripping it while a hung GPU run still does.
 
+- **Push-constant block guard on Vulkan pipeline creation.**
+  `caps::check_push_constant_block` reads the block a kernel's SPIR-V declares
+  and refuses a call site that pushes fewer bytes, naming both sizes, instead of
+  letting the shader read the unpushed tail from driver memory.
+
+
 ### Removed
 
 - **The automatic q8_0 KV rung (`kv auto-quant`).** Where an f16 cache did not
