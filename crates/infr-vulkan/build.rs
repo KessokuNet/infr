@@ -4614,6 +4614,14 @@ fn main() {
                 sg_defines.push("-DSG=16".to_string());
                 out.push((src_stem.to_string(), format!("{dst_stem}_sg16"), sg_defines));
             }
+            // Subgroup-64 native twins for wave64-only devices (GCN): one full wave64 per
+            // workgroup with plain subgroup ops (`W64` off at pipeline time). Selected by
+            // `gemv_sg.wave64_native`; never created elsewhere.
+            if *src_stem == "native_gemv_sg" {
+                let mut sg_defines = base.2.clone();
+                sg_defines.push("-DSG=64".to_string());
+                out.push((src_stem.to_string(), format!("{dst_stem}_sg64"), sg_defines));
+            }
             out
         })
         .collect();

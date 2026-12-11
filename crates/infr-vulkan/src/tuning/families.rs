@@ -553,6 +553,21 @@ pub(crate) static PARAMS: &[Param] = &[
     },
     Param {
         family: "gemv_sg",
+        name: "wave64_native",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "on a wave64-only device (GCN), the dense subgroup GEMV runs its -DSG=64 builds: one \
+              full wave64 per workgroup with native subgroup ops, instead of 32-lane halves \
+              emulated through clustered adds; not bit-identical (summation order); ignored on \
+              every other device",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemv_sg_wave64_native),
+        set: |t, _, v| t.gemv_sg_wave64_native = v.flag(),
+    },
+    Param {
+        family: "gemv_sg",
         name: "rows",
         kind: Kind::Variant,
         ty: uint(0, U32),

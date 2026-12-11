@@ -2464,6 +2464,35 @@ impl<'a> Recorder<'a> {
         self.sgp() == 16
     }
 
+    /// Whether the dense subgroup GEMV takes its `-DSG=64` native builds: a wave64-only device
+    /// with `gemv_sg.wave64_native` on.
+    fn sg64(&self) -> bool {
+        self.be.shared.wave64 && self.tuning().gemv_sg_wave64_native
+    }
+
+    /// The dense subgroup GEMV build this device takes (`-DSG=64`, `-DSG=16` or the SG=32 base).
+    fn native_sg_build(
+        &self,
+        dtype: infr_core::DType,
+        res: bool,
+        nr: u32,
+    ) -> Option<(&'static str, &'static [u32])> {
+        if self.sg64() {
+            crate::gemm::native_sg64_streamed_build_spv(dtype, res, nr)
+        } else {
+            crate::gemm::native_sg_streamed_build_spv(dtype, res, nr, self.sg16())
+        }
+    }
+
+    /// The pipeline for a [`Self::native_sg_build`] build, pinned the way that build needs.
+    fn native_sg_kernel(&self, name: &'static str, spv: &[u32], n_buf: usize) -> ComputeKernel {
+        if self.sg64() {
+            self.be.kernel_sg64_native(name, spv, n_buf, 24)
+        } else {
+            self.be.kernel_sg(name, spv, n_buf, 24, self.sgp())
+        }
+    }
+
     /// `y[rows,out] = x[rows,in] · Wᵀ` (W stored `[out,in]`). Resident-BDA route: `w.device_addr()`
     /// `Some` means `w` is a sub-tensor of a `bufferDeviceAddress` arena block (see
     /// `Buffer::device_addr`'s doc) — always fork to the `-DSTREAMED` twin here rather than binding
@@ -5019,9 +5048,7 @@ impl<'a> Recorder<'a> {
         // branch reachable here has a streamed kernel to route to.
         if rows == 1 {
             if let Some(nr) = native_sg_choice(dtype, in_f, out_f, self.tuning()) {
-                if crate::gemm::native_sg_streamed_build_spv(dtype, false, nr, self.sg16())
-                    .is_some()
-                {
+                if self.native_sg_build(dtype, false, nr).is_some() {
                     self.linear_native_sg_at(dtype, arena_addr, w_base, x, y, in_f, out_f, nr);
                     return;
                 }
@@ -5237,9 +5264,10 @@ impl<'a> Recorder<'a> {
     ) {
         assert_native_k("linear_native_sg_at", in_f);
         self.label_gemv("gemv_sg_streamed", 1, in_f, out_f);
-        let (name, spv) = crate::gemm::native_sg_streamed_build_spv(dtype, false, nr, self.sg16())
+        let (name, spv) = self
+            .native_sg_build(dtype, false, nr)
             .expect("native sg streamed spv");
-        let k = self.be.kernel_sg(name, spv, 3, 24, self.sgp());
+        let k = self.native_sg_kernel(name, spv, 3);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&1u32.to_ne_bytes()); // rows: SG serves m=1 decode only
         push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
@@ -5885,10 +5913,8 @@ impl<'a> Recorder<'a> {
         // Reassociation-tolerant subgroup route — precedence over RM, mirrors linear_add_native.
         if rows == 1 {
             if let Some(nr) = native_sg_choice(dtype, in_f, out_f, self.tuning()) {
-                if let Some((name, spv)) =
-                    crate::gemm::native_sg_streamed_build_spv(dtype, true, nr, self.sg16())
-                {
-                    let k = self.be.kernel_sg(name, spv, 4, 24, self.sgp());
+                if let Some((name, spv)) = self.native_sg_build(dtype, true, nr) {
+                    let k = self.native_sg_kernel(name, spv, 4);
                     self.math(om::F32_LINEAR);
                     self.dispatch_wide(k, &bufs, 1, &push, (out_f as u32).div_ceil(nr));
                     return;

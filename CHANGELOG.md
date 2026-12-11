@@ -41,6 +41,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Tuning parameter `gemv_sg.wave64_native`** (default `false`;
+  `INFR_TUNE=gemv_sg.wave64_native=true`,
+  `--set kernels.vulkan.tune.gemv_sg.wave64_native=true`): on a wave64-only
+  device (AMD GCN), the Q6_K subgroup decode GEMV runs new `-DSG=64` builds with
+  native full-wave subgroup ops instead of emulated 32-lane halves. Not
+  bit-identical to the SG=32 build; `tests/wave64_sg64_parity.rs` checks both
+  against a host reference. Every tuning hash and snapshot gains the new key.
 - **Per-request thinking switch.** `/v1/chat/completions` accepts
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`),
   `chat_template_kwargs.enable_thinking`, `think` and `think_max_tokens`. The

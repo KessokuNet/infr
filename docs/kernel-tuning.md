@@ -211,6 +211,15 @@ Defaults: `2`, `2048` and `8192`, the values the dense `gemv_sg.*` parameters
 default to, which used to govern this route too. `gemv_sg.enabled = false` still
 turns both routes off.
 
+`gemv_sg.wave64_native` (default `false`) gives a wave64-only device (AMD GCN)
+the dense subgroup GEMV's `-DSG=64` builds (`native_q6k_sg{2,4,8}[_res]_sg64`):
+one full wave64 per workgroup with native subgroup ops, instead of the SG=32
+builds run as two 32-lane halves through `wave64.glsl`. Every other device
+ignores it. The two builds sum in a different order, so the output is not
+bit-identical; `tests/wave64_sg64_parity.rs` holds both to a host f64 reference
+and has the bandwidth A/B (`wave64_sg64_bw`). It stays off until that A/B is
+recorded on GCN hardware.
+
 `mmv_mw.fuse_quant` (default `false`) has the one-row int8 decode GEMV quantize
 its activations inline (the `_fuseq` builds) instead of a separate `quant_q8`
 dispatch, for the formats that have a fused build.

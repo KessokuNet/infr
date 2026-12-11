@@ -487,6 +487,8 @@ pub(crate) struct Tuning {
     pub gemv_sg_rows: u32,
     pub gemv_sg_min_out: usize,
     pub gemv_sg_max_out: usize,
+    /// `gemv_sg.wave64_native`: on a wave64-only device, the dense subgroup GEMV's `-DSG=64` builds.
+    pub gemv_sg_wave64_native: bool,
     /// `gemv_id_sg.{rows, min_out, max_out}`: the subgroup expert (id-indexed) decode GEMV's own
     /// rows per workgroup and output band.
     pub gemv_id_sg_rows: u32,
