@@ -12,6 +12,10 @@ use infr_core::backend::{Backend, Buffer, BufferUsage};
 use infr_core::DType;
 use infr_vulkan::VulkanBackend;
 
+/// Largest error either leg may show, relative to the row's summed magnitudes: about 80 f32 ulps,
+/// room for any summation order over these widths.
+const REL_BOUND: f64 = 1e-5;
+
 fn backend(native: bool) -> Option<VulkanBackend> {
     let value = if native { "true" } else { "false" };
     let cfg = infr_testkit::gpu_env::env_config_with_tune(&[("gemv_sg.wave64_native", value)]);
@@ -55,29 +59,33 @@ fn wave64_native_sg_gemv_matches_the_host_reference() {
         for nr in [2u32, 4, 8] {
             let got_nat = run_leg(&native, &w, &xv, in_f, out_f, nr);
             let got_emu = run_leg(&emulated, &w, &xv, in_f, out_f, nr);
-            let mut max_cross = 0f32;
+            // Error relative to the summed magnitudes, the quantity f32 rounding scales with, so
+            // both legs answer to the same bound whatever their summation order.
+            let (mut rel_nat, mut rel_emu, mut max_cross) = (0f64, 0f64, 0f32);
             for o in 0..out_f {
                 let row = &wq[o * in_f..(o + 1) * in_f];
-                let want: f64 = row
-                    .iter()
-                    .zip(&xv)
-                    .map(|(a, b)| *a as f64 * *b as f64)
-                    .sum();
-                let want = want as f32;
-                let tol = 1e-4 + 1e-4 * want.abs();
-                assert!(
-                    (got_nat[o] - want).abs() <= tol,
-                    "{in_f}x{out_f} nr {nr}: native out {o} got {} want {want}",
-                    got_nat[o]
-                );
-                assert!(
-                    (got_emu[o] - want).abs() <= tol,
-                    "{in_f}x{out_f} nr {nr}: emulated out {o} got {} want {want}",
-                    got_emu[o]
-                );
+                let (mut want, mut mag) = (0f64, 0f64);
+                for (a, b) in row.iter().zip(&xv) {
+                    want += *a as f64 * *b as f64;
+                    mag += (*a as f64 * *b as f64).abs();
+                }
+                let mag = mag.max(f64::MIN_POSITIVE);
+                rel_nat = rel_nat.max((got_nat[o] as f64 - want).abs() / mag);
+                rel_emu = rel_emu.max((got_emu[o] as f64 - want).abs() / mag);
                 max_cross = max_cross.max((got_nat[o] - got_emu[o]).abs());
             }
-            println!("Q6_K {in_f}x{out_f} nr {nr}: both legs within bound, max cross-leg diff {max_cross:.3e}");
+            println!(
+                "Q6_K {in_f}x{out_f} nr {nr}: max |err|/sum|a*b| native {rel_nat:.2e}, emulated \
+                 {rel_emu:.2e}; max cross-leg diff {max_cross:.3e}"
+            );
+            assert!(
+                rel_nat <= REL_BOUND,
+                "{in_f}x{out_f} nr {nr}: native {rel_nat:.2e}"
+            );
+            assert!(
+                rel_emu <= REL_BOUND,
+                "{in_f}x{out_f} nr {nr}: emulated {rel_emu:.2e}"
+            );
         }
     }
     let nat = native.built_kernel_names();
