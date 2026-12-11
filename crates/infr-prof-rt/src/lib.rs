@@ -31,6 +31,8 @@
 //! their own totals and appeared nowhere in the exit report or the JSON — so "correlate the host
 //! function table against device op time" was accidentally a vulkan-only capability.
 
+mod timeline;
+
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -137,6 +139,11 @@ struct ThreadProf {
     stack: Vec<Frame>,
     /// Per-site recursion depth on this thread (inclusive total only counts the outermost).
     depth: Vec<u32>,
+    /// Timeline slices not yet handed to `timeline::flush`; a thread's completed spans, handed
+    /// over together at the next outermost close so per-thread memory stays bounded.
+    events: Vec<timeline::Event>,
+    /// Stable per-thread ordinal used as the trace `tid` (assigned on first use).
+    tid: u32,
 }
 
 impl ThreadProf {
@@ -153,8 +160,8 @@ impl ThreadProf {
         // `Weak<AccumTable>` and prune upgrades that fail in `collect` — accepting that a
         // transient thread's data is lost once it fully exits.
         let table = Arc::new(AccumTable::new());
-        global()
-            .tables
+        let g = global();
+        g.tables
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(table.clone());
@@ -162,6 +169,8 @@ impl ThreadProf {
             table,
             stack: Vec::with_capacity(64),
             depth: Vec::new(),
+            events: Vec::new(),
+            tid: g.next_tid.fetch_add(1, Relaxed),
         }
     }
 }
@@ -174,6 +183,8 @@ struct Global {
     names: Mutex<Vec<(&'static str, &'static str)>>,
     tables: Mutex<Vec<Arc<AccumTable>>>,
     start: Instant,
+    /// Next timeline thread ordinal (`tid`), wrapped after 2^32 threads.
+    next_tid: AtomicU32,
 }
 
 static GLOBAL: OnceLock<Global> = OnceLock::new();
@@ -197,6 +208,7 @@ fn global() -> &'static Global {
             names: Mutex::new(Vec::new()),
             tables: Mutex::new(Vec::new()),
             start: Instant::now(),
+            next_tid: AtomicU32::new(1),
         }
     })
 }
@@ -351,6 +363,19 @@ pub fn set_profile_out(path: Option<&str>) {
     *PROFILE_OUT.lock().unwrap_or_else(|e| e.into_inner()) = path.map(str::to_owned);
 }
 
+/// Where [`report`] writes the span TIMELINE: the resolved `prof.trace` (`INFR_PROF_TRACE`),
+/// same grammar as [`set_profile_out`], an empty path meaning off.
+///
+/// This turns the aggregate into a sequence: one `"ph":"X"` slice per completed span (5 µs or
+/// longer), on one track per thread, timestamped from the profiling epoch. Load the file in
+/// `ui.perfetto.dev` (or `chrome://tracing`); the JSON report cannot show gaps or ordering.
+pub fn set_trace_out(path: Option<&str>) {
+    // Registers the atexit reporter before recording starts, so the trace is written even when
+    // nothing else asked for a report.
+    let _ = global();
+    timeline::set_out(path);
+}
+
 /// The installed [`PROFILE_OUT`], cloned out from under the lock (the reporter must not hold it
 /// while it writes a file).
 fn profile_out() -> Option<String> {
@@ -437,6 +462,28 @@ impl Drop for Guard {
                 // report can surface a single `[dropped]` aggregate instead of losing it.
                 DROPPED.fetch_add(1, Relaxed);
             }
+            if timeline::enabled() && elapsed >= timeline::MIN_NS {
+                if tp.events.len() >= timeline::FLUSH_EVENTS {
+                    timeline::flush(std::mem::take(&mut tp.events));
+                }
+                let ts_ns = frame
+                    .start
+                    .saturating_duration_since(global().start)
+                    .as_nanos() as u64;
+                let tid = tp.tid;
+                tp.events.push(timeline::Event {
+                    tid,
+                    site: frame.id,
+                    ts_ns,
+                    dur_ns: elapsed,
+                });
+                // Outermost span closed: nothing is in flight on this thread, so hand the buffer
+                // over now. That bounds per-thread memory and gets the tail out at exit, where
+                // only the exiting thread's TLS can still be reached.
+                if tp.stack.is_empty() {
+                    timeline::flush(std::mem::take(&mut tp.events));
+                }
+            }
         });
     }
 }
@@ -520,6 +567,13 @@ pub fn report() {
     }
     if GLOBAL.get().is_none() {
         return;
+    }
+    // The exiting thread may close mid-span and leave its children unflushed; other threads'
+    // buffers flushed at their last outermost close or at `FLUSH_EVENTS`.
+    let _ = TP.try_with(|tp| timeline::flush(std::mem::take(&mut tp.borrow_mut().events)));
+    // The trace is independent of the report and of `INFR_PROF_OUT`: either, both or neither.
+    if let Some(g) = GLOBAL.get() {
+        timeline::write(&g.names.lock().unwrap_or_else(|e| e.into_inner()).clone());
     }
     let (rows, n_threads, wall_ns) = collect();
     let mut gpu: Vec<(String, f64, u64)> = GPU.lock().unwrap_or_else(|e| e.into_inner()).clone();
