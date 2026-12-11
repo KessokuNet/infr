@@ -20,6 +20,10 @@ parity = []
 
 [build-dependencies]
 infr-core.workspace = true
+# Out of tree: this used to be `crates/spv-hoard`, and an upstream rebase dropped it (and once its
+# call site) twice. infr pins a tag, so a rebase that touches this file conflicts instead of
+# deleting files. To hack on both at once, see docs/spv-hoard.md (a local [patch] stanza).
+spv-hoard = { git = "https://git.cappuchino.xyz/KessokuNet/spv-hoard", tag = "v0.2.3" }
 
 [dependencies]
 infr-prof = { workspace = true, optional = true }

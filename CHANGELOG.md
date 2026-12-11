@@ -456,6 +456,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   1.9 and so indicative only (within the spread of so few rounds); there the
   Q6_K tile's device time fell 25% and the Q4_K tile's 11%.
 
+- **Shader builds go through the `spv-hoard` SPIR-V cache.**
+  `crates/infr-vulkan/build.rs` compiles every variant through
+  `spv_hoard::Cache`, a git dependency pinned at
+  `git.cappuchino.xyz/KessokuNet/spv-hoard` `v0.2.3`: a hit is copied out of
+  `<target>/shader-cache/v3`, a miss is compiled and published. The key is
+  SHA-256 over the compiler's identity, the flags and defines, the source and
+  every file in `glslc -MD`'s dependency list, so an edited, deleted or
+  unreadable include is a miss, never a stale `.spv`. After a touch with no
+  content change, the next build compiles none (`SPV_HOARD_STATS=1` prints the
+  counts). See `docs/spv-hoard.md`.
+
 ### Removed
 
 - **`splitk_reduce_kahan` (`splitk_reduce.comp -DKAHAN`) and pre-plan-23

@@ -1361,6 +1361,7 @@ dependencies = [
  "memmap2",
  "rayon",
  "rngr",
+ "spv-hoard",
  "thiserror 2.0.21",
  "toml",
  "tracing",
@@ -2420,6 +2421,11 @@ dependencies = [
  "serde",
  "unicode-segmentation",
 ]
+
+[[package]]
+name = "spv-hoard"
+version = "0.2.3"
+source = "git+https://git.cappuchino.xyz/KessokuNet/spv-hoard?tag=v0.2.3#a94be91969f0297725f8704c1aa5c0f2cfe49ef8"
 
 [[package]]
 name = "stable_deref_trait"
