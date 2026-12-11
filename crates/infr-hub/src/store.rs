@@ -172,7 +172,7 @@ impl Store {
     /// Snapshot dirs for `repo`, the one named by `refs/main` FIRST (when present), then the rest.
     /// HF leaves stale snapshots in place across commits, so preferring `refs/main` avoids returning
     /// an arbitrary older snapshot for the current model.
-    fn ordered_snapshots(&self, repo: &str) -> Vec<PathBuf> {
+    pub(crate) fn ordered_snapshots(&self, repo: &str) -> Vec<PathBuf> {
         // An invalid repo id has no snapshots: nothing outside the cache is ever listed for it.
         let Ok(dir) = self.repo_dir(repo) else {
             return Vec::new();
@@ -268,7 +268,7 @@ const MAX_SNAPSHOT_DEPTH: usize = 3;
 /// they are re-joined onto `snap` to test for existence. A NON-recursive listing here was the bug
 /// that made a subdirectory GGUF invisible to the cache check, so `infr run` re-downloaded multiple
 /// GB on every single invocation.
-fn snapshot_ggufs(snap: &Path) -> Vec<String> {
+pub(crate) fn snapshot_ggufs(snap: &Path) -> Vec<String> {
     let mut out = Vec::new();
     collect_ggufs(snap, "", 0, &mut out);
     out
@@ -331,6 +331,14 @@ pub(crate) fn pick_gguf(
     sel: Option<&str>,
     allow_fallback: bool,
 ) -> Option<String> {
+    // A selector that is itself one of the names wins over a basename match in another directory.
+    if let Some(name) = sel.and_then(|sel| {
+        names
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(sel) && n.to_ascii_lowercase().ends_with(".gguf"))
+    }) {
+        return Some(name.clone());
+    }
     let want = sel.unwrap_or(DEFAULT_QUANT);
     // An explicit filename names its file, an `mmproj` projector included; a quant never selects one.
     let explicit_file = want.to_lowercase().ends_with(".gguf");
@@ -405,15 +413,15 @@ fn is_float_master(name: &str) -> bool {
 /// and must never satisfy a `Q2_0` selector. A token starts after `-`/`_`/`.` (or the name start) and
 /// ends before `-`/`.` (or the stem end) — `_` does not end it, since quant names embed it (`Q4_K_M`).
 ///
-/// An explicit `*.gguf` selector matches either the full `rfilename` OR its final path component, so
-/// `org/repo:Qwen3-30B-UD-Q4_K_XL.gguf` still selects the API's
-/// `UD-Q4_K_XL/Qwen3-30B-UD-Q4_K_XL.gguf` — a user reading the repo's file list types the name they
-/// see, not the directory it lives in, and before this an explicit filename could never match a
-/// subdirectory GGUF at all.
+/// An explicit `*.gguf` selector matches the full `rfilename`, or — when it names no directory —
+/// its final path component, so `org/repo:Qwen3-30B-UD-Q4_K_XL.gguf` still selects the API's
+/// `UD-Q4_K_XL/Qwen3-30B-UD-Q4_K_XL.gguf`: a user reading the repo's file list types the name they
+/// see, not the directory it lives in. A selector with a directory (`Q8_0/model.gguf`) names that
+/// directory's file only, so it never resolves to a same-named file elsewhere.
 fn gguf_match(fname: &str, sel: &str) -> Match {
     if sel.to_lowercase().ends_with(".gguf") {
         return if fname.eq_ignore_ascii_case(sel)
-            || base_name(fname).eq_ignore_ascii_case(base_name(sel))
+            || (!sel.contains('/') && base_name(fname).eq_ignore_ascii_case(sel))
         {
             Match::Exact
         } else {
@@ -1016,6 +1024,24 @@ mod tests {
         assert_eq!(fs::read_to_string(&got).unwrap(), "fake gguf bytes");
         assert_eq!(store.snapshot_file("u/r", "m-Q4_K_M.gguf"), None);
         assert_eq!(store.snapshot_file("nope/missing", "m-Q8_0.gguf"), None);
+    }
+
+    #[test]
+    fn explicit_filename_prefers_the_full_path_over_a_basename_match() {
+        let names = vec!["nested/model.gguf".to_owned(), "model.gguf".to_owned()];
+        assert_eq!(
+            pick_gguf(&names, Some("model.gguf"), false),
+            Some("model.gguf".into())
+        );
+        assert_eq!(
+            pick_gguf(&names, Some("nested/model.gguf"), false),
+            Some("nested/model.gguf".into())
+        );
+        assert_eq!(pick_gguf(&names, Some("other/model.gguf"), false), None);
+        assert_eq!(
+            pick_gguf(&names[..1], Some("model.gguf"), false),
+            Some("nested/model.gguf".into())
+        );
     }
 
     #[test]
