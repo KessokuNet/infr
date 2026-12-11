@@ -333,11 +333,19 @@ paging the per-request window `infr serve -np N` advertises is the pool's fit,
 not the fit divided by `N`, because a slot owns pages only while it uses them.
 Paging helps a full-attention model the most; ring, recurrent, MLA and diffusion
 layers stay compact. It is on where it can do something: several slots, a backend
-with a page-table path (only Vulkan walks one), and at least one poolable layer,
+with a page-table path, and at least one poolable layer,
 so a one-slot server (`infr serve` without `--parallel`, and every CPU/Metal
 serve) never builds a pool, and `infr run` builds one only when a second
 conversation actually forks into it. `paged` is `INFR_KV_PAGED` in the
 environment.
+
+**No backend walks a page table in this tree yet.** The kernels' paged reads were
+dropped with the fork's half-ported PagedAttention — they made every KV store
+declare push-constant words the host never supplied, which is what
+`caps::check_push_constant_block` now refuses — and `infr_vulkan::paged`'s mapping
+is host-side only, with its dispatch test inert, so a paged cache never reaches the
+device. The keys below are still parsed and validated; treat paging as not yet
+available rather than as a tuning choice.
 
 | config | result |
 | ------ | ------ |

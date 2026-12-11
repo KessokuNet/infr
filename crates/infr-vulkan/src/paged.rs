@@ -12,8 +12,11 @@
 pub const PAGE_ROWS: usize = 512;
 
 /// Physical row for logical `row` through a page table (one u32 page id per logical page, plus a
-/// repeat of the last page). `page_rows == 0` is the linear identity. Mirrors `kv_paged_row` in
-/// `kv_addr.glsl`, the formula every store kernel applies on the device.
+/// repeat of the last page). `page_rows == 0` is the linear identity.
+///
+/// HOST-SIDE ONLY as the tree stands: no kernel reads a page table (the recorder never pushes one —
+/// see `caps::check_push_constant_block`, which keeps the shaders' push blocks to the words the host
+/// actually supplies), so nothing on the device applies this mapping yet.
 pub fn phys_row(table: &[u32], page_rows: usize, row: usize) -> usize {
     if page_rows == 0 {
         return row;

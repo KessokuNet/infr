@@ -119,6 +119,9 @@ coopmat_bda = false
 # `false` opts out. Naming a TurboQuant type_k/type_v turns it off for the run, and
 # asking for paging (`true` or [kv.pages]) beside one is a load error.
 # INFR_KV_PAGED is the env twin. Default: unset = on.
+# NOT YET AVAILABLE: no backend walks a page table in this tree (the fork's
+# PagedAttention has no host side here), so a paged cache never reaches the
+# device — see docs/config.md. The key is parsed and validated all the same.
 # paged = false
 
 # Device headroom kept under the VRAM guard is a fixed constant, not a key.

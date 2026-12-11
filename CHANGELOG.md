@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Vulkan shaders and the recorder agree on every push-constant block.** The
+  fork's half-ported PagedAttention left page-table words in the KV-store and
+  attention shaders after the host side was dropped: `store_f16_dyn_bda` (the f16
+  KV row store on the record-once decode path) declared 44 bytes while its call
+  site pushed 24, and `attn_partial_bda` / `attn_decode` declared 72 against 60.
+  Vulkan only guarantees the layout's range covers the block a shader declares
+  (VUID-VkComputePipelineCreateInfo-layout-10069), so the unpushed tail read
+  driver memory and carried KV rows to whatever row those words named. Every model
+  generated fluent-looking garbage on the default `kv.type_k` / `kv.type_v` = f16
+  (Qwen2.5-Coder's `print("Hello World!")` came back as `/*asi0`), and
+  `infr tune check` failed on Qwen3-0.6B, gemma-3-1b and Qwen2.5-Coder-1.5B. The
+  dead paging words are gone from `store_q8`, `store_f16`, `store_kv_dense`,
+  `quant_kv`, `attn_partial` and `attn_decode`, and the new
+  `caps::check_push_constant_block` reads each module's declared block size out of
+  its SPIR-V and refuses a kernel whose call site pushes a different number of
+  bytes, naming both. After the fix `infr tune check` passes on
+  Qwen3-0.6B-Q4_K_M and gemma-3-1b-it-Q4_K_M on an RX 580 (RADV), and `infr
+  serve`'s `/v1/completions` returns the CPU reference's tokens for Mellum-4B and
+  Qwen2.5-Coder-1.5B FIM prompts. See `docs/config.md` on paging, which no backend
+  walks yet.
+
 ### Breaking
 
 - **OpenAI `logprobs` support changes three public traits.**

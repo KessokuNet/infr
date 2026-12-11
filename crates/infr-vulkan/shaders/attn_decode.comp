@@ -78,21 +78,18 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #error "GQA_G > 1 is built for hd=128 without a window only"
 #endif
 
-// `attn_partial.comp`'s `-DKV_BDA` push block (15 words = 60 B) plus three paging words (18 words =
-// 72 B, see the page table below) so the recorder's packing is reused verbatim and the two kernels
-// stay interchangeable at the dispatch site.
+// `attn_partial.comp`'s `-DKV_BDA` push block (15 words = 60 B) verbatim, so the recorder's packing
+// is reused unchanged and the two kernels stay interchangeable at the dispatch site.
 // `rows` is the specialization's zero; `pos` is dead under USE_PARAMS, `window` outside -DSWA and
 // `cap` outside -DRING. The block is declared unconditionally: vkCreateComputePipelines validates
 // the range against the declared Block SIZE, not per-member static use
-// (VUID-VkComputePipelineCreateInfo-layout-10069).
+// (VUID-VkComputePipelineCreateInfo-layout-10069), so every build of this shader must declare the
+// same words the host pushes (`caps::check_push_constant_block` enforces it).
 layout(push_constant) uniform PC {
     uint kv_len; uint nh; uint nkv; uint hd; uint chunk; uint n_chunks; uint window; float scale;
     uint cap;
     uint pos; uint rows;
     uint k_lo; uint k_hi; uint v_lo; uint v_hi;
-    // Paged K/V: `page_rows` == 0 means the cache is contiguous (the identity mapping). Otherwise
-    // `(page_lo, page_hi)` addresses a table of u32 physical page ids, indexed by logical page.
-    uint page_lo; uint page_hi; uint page_rows;
 } pc;
 #include "kv_addr.glsl"
 
@@ -102,12 +99,9 @@ layout(binding = 2) readonly buffer VB { uint vu_inert[]; }; // INERT
 #ifdef USE_PARAMS
 // Record-once decode replay: kv_len comes from the host-updated params SSBO so the command buffer
 // replays across tokens. Outputs shift to 4/5/6 (params takes 3) to stay output-last — the same
-// binding shuffle `attn_partial.comp` does under -DUSE_PARAMS. Words 2-3 are the paged K/V table's
-// device address (0 = linear cache): the tape is recorded ONCE, so a per-token page table cannot
-// ride the push constant — but the table BUFFER is per slot and never reallocated, so its address
-// written at record time stays right for the replay's whole life. `params_advance` only touches
-// words 0-1, leaving these alone.
-layout(binding = 3) readonly buffer PB { uint p_pos; uint p_kvlen; uint p_pagelo; uint p_pagehi; };
+// binding shuffle `attn_partial.comp` does under -DUSE_PARAMS. `params_advance` only touches words
+// 0-1, leaving the rest alone.
+layout(binding = 3) readonly buffer PB { uint p_pos; uint p_kvlen; };
 layout(binding = 4) buffer PM { float pm[]; };
 layout(binding = 5) buffer PL { float pl[]; };
 layout(binding = 6) buffer PACC { float pacc[]; };
@@ -211,26 +205,9 @@ void main() {
     uint rcap = (pc.cap > 0u) ? pc.cap / (pc.nkv * hd) : 0u;
 #define RROW(j) ((rcap > 0u) ? ((j) % rcap) : (j))
 #else
-    // Paged K/V (opt-in, contiguous caches leave `page_rows` at 0). The table maps a logical page of
-    // `page_rows` keys to a physical page id; a chunk is at most 512 keys, so it spans at most two
-    // pages and two wave-uniform table reads cover it: `off` turns a logical row into its physical
-    // one with one compare and one add per key. The table carries one entry per page PLUS a repeat of
-    // the last page, because the tail chunk looks one page ahead.
-    uint pg0 = 0u, pg1 = 0u, pgcut = 0xFFFFFFFFu;
-    if (pc.page_rows > 0u) {
-#ifdef USE_PARAMS
-        uint64_t pt = kv_base(p_pagelo, p_pagehi);
-#else
-        uint64_t pt = kv_base(pc.page_lo, pc.page_hi);
-#endif
-        uint p0 = j0 / pc.page_rows;
-        uint t0 = kv_word(pt, p0);
-        uint t1 = kv_word(pt, p0 + 1u);
-        pg0 = (t0 - p0) * pc.page_rows;
-        pg1 = (t1 - (p0 + 1u)) * pc.page_rows;
-        pgcut = (p0 + 1u) * pc.page_rows;
-    }
-#define RROW(j) ((j) < pgcut ? ((j) + pg0) : ((j) + pg1))
+    // A full-context cache is the identity: key/position j IS row j (only a sliding-window layer
+    // allocates a ring, and that build carries the modulo above).
+#define RROW(j) (j)
 #endif
 
     // ── QK via subgroup reduction ────────────────────────────────────────────────────────────────
