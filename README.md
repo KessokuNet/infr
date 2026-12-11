@@ -30,6 +30,8 @@ end-to-end on CPU + Vulkan (`docs/models/diffusion-gemma.md`).
 
 ```bash
 infr pull   <model-ref>        # org/repo[:quant] (HuggingFace GGUF or safetensors repo) | path to a .gguf
+infr ls                        # cached models, each as a copyable org/repo:quant ref
+infr rm     <org/repo[:quant]> # delete one cached quant, or the whole repo
 infr run    <model-ref> [msg]  # terminal chat (auto-pulls); also a local HF model directory
 infr serve  <model-ref>        # OpenAI-compatible HTTP API
 infr bench / infr compare      # tok/s benchmarks vs llama.cpp

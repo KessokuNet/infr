@@ -426,6 +426,13 @@ enum Cmd {
     /// Download + cache a model (`org/repo[:quant]` from HuggingFace, or a path to a `.gguf`). A
     /// repo with no GGUF is fetched as its safetensors model directory.
     Pull { model: String },
+    /// List the models in the local cache (what `infr pull` downloaded), each as a copyable
+    /// `org/repo:quant` reference, or `org/repo:<file>` where a quant would pick another file.
+    #[command(alias = "list")]
+    Ls,
+    /// Remove a cached model: `org/repo` deletes the whole repo, `org/repo:quant` just that quant.
+    #[command(alias = "remove")]
+    Rm { model: String },
     /// List the Vulkan GPUs infr can see — index, name, type, VRAM — marking the device the
     /// default (no `--dev`) path binds. The index is the `--dev VulkanN` / `INFR_DEV` handle; CPU
     /// devices (llvmpipe, lavapipe) are not listed and take no index. Reports each device's
@@ -806,7 +813,7 @@ fn cli_flag_layer(cmd: &Cmd) -> anyhow::Result<PartialConfig> {
                 }
             }
         }
-        Cmd::Pull { .. } | Cmd::Devices | Cmd::Compare { .. } => {}
+        Cmd::Pull { .. } | Cmd::Ls | Cmd::Rm { .. } | Cmd::Devices | Cmd::Compare { .. } => {}
     }
     Ok(layer)
 }
@@ -826,6 +833,8 @@ fn dispatch(
 ) -> anyhow::Result<()> {
     match cmd {
         Cmd::Pull { model } => cmd_pull(&model, cfg),
+        Cmd::Ls => cmd_ls(),
+        Cmd::Rm { model } => cmd_rm(&model),
         Cmd::Devices => cmd_devices(cfg),
         Cmd::Tune { action } => cmd_tune(&action, cfg),
         Cmd::Run {
@@ -1048,7 +1057,7 @@ fn runs_a_model(cmd: &Cmd) -> bool {
             TuneCmd::Check { .. } => true,
             TuneCmd::Show { .. } | TuneCmd::List { .. } | TuneCmd::Audit => false,
         },
-        Cmd::Pull { .. } | Cmd::Devices | Cmd::Compare { .. } => false,
+        Cmd::Pull { .. } | Cmd::Ls | Cmd::Rm { .. } | Cmd::Devices | Cmd::Compare { .. } => false,
     }
 }
 
@@ -1404,6 +1413,51 @@ fn cmd_pull(model: &str, cfg: &Config) -> anyhow::Result<()> {
     let path = infr_hub::ensure_latest(&r, cfg).map_err(|e| anyhow!("{e}"))?;
     // print-ok: program OUTPUT — the `infr devices` / `infr resolve` listing users pipe.
     println!("{}", path.display());
+    Ok(())
+}
+
+/// `bytes` in decimal units (`4.9 GB`), as the HF cache tools print them.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1000.0 && u < UNITS.len() - 1 {
+        v /= 1000.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+fn cmd_ls() -> anyhow::Result<()> {
+    let store = infr_hub::Store::discover().map_err(|e| anyhow!("{e}"))?;
+    let models = store.list();
+    let names: Vec<String> = models.iter().map(|m| store.model_tag(m)).collect();
+    let w = names.iter().map(String::len).max().unwrap_or(0).max(5);
+    // print-ok: program OUTPUT — the `infr ls` table users read and pipe.
+    println!("{:<w$}  {:<10} {:>6}", "MODEL", "SIZE", "SHARDS");
+    for (m, name) in models.iter().zip(&names) {
+        // print-ok: program OUTPUT — one `infr ls` table row.
+        println!("{name:<w$}  {:<10} {:>6}", human_size(m.bytes), m.shards);
+    }
+    Ok(())
+}
+
+fn cmd_rm(model: &str) -> anyhow::Result<()> {
+    let infr_hub::ModelRef::Repo { repo, sel } =
+        infr_hub::ModelRef::parse(model).map_err(|e| anyhow!("{e}"))?
+    else {
+        anyhow::bail!("'{model}' is not a cached model reference (expected org/repo[:quant])");
+    };
+    let store = infr_hub::Store::discover().map_err(|e| anyhow!("{e}"))?;
+    let r = store
+        .remove(&repo, sel.as_deref())
+        .map_err(|e| anyhow!("{e}"))?;
+    // print-ok: program OUTPUT — confirmation of what `infr rm` deleted.
+    println!("removed {model} ({} freed)", human_size(r.bytes));
     Ok(())
 }
 

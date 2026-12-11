@@ -71,6 +71,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rows do not (recurrent layers, DeepSeek V4's compressor rings); a request with
   a tenant neither reads nor feeds it. `ParallelSeam::kv_store_stats` reports
   restores, restored tokens and captures. See `docs/config.md`.
+- **`infr ls` and `infr rm` for the model cache.** `infr ls` (alias `list`)
+  prints every cached GGUF (a shard set counts once) with its size and shard
+  count, named as a copyable `org/repo:quant` reference (`UD-` prefixes kept),
+  or `org/repo:<file>` when a quant would resolve to a different cached file.
+  `infr rm org/repo[:quant]` (alias `remove`) deletes one quant's links and the
+  blobs nothing else references, or the whole repo directory.
 - **Per-request thinking switch.** `/v1/chat/completions` accepts
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`),
   `chat_template_kwargs.enable_thinking`, `think` and `think_max_tokens`. The
@@ -165,6 +171,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   threes and split a leading `_` from its word, so identifiers and numbers
   tokenized to ids the model was never trained on. The pre-type now uses
   llama.cpp's `SEED_CODER` regex (one digit at a time).
+- **An explicit `org/repo:<dir>/<file>.gguf` selects that directory's file.** A
+  filename selector with a directory matched any cached file with the same
+  basename, so `Q8_0/model.gguf` could resolve to `Q4_K_M/model.gguf`. A
+  selector that names a cached file exactly now wins over a basename match.
 
 ## [0.6.0] - 2026-12-11
 

@@ -95,6 +95,13 @@ Not carried, with the reason:
   8B, Zeta 2/2.1) splits with llama.cpp's `SEED_CODER` regex instead of the
   GPT-2 fallback. Re-expressed as a row of upstream's `BPE_PRE_TYPES` table.
   <!-- wired: sym:SEED_CODER_PRE_RE sym:"seed-coder" test:seed_coder_pre_split_boundaries_match_the_reference_regex test:mapped_pre_types_split_like_the_reference -->
+- **`infr ls` / `infr rm` and copyable quant tags** — `Store::list`,
+  `Store::model_tag` and `Store::remove` in `infr-hub`, the two subcommands in
+  the CLI. Upstream's `pick_gguf` gained the fork's exact-path preference so a
+  listed `org/repo:<dir>/<file>.gguf` tag resolves to that file. The CLI
+  wiring had been dropped on the fork's own `main` by `bceb2d33`; restored from
+  `04343797` / `4ac946cb`.
+  <!-- wired: sym:cmd_ls sym:cmd_rm sym:model_tag file:crates/infr-hub/src/manage.rs test:model_tags_resolve_to_the_listed_files test:remove_one_quant_keeps_the_others test:explicit_filename_prefers_the_full_path_over_a_basename_match -->
 
 ## Still on `main`, waiting for its reconcile slice
 
@@ -115,8 +122,8 @@ the BDA-only KV stores):
   pool at the first fork or at boot, page-mapped caches in every graph).
 - **Models** — Gemma 4 MTP draft, Gemma 4 text + row embeddings, Gemma 4
   vision (`serve.mmproj`, `serve.image_max_tokens`), Qwen4 reference path.
-- **CLI / docs** — `infr perplexity`, `infr ls` / `infr rm`, copyable quant
-  tags, `docs/legacy-gpus.md`, the README fork section, `justfile`.
+- **CLI / docs** — `infr perplexity`, `docs/legacy-gpus.md`, the README fork
+  section, `justfile`.
 
 ## Skipped as superseded by upstream
 
