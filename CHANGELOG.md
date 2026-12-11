@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking
 
+- **Push-constant block guard on Vulkan pipeline creation.**
+  `caps::check_push_constant_block` reads the block a kernel's SPIR-V declares
+  and refuses a call site that pushes fewer bytes, naming both sizes, instead of
+  letting the shader read the unpushed tail from driver memory.
+
 - **Plan 23 S8 known-defects and device-fact fields on tolerance/seam structs:**
   `infr_llama::seam::ForcedLogits` gains `pub f16_coopmat: bool`,
   `pub device_arch: Option<&'static str>`, and

@@ -7722,6 +7722,112 @@ impl Backend for VulkanBackend {
         self.copy_ranges(src, dst, &[(0, 0, elems), (cap, cap, scales)])
     }
 
+    /// `upload` into bytes `[offset, offset + src.len())` of `dst`: straight through the mapping
+    /// when `dst` is host-visible, else one staged `vkCmdCopyBuffer` of exactly that range.
+    fn upload_at(&self, dst: &dyn Buffer, offset: usize, src: &[u8]) -> Result<()> {
+        self.shared.live()?;
+        let vk_dst = as_vk_buf(dst)?;
+        let end = offset
+            .checked_add(src.len())
+            .ok_or_else(|| be("upload_at: the range overflows"))?;
+        check_extent("upload_at", "into", end, vk_dst.size)?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.shared.precision.forget(vk_dst.precision_key());
+        if let Some(ptr) = vk_dst.mapped_ptr() {
+            // SAFETY: `check_extent` kept `offset + src.len()` inside the mapping.
+            copy_to_mapped(src, unsafe { ptr.add(offset) });
+            return Ok(());
+        }
+        let staging = self.make_buf(src.len(), MemoryLocation::CpuToGpu, "upload_at_staging")?;
+        let stg_ptr = staging
+            .mapped_ptr()
+            .ok_or_else(|| be("staging buffer is not mapped"))?;
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), stg_ptr, src.len()) };
+        let (stg_buf, dst_buf) = (staging.buffer, vk_dst.buffer);
+        let dst_off = (vk_dst.sub_offset + offset) as u64;
+        let size = src.len() as u64;
+        let shared = Arc::clone(&self.shared);
+        self.one_shot(move |cmd| {
+            let region = vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: dst_off,
+                size,
+            };
+            unsafe {
+                shared
+                    .device
+                    .cmd_copy_buffer(cmd, stg_buf, dst_buf, &[region])
+            };
+        })
+    }
+
+    /// `download` of bytes `[offset, offset + dst.len())` of `src`, with `download`'s contract:
+    /// the work that wrote `src` has completed.
+    fn download_at(&self, src: &dyn Buffer, offset: usize, dst: &mut [u8]) -> Result<()> {
+        self.shared.live()?;
+        let vk_src = as_vk_buf(src)?;
+        let end = offset
+            .checked_add(dst.len())
+            .ok_or_else(|| be("download_at: the range overflows"))?;
+        check_extent("download_at", "out of", end, vk_src.size)?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if let Some(ptr) = vk_src.mapped_ptr() {
+            // SAFETY: `check_extent` kept `offset + dst.len()` inside the mapping.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ptr.add(offset) as *const u8,
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                )
+            };
+            return Ok(());
+        }
+        let staging = self.make_buf(dst.len(), MemoryLocation::GpuToCpu, "download_at_staging")?;
+        let (src_buf, stg_buf) = (vk_src.buffer, staging.buffer);
+        let src_off = (vk_src.sub_offset + offset) as u64;
+        let size = dst.len() as u64;
+        let shared = Arc::clone(&self.shared);
+        self.one_shot(move |cmd| {
+            let region = vk::BufferCopy {
+                src_offset: src_off,
+                dst_offset: 0,
+                size,
+            };
+            unsafe {
+                shared
+                    .device
+                    .cmd_copy_buffer(cmd, src_buf, stg_buf, &[region])
+            };
+        })?;
+        let ptr = staging
+            .mapped_ptr()
+            .ok_or_else(|| be("readback staging is not mapped"))? as *const u8;
+        unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len()) };
+        Ok(())
+    }
+
+    /// Device-side copy of one byte range, in one `vkCmdCopyBuffer`.
+    fn copy_buffer_at(
+        &self,
+        src: &dyn Buffer,
+        src_offset: usize,
+        dst: &dyn Buffer,
+        dst_offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        self.shared.live()?;
+        self.copy_ranges(src, dst, &[(src_offset, dst_offset, bytes)])
+    }
+
+    /// A Q8_0 KV side here is planar (`store_q8.comp`): the codes, then every block's scale.
+    fn kv_q8_planar(&self) -> bool {
+        true
+    }
+
     /// persistent mapped pointer.  Otherwise, creates a temporary staging buffer,
     /// writes there, then submits a `cmd_copy_buffer` to the compute queue.
     fn upload(&self, dst: &dyn Buffer, src: &[u8]) -> Result<()> {
