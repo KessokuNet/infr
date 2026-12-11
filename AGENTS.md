@@ -12,6 +12,14 @@
   one a result came from, and run GPU workloads serially.
 - Prefer cached small models. Downloading a model to test with is allowed while
   disk space lasts; check the free space and the file size first.
+- On a host that runs `infr-proxy` (kikuri), pull test models with
+  `ollama pull hf.co/<org>/<repo>:<quant>`, not `infr pull`. The `ollama` CLI
+  talks to the proxy, which stores the model in its Ollama-layout cache with the
+  digest checked, so `ollama list` shows it and `ollama rm` removes it.
+  `curl -sG http://127.0.0.1:11434/registry/model-path --data-urlencode id=<ref>`
+  prints the GGUF path to hand to `infr run` / `bench` / `compare`. `infr pull`
+  writes to the HF cache, which nothing there lists or prunes; keep that cache
+  empty.
 - Use model files only from official or reputable sources: the model's own
   publisher, `ggml-org`, `unsloth`, `lmstudio-community`, `mlx-community`; and
   `turboderp`'s own repos, for EXL3 models only (the format's author; no listed
