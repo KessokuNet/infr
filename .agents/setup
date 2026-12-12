@@ -1,0 +1,55 @@
+#!/bin/sh
+# Cloud Runner setup for infr (.agents/setup runs once when a runner starts,
+# after prepare, and Delta caches the result per repository for a day).
+# This is the slow, machine-level half: install Flox if absent, build the
+# locked Flox environment into the runner's Nix store so agent turns start
+# with every tool present, and prefetch Cargo dependencies (including the
+# spv-hoard git dependency) into the shared cargo home. Per-worktree work
+# (shared target symlink, shell hook) is .agents/prepare's job and runs
+# again there; calling it at the end keeps the two in sync.
+#
+# Activation uses the committed .flox/env/manifest.lock and needs no Flox
+# account or token. Only changing the package set (flox install/upgrade)
+# needs a sign-in — see docs/setup.md.
+set -eu
+
+log()  { printf '[infr setup] %s\n' "$*" >&2; }
+warn() { printf '[infr setup] WARNING: %s\n' "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+cd "$root"
+
+if ! have flox; then
+  have curl || { log "ERROR: curl is required to install Flox"; exit 1; }
+  version=${FLOX_VERSION:-1.21.0}
+  log "installing Flox $version"
+  if have bash; then
+    curl -fsSL https://get.flox.dev | FLOX_VERSION="$version" bash
+  else
+    curl -fsSL https://get.flox.dev | FLOX_VERSION="$version" sh
+  fi
+fi
+have flox || { log "ERROR: flox still not on PATH after install"; exit 1; }
+log "flox: $(flox --version 2>/dev/null || echo unknown)"
+
+# Build the environment closure and prove the required tools run. Podman is
+# in the environment on Linux only (Flox has no Windows support and the
+# macOS env excludes it); report it when present rather than requiring it.
+log "activating environment (downloads the locked closure on a cold runner)"
+flox activate -d "$root" -c '
+  set -eu
+  cargo --version; rustc --version; glslc --version; sccache --version
+  command -v cc || command -v clang; command -v pkg-config
+  command -v podman >/dev/null && podman --version || echo "podman: not in env (non-Linux)"'
+
+# Prefetch crates.io + git dependencies into the shared cargo home so the
+# first build in a worktree does not wait on the network. --locked keeps the
+# committed Cargo.lock authoritative.
+log "prefetching cargo dependencies"
+flox activate -d "$root" -c 'cargo fetch --locked'
+
+# Shared target symlink + shell hook + stamp, exactly as prepare does.
+"$root/.agents/prepare"
+log "done"
