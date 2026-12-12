@@ -18,19 +18,38 @@ settings, so two models never read each other's rows. The store also records
 the K/V formats its blocks were captured in; a restore into a cache of another
 format is a miss, and the first capture in a new format clears the store.
 
-`ParallelSeam::generate` walks the chain from token 0 as far as the prompt
-agrees. When at least `MIN_PREFIX_TOKENS` (256) match and the slot does not
-already hold a longer prefix, it resets the slot and uploads each layer's
-matched run in one copy, then prefills only the rest. After the reply it
-captures the slot's rows for every complete block not yet stored. A sliding-
-window layer's ring is captured with the rows past the prompt it still holds,
-so a restore seeds the ring the way prefill would have left it.
+`ParallelSeam::generate` and the serial session paths (`DenseSession`, through
+`generate_vulkan_session_constrained` / `generate_metal_session_constrained`)
+walk the chain from token 0 as far as the prompt agrees. Whole blocks match
+first. When a whole block misses -- the prompt forked a stored conversation
+inside it, a shared system prompt with different tails, say -- the walk falls
+back to the longest leading run the prompt shares with a stored block chained
+after the same predecessor, and stops there: KV rows are position-bound, so
+the rows up to the divergence are identical whatever follows them, and a
+partial-block hit reuses every one of them instead of stopping at the last
+whole block. When at least `MIN_PREFIX_TOKENS` (256) match in total and the
+slot does not already hold a longer prefix, it resets the slot and uploads
+each layer's matched run in one copy (a partial last block is read whole and
+sliced to the match, so a tiered store never promotes a truncated extent),
+then prefills only the rest. After the reply it captures the slot's rows for
+every complete block not yet stored. A sliding-window layer's ring is captured
+with the rows past the prompt it still holds, so a restore seeds the ring the
+way prefill would have left it.
+
+Each block's index entry records `held_from` (meta v5; a v4 entry's floor is
+derived from its capture position): the first row its window layers still held
+at capture. A restore checks, from the index alone and before reading any
+block, that every block overlapping the window it would seed actually holds
+its slice. So a partial hit on a ring model lands only when the rows the fork
+needs were still held -- on one wrapped capture that means the fork reaches
+the capture's tail -- while full-attention rows are reusable to the token.
 
 The store is skipped, and a request behaves exactly as without it, when:
 
 - the request carries a tenant, since tenants are isolated from each other;
 - the model has recurrent state that cannot be rewound to a block boundary
-  (DeltaNet and other `has_unrewindable_state` models);
+  (DeltaNet and other `has_unrewindable_state` models) -- such a model never
+  opens a store at all, on either path;
 - a restore fails or its tail would not fit the slot; the error is logged and
   the request prefills from scratch.
 
@@ -65,7 +84,9 @@ warm-up run built the pipelines:
 
 All three land on the same figure because the upload, not the store, is the
 floor. At longer prompts the gain is the prefill avoided: 4096 tokens went from
-2095 ms to 77 ms, and 31561 tokens from 38.5 s to 593 ms. A restore still
+2095 ms to 77 ms, and 31561 tokens from 38.5 s to 593 ms. A forked prompt
+reuses the same upload for its shared leading tokens and prefills only the
+suffix it diverged into. A restore still
 uploads the whole matched prefix over PCIe, so at very long context it costs
 seconds and keeps a second copy in host RAM; sharing pages between live slots
 (the fork's `kv.paged`) is the mechanism that avoids that, and it has not been

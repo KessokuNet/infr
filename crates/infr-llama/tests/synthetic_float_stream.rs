@@ -777,3 +777,53 @@ fn synthetic_session_seeds_a_forked_slot_only_within_a_tenant() {
         }
     }
 }
+
+/// The serial session path carries the persistent block store too: with one slot, a second
+/// consumer whose prompt forks the first consumer's inside a block (at token 290, inside
+/// the block spanning 256..384) restores the shared 290 rows from the store -- past the
+/// 256 whole-block boundary -- instead of re-prefilling the forked block. The first call
+/// proves the capture happened (a cold slot reuses nothing).
+#[test]
+#[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+fn synthetic_session_restores_a_forked_prefix_from_the_block_store() {
+    let mut spec = llama(Float::F16);
+    for (k, v) in &mut spec.meta {
+        if k == "llama.context_length" {
+            *v = Meta::U32(4096);
+        }
+    }
+    let tmp = TempGguf::write("float-stream-session-store", &spec);
+    let model = load(&tmp, |c| {
+        c.kv.slots = 1;
+        c.kv.block = vec![infr_core::config::KvBlock {
+            backend: Some(infr_core::config::KvBackend::Redb),
+            size: None,
+            path: None,
+            url: None,
+        }];
+    });
+    let mut session = model.vulkan_session(1024).expect("vulkan session");
+    let mut cached = |prompt: &str| {
+        let req = infr_llama::sampling::RequestCtx::new(infr_llama::sampling::RequestSampling {
+            temp: Some(0.0),
+            ..Default::default()
+        });
+        model
+            .generate_vulkan_session(&mut session, prompt, 2, Some(&req), |_| {})
+            .expect("vulkan generation")
+            .n_cached
+    };
+    let p = prompt_of(300, 0);
+    assert_eq!(
+        cached(&p),
+        0,
+        "cold slot reuses nothing and feeds the store"
+    );
+    // Fork at token 290 (inside the second block), then run on for 30 of its own tokens.
+    let fork = format!("{}{}", &p[..290], prompt_of(30, 9));
+    assert_eq!(
+        cached(&fork),
+        290,
+        "the fork restores its shared leading rows from the store, past the block boundary"
+    );
+}

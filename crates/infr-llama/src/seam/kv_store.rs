@@ -207,8 +207,11 @@ fn decode_formats(blob: &[u8]) -> Option<(DType, DType)> {
 
 /// The index entry of one stored block: `tokens.len()` token ids whose rows are extent `id`.
 ///
-/// The length is `BLOCK_TOKENS` except for the tail of a captured prefix, which may be short; a
-/// short block only ever matches at the end of a prompt.
+/// The length is `BLOCK_TOKENS` except for the tail of a captured prefix, which may be short.
+/// A short block matches a prompt's corresponding tokens at any point now, not only at the
+/// end: the rows it holds are keyed to its chain position, and a prompt that agrees with its
+/// tokens up to the divergence point reuses exactly that many rows (the partial-block hit in
+/// [`BlockCache::matched`]).
 struct Entry {
     tokens: Vec<u32>,
     /// The rows' bytes, what `stats` reports.
@@ -218,6 +221,12 @@ struct Entry {
     /// Rows past the block's last token, on a chain's last block only (see
     /// [`BlockMeta::tail_rows`]).
     tail_rows: usize,
+    /// The first logical row (relative to the whole captured prefix, not this block) whose
+    /// rows this block still holds on a window layer: rows below it were recycled out of the
+    /// ring before the capture. `0` when no window layer held the block short.
+    /// [`usize::MAX`] when the entry predates meta v5 (the caller then derives the floor
+    /// from `captured_end`).
+    held_from: usize,
 }
 
 /// The prefix cache: a token index over content-addressed block extents in `S`.
@@ -319,6 +328,7 @@ impl<S: KvStore> BlockCache<S> {
                             bytes: m.bytes,
                             captured_end: m.captured_end,
                             tail_rows: m.tail_rows,
+                            held_from: m.held_from,
                         },
                     );
                 }
@@ -350,6 +360,7 @@ impl<S: KvStore> BlockCache<S> {
         tokens: Vec<u32>,
         rows: KvRows,
         captured_end: usize,
+        held_from: usize,
     ) -> Result<()> {
         let bytes = rows.bytes();
         let tail_rows = rows.rows.saturating_sub(tokens.len());
@@ -361,6 +372,7 @@ impl<S: KvStore> BlockCache<S> {
                 bytes,
                 captured_end,
                 tail_rows,
+                held_from,
             },
         );
         self.write_meta(id)
@@ -376,6 +388,7 @@ impl<S: KvStore> BlockCache<S> {
             bytes: entry.bytes,
             captured_end: entry.captured_end,
             tail_rows: entry.tail_rows,
+            held_from: entry.held_from,
         });
         self.store.set_meta(id, &blob)
     }
@@ -403,6 +416,19 @@ impl<S: KvStore> BlockCache<S> {
 
     /// Walk `prompt` block by block; return the tokens covered by the leading stored run and the
     /// ids of the blocks that cover them.
+    ///
+    /// Whole blocks match first, as before. When a full block misses, the walk falls back to
+    /// the longest stored block chained after the same predecessor whose tokens are a prefix
+    /// of the prompt's remaining window -- including a block longer than the window, matched
+    /// partially. That is the fork case: two conversations sharing a system prompt diverge
+    /// inside a block (at token 710 of block 5, say), and the rows up to the divergence are
+    /// identical because KV rows are position-bound but otherwise independent of what follows.
+    /// The walk then stops: the prompt has diverged from every stored chain at that point, so
+    /// no later block can match either.
+    ///
+    /// `hits` always holds whole stored blocks; when the walk ends on a partial match the
+    /// last hit's entry covers more tokens than the prompt reuses, and `restore` reads only
+    /// the matched prefix of its rows.
     fn matched(&mut self, prompt: &[u32]) -> (usize, Vec<u64>) {
         let mut id = 0u64;
         let mut n = 0usize;
@@ -410,8 +436,32 @@ impl<S: KvStore> BlockCache<S> {
         while n < prompt.len() {
             let len = BLOCK_TOKENS.min(prompt.len() - n);
             let Some((next, take)) = self.longest_block(id, &prompt[n..n + len]) else {
+                // No whole block: a stored block chained here may still share a leading
+                // prefix with the prompt (the forked-conversation case). Take the longest
+                // such prefix and stop -- the token after it differs from every stored
+                // chain, so nothing further down can match.
+                match self.partial_block(id, &prompt[n..]) {
+                    Some((bid, take)) if take > 0 => {
+                        hits.push(bid);
+                        n += take;
+                    }
+                    _ => {}
+                }
                 break;
             };
+            // A short whole match (`take < len`) is a chain's tail: nothing is chained
+            // after it, so the walk ends here either way -- but a *different* block
+            // chained after the same predecessor may share more of the prompt before
+            // diverging than the tail covers. Take whichever reaches further.
+            if take < len {
+                let (bid, btake) = match self.partial_block(id, &prompt[n..]) {
+                    Some((pid, ptake)) if ptake > take => (pid, ptake),
+                    _ => (next, take),
+                };
+                hits.push(bid);
+                n += btake;
+                break;
+            }
             id = next;
             hits.push(id);
             n += take;
@@ -443,8 +493,59 @@ impl<S: KvStore> BlockCache<S> {
         None
     }
 
+    /// The longest leading run `window` shares with a stored block chained after `prev`, and
+    /// that block's id -- the partial-block hit for a prompt that forks a stored conversation
+    /// inside a block.
+    ///
+    /// Candidates are the stored blocks whose id is `block_id(prev, tokens)` for some token
+    /// list: unknowable without their tokens, so this scans the index for entries chained
+    /// after `prev`. The chain predecessor is not stored in an entry, so candidates are
+    /// filtered by `block_id(prev, entry.tokens) == id` -- one hash per entry, no store
+    /// call until one hits. The shared run is then the common prefix of the entry's tokens
+    /// and `window`, capped at the block length.
+    ///
+    /// Only invoked when no whole block matched at this position, so the scan runs at most
+    /// once per restore, at the divergence point. An evicted candidate is dropped and the
+    /// next-best sharing block (a shorter tail chained after the same `prev`) still counts.
+    fn partial_block(&mut self, prev: u64, window: &[u32]) -> Option<(u64, usize)> {
+        let mut best: Option<(u64, usize)> = None;
+        let ids: Vec<u64> = self.index.keys().copied().collect();
+        for id in ids {
+            let Some(entry) = self.index.get(&id) else {
+                continue;
+            };
+            if block_id(prev, &entry.tokens) != id {
+                continue;
+            }
+            let take = entry
+                .tokens
+                .iter()
+                .zip(window.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if take == 0 {
+                continue;
+            }
+            if self.store.contains(id) {
+                if best.is_none_or(|(_, b)| take > b) {
+                    best = Some((id, take));
+                }
+            } else {
+                // The store evicted it: drop the dead entry and keep looking -- a shorter
+                // tail chained after the same predecessor may still share a prefix.
+                self.index.remove(&id);
+            }
+        }
+        best
+    }
+
     /// Copy the longest stored run of blocks into `kv` (a device upload per layer per run of
     /// present rows) and mark those tokens materialized. Returns the number of tokens restored.
+    ///
+    /// The run may end inside a block (a prompt forked from a stored conversation mid-block):
+    /// only the matched prefix of that block's rows is read, and the rows past the match --
+    /// including any tail -- are left behind, because they belong to tokens this prompt does
+    /// not have.
     ///
     /// A sliding-window ring is written at each block's own ring position (`start % rows`), so a
     /// prefix longer than the ring still seeds it: the newest blocks overwrite the oldest, which
@@ -479,22 +580,40 @@ impl<S: KvStore> BlockCache<S> {
             return Ok(0);
         }
         let ring = kv.window_ring_rows(be, cfg);
+        // `keep` holds every matched block whole plus, when the match ends inside a block,
+        // that block read only up to the match. `partial` is the matched tail inside the
+        // last kept block (0 when the match ends on a boundary or at a short tail).
         let len = |id: &u64| self.index[id].tokens.len();
-        let mut keep = Vec::new();
+        let mut keep: Vec<u64> = Vec::new();
         let mut n = 0usize;
+        let mut partial = 0usize;
         for id in hits {
-            if n + len(&id) > p {
+            let blen = len(&id);
+            if n + blen <= p {
+                n += blen;
+                keep.push(id);
+            } else if p > n {
+                partial = p - n;
+                keep.push(id);
+                n = p;
+            } else {
                 break;
             }
-            n += len(&id);
-            keep.push(id);
         }
         if n < MIN_PREFIX_TOKENS {
             return Ok(0);
         }
         // The last block of a chain carries the rows a prefill wrote past its tokens, so the ring
-        // a restore rebuilds ends where the captured slot's did, not at the match.
-        let claimed = n + keep.last().map_or(0, |id| self.index[id].tail_rows);
+        // a restore rebuilds ends where the captured slot's did, not at the match -- but only
+        // when the prompt actually continues that chain (matched the block whole). A partial
+        // match ends at its own tokens: its tail belongs to a conversation this prompt forked
+        // away from, and claiming it would seed the ring with rows past the divergence.
+        let tail = if partial == 0 {
+            keep.last().map_or(0, |id| self.index[id].tail_rows)
+        } else {
+            0
+        };
+        let claimed = n + tail;
         // A ring holds only the rows it had when its block was captured, so a match that ends
         // below that floor would seed the window with rows from a conversation that is gone: the
         // answer is a miss, and the index can give it before a block is read.
@@ -511,16 +630,51 @@ impl<S: KvStore> BlockCache<S> {
             }
         }
         let mut rows = KvRows::default();
-        for id in &keep {
-            let read = self.index[id].tokens.len() + self.index[id].tail_rows;
-            match self.store.get(*id, 0..read, &mut rows) {
-                Ok(true) => {}
-                Ok(false) => return Ok(0),
-                Err(e) => {
-                    // A damaged extent is a cache miss, never a failed request.
-                    tracing::warn!(id, error = %e, "kv store: dropping an unreadable block");
-                    self.drop_entry(*id);
-                    return Ok(0);
+        for (i, id) in keep.iter().enumerate() {
+            // Only the chain's last block may carry a tail past its tokens, and only a
+            // whole match claims it (`tail` above). Every block is READ whole -- its
+            // tokens plus any tail -- even when the match ends inside the last block:
+            // a tiered store promotes a read-from-row-0 extent into its fast tier, and
+            // promoting only the matched prefix would replace the fast copy with a
+            // truncated extent whose later full read then fails. The partial case slices
+            // the matched prefix out of the whole block instead (at most one block's
+            // upload beyond the match, against a whole re-prefill saved).
+            let entry = &self.index[id];
+            let whole = entry.tokens.len() + entry.tail_rows;
+            let want = if partial > 0 && i + 1 == keep.len() {
+                partial
+            } else {
+                whole
+            };
+            if want == whole {
+                match self.store.get(*id, 0..whole, &mut rows) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(0),
+                    Err(e) => {
+                        // A damaged extent is a cache miss, never a failed request.
+                        tracing::warn!(id, error = %e, "kv store: dropping an unreadable block");
+                        self.drop_entry(*id);
+                        return Ok(0);
+                    }
+                }
+            } else {
+                let mut hit = KvRows::default();
+                match self.store.get(*id, 0..whole, &mut hit) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(0),
+                    Err(e) => {
+                        tracing::warn!(id, error = %e, "kv store: dropping an unreadable block");
+                        self.drop_entry(*id);
+                        return Ok(0);
+                    }
+                }
+                match rows.append(&hit, 0..want) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        tracing::warn!(id, error = %e, "kv store: dropping an unreadable block");
+                        self.drop_entry(*id);
+                        return Ok(0);
+                    }
                 }
             }
         }
@@ -551,6 +705,9 @@ impl<S: KvStore> BlockCache<S> {
         }
         self.restores += 1;
         self.restored_tokens += n as u64;
+        // A partial match's `written` is the match itself (its tail was not read), so the
+        // slot's write position lands exactly at the divergence; the runner prefills from
+        // there on the prompt's own tokens.
         kv.written_end = written;
         kv.cached = prompt[..n].to_vec();
         tracing::debug!(
@@ -562,19 +719,48 @@ impl<S: KvStore> BlockCache<S> {
         Ok(n)
     }
 
-    /// Whether the chain holds the rows a window layer reads once `kv` claims `n` rows: the ring's
-    /// window starts at `want`, and a block keeps nothing from below the floor its own capture
-    /// left. The chain is captured front to back, so the block the window starts in carries the
-    /// highest floor of the blocks the window touches; the layers' own answer is checked again
-    /// once the rows are in hand.
+    /// The floor below which a window layer held nothing when `entry` was captured: the first
+    /// logical row (relative to the captured prefix) whose rows the block still holds.
+    ///
+    /// Meta v5 records it directly (`held_from`, set at capture from the rows actually held).
+    /// A v4 entry records 0 there, and the floor is derived the way it always was: the ring
+    /// kept `written - ring .. written` at capture, and `written` is `captured_end` -- so the
+    /// floor is `captured_end - ring`, floored at the block's own start (a block captured
+    /// before the ring wrapped holds everything, and the derivation must not invent a gap
+    /// below its first row). `block_start` is the logical position of the block's first
+    /// token in its chain.
+    fn held_floor(&self, entry: &Entry, block_start: usize, ring: usize) -> usize {
+        if entry.held_from != usize::MAX {
+            return entry.held_from;
+        }
+        entry.captured_end.saturating_sub(ring).max(block_start)
+    }
+
+    /// Whether the chain holds the rows a window layer reads once `kv` claims `claimed` rows:
+    /// the ring's window starts at `claimed - ring`, and a block keeps nothing from below the
+    /// floor its own capture left. The chain is captured front to back, so the block the
+    /// window starts in carries the highest floor of the blocks the window touches; the
+    /// layers' own answer is checked again once the rows are in hand.
+    ///
+    /// Every block overlapping `[want, claimed)` must hold its slice of the window:
+    /// `held_from(block) <= max(want, block_start)`. Checking only the block containing
+    /// `want` was enough when a whole chain came from one capture (one ring floor,
+    /// monotone along the chain); entries from different captures -- a chain extended
+    /// by a later capture, a partial hit ending inside a block captured under a longer
+    /// tail -- need not be monotone, so each overlapping block answers for itself. Still
+    /// index-only: no block is read to decide it.
     fn seeds_window(&self, keep: &[u64], want: usize, ring: usize) -> bool {
         let mut start = 0usize;
         for id in keep {
             let len = self.index[id].tokens.len();
-            if start + len > want {
-                return want >= self.index[id].captured_end.saturating_sub(ring);
+            let end = start + len;
+            if end > want {
+                let floor = self.held_floor(&self.index[id], start, ring);
+                if floor > want.max(start) {
+                    return false;
+                }
             }
-            start += len;
+            start = end;
         }
         true
     }
@@ -645,6 +831,39 @@ impl<S: KvStore> BlockCache<S> {
         let started = std::time::Instant::now();
         let mut all = KvRows::default();
         DeviceKv::new(SLOT, be, cfg, kv).get(SLOT, from..end, &mut all)?;
+        // The first row a window layer actually held at capture, per block: for each
+        // sliding-window layer, the start of its first run intersecting the block (the
+        // block's end when it holds nothing there -- the ring recycled all of it); the
+        // floor is the maximum over window layers, i.e. the first row held on *every*
+        // window layer. Full-attention layers hold everything and must not lower it.
+        // Recorded so a later restore -- including a partial-block one ending below
+        // `written` -- can tell from the index alone whether its window is seeded,
+        // instead of deriving a floor from a `written` position the prompt may never
+        // reach. With no window layer there is no floor to record: the block's start.
+        let held_from = |start: usize, len: usize| -> usize {
+            let mut floor = start;
+            let mut any_swa = false;
+            for (l, layer) in all.layers.iter().enumerate() {
+                if !cfg.is_swa_layer(l) {
+                    continue;
+                }
+                any_swa = true;
+                let mut first = start + len;
+                for run in &layer.runs {
+                    let s = run.start.max(start - from);
+                    let e = run.end.min(start - from + len);
+                    if s < e {
+                        first = first.min(from + s);
+                    }
+                }
+                floor = floor.max(first.min(start + len));
+            }
+            if any_swa {
+                floor
+            } else {
+                start
+            }
+        };
         for (start, len, id) in &missing {
             // The chain's last block is written below, with the rows past its tokens.
             if tail > 0 && *start == last {
@@ -653,14 +872,20 @@ impl<S: KvStore> BlockCache<S> {
             let mut rows = KvRows::default();
             rows.append(&all, start - from..start - from + len)?;
             let block = tokens[*start..*start + *len].to_vec();
-            self.insert(*id, block, rows, written)?;
+            self.insert(*id, block, rows, written, held_from(*start, *len))?;
         }
         // The chain's last block carries the rows past its tokens, so a restore can rebuild the
         // ring whole. Stored even when the block itself was already there: it gains the tail.
         if tail > 0 {
             let mut rows = KvRows::default();
             rows.append(&all, last - from..end - from)?;
-            self.insert(id, tokens[last..].to_vec(), rows, written)?;
+            self.insert(
+                id,
+                tokens[last..].to_vec(),
+                rows,
+                written,
+                held_from(last, end - last),
+            )?;
         }
         self.captures += 1;
         tracing::info!(

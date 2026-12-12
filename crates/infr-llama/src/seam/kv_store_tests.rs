@@ -36,7 +36,7 @@ fn seed(s: &mut Cache, tokens: &[u32], bytes: usize) -> Vec<u64> {
             rows: len,
             ..KvRows::default()
         };
-        s.insert(id, block.to_vec(), rows, tokens.len()).unwrap();
+        s.insert(id, block.to_vec(), rows, tokens.len(), n).unwrap();
         s.index.get_mut(&id).unwrap().bytes = bytes;
         s.write_meta(id).unwrap();
         ids.push(id);
@@ -64,7 +64,52 @@ fn matched_walks_the_chain_and_stops_at_a_gap() {
     assert_eq!(s.matched(&extended).0, 300);
     let mut diverged = a.clone();
     diverged[150] = 99;
-    assert_eq!(s.matched(&diverged).0, BLOCK_TOKENS);
+    // Diverging inside the second block still matches up to the divergence (partial hit).
+    assert_eq!(s.matched(&diverged).0, 150);
+}
+
+/// A prompt forked from a stored conversation inside a block reuses every row up to the
+/// divergence -- not just the whole blocks before it. This is the partial-block hit: the
+/// block straddling the fork is matched partially, and the walk stops there.
+#[test]
+fn matched_takes_a_partial_block_at_a_fork() {
+    // Stored chain: 6 blocks (the last short at 60). The fork shares 700 tokens with it
+    // (diverges 10 tokens into block 5, which spans 640..768) then runs its own way.
+    let stored = tokens(3, 700);
+    let mut s = cache();
+    let ids = seed(&mut s, &stored, 1);
+    let mut fork = stored.clone();
+    fork[650] = 99;
+    fork.extend(tokens(4, 100));
+    assert_eq!(s.matched(&fork).0, 650);
+    // Five whole blocks plus the straddling block (640..768), matched partially to 650.
+    assert_eq!(s.matched(&fork).1, ids[..6]);
+    // The fork continues past the stored tail: still stops at the divergence point.
+    let mut cont = stored.clone();
+    cont.extend(tokens(5, 40));
+    assert_eq!(s.matched(&cont).0, 700);
+    // A fork inside the first block shares nothing whole.
+    let mut early = tokens(3, 300);
+    early[5] = 99;
+    assert_eq!(s.matched(&early).0, 5);
+}
+
+/// Two chains fork after the same predecessor: one ends in a 60-token tail, the other
+/// continues with a full block. A prompt following the longer chain past the tail's end
+/// takes the partial hit on the longer block, not the whole short tail.
+#[test]
+fn matched_prefers_the_longer_partial_block_over_a_short_tail() {
+    let a = tokens(3, 700); // five blocks + a 60-token tail at 640..700
+    let mut b = a[..640].to_vec();
+    b.extend(tokens(4, 160)); // a full block at 640..768, then a tail
+    let mut s = cache();
+    seed(&mut s, &a, 1);
+    seed(&mut s, &b, 1);
+    // Follows B to token 740 (100 into its block), then diverges.
+    let mut prompt = b[..740].to_vec();
+    prompt.push(99); // diverges at token 740, 100 into B's block
+    prompt.extend(tokens(5, 40));
+    assert_eq!(s.matched(&prompt).0, 740);
 }
 
 #[test]
@@ -581,6 +626,36 @@ fn a_linear_slot_round_trips_through_the_cache() {
     assert_slot_rows(&be, &cfg, &dst, 300);
 }
 
+/// A prompt forked from the stored conversation inside a block restores exactly the shared
+/// leading tokens: the partial block's rows past the divergence are not read, and the slot
+/// claims the fork point as its write position so the runner prefills only the suffix.
+#[test]
+fn a_forked_prompt_restores_the_shared_leading_rows() {
+    let be = infr_cpu::CpuBackend::new();
+    let cfg = slot_cfg(0);
+    let src = filled_slot(&be, &cfg, false, 700);
+    let mut s = cache();
+    assert_eq!(s.capture(&be, &cfg, &src, 700).unwrap(), 700);
+
+    // Diverges at token 650, inside the block spanning 640..768.
+    let mut fork = src.cached.clone();
+    fork[650] = 99;
+    fork.extend(tokens(4, 50));
+    let mut dst = fresh(&be, &cfg, false);
+    assert_eq!(s.restore(&be, &cfg, &mut dst, &fork).unwrap(), 650);
+    assert_eq!(dst.cached, fork[..650]);
+    assert_eq!(dst.written_end, 650);
+    assert_eq!((s.restores, s.restored_tokens), (1, 650));
+    assert_slot_rows(&be, &cfg, &dst, 650);
+
+    // A fork that shares less than the restore floor is still a miss: 200 < 256.
+    let mut early = src.cached.clone();
+    early[200] = 99;
+    let mut dst = fresh(&be, &cfg, false);
+    assert_eq!(s.restore(&be, &cfg, &mut dst, &early).unwrap(), 0);
+    assert!(dst.cached.is_empty());
+}
+
 /// A slot that already holds the stored prefix keeps its own rows: the restore would only
 /// shorten what it can reuse.
 #[test]
@@ -718,6 +793,43 @@ fn a_restore_below_the_rings_floor_misses_without_reading_a_block() {
         444,
         "the ring's window is what a restore had to fill"
     );
+}
+
+/// On a wrapped ring, a fork inside a block restores only when its window is actually
+/// held. Ring R=256, capture written W: the capture holds window rows [W-R, W). A fork
+/// diverging at D claims D rows and needs window [D-R, D), which is held iff D >= W --
+/// i.e. only an extension of the capture, never a divergence before its end. The rows
+/// below the floor were recycled before the capture and do not exist in the store; no
+/// matching rule can conjure them. (Full-attention rows below the floor *are* held, but a
+/// restore must seed every layer attention reads, so the window decides.) Assert the
+/// boundary: miss at W-5, decided from the index before any block is read; hit at W.
+#[test]
+fn a_ring_fork_restores_only_when_its_window_is_held() {
+    let be = infr_cpu::CpuBackend::new();
+    let cfg = slot_cfg(200);
+    // The test slot's window is 256 rows (ring above); 700 tokens wraps it twice over.
+    let n = 700;
+    let src = filled_slot(&be, &cfg, true, n);
+    assert_eq!(src.window_ring_rows(&be, &cfg), Some(256));
+    let mut s = cache();
+    assert_eq!(s.capture(&be, &cfg, &src, n).unwrap(), n);
+
+    let mut fork = src.cached.clone();
+    fork[n - 5] = 99;
+    fork.extend(tokens(6, 20));
+    assert_eq!(s.matched(&fork).0, n - 5);
+    let reads = s.store.block_reads();
+    let mut dst = fresh(&be, &cfg, true);
+    assert_eq!(s.restore(&be, &cfg, &mut dst, &fork).unwrap(), 0);
+    assert_eq!(s.store.block_reads(), reads, "the miss cost no block read");
+    assert!(dst.cached.is_empty());
+
+    // At the capture end the fork's window is exactly the held window: it restores.
+    let mut cont = src.cached.clone();
+    cont.extend(tokens(7, 90));
+    let mut dst = fresh(&be, &cfg, true);
+    assert_eq!(s.restore(&be, &cfg, &mut dst, &cont).unwrap(), n);
+    assert_eq!(dst.cached, src.cached);
 }
 
 /// A restore whose blocks cannot fill the destination's window re-prefills instead of leaving
