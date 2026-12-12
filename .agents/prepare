@@ -1,0 +1,339 @@
+#!/bin/sh
+# Delta worktree preparation for infr. Runs (from the checkout root) every
+# time Delta mounts a managed checkout on a machine, so the fast path matters:
+# after a machine has Flox and a built environment, this is a stamp check, a
+# symlink check, and a shell-rc grep — no downloads, no package-manager runs.
+#
+# What it guarantees, on Linux and macOS:
+#   * the Flox environment in .flox/ (Rust stable with clippy+rustfmt, gcc,
+#     clang/LLVM, pkg-config, shaderc's glslc, sccache, cargo-nextest, and
+#     Podman on Linux) is built into the machine-wide Nix store, which every
+#     worktree on the machine shares. Activation from the committed lockfile
+#     needs no Flox account and no network once the closure is downloaded.
+#   * ./target is a symlink to one shared Cargo target directory for all
+#     infr worktrees on this machine (see shared_target_dir below), so
+#     worktrees reuse each other's build artifacts instead of rebuilding
+#     from cold. Cargo's own fingerprinting decides what is stale.
+#   * interactive bash/zsh/fish shells auto-activate this environment inside
+#     the checkout (Flox's print-hook, added once to the rc file).
+#
+# If Flox is missing it is installed when that can be done without a password
+# prompt (passwordless sudo on Debian/Fedora, or Homebrew on macOS); otherwise
+# it prints the one-liner to install it and falls back to reporting whichever
+# native tools already exist. On Windows (Git Bash) Flox is unavailable:
+# existing tools are reported and ./target becomes a directory junction.
+#
+# Overrides:
+#   INFR_SHARED_TARGET_DIR  shared Cargo target directory (default below)
+#   FLOX_VERSION            pin the Flox version installed by this script
+set -eu
+
+log()  { printf '[infr prepare] %s\n' "$*" >&2; }
+warn() { printf '[infr prepare] WARNING: %s\n' "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Delta runs this from the checkout root; resolve anyway for manual runs.
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
+cd "$root"
+
+is_windows=0
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*) is_windows=1 ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Shared Cargo target directory
+# ---------------------------------------------------------------------------
+# One target dir for every infr worktree on the machine. Preference order:
+# explicit override, an already-configured CARGO_TARGET_DIR, the cephfs
+# build mount on kikuri, then the per-user cache dir.
+shared_target_dir() {
+  if [ -n "${INFR_SHARED_TARGET_DIR:-}" ]; then
+    printf '%s\n' "$INFR_SHARED_TARGET_DIR"
+  elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    printf '%s\n' "$CARGO_TARGET_DIR"
+  elif [ -d /srv/stuff/cappy/cargo-build ]; then
+    printf '%s\n' /srv/stuff/cappy/cargo-build/infr
+  else
+    printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/infr/target"
+  fi
+}
+
+make_link() { # make_link <shared-dir> <link-path>
+  if [ "$is_windows" -eq 1 ]; then
+    win_shared=$(cygpath -w "$1" 2>/dev/null || printf '%s' "$1")
+    win_link=$(cygpath -w "$root/$2" 2>/dev/null || printf '%s' "$root/$2")
+    cmd.exe /c mklink /J "$win_link" "$win_shared" >/dev/null 2>&1
+  else
+    ln -s "$1" "$2"
+  fi
+}
+
+link_shared_target() {
+  shared=$(shared_target_dir)
+  mkdir -p "$shared"
+  # Marker so a Windows directory junction (invisible to readlink) is
+  # recognised as our link on the next run instead of a real directory.
+  printf '%s\n' "$shared" >"$shared/.infr-target-path" 2>/dev/null || true
+  if [ "$is_windows" -eq 1 ] && [ -f target/.infr-target-path ] &&
+     [ "$(cat target/.infr-target-path 2>/dev/null)" = "$shared" ]; then
+    return 0
+  fi
+  if [ -L target ]; then
+    current=$(readlink target 2>/dev/null || true)
+    if [ "$current" != "$shared" ]; then
+      rm -f target
+      make_link "$shared" target || warn "could not point ./target at $shared"
+      log "target -> $shared"
+    fi
+  elif [ ! -e target ]; then
+    make_link "$shared" target || warn "could not point ./target at $shared"
+    log "target -> $shared"
+  elif [ -d target ] && [ -z "$(ls -A target 2>/dev/null)" ]; then
+    rmdir target
+    make_link "$shared" target || warn "could not point ./target at $shared"
+    log "target -> $shared"
+  else
+    # A real, non-empty target dir is the user's existing build output;
+    # never delete or move it from a prepare script.
+    warn "leaving existing non-empty ./target in place (not shared); move it aside and re-run prepare to share $shared"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Flox
+# ---------------------------------------------------------------------------
+hash_stdin() {
+  if have sha256sum; then
+    sha256sum | awk '{print $1}'
+  elif have shasum; then
+    shasum -a 256 | awk '{print $1}'
+  elif have openssl; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    return 1
+  fi
+}
+
+# Stamp file recording "this exact manifest+lock was activated successfully on
+# this machine", so repeat prepares skip the activation entirely.
+flox_stamp() {
+  manifest=.flox/env/manifest.toml
+  lock=.flox/env/manifest.lock
+  [ -f "$manifest" ] || return 1
+  hash=$({ cat "$manifest"; cat "$lock" 2>/dev/null || true; } | hash_stdin) || return 1
+  [ -n "$hash" ] || return 1
+  printf '%s/infr/flox-%s.stamp\n' "${XDG_CACHE_HOME:-$HOME/.cache}" "$hash"
+}
+
+flox_tools_present() {
+  # Kept in sync with the packages in .flox/env/manifest.toml; podman is
+  # Linux-only there, so it is not required here.
+  flox activate -d "$root" -c '
+    command -v cargo >/dev/null &&
+    command -v rustc >/dev/null &&
+    command -v cargo-clippy >/dev/null &&
+    command -v rustfmt >/dev/null &&
+    command -v glslc >/dev/null &&
+    command -v sccache >/dev/null &&
+    (command -v cc >/dev/null || command -v clang >/dev/null) &&
+    command -v pkg-config >/dev/null'
+}
+
+ensure_flox_env() {
+  [ -f .flox/env/manifest.toml ] || return 1
+  stamp=$(flox_stamp || true)
+  if [ -n "$stamp" ] && [ -f "$stamp" ]; then
+    log "Flox environment already built on this machine (stamp hit)"
+    return 0
+  fi
+  log "building Flox environment (first time on this machine downloads the closure into the shared Nix store)"
+  if flox_tools_present; then
+    if [ -n "$stamp" ]; then
+      mkdir -p "$(dirname "$stamp")"
+      date -u +%Y-%m-%dT%H:%M:%SZ >"$stamp" 2>/dev/null || true
+    fi
+    log "Flox environment ready"
+    return 0
+  fi
+  warn "Flox environment failed to activate or is missing tools; inspect with: flox activate (in this checkout)"
+  return 1
+}
+
+# Add Flox's auto-activation prompt hook to rc files that already exist.
+# Flox decides per-directory, so other projects' shells are unaffected.
+install_flox_hook() {
+  have flox || return 0
+  for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    [ -f "$rc" ] || continue
+    grep -Fq 'infr flox' "$rc" 2>/dev/null && continue
+    if {
+      printf '\n# >>> infr flox >>>\n'
+      printf 'command -v flox >/dev/null 2>&1 && eval "$(flox activate print-hook 2>/dev/null)"\n'
+      printf '# <<< infr flox <<<\n'
+    } >>"$rc" 2>/dev/null; then
+      log "added Flox auto-activation hook to $rc"
+    else
+      warn "could not update $rc (read-only?); add manually: eval \"\$(flox activate print-hook)\""
+    fi
+  done
+  fish_rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+  if [ -f "$fish_rc" ] && ! grep -Fq 'infr flox' "$fish_rc" 2>/dev/null; then
+    if {
+      printf '\n# >>> infr flox >>>\n'
+      printf 'command -q flox; and flox activate print-hook | source\n'
+      printf '# <<< infr flox <<<\n'
+    } >>"$fish_rc" 2>/dev/null; then
+      log "added Flox auto-activation hook to $fish_rc"
+    else
+      warn "could not update $fish_rc (read-only?)"
+    fi
+  fi
+}
+
+# Install Flox only when it can complete without prompting for a password:
+# the official installer shells out to sudo/apt/dnf/pkg, all of which would
+# hang a non-interactive prepare otherwise.
+try_install_flox() {
+  have flox && return 0
+  have curl || return 1
+  version=${FLOX_VERSION:-1.21.0}
+  case "$(uname -s)" in
+    Linux)
+      sudo -n true >/dev/null 2>&1 || return 1
+      if have bash; then
+        curl -fsSL https://get.flox.dev | FLOX_VERSION="$version" bash >/dev/null 2>&1
+      else
+        curl -fsSL https://get.flox.dev | FLOX_VERSION="$version" sh >/dev/null 2>&1
+      fi
+      ;;
+    Darwin)
+      have brew || return 1
+      HOMEBREW_NO_AUTO_UPDATE=1 brew install flox >/dev/null 2>&1 || return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  have flox
+}
+
+# Rootless Podman (from the Flox env on Linux) needs setuid newuidmap/
+# newgidmap from the host — Nix store binaries cannot be setuid — plus a
+# subuid/subgid range for the user. Installs the distro helper package when
+# that is possible without a password prompt; otherwise warns once per run.
+ensure_podman_helpers() {
+  [ "$(uname -s 2>/dev/null)" = Linux ] || return 0
+  have podman || have flox || return 0
+  if ! have newuidmap; then
+    if have apt-get && sudo -n true >/dev/null 2>&1; then
+      log "installing host uidmap helpers for rootless Podman"
+      sudo apt-get update -qq >/dev/null 2>&1 || true
+      sudo apt-get install -y -qq uidmap >/dev/null 2>&1 ||
+        warn "uidmap install failed; rootless Podman needs newuidmap (sudo apt install uidmap)"
+    elif have dnf && sudo -n true >/dev/null 2>&1; then
+      log "installing host shadow-utils helpers for rootless Podman"
+      sudo dnf install -y -q shadow-utils >/dev/null 2>&1 ||
+        warn "shadow-utils install failed; rootless Podman needs newuidmap (sudo dnf install shadow-utils)"
+    else
+      warn "newuidmap not found: rootless Podman needs host helpers (apt install uidmap, or dnf install shadow-utils)"
+    fi
+  fi
+  me=$(id -un 2>/dev/null || true)
+  if [ -n "$me" ]; then
+    for f in /etc/subuid /etc/subgid; do
+      [ -f "$f" ] || continue
+      grep -q "^$me:" "$f" 2>/dev/null && continue
+      if [ -w "$f" ] || sudo -n true >/dev/null 2>&1; then
+        printf '%s:100000:65536\n' "$me" | sudo tee -a "$f" >/dev/null 2>&1 ||
+          warn "could not add $me to $f for rootless Podman"
+      fi
+    done
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Native fallback reporting (Flox unavailable: Windows, or not yet installed)
+# ---------------------------------------------------------------------------
+report_tool() {
+  if have "$1"; then
+    log "found $1 ($2): $(command -v "$1")"
+  elif [ -n "${VULKAN_SDK:-}" ] && [ "$1" = glslc ] &&
+       [ -f "$VULKAN_SDK/Bin/glslc" -o -f "$VULKAN_SDK/Bin/glslc.exe" -o -f "$VULKAN_SDK/bin/glslc" ]; then
+    log "found glslc via VULKAN_SDK=$VULKAN_SDK"
+  else
+    warn "missing $1 ($2) — see docs/setup.md; Flox provides all of these: curl -fsSL https://get.flox.dev | sh"
+  fi
+}
+
+native_checks() {
+  report_tool cargo "Rust toolchain"
+  report_tool rustc "Rust compiler"
+  report_tool glslc "shaderc, compiles infr-vulkan shaders (2026.1+)"
+  report_tool sccache "shared compiler cache; export RUSTC_WRAPPER=sccache to use"
+  report_tool podman "containers"
+  report_tool cc "C compiler for ring/onig_sys"
+  report_tool pkg-config "native dependency probes"
+  if have cargo && have sccache && [ -z "${RUSTC_WRAPPER:-}" ]; then
+    log "hint: export RUSTC_WRAPPER=sccache for cached builds in shells without Flox auto-activation"
+  fi
+}
+
+try_install_rustup_windows() {
+  # Git Bash on Windows: best-effort rustup install when cargo is absent.
+  # Podman and the Vulkan SDK need interactive/admin installers, so those
+  # stay manual (docs/setup.md, Windows table).
+  [ "$is_windows" -eq 1 ] || return 0
+  have cargo && return 0
+  have curl || return 0
+  tmp=$(mktemp -d 2>/dev/null) || return 0
+  log "cargo not found; installing rustup (best effort)"
+  if curl -fsSL -o "$tmp/rustup-init.exe" \
+       https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe 2>/dev/null &&
+     "$tmp/rustup-init.exe" -y --no-modify-path >/dev/null 2>&1; then
+    rustup="$HOME/.cargo/bin/rustup.exe"
+    [ -f "$rustup" ] && "$rustup" component add clippy rustfmt >/dev/null 2>&1 || true
+    PATH="$HOME/.cargo/bin:$PATH"
+    export PATH
+  else
+    warn "rustup install failed; see docs/setup.md Windows table"
+  fi
+  rm -rf "$tmp"
+}
+
+# ---------------------------------------------------------------------------
+main() {
+  link_shared_target
+
+  if [ "$is_windows" -eq 1 ]; then
+    try_install_rustup_windows
+    native_checks
+    log "Windows: Flox is unavailable; tools above are used natively."
+    return 0
+  fi
+
+  ensure_podman_helpers
+
+  if [ -f .flox/env/manifest.toml ]; then
+    if ! have flox; then
+      if try_install_flox; then
+        log "installed Flox"
+      else
+        warn "Flox not found and could not be installed non-interactively; install once with: curl -fsSL https://get.flox.dev | sh"
+      fi
+    fi
+    if have flox; then
+      install_flox_hook
+      if ensure_flox_env; then
+        log "in this checkout, shells auto-activate the Flox environment (or run: flox activate)"
+        return 0
+      fi
+    fi
+  fi
+
+  warn "Flox environment unavailable; falling back to native tools"
+  native_checks
+}
+
+main
