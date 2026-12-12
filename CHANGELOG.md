@@ -374,6 +374,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rows do not (recurrent layers, DeepSeek V4's compressor rings); a request with
   a tenant neither reads nor feeds it. `ParallelSeam::kv_store_stats` reports
   restores, restored tokens and captures. See `docs/config.md`.
+- **Partial-block hits in the KV prefix store.** A later request that forks a
+  stored conversation inside a 128-token block now reuses the shared leading rows
+  up to the divergence instead of stopping at the last whole block: the walk
+  falls back to the longest stored block chained after the same predecessor
+  sharing a leading run with the prompt, and `restore` uploads only the matched
+  prefix of it (reading the block whole and slicing, so a tiered store never
+  promotes a truncated extent). Block metadata moves to v5, recording each
+  block's `held_from` floor -- the first row its window layers still held at
+  capture -- so the ring-seeding check is per block from the index; a v4 store
+  still loads, its floors derived from the capture position. The store also now
+  backs serial sessions: `DenseSession` (Vulkan and Metal) opens the same
+  `[[kv.block]]` chain `ParallelSeam` does and restores/captures around each
+  generation, so `infr run` chats and serial serve switch prefixes the same way.
+  A model with unrewindable state opens no store on either path, and a tenant's
+  request still neither reads nor feeds it.
 - **`infr ls` and `infr rm` for the model cache.** `infr ls` (alias `list`)
   prints every cached GGUF (a shard set counts once) with its size and shard
   count, named as a copyable `org/repo:quant` reference (`UD-` prefixes kept),

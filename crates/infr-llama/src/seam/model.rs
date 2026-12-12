@@ -241,6 +241,14 @@ fn open_backend(
 pub struct DenseSession<B, X = ()> {
     pub(crate) be: B,
     pub(crate) pool: SlotPool,
+    /// The cross-conversation KV prefix store ([`crate::seam::BlockCache`]): empty and inert
+    /// unless `[[kv.block]]` names a store. Shared by every slot of this session, so a prefix
+    /// survives the slot that wrote it being recycled for another consumer -- including a
+    /// partial hit when a later prompt forks that conversation inside a block.
+    pub(crate) store: crate::seam::BlockCache<Box<dyn crate::seam::KvStore>>,
+    /// Whether `store` opened, so a generate skips its (zero-cost when disabled) calls without
+    /// paying even a branch chain when the feature is off.
+    pub(crate) store_on: bool,
     pub(crate) max_ctx: usize,
     /// The ENGINE configuration this session was OPENED with — cloned from the [`SeamModel`] that
     /// opened it, so every later call on the session (which must agree with the buffers placement
@@ -683,6 +691,34 @@ impl SeamModel {
             .map_or(want, |limit| want.min(limit))
     }
 
+    /// The prefix store a new session opens: the `[[kv.block]]` chain for this model, or a
+    /// disabled cache when none is configured. This is the same opening rule
+    /// `ParallelSeam` uses (one construction rule for the one store): a model whose cache
+    /// carries state its rows do not cannot resume from a restore, so it never opens one.
+    /// The bool is whether a store actually opened, so generate paths can skip the calls
+    /// entirely when the feature is off.
+    pub(crate) fn session_store(
+        &self,
+    ) -> Result<(crate::seam::BlockCache<Box<dyn crate::seam::KvStore>>, bool)> {
+        if self.cfg.has_unrewindable_state() {
+            if !self.ecfg.kv.block.is_empty() {
+                tracing::warn!(
+                    "kv store: this model's cache carries state its rows do not, so [[kv.block]] \
+                     is ignored for it"
+                );
+            }
+            return Ok((
+                crate::seam::BlockCache::new(Box::new(crate::seam::NoStore), false),
+                false,
+            ));
+        }
+        let store = crate::seam::prefix_store_for(&self.ecfg, crate::seam::store_key(self))?;
+        let enabled = store.is_some();
+        let boxed: Box<dyn crate::seam::KvStore> =
+            store.unwrap_or_else(|| Box::new(crate::seam::NoStore));
+        Ok((crate::seam::BlockCache::new(boxed, enabled), enabled))
+    }
+
     /// Open a persistent Vulkan seam session: weights uploaded ONCE, the KV cache sized to
     /// `max_ctx`, and the materialized-token cache that makes every later
     /// [`generate_vulkan_session`](Self::generate_vulkan_session) call prefill only the suffix
@@ -718,9 +754,12 @@ impl SeamModel {
         let refused = self.refuse_explicit_ctx(&vk, max_ctx, 1, rung);
         drop(scope);
         refused?;
+        let (store, store_on) = self.session_store()?;
         Ok(DenseVulkanSession {
             be: vk,
             pool: SlotPool::new(),
+            store,
+            store_on,
             max_ctx,
             cfg: self.ecfg.clone(),
             ext: VulkanSessionPins(pins),
@@ -760,9 +799,12 @@ impl SeamModel {
         let max_ctx = self.clamp_default_ctx(&vk, self.session_ctx(self.cfg.n_ctx_train));
         drop(scope);
         let max_ctx = max_ctx?;
+        let (store, store_on) = self.session_store()?;
         Ok(DenseVulkanSession {
             be: vk,
             pool: SlotPool::new(),
+            store,
+            store_on,
             max_ctx,
             cfg: self.ecfg.clone(),
             ext: VulkanSessionPins(pins),
@@ -801,9 +843,12 @@ impl SeamModel {
         let fit = self.kv_fit_ctx(&vk).unwrap_or(self.cfg.n_ctx_train);
         drop(scope);
         let max_ctx = self.session_ctx(((fit as f64 * frac) as usize).max(1024));
+        let (store, store_on) = self.session_store()?;
         Ok(DenseVulkanSession {
             be: vk,
             pool: SlotPool::new(),
+            store,
+            store_on,
             max_ctx,
             cfg: self.ecfg.clone(),
             ext: VulkanSessionPins(pins),
@@ -1504,6 +1549,28 @@ impl SeamModel {
         // Resolve `ubatch_rows` against THIS session's pins (warm calls must agree
         // with the buffers placement sized) — never a process-global cell shared across models.
         let _scope = crate::seam::PlacementScope::enter(session.pins().clone());
+        // The persistent prefix store, as in `ParallelSeam::generate`: a tenant's request
+        // neither reads nor feeds it (a hit would leak another tenant's prompt start), and
+        // a cold slot (`None`, weights not yet uploaded) has no rows to restore into -- it
+        // prefills whole this turn and captures for the next. A failed restore costs only
+        // the reuse; the slot re-prefills and the answer is identical.
+        let use_store = session.store_on && req.is_none_or(|r| r.tenant().is_none());
+        if use_store {
+            if let Some(kv) = session.pool.slots[slot].as_mut() {
+                match session
+                    .store
+                    .restore(&session.be, &self.cfg, kv, &prompt_tokens)
+                {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::debug!(tokens = n, "kv store: restored a stored prefix")
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "kv store: restore failed; re-prefilling")
+                    }
+                }
+            }
+        }
         let res = crate::seam::generate_dense_vulkan_session(
             &session.be,
             &self.gguf,
@@ -1533,6 +1600,20 @@ impl SeamModel {
             tail_flush(req),
             &mut on_piece,
         );
+        // Keep this turn's rows for the next consumer, forked or not: a later prompt that
+        // shares only part of this one -- a system prompt, a forked context -- restores
+        // up to its divergence instead of re-prefilling from a block boundary. A failure
+        // here is a cache miss next time, never a failed request.
+        if use_store {
+            if let Some(kv) = session.pool.slots[slot].as_ref() {
+                if let Err(e) = session
+                    .store
+                    .capture(&session.be, &self.cfg, kv, kv.cached_len())
+                {
+                    tracing::warn!(error = %e, "kv store: capture failed");
+                }
+            }
+        }
         let effective_budget = reply_budget(max_new, session.max_ctx, prompt_tokens.len());
         stats.ctx_full = crate::ran_out_of_context(max_new, effective_budget, &stats);
         Ok(stats)
@@ -2557,9 +2638,12 @@ impl SeamModel {
     pub fn metal_session(&self, max_ctx: usize) -> Result<DenseMetalSession> {
         let mtl = infr_metal::MetalBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("metal init: {e}"))?;
+        let (store, store_on) = self.session_store()?;
         Ok(DenseMetalSession {
             be: mtl,
             pool: SlotPool::new(),
+            store,
+            store_on,
             max_ctx: self.session_ctx(max_ctx),
             cfg: self.ecfg.clone(),
             ext: (),
@@ -2604,6 +2688,26 @@ impl SeamModel {
             req.and_then(|r| r.tenant()),
         )?;
         let budget = reply_budget(max_new, session.max_ctx, prompt_tokens.len());
+        // The persistent prefix store's turn, as on the Vulkan session above: untenanted
+        // requests only, a cold slot skips the restore, and a failed restore costs only
+        // the reuse.
+        let use_store = session.store_on && req.is_none_or(|r| r.tenant().is_none());
+        if use_store {
+            if let Some(kv) = session.pool.slots[slot].as_mut() {
+                match session
+                    .store
+                    .restore(&session.be, &self.cfg, kv, &prompt_tokens)
+                {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::debug!(tokens = n, "kv store: restored a stored prefix")
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "kv store: restore failed; re-prefilling")
+                    }
+                }
+            }
+        }
         let res = crate::seam::generate_dense_metal_session(
             &session.be,
             &self.gguf,
@@ -2628,6 +2732,16 @@ impl SeamModel {
             tail_flush(req),
             &mut on_piece,
         );
+        if use_store {
+            if let Some(kv) = session.pool.slots[slot].as_ref() {
+                if let Err(e) = session
+                    .store
+                    .capture(&session.be, &self.cfg, kv, kv.cached_len())
+                {
+                    tracing::warn!(error = %e, "kv store: capture failed");
+                }
+            }
+        }
         let effective_budget = reply_budget(max_new, session.max_ctx, prompt_tokens.len());
         stats.ctx_full = crate::ran_out_of_context(max_new, effective_budget, &stats);
         Ok(stats)
@@ -4267,6 +4381,8 @@ mod bench_placement_tests {
         let mut sess: DenseSession<CpuBackend> = DenseSession {
             be: CpuBackend::new(),
             pool: SlotPool::new(),
+            store: crate::seam::BlockCache::new(Box::new(crate::seam::NoStore), false),
+            store_on: false,
             max_ctx: 128,
             cfg: ec.clone(),
             ext: (),

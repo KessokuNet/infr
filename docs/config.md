@@ -280,13 +280,18 @@ is opt-in because it ties or slightly loses: on a 7900 XTX with Qwen3-8B, Q4_0
 ran at 0.98, 1.00 and 1.00x of the prepass and Q5_0 at 0.97, 0.97 and 0.95x, at
 depths 1024, 4096 and 8192.
 
-**`[[kv.block]]`** is the cross-conversation prefix store of `infr serve`: after
-each request the K/V rows of its prompt and reply are kept in 128-token blocks,
-chained so a block only matches at the position it was written at, and a later
-request that starts with the same tokens (at least 256 of them) uploads those
-rows instead of prefilling them again, even after the slot that wrote them was
-recycled or the server restarted. One entry per store, fastest first: a block
-that no longer fits a store is demoted to the next, and a read promotes it back.
+**`[[kv.block]]`** is the cross-conversation prefix store of `infr serve` (the
+parallel engine and the serial Vulkan/Metal sessions alike): after each request
+the K/V rows of its prompt and reply are kept in 128-token blocks, chained so a
+block only matches at the position it was written at, and a later request that
+starts with the same tokens (at least 256 of them) uploads those rows instead of
+prefilling them again, even after the slot that wrote them was recycled or the
+server restarted. A request that forks a stored conversation inside a block --
+a shared system prompt with different tails, a branched context -- hits too:
+it uploads the shared leading rows up to the divergence and prefills only the
+suffix it diverged into, rather than stopping at the last whole block. One entry
+per store, fastest first: a block that no longer fits a store is demoted to the
+next, and a read promotes it back.
 
 ```toml
 [[kv.block]]

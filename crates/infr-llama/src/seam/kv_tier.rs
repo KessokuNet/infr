@@ -158,8 +158,11 @@ impl Fnv {
 /// Version of [`encode_rows`].
 const CODEC_VERSION: u8 = 2;
 
-/// Version of [`encode_meta`].
-const META_VERSION: u8 = 4;
+/// Version of [`encode_meta`]. 5 adds `held_from` (the first logical row the block's window
+/// layers still hold); a v4 entry decodes with the floor derived from `captured_end` and
+/// `tail_rows`, which is the position the block was captured at minus its ring -- see
+/// `kv_store::Entry::held_from`.
+const META_VERSION: u8 = 5;
 
 struct Writer {
     buf: Vec<u8>,
@@ -331,12 +334,20 @@ pub(crate) struct BlockMeta {
     /// they occupy ring slots a decode reads. Keeping them lets a restore rebuild that ring
     /// exactly.
     pub(crate) tail_rows: usize,
+    /// The first logical row (relative to the whole captured prefix, not this block) whose rows
+    /// this block still holds on a window layer: rows below it were recycled out of the ring
+    /// before the capture. `0` when no window layer held the block short. A restore that ends
+    /// below the floor this names cannot seed the window from this chain -- see
+    /// `BlockCache::restore`. [`usize::MAX`] on a v4 entry, which carries no such field: the
+    /// caller derives the floor from `captured_end` (the only ring it can know is the
+    /// destination's, which is also the one the check runs against).
+    pub(crate) held_from: usize,
 }
 
 /// Encode a block's index entry.
 pub(crate) fn encode_meta(m: &BlockMeta) -> Vec<u8> {
     let mut w = Writer::new();
-    w.u8(META_VERSION);
+    w.u8(META_VERSION); // always writes the current version; decode accepts 4 too
     w.u32(m.tokens.len() as u32);
     for &t in &m.tokens {
         w.u32(t);
@@ -344,13 +355,18 @@ pub(crate) fn encode_meta(m: &BlockMeta) -> Vec<u8> {
     w.u64(m.bytes as u64);
     w.u64(m.captured_end as u64);
     w.u64(m.tail_rows as u64);
+    w.u64(m.held_from as u64);
     w.finish()
 }
 
 /// Decode a block's index entry.
 pub(crate) fn decode_meta(buf: &[u8]) -> Result<BlockMeta> {
     let mut r = Reader::new(buf);
-    ensure!(r.u8()? == META_VERSION, "kv tier meta version mismatch");
+    let version = r.u8()?;
+    ensure!(
+        version == META_VERSION || version == 4,
+        "kv tier meta version mismatch"
+    );
     let n = r.u32()? as usize;
     ensure!(n <= 1 << 20, "kv tier meta claims {n} tokens");
     let mut tokens = Vec::with_capacity(n);
@@ -360,12 +376,22 @@ pub(crate) fn decode_meta(buf: &[u8]) -> Result<BlockMeta> {
     let bytes = usize::try_from(r.u64()?)?;
     let captured_end = usize::try_from(r.u64()?)?;
     let tail_rows = usize::try_from(r.u64()?)?;
+    // v5 adds `held_from` after `tail_rows`; a v4 blob ends there (8 checksum bytes left).
+    // The version byte was already checked against META_VERSION (or 4) above, so this is
+    // really belt-and-braces for a blob truncated mid-field: `take` errors, and the caller
+    // drops the entry rather than risk a wrong floor.
+    let held_from = if r.buf.len() - r.at > 8 {
+        usize::try_from(r.u64()?)?
+    } else {
+        usize::MAX
+    };
     r.finish()?;
     Ok(BlockMeta {
         tokens,
         bytes,
         captured_end,
         tail_rows,
+        held_from,
     })
 }
 
