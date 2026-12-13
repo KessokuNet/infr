@@ -315,6 +315,31 @@ pub enum Op {
         /// vs `qwen35.cpp`'s). [`Activation::Gelu`] has no caller and every backend refuses it.
         act: Activation,
     },
+    /// Per-stream (grouped) RMSNorm with a PER-STREAM gamma: `x`/`dst` are `[rows, hc, dim]`
+    /// (element `i` of stream `s` of row `r` at `(r*hc + s)*dim + i`), each stream normalized
+    /// over its own `dim` elements, then scaled by `weight[s*dim + i]` — qwen4exp's
+    /// hyper-connection mixer norm (`build_hc_mix` in llama.cpp's `qwen4exp.cpp`:
+    /// `ggml_mul(ggml_rms_norm(x), w_norm)` over an `[n_embd, hc]` tensor, i.e. `dim` fastest,
+    /// then the stream index). In place when `dst == x`.
+    ///
+    /// A separate variant rather than an extended [`Op::RmsNorm`] or [`Op::QkNorm`]: both of
+    /// those carry ONE `[dim]`/`[head_dim]` gamma shared by every row/head, and the HC gamma is
+    /// a different vector per stream (`[hc, dim]` in the file). Folding it into `RmsNorm`
+    /// would need a second optional weight operand on every backend's most-used arm (and still
+    /// leave `QkNorm`'s shared-gamma shape unusable), where a dedicated variant costs one arm
+    /// per backend and states the layout in its name.
+    GroupedRmsNorm {
+        x: TensorId,
+        /// `[hc * dim]` f32, stream-major (`weight[s*dim + i]`).
+        weight: TensorId,
+        dst: TensorId,
+        rows: u32,
+        /// Stream (group) count.
+        hc: u32,
+        /// Elements per stream (the reduction width).
+        dim: u32,
+        eps: f32,
+    },
     /// RoPE over the first `rope_dim` of each head; dims past `rope_dim` pass through unrotated.
     /// `positions` is an i32 tensor of length `rows`. `freq_factors`, if present, divides per-pair
     /// angles (Gemma proportional RoPE, DeepSeek's YaRN ramp).
@@ -903,6 +928,17 @@ pub enum Op {
         /// [`Op::GatedAct::swiglu_clamp`] — see there.
         swiglu_clamp: Option<f32>,
     },
+    /// Plain elementwise activation over a flat buffer: `dst[i] = act(x[i])` for `i` in `0..n`
+    /// (no second operand, unlike [`Op::GatedAct`]). qwen4exp's HC mixer needs a bare `silu`
+    /// on its low-rank bottleneck (`silu(down·xn / hc)`), which no gated op expresses: every
+    /// other activation site in the family multiplies by a second tensor. In place when
+    /// `dst == x`.
+    Act {
+        x: TensorId,
+        dst: TensorId,
+        n: u32,
+        act: Activation,
+    },
     /// `dst[i] = a[i] + b[i]` (residual add). In place when `dst == a`.
     Add {
         a: TensorId,
@@ -1425,6 +1461,7 @@ impl Op {
             Op::Linear { .. } => "Linear",
             Op::QkNorm { .. } => "QkNorm",
             Op::GatedRmsNorm { .. } => "GatedRmsNorm",
+            Op::GroupedRmsNorm { .. } => "GroupedRmsNorm",
             Op::Rope { .. } => "Rope",
             Op::QkNormRope { .. } => "QkNormRope",
             Op::WriteKv { .. } => "WriteKv",
@@ -1438,6 +1475,7 @@ impl Op {
             Op::CompressPool { .. } => "CompressPool",
             Op::GatedAct { .. } => "GatedAct",
             Op::GatedActFused { .. } => "GatedActFused",
+            Op::Act { .. } => "Act",
             Op::Add { .. } => "Add",
             Op::AddBias { .. } => "AddBias",
             Op::Scale { .. } => "Scale",
@@ -1602,6 +1640,8 @@ impl Op {
             } => (vec![values, scores], vec![dst]),
             Op::GatedAct { gate, up, dst, .. } => (vec![gate, up], vec![dst]),
             Op::GatedActFused { gu, dst, .. } => (vec![gu], vec![dst]),
+            Op::Act { x, dst, .. } => (vec![x], vec![dst]),
+            Op::GroupedRmsNorm { x, weight, dst, .. } => (vec![x, weight], vec![dst]),
             Op::Add { a, b, dst, .. } => (vec![a, b], vec![dst]),
             Op::AddBias { x, bias, dst, .. } => (vec![x, bias], vec![dst]),
             Op::Scale { x, dst, .. } => (vec![x], vec![dst]),
@@ -1739,6 +1779,7 @@ pub fn check_norm_weights_f32(g: &Graph) -> Result<(), String> {
             Op::RmsNorm { weight, .. }
             | Op::RmsNormAdd { weight, .. }
             | Op::GatedRmsNorm { weight, .. }
+            | Op::GroupedRmsNorm { weight, .. }
             | Op::QkNormRope { weight, .. } => [Some(weight), None],
             Op::LayerNorm { weight, bias, .. } => [Some(weight), Some(bias)],
             Op::QkNorm { weight, .. } => [weight, None],
@@ -2802,6 +2843,21 @@ mod tests {
                 rows: _,
                 n: _,
             } => vec![moe, shexp, gate, dst],
+            Op::GroupedRmsNorm {
+                x,
+                weight,
+                dst,
+                rows: _,
+                hc: _,
+                dim: _,
+                eps: _,
+            } => vec![x, weight, dst],
+            Op::Act {
+                x,
+                dst,
+                n: _,
+                act: _,
+            } => vec![x, dst],
         }
     }
 
@@ -2876,6 +2932,15 @@ mod tests {
                 head_dim: 0,
                 eps: 0.0,
                 act: Activation::Silu,
+            },
+            Op::GroupedRmsNorm {
+                x: t(),
+                weight: t(),
+                dst: t(),
+                rows: 0,
+                hc: 0,
+                dim: 0,
+                eps: 0.0,
             },
             Op::Rope {
                 x: t(),
@@ -3036,6 +3101,12 @@ mod tests {
                 nff: 0,
                 act: Activation::Silu,
                 swiglu_clamp: None,
+            },
+            Op::Act {
+                x: t(),
+                dst: t(),
+                n: 0,
+                act: Activation::Silu,
             },
             Op::Add {
                 a: t(),

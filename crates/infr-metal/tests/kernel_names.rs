@@ -30,6 +30,7 @@ const KERNEL_PREFIXES: &[&str] = &[
     "dequant_",
     "embed_gather_",
     "gatedact",
+    "gated_rmsnorm",
     "head_gate",
     "linear_",
     "moe_",

@@ -142,6 +142,15 @@ pub(super) struct DeltaW {
     pub(super) dt_bias: TensorId,
     pub(super) ssm_norm: TensorId,
     pub(super) out: TensorId,
+    /// Element offset into `gate` where the z (output-gate) rows start, and into `alpha` where
+    /// the alpha rows start (`Op::Linear::w_off` units). qwen4exp's converter writes ONE merged
+    /// tensor for each pair that reads the same input — `attn_qkv_gate` (`[qkv | z]`) and
+    /// `ssm_beta_alpha` (`[beta | alpha]`) — so both handles are the SAME uploaded tensor and
+    /// these offsets select the second projection's rows (`conv_channels * n_embd` and
+    /// `n_v_heads * n_embd`). qwen35/qwen35moe files carry the separate tensors: both offsets
+    /// are 0 and the emit is unchanged.
+    pub(super) gate_w_off: u32,
+    pub(super) alpha_w_off: u32,
 }
 
 /// DeepSeek V2+ MLA (Multi-head Latent Attention) mixer weights — absorbed form. The KV cache holds
@@ -279,6 +288,38 @@ pub(super) struct LayerHcW {
     pub(super) ffn: HcTriple,
 }
 
+/// One qwen4exp hyper-connection mixer (`build_hc_mix` in `qwen4exp.cpp`): the per-stream RMSNorm
+/// gamma (`hc_*_norm`, `[hc_mult*n_embd]`), the low-rank UP projection (`hc_*_up`,
+/// `[hc_low_rank, hc_mult*n_embd]`), and the MERGED down+inject projection (`hc_*_down_inject`,
+/// `[hc_mult*n_embd, hc_low_rank + hc_mult]` — the down rows first, then one inject row per
+/// stream; the binder concatenates the separate `hc_*_down`/`hc_*_inject` pair into this layout
+/// when a file carries those instead, so the emit reads one form). A DIFFERENT mixer from V4's
+/// [`HcTriple`] (Sinkhorn over a full-rank mixing matmul): this is the low-rank
+/// `silu(down·xn/hc)` + `sigmoid(up·lo)` gate with a `2·sigmoid(inject/hc)` scatter.
+#[derive(Clone, Copy)]
+pub(super) struct Q4HcMixW {
+    pub(super) norm: TensorId,
+    pub(super) up: TensorId,
+    pub(super) down_inject: TensorId,
+}
+
+/// qwen4exp's two per-layer hyper-connection mixers: one wrapping the attention sublayer, one the
+/// FFN. Both unconditional on every trunk layer (`hc_attn_*` / `hc_ffn_*`).
+pub(super) struct LayerQ4HcW {
+    pub(super) attn: Q4HcMixW,
+    pub(super) ffn: Q4HcMixW,
+}
+
+/// qwen4exp's model-head mixer (`output_hc_*`): the final `build_hc_mix` that replaces
+/// `output_norm` — norm + a down-only low-rank bottleneck (no inject rows: there is no sublayer
+/// output to scatter) + up. `down` is `[hc_mult*n_embd, hc_low_rank]`.
+#[derive(Clone, Copy)]
+pub(super) struct Q4HcHeadW {
+    pub(super) norm: TensorId,
+    pub(super) down: TensorId,
+    pub(super) up: TensorId,
+}
+
 /// The layer's token mixer: classic attention, qwen35 gated-DeltaNet, LFM short convolution,
 /// DeepSeek MLA, or DeepSeek V4.
 pub(super) enum MixerW {
@@ -298,6 +339,11 @@ pub(super) struct LayerW {
     /// [`MixerW::Dsv4`]; `None` for every other arch. They are NOT mixer weights — one of them
     /// wraps the FFN sublayer — which is why they sit on `LayerW` beside the norms.
     pub(super) hc: Option<LayerHcW>,
+    /// qwen4exp's two per-layer hyper-connection mixers. `Some` exactly when
+    /// `Config::qwen4exp`; `None` otherwise. On a qwen4exp layer the `attn_norm`/`ffn_norm`
+    /// slots above hold the hc_attn/hc_ffn NORM gammas (the upload order is positional) but no
+    /// plain RMSNorm reads them — the mixer's grouped norm does, via `hc4`.
+    pub(super) hc4: Option<LayerQ4HcW>,
     /// bitnet (BitNet b1.58) SubLN: RMSNorm on the concatenated-heads attention output BEFORE the
     /// o-projection (`AttnW::wo`). `Some` only when `Config::sub_norm` (bitnet); `None` elsewhere.
     pub(super) attn_sub_norm: Option<TensorId>,

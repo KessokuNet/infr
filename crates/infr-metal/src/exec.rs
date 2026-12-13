@@ -1578,6 +1578,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::Linear { .. } => "Linear",
         Op::QkNorm { .. } => "QkNorm",
         Op::GatedRmsNorm { .. } => "GatedRmsNorm",
+        Op::GroupedRmsNorm { .. } => "GroupedRmsNorm",
         Op::Rope { .. } => "Rope",
         Op::QkNormRope { .. } => "QkNormRope",
         Op::WriteKv { .. } => "WriteKv",
@@ -1591,6 +1592,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::CompressPool { .. } => "CompressPool",
         Op::GatedAct { .. } => "GatedAct",
         Op::GatedActFused { .. } => "GatedActFused",
+        Op::Act { .. } => "Act",
         Op::Add { .. } => "Add",
         Op::AddBias { .. } => "AddBias",
         Op::Scale { .. } => "Scale",
@@ -6531,6 +6533,20 @@ impl MetalBackend {
                     total as usize,
                 );
                 r.loc[dst.0 as usize] = Loc::Device;
+            }
+            // qwen4exp's hyper-connection mixer ops (plan 33 Stage C): CPU only this slice.
+            // Refused by name — and the seam load gate refuses qwen4exp on this backend
+            // before any graph is built — so a future Metal qwen4exp graph fails here.
+            Op::GroupedRmsNorm { .. } => {
+                return Err(Error::Unsupported(
+                    "Metal Op::GroupedRmsNorm (qwen4exp hyper-connection mixer) not yet implemented"
+                        .into(),
+                ));
+            }
+            Op::Act { .. } => {
+                return Err(Error::Unsupported(
+                    "Metal Op::Act (qwen4exp hyper-connection mixer) not yet implemented".into(),
+                ));
             }
             Op::MoeSharedExpertAdd { .. } => {
                 // qwen35moe (Qwen3.6 MoE) shared expert — landed on CPU + Vulkan only so far (see

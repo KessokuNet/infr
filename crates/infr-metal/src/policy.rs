@@ -276,6 +276,8 @@ pub(crate) fn static_walk_live_positions(
             | Op::Softmax { .. }
             | Op::QkNorm { .. }
             | Op::GatedRmsNorm { .. }
+            | Op::GroupedRmsNorm { .. }
+            | Op::Act { .. }
             | Op::HyperConnectMix { .. }
             | Op::HyperConnectPre { .. }
             | Op::HyperConnectPost { .. }

@@ -2192,6 +2192,25 @@ fn lower_op(
                 *offset,
             )?;
         }
+        // qwen4exp's hyper-connection mixer ops (plan 33 Stage C): the CPU backend runs them;
+        // Vulkan has no kernels yet (the grouped norm would need a per-stream-gamma build of
+        // rmsnorm, the bare `Act` a plain-activation dispatch). Refused by name here — and the
+        // seam load gate refuses qwen4exp on this backend before any graph is built — so a
+        // future Vulkan arm that grows a qwen4exp graph fails at this op, not with garbage.
+        Op::GroupedRmsNorm { .. } => {
+            return Err(be(
+                "vulkan adapter: Op::GroupedRmsNorm (qwen4exp hyper-connection mixer) not yet \
+                 implemented on Vulkan — qwen4exp runs on the CPU backend this slice"
+                    .to_string(),
+            ));
+        }
+        Op::Act { .. } => {
+            return Err(be(
+                "vulkan adapter: Op::Act (qwen4exp hyper-connection mixer) not yet implemented \
+                 on Vulkan — qwen4exp runs on the CPU backend this slice"
+                    .to_string(),
+            ));
+        }
         Op::MoeSharedExpertAdd {
             moe,
             shexp,

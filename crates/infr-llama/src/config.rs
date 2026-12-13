@@ -219,19 +219,21 @@ pub struct Config {
     /// `seam::runner`). `0` = no shared expert — every model that declares none, and any
     /// qwen35moe/qwen4exp model without `ffn_*_shexp` tensors.
     pub shexp_ff: usize,
-    /// qwen4exp: `true` only for `arch == "qwen4exp"`. S0 is parse-only: `Config::from_gguf`
-    /// fills the shared hybrid fields (SSM dims, sectioned rope, periodic placement — the same
-    /// fields qwen35moe parses) plus [`Config::hc_low_rank`], the widened `hc_mult` /
-    /// `compress_ratios` / `indexer_*` parses and the `ple_*` group below, and
-    /// [`Config::ensure_forward_supported`] refuses every seam load until a later slice binds
-    /// the hyper-connection / PLE / block-sparse-indexer forward. It deliberately does NOT set
-    /// [`Config::qwen35`]: qwen4exp's hyper-connections replace the norms and residual adds
-    /// that skeleton is built around, so the flags must not be conflated. See
+    /// qwen4exp: `true` only for `arch == "qwen4exp"`. `Config::from_gguf` fills the shared
+    /// hybrid fields (SSM dims, sectioned rope, periodic placement — the same fields
+    /// qwen35moe parses) plus [`Config::hc_low_rank`], the widened `hc_mult` /
+    /// `compress_ratios` / `indexer_*` parses and the `ple_*` group below. The forward runs on
+    /// the CPU backend only this slice (hyper-connection trunk; PLE skipped, QSA full layers
+    /// dense — see `SeamModel::load_with`'s load warnings), and
+    /// [`Config::ensure_forward_supported`] refuses every non-CPU seam load. It deliberately
+    /// does NOT set [`Config::qwen35`]: qwen4exp's hyper-connections replace the norms and
+    /// residual adds that skeleton is built around, so the flags must not be conflated. See
     /// `docs/plan/33-qwen38-support.md` Stage C.
     pub qwen4exp: bool,
     /// qwen4exp PLE (`ple.layers`): the trunk layers carrying per-layer n-gram hash-embedding
     /// tensors. `[1]` in the verified file (PLE runs at exactly one layer there); empty when a
-    /// qwen4exp file declares none. Recorded at parse only in S0.
+    /// qwen4exp file declares none. (The CPU trunk slice skips PLE — see
+    /// `SeamModel::load_with`.)
     pub ple_layers: Vec<usize>,
     /// qwen4exp PLE (`ple.ngram_size`): the n-gram length hashed into the table (2 and 3 both
     /// gather in the reference). `0` when absent / not qwen4exp.
@@ -396,8 +398,10 @@ pub struct Config {
     /// that is neither `deepseek32`, `deepseek4` nor qwen4exp.
     pub indexer_head_size: usize,
     /// Lightning indexer: how many keys the indexer's top-k keeps for the real attention
-    /// (`{arch}.attention.indexer.top_k`). V4 and qwen4exp count COMPRESSED BLOCKS here, not
-    /// tokens (V4's indexer keys come from the compressor; qwen4exp's are mean-pooled blocks).
+    /// (`{arch}.attention.indexer.top_k`). The units differ per arch: V4 counts COMPRESSED
+    /// BLOCKS (its indexer keys come from the compressor, one per block), while qwen4exp
+    /// counts CELLS — the reference keeps `top_k / compress_ratio` mean-pooled blocks, i.e.
+    /// `top_k` tokens' worth — and V3.2 counts tokens outright.
     /// `0` for every model that is neither `deepseek32`, `deepseek4` nor qwen4exp.
     pub indexer_top_k: usize,
     /// llama.cpp's `hparams.f_norm_eps` — the epsilon of a non-RMS LayerNorm, DISTINCT from
@@ -726,6 +730,15 @@ fn qwen35_recurrent_block(il: usize, n_layer: usize, full_attn_interval: usize) 
     il < n_layer && full_attn_interval > 0 && !(il + 1).is_multiple_of(full_attn_interval)
 }
 
+/// Whether a raw `device.dev` spec (`INFR_DEV`/`--dev`) names the CPU backend ALONE: the
+/// trimmed spec equals `cpu` in any case, mirroring `vulkan_dev_spec`'s reading of the same
+/// string in `infr_core::config`. Anything else — unset/empty (the default device), a Vulkan
+/// index, `metal`, a multi-device list — is not CPU-only, so a qwen4exp load under it refuses
+/// at [`Config::ensure_forward_supported`].
+fn dev_spec_is_cpu_only(spec: Option<&str>) -> bool {
+    spec.is_some_and(|s| s.trim().eq_ignore_ascii_case("cpu"))
+}
+
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl Config {
     /// Width of the LM head's output: [`Config::n_embd_out`] on an embedding model, whose "vocab"
@@ -1017,16 +1030,22 @@ impl Config {
             && (il + 1).is_multiple_of(self.full_attn_interval)
     }
 
-    /// The S0 parse-only boundary: a qwen4exp config parses completely (that is the slice's
-    /// scope) but no weight can bind and no forward can run yet — hyper-connections, PLE and
-    /// the block-sparse indexer are later slices of `docs/plan/33-qwen38-support.md` Stage C.
-    /// `SeamModel::load_with` — the only seam constructor — calls this right after the parse,
-    /// so every backend (CPU/Vulkan/Metal), `run` and `serve` fail here with one message
-    /// naming the arch instead of dying later on a missing `hc_*`/`ple_*` tensor. `Ok` for
-    /// every other arch.
-    pub(crate) fn ensure_forward_supported(&self) -> Result<()> {
-        if self.qwen4exp {
-            bail!("architecture qwen4exp is not yet implemented (S0 parse-only): its GGUF metadata parses into Config, but the hyper-connection / PLE / QSA forward has not landed yet (docs/plan/33-qwen38-support.md Stage C)");
+    /// The qwen4exp backend gate (plan 33 Stage C): the CPU trunk slice runs the full
+    /// hyper-connection trunk on the seam's CPU backend, but the Vulkan/Metal HC/QSA/PLE
+    /// kernels do not exist yet, so a GPU load is refused HERE — one bail, at load, naming the
+    /// missing slices — instead of dying later on an unsupported op. `SeamModel::load_with`
+    /// (the only seam constructor) calls this right after the parse with the configured device
+    /// spec (`device.dev`, `INFR_DEV`/`--dev`): only a spec naming exactly `cpu` proceeds;
+    /// every other spec (a Vulkan device, `metal`, a multi-device list, or unset — the default
+    /// device) refuses. `Ok` for every other arch on every spec.
+    pub(crate) fn ensure_forward_supported(&self, dev_spec: Option<&str>) -> Result<()> {
+        if self.qwen4exp && !dev_spec_is_cpu_only(dev_spec) {
+            bail!(
+                "architecture qwen4exp is not yet implemented on this backend: the \
+                     hyper-connection / QSA-indexer / PLE forward runs on the CPU backend only \
+                     (this slice) — select the CPU device (INFR_DEV=cpu / --dev cpu) \
+                     (docs/plan/33-qwen38-support.md Stage C)"
+            );
         }
         Ok(())
     }
@@ -1210,7 +1229,7 @@ impl Config {
             // its FFN differs (see the `moe`/`shexp_ff` parses below).
             crate::arch::QWEN35 | crate::arch::QWEN35_MOE => true,
             // qwen4exp's full-attention layers carry learned q/k norms like qwen35's (the
-            // verified file's `attn_q_norm`/`attn_k_norm` tensors); parse-only for now (S0).
+            // verified file's `attn_q_norm`/`attn_k_norm` tensors).
             crate::arch::QWEN4EXP => true,
             other => bail!(
                 "infr-llama supports architecture={} (plus {}|{}|{}), got {other:?}",
@@ -1286,7 +1305,7 @@ impl Config {
         // shape (routed-expert bank + shared expert vs plain dense).
         let qwen35_moe = arch == crate::arch::QWEN35_MOE;
         let qwen35 = arch == crate::arch::QWEN35 || qwen35_moe;
-        // Qwen4Exp (S0 parse-only — see `arch::QWEN4EXP`): its own flag, NOT widened into
+        // Qwen4Exp (see `arch::QWEN4EXP`): its own flag, NOT widened into
         // `qwen35` — hyper-connections replace the norms/residual adds that skeleton assumes.
         // What the two hybrids genuinely share (SSM dims, sectioned rope, periodic recurrent/
         // full placement, qk-normed full layers) is gated on `delta_hybrid` below.
@@ -2300,13 +2319,12 @@ impl Config {
             [0u32; 4]
         };
         let attn_out_gate = delta_hybrid;
-        // qwen4exp PLE (`ple.*`), recorded at parse only (S0): every key is type-validated
-        // when present and defaults to empty/zero when absent (a qwen4exp file declaring no
-        // PLE still parses; the forward stub refuses it regardless). In particular the PLE
-        // embedding TABLE tensor is not looked for here — its presence is a weight-binding
-        // question for the later slice that binds weights (the verified file carries it in
-        // shard 2, beside shard 1), so a missing table refuses nothing at parse. The warn
-        // below is the parse-level trace of that deferral.
+        // qwen4exp PLE (`ple.*`), recorded at parse: every key is type-validated when present
+        // and defaults to empty/zero when absent (a qwen4exp file declaring no PLE still
+        // parses). In particular the PLE embedding TABLE tensor is not looked for here — the
+        // CPU trunk slice never binds it (PLE is skipped, warned at load; the verified file
+        // carries it in shard 2, beside shard 1), so a missing table refuses nothing at parse.
+        // The warn below is the parse-level trace of that deferral.
         let ple_u64_arr = |k: &str| -> Result<Vec<u64>> {
             let key = mk(k);
             match g.metadata().get(&key) {
@@ -2383,8 +2401,8 @@ impl Config {
         if !ple_layers.is_empty() {
             tracing::warn!(
                 "qwen4exp PLE metadata present (ple.layers={ple_layers:?}): recorded at parse; \
-                 the PLE embedding table is bound (and its presence checked) by the later \
-                 weight-binding slice, not refused here (S0 parse-only)"
+                 the PLE forward is not implemented yet — the CPU trunk slice skips PLE \
+                 (warned again at load)"
             );
         }
         let hadamard = crate::hadamard::PrismHadamard::from_gguf(
@@ -5471,21 +5489,38 @@ mod tests {
         );
     }
 
-    /// S0's boundary: the parse above succeeds, and the one seam-load gate then refuses the
-    /// arch by name as not yet implemented — and refuses nothing else.
+    /// The backend gate: the parse above succeeds, and the one seam-load gate then refuses a
+    /// qwen4exp config on every non-CPU device spec — and refuses nothing else (the CPU spec
+    /// proceeds, and every other arch proceeds everywhere).
     #[test]
-    fn qwen4exp_parses_but_the_forward_stub_refuses_it() {
+    fn qwen4exp_loads_only_on_the_cpu_device_spec() {
         let cfg = config_from_fixture("qwen4exp-stub", &qwen4exp_fixture())
             .expect("qwen4exp fixture must parse");
-        let Err(err) = cfg.ensure_forward_supported() else {
-            panic!("the S0 stub must refuse a qwen4exp config");
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("qwen4exp") && msg.contains("not yet implemented (S0 parse-only)"),
-            "unexpected error: {msg}"
-        );
-        assert!(Config::default().ensure_forward_supported().is_ok());
+        for spec in [
+            None,
+            Some(""),
+            Some("Vulkan0"),
+            Some("metal"),
+            Some("cpu,Vulkan0"),
+        ] {
+            let Err(err) = cfg.ensure_forward_supported(spec) else {
+                panic!("the gate must refuse a qwen4exp config on spec {spec:?}");
+            };
+            assert!(
+                err.to_string().contains("qwen4exp") && err.to_string().contains("CPU"),
+                "unexpected error for spec {spec:?}: {err}"
+            );
+        }
+        for spec in [Some("cpu"), Some("CPU"), Some(" cpu ")] {
+            assert!(
+                cfg.ensure_forward_supported(spec).is_ok(),
+                "the CPU spec {spec:?} must proceed"
+            );
+        }
+        assert!(Config::default().ensure_forward_supported(None).is_ok());
+        assert!(Config::default()
+            .ensure_forward_supported(Some("Vulkan0"))
+            .is_ok());
     }
 
     /// Every other arch reads `head_count_kv` as the reference's generic loader does: a scalar,

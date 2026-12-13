@@ -187,6 +187,21 @@ Re-read it before implementing, and prefer the HuggingFace
 > Verified against the ISTA `Qwen4-35B-A3B` IQ2_S file (hidden 2048, 256 experts),
 > **not** the Flash-Next dims in the table below; the arch does same maths at both.
 
+**S1/S2a landed (CPU trunk slice, bring-up).** The hyper-connection trunk runs end to end on
+the seam's CPU backend: per-stream grouped RMSNorm (`Op::GroupedRmsNorm`, gamma `[n_embd, hc]`),
+the low-rank `silu(down·xn/hc)` + `sigmoid(up·lo)` gate collapsed by mean-over-streams, and the
+`2·sigmoid(inject/hc)` per-stream scatter (the merged `hc_*_down_inject` is two `w_off`-sliced
+`Linear`s into one tensor; the separate down/inject pair is concatenated to the same layout).
+DeltaNet/full-attention/MoE+shared-expert reuse the qwen35 emits (sigmoid DeltaNet gate
+included); the merged `attn_qkv_gate`/`ssm_beta_alpha` slice by `w_off` the same way. Two
+documented approximations, both warned once at load: **PLE contributes nothing** at its layer
+(S4 lands the real hash-embedding + conv; outputs diverge from the full model until then), and
+**QSA full layers run dense** — exact only while `ctx <= indexer_top_k` tokens (the indexer
+keeps `top_k / compress_ratio` pooled blocks = `top_k` cells; 2048 for the verified file),
+past which dense attends more than the reference selects. Vulkan/Metal loads still refuse at the one load gate (`INFR_DEV=cpu` runs it); the
+GPU HC/QSA/PLE kernels are later slices. CPU-only means slow is fine: a 35B IQ2_S file loads and
+generates, which is the slice's proof, not a perf claim.
+
 ### Shape
 
 48 layers, hidden 2560, 24 heads / 2 KV, head_dim 256, vocab 248320, ctx 262144.

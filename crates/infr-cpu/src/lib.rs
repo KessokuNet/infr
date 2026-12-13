@@ -2059,6 +2059,75 @@ impl CpuBackend {
                     }
                     rc.set(&mut vals, dst.0 as usize, out);
                 }
+                // Per-stream RMSNorm with a per-stream gamma (qwen4exp's HC mixer norm):
+                // `rows*hc` independent chunks of `dim`, chunk `c` scaled by
+                // `weight[(c % hc)*dim + i]` — the same reduction and order as the `RmsNorm`
+                // arm (bit-identical per chunk), fanned out over chunks like it.
+                Op::GroupedRmsNorm {
+                    x,
+                    weight: w,
+                    dst,
+                    rows,
+                    hc,
+                    dim,
+                    eps,
+                } => {
+                    let (rows, hc, dim) = (rows as usize, hc as usize, dim as usize);
+                    let n = rows.checked_mul(hc).and_then(|r| r.checked_mul(dim));
+                    let Some(n) = n else {
+                        return Err(self.refuse(format!(
+                            "cpu backend: op {op_idx}: GroupedRmsNorm rows ({rows}) * hc ({hc}) * dim ({dim}) overflows"
+                        )));
+                    };
+                    let xs = &vals[x.0 as usize];
+                    let ws = weight(w);
+                    if xs.len() < n {
+                        return Err(self.refuse(format!(
+                            "cpu backend: op {op_idx}: GroupedRmsNorm x has {} elements, need {n}",
+                            xs.len()
+                        )));
+                    }
+                    if ws.len() < hc * dim {
+                        return Err(self.refuse(format!(
+                            "cpu backend: op {op_idx}: GroupedRmsNorm weight has {} elements, need {}",
+                            ws.len(),
+                            hc * dim
+                        )));
+                    }
+                    let mut out = rc.for_overwrite(n);
+                    if n > 0 {
+                        self.pool().for_chunks_mut(&mut out, dim, 4, &|c, orow| {
+                            let xrow = &xs[c * dim..c * dim + dim];
+                            let wrow = &ws[(c % hc) * dim..(c % hc) * dim + dim];
+                            let ss: f32 =
+                                (0..dim).map(|i| xrow[i] * xrow[i]).sum::<f32>() / dim as f32;
+                            let s = 1.0 / (ss + eps).sqrt();
+                            for i in 0..dim {
+                                orow[i] = xrow[i] * s * wrow[i];
+                            }
+                        });
+                    }
+                    rc.set(&mut vals, dst.0 as usize, out);
+                }
+                // Bare elementwise activation (qwen4exp's HC `silu` on the low-rank
+                // bottleneck): the same slice helpers `GatedAct` runs per row, over the flat
+                // buffer. Gelu rides the same tanh form `GatedAct` uses.
+                Op::Act { x, dst, n, act } => {
+                    let n = n as usize;
+                    let mut out = rc.copy_of(&vals[x.0 as usize]);
+                    if out.len() < n {
+                        return Err(self.refuse(format!(
+                            "cpu backend: op {op_idx}: Act x has {} elements, need {n}",
+                            out.len()
+                        )));
+                    }
+                    match act {
+                        Activation::Silu => math::silu_slice(&mut out[..n]),
+                        Activation::Sigmoid => math::sigmoid_slice(&mut out[..n]),
+                        Activation::Gelu => math::gelu_tanh_slice(&mut out[..n]),
+                    }
+                    rc.set(&mut vals, dst.0 as usize, out);
+                }
                 Op::Linear {
                     x,
                     weight: w,
@@ -5908,6 +5977,149 @@ mod tests {
             bind.bind(xi, xb.as_ref());
             bind.bind(zi, zb.as_ref());
             bind.bind(wi, wb.as_ref());
+            bind.bind(yi, yb.as_ref());
+            let plan = be.compile(&g).unwrap();
+            be.execute(plan.as_ref(), &bind).unwrap();
+            let mut got = vec![0f32; n];
+            be.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
+                .unwrap();
+            let err = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                err < 1e-6,
+                "{act:?}: max abs error {err:e} against the f64 reference"
+            );
+        }
+    }
+
+    /// `Op::GroupedRmsNorm` against an f64 reference: each stream normalized over its own
+    /// `dim` elements and scaled by its OWN gamma slice — a shared-gamma (`RmsNorm`) reading
+    /// would move every stream after the first, so distinct per-stream gammas pin the layout.
+    #[test]
+    fn grouped_rmsnorm_normalizes_each_stream_with_its_own_gamma() {
+        let (rows, hc, dim, eps) = (2usize, 3usize, 16usize, 1e-6f32);
+        let n = rows * hc * dim;
+        let x: Vec<f32> = (0..n)
+            .map(|i| (i as f32 * 0.37).sin() * 1.7 + 0.3)
+            .collect();
+        // Per-stream gamma: stream `s` scaled by ~(1 + s), so a shared-weight read is visibly
+        // wrong on streams 1 and 2.
+        let w: Vec<f32> = (0..hc * dim)
+            .map(|i| 0.5 + (i / dim) as f32 * 0.7 + (i % dim) as f32 * 0.01)
+            .collect();
+        let be = CpuBackend::new();
+        let upload = |v: &[f32], usage| {
+            let b = be.alloc(v.len() * 4, usage).unwrap();
+            be.upload(b.as_ref(), bytemuck::cast_slice(v)).unwrap();
+            b
+        };
+        let mut want = vec![0f32; n];
+        for r in 0..rows {
+            for s in 0..hc {
+                let b = (r * hc + s) * dim;
+                let ss: f64 = (0..dim)
+                    .map(|i| f64::from(x[b + i]) * f64::from(x[b + i]))
+                    .sum::<f64>()
+                    / dim as f64;
+                let scale = 1.0 / (ss + f64::from(eps)).sqrt();
+                for i in 0..dim {
+                    want[b + i] = (f64::from(x[b + i]) * scale * f64::from(w[s * dim + i])) as f32;
+                }
+            }
+        }
+        let mut g = Graph::new();
+        let xi = g.input(TensorDesc::new(vec![rows, hc * dim], DType::F32));
+        let wi = g.weight(TensorDesc::new(vec![hc * dim], DType::F32));
+        let yi = g.output(TensorDesc::new(vec![rows, hc * dim], DType::F32));
+        g.push(Op::GroupedRmsNorm {
+            x: xi,
+            weight: wi,
+            dst: yi,
+            rows: rows as u32,
+            hc: hc as u32,
+            dim: dim as u32,
+            eps,
+        });
+        let (xb, wb) = (
+            upload(&x, BufferUsage::Activations),
+            upload(&w, BufferUsage::Weights),
+        );
+        let yb = be.alloc(n * 4, BufferUsage::Activations).unwrap();
+        let mut bind = Bindings::new();
+        bind.bind(xi, xb.as_ref());
+        bind.bind(wi, wb.as_ref());
+        bind.bind(yi, yb.as_ref());
+        let plan = be.compile(&g).unwrap();
+        be.execute(plan.as_ref(), &bind).unwrap();
+        let mut got = vec![0f32; n];
+        be.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
+            .unwrap();
+        let err = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            err < 1e-6,
+            "grouped rmsnorm: max abs error {err:e} against the f64 reference"
+        );
+    }
+
+    /// `Op::Act` against f64 references of the bare activations (SiLU as used by the HC
+    /// bottleneck, sigmoid, and the tanh GELU), out of place.
+    #[test]
+    fn act_matches_the_bare_activation_references() {
+        let n = 97usize;
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.53).cos() * 2.1).collect();
+        let be = CpuBackend::new();
+        let upload = |v: &[f32], usage| {
+            let b = be.alloc(v.len() * 4, usage).unwrap();
+            be.upload(b.as_ref(), bytemuck::cast_slice(v)).unwrap();
+            b
+        };
+        for (act, want) in [
+            (
+                Activation::Silu,
+                x.iter()
+                    .map(|&v| {
+                        let v = f64::from(v);
+                        (v / (1.0 + (-v).exp())) as f32
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                Activation::Sigmoid,
+                x.iter()
+                    .map(|&v| (1.0 / (1.0 + (-f64::from(v)).exp())) as f32)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                Activation::Gelu,
+                x.iter()
+                    .map(|&v| {
+                        let v = f64::from(v);
+                        (0.5 * v * (1.0 + (0.797_884_6f64 * (v + 0.044715 * v.powi(3))).tanh()))
+                            as f32
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            let mut g = Graph::new();
+            let xi = g.input(TensorDesc::new(vec![n], DType::F32));
+            let yi = g.output(TensorDesc::new(vec![n], DType::F32));
+            g.push(Op::Act {
+                x: xi,
+                dst: yi,
+                n: n as u32,
+                act,
+            });
+            let xb = upload(&x, BufferUsage::Activations);
+            let yb = be.alloc(n * 4, BufferUsage::Activations).unwrap();
+            let mut bind = Bindings::new();
+            bind.bind(xi, xb.as_ref());
             bind.bind(yi, yb.as_ref());
             let plan = be.compile(&g).unwrap();
             be.execute(plan.as_ref(), &bind).unwrap();

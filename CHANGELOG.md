@@ -77,9 +77,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   fused op and the split `QkNorm` + `GatedAct` form). Code building
   `Op::GatedRmsNorm` field by field needs the new field.
   `Activation::Gelu` on this op remains refused by every backend.
+- **`infr_core::Op` gains `GroupedRmsNorm` and `Act`** — the per-stream-gamma RMSNorm and the
+  bare elementwise activation qwen4exp's hyper-connection mixer composes from. Code matching
+  `Op` exhaustively needs the two new arms (the CPU backend implements both; Vulkan and Metal
+  refuse them by name for now).
 
 ### Added
 
+- **Qwen4Exp runs on the CPU backend (plan 33 Stage C, S1/S2a).** The
+  hyper-connection trunk forward lands on the seam's CPU backend: per-stream
+  grouped RMSNorm (`Op::GroupedRmsNorm`), the low-rank
+  `silu(down·xn/hc)` + `sigmoid(up·lo)` gate collapsed by mean-over-streams,
+  and the `2·sigmoid(inject/hc)` scatter back across the streams, with the
+  merged `hc_*_down_inject` / `attn_qkv_gate` / `ssm_beta_alpha` tensors
+  (or their separate pairs, concatenated to the same layout) sliced by
+  `Op::Linear::w_off`. DeltaNet, dense full attention and the MoE + gated
+  shared expert reuse the qwen35 emits. Two approximations, both warned once
+  at load: PLE contributes nothing at its layer (outputs diverge from the
+  full model; S4 lands it), and QSA full layers run dense (exact while
+  `ctx <= indexer_top_k` tokens — the indexer keeps that many cells). Vulkan and Metal loads
+  still refuse at the one load gate — select the CPU device
+  (`INFR_DEV=cpu`) to run the file.
 - **Qwen4Exp metadata parses (S0, parse-only; plan 33 Stage C).** A `qwen4exp`
   GGUF now clears the architecture refusal in `Config::from_gguf`: the
   gated-DeltaNet hybrid fields are shared with `qwen35moe` (SSM dims, sectioned
