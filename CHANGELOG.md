@@ -65,9 +65,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`infr_core::config::ServeCfg` gains `pub parallel: Option<usize>`**
   (default `None`). Code building `ServeCfg` field by field needs the new
   field.
+- **`infr_llama::Config` gains `pub qwen4exp: bool`, `pub hc_low_rank: usize`
+  and the `pub ple_*` fields** (`ple_layers`, `ple_ngram_size`,
+  `ple_heads_per_ngram`, `ple_conv_kernel`, `ple_eos_token_id`,
+  `ple_image_token_id`, `ple_layer_multipliers`, `ple_head_offsets`,
+  `ple_head_vocab_sizes`) for the S0 `qwen4exp` parse. Code building
+  `Config` field by field needs the new fields.
 
 ### Added
 
+- **Qwen4Exp metadata parses (S0, parse-only; plan 33 Stage C).** A `qwen4exp`
+  GGUF now clears the architecture refusal in `Config::from_gguf`: the
+  gated-DeltaNet hybrid fields are shared with `qwen35moe` (SSM dims, sectioned
+  rope, 3+1 recurrent placement, gated shared expert), the NextN split applies
+  (`block_count 41` / `nextn_predict_layers 1` gives a 40-layer trunk), and
+  `hyper_connection.{count,low_rank}`, the lightning-indexer keys, the
+  `attention.compress_ratios` per-layer switch (only `{0, 4}` accepted, refused
+  by name otherwise) and the whole `ple.*` group are recorded on `Config`
+  (`qwen4exp`, `hc_low_rank`, `ple_*`). `expert_feed_forward_length` accepts
+  the reference's scalar-or-per-layer-array form when the array is uniform.
+  No forward exists yet: `SeamModel::load_with` refuses a `qwen4exp` model
+  with "not yet implemented (S0 parse-only)" until the hyper-connection / PLE
+  / block-sparse-indexer slices land, so `infr run` on such a file now fails
+  at that stub instead of at the arch allowlist.
 - **`serve.parallel` / `INFR_SERVE_PARALLEL`: a config default for
   `infr serve`'s slot count.** The Vulkan `ParallelSeam` pool was sized only by
   `--parallel`, so a config file or environment could not turn it on, and

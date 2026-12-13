@@ -81,6 +81,22 @@ pub const QWEN35: &str = "qwen35";
 /// per-token sigmoid). Shares every `qwen35` field (`Config::from_gguf`'s `qwen35` gate,
 /// `MixerW::DeltaNet`); only the FFN differs (`FfnW::Moe`'s `shexp` branch — see `seam::weights`).
 pub const QWEN35_MOE: &str = "qwen35moe";
+/// Qwen4Exp (the Qwen4 preview family — `Qwen4ExpForConditionalGeneration` in HF, e.g.
+/// Qwen3.8-Flash-Next and the smaller Qwen4-35B-A3B GSQ conversion): the `qwen35` gated-
+/// DeltaNet hybrid placement (3 recurrent + 1 full-attention, `full_attention_interval`) with
+/// a routed-expert MoE + gated shared expert on every layer, but hyper-connections
+/// (`hyper_connection.count` parallel residual streams, `hyper_connection.low_rank` bottleneck)
+/// replacing every norm/residual add, per-layer n-gram hash embeddings (PLE, `ple.*`) on
+/// `ple.layers`, and a lightning-indexer block-sparse attention on the full layers
+/// (`attention.compress_ratios` in {0, 4} — whole mean-pooled blocks, not DeepSeek V4's
+/// per-token selection; same field name in llama.cpp, different selection). See
+/// `docs/plan/33-qwen38-support.md` Stage C.
+///
+/// **S0 is parse-only.** `Config::from_gguf` parses the metadata above into `Config` (via its
+/// own arm, like `QWEN35` — it is deliberately NOT in [`TRANSFORMER`], because it does not go
+/// through the shared transformer path yet), and `SeamModel::load_with` then refuses it loudly
+/// (`Config::ensure_forward_supported`). Weight binding and the forward land in later slices.
+pub const QWEN4EXP: &str = "qwen4exp";
 /// DiffusionGemma: block text-diffusion MoE on a Gemma-4 backbone (shares gemma4's heterogeneous
 /// per-layer dims, V-norm, freq_factors, softcap, sandwich norms), plus a per-layer DUAL FFN
 /// (dense GeGLU ∥ 128-expert MoE, summed) and encoder/decoder per-layer output scalars. See
@@ -154,9 +170,10 @@ pub fn is_bitnet(arch: &str) -> bool {
     arch == BITNET || arch == BITNET_B158
 }
 
-/// What `Config::from_gguf` — the shared TRANSFORMER-skeleton path — accepts, MINUS `QWEN35`
-/// (kept as its own match arm since `is_qwen35` gates a handful of qwen35-only fields — see
-/// `Config::from_gguf`). The split is by code path, not FFN sparsity: this list includes the
+/// What `Config::from_gguf` — the shared TRANSFORMER-skeleton path — accepts, MINUS `QWEN35`,
+/// `QWEN35_MOE` and `QWEN4EXP` (each kept as its own match arm since its flag gates a handful
+/// of arch-only fields — see `Config::from_gguf`; `QWEN4EXP` does not run this skeleton at
+/// all yet, S0 parse-only). The split is by code path, not FFN sparsity: this list includes the
 /// routed-MoE `qwen3moe` (same attention/KV machinery, an expert FFN swapped in).
 pub const TRANSFORMER: &[&str] = &[
     LLAMA,
@@ -267,4 +284,5 @@ pub const ALL: &[&str] = &[
     ERNIE4_5,
     ERNIE4_5_MOE,
     LFM3,
+    QWEN4EXP,
 ];

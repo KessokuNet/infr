@@ -43,8 +43,9 @@ pub struct Config {
     /// Per-layer FFN inner width. gemma4 E2B stores `feed_forward_length` as an array (most 6144, the
     /// late layers 12288); every other model is uniform (all entries equal `n_ff`).
     pub n_ff_layers: Vec<usize>,
-    /// gemma4 gemma3n-style per-layer input embeddings: the width of each layer's extra input vector
-    /// (`embedding_length_per_layer_input`, 256 for E2B). `0` = the model has no per-layer embeddings.
+    /// Per-layer input-embedding width (`embedding_length_per_layer_input`): gemma4 gemma3n-style
+    /// (256 for E2B), and qwen4exp's PLE per-layer embedding width (128 in the verified file).
+    /// `0` = the model has no per-layer embeddings.
     pub n_embd_per_layer: usize,
     /// gemma4 E2B KV sharing (gemma3n): only the first `n_layer_kv_from_start` layers compute + cache
     /// their own K/V; later layers reuse an earlier layer's cache (SWA→`from_start-2`, full→`-1`).
@@ -153,14 +154,17 @@ pub struct Config {
     /// [`Config::faithful_ctx_limit`], whichever way its context was asked for
     /// (`SeamModel::session_ctx`).
     pub n_ctx_train: usize,
-    /// qwen35 (Qwen3.5/3.6 gated-DeltaNet hybrid): `true` only for `arch == "qwen35"`. Gates every
+    /// qwen35/3.6 gated-DeltaNet hybrid: `true` only for `arch == "qwen35"`. Gates every
     /// field below plus the `MixerW::DeltaNet` mixer branch in `seam`'s layer loop — the same
-    /// shared transformer skeleton every other architecture runs through.
+    /// shared transformer skeleton every other architecture runs through. qwen4exp shares the
+    /// SSM/rope/placement fields this flag parses but does NOT set it (see [`Config::qwen4exp`]).
     pub qwen35: bool,
-    /// qwen35: attention layers sit at `i` where `(i+1) % full_attn_interval == 0`; every other
-    /// layer is gated-DeltaNet linear attention. `0` for every non-qwen35 model (never read).
+    /// qwen35/qwen4exp hybrid: attention layers sit at `i` where `(i+1) % full_attn_interval == 0`;
+    /// every other layer is gated-DeltaNet linear attention. `0` for every non-hybrid model (never
+    /// read).
     pub full_attn_interval: usize,
-    /// qwen35 SSM (gated-DeltaNet) dims — see `docs/models/qwen35.md`. `0` for non-qwen35 models.
+    /// qwen35/qwen4exp SSM (gated-DeltaNet) dims — see `docs/models/qwen35.md`. `0` for non-hybrid
+    /// models.
     pub ssm_d_conv: usize,
     pub ssm_d_state: usize,
     pub ssm_d_inner: usize,
@@ -175,11 +179,12 @@ pub struct Config {
     /// rotation over `rope_dim` whose pairs all land in those three collapses to the standard
     /// `QkNormRope`, and `layer_rope_dim`/`layer_rope_theta` alone drive qwen35's rope emission.
     /// Sections that leave a pair to the fourth stream (never rotated for text) are refused at
-    /// load (`imrope_unrotated_pair`). `[0;4]` for non-qwen35 models.
+    /// load (`imrope_unrotated_pair`). `[0;4]` for non-hybrid models.
     pub rope_sections: [u32; 4],
     /// qwen35 attention layers pack `q` and an output SIGMOID gate INTERLEAVED per head in
     /// `attn_q` (`[h0 q(hd) | h0 gate(hd) | h1 q | h1 gate | …]`, NOT two contiguous blocks) —
-    /// the one real trap in `docs/models/qwen35.md`. `true` only for qwen35.
+    /// the one real trap in `docs/models/qwen35.md`. qwen4exp's full-attention `attn_q` carries
+    /// the same doubled per-head layout in the verified file. `true` for qwen35 and qwen4exp.
     pub attn_out_gate: bool,
     /// LFM3 (`arch == "lfm3"`): gated short-convolution layers ([`Config::is_shortconv_layer`])
     /// interleaved with attention layers that carry QK-norm and a per-head sigmoid output gate
@@ -203,17 +208,54 @@ pub struct Config {
     /// MTP/NextN (Qwen3.5/3.6, issue #33 — see `docs/models/mtp.md`): the number of extra decoder blocks
     /// `{arch}.block_count` includes BEYOND the trunk (`{arch}.nextn_predict_layers`). `n_layer`
     /// above is already the TRUNK count (`block_count - n_layer_nextn`) — every existing field/
-    /// helper on this `Config` keeps working unmodified. `0` for every model without an MTP head
-    /// (which is every arch except qwen35 today). The MTP head layer itself sits at GGUF index
-    /// `blk.{n_layer}`; the head weights load separately (see `crate::mtp`).
+    /// helper on this `Config` keeps working unmodified. `0` for every model without a NextN
+    /// head. The NextN head layer itself sits at GGUF index `blk.{n_layer}`; the qwen35 head
+    /// weights load separately (see `crate::mtp`).
     pub n_layer_nextn: usize,
     /// qwen35moe (Qwen3.6 MoE) shared-expert FFN inner width (`expert_shared_feed_forward_length`)
     /// — a Qwen2-MoE-style DENSE SwiGLU branch run on the same per-layer input as the routed MoE
     /// bank, gated by a per-token sigmoid (`ffn_gate_inp_shexp`) and summed with the routed
     /// output (see `FfnW::Moe`'s `shexp` field in `seam::weights` and its graph wiring in
-    /// `seam::runner`). `0` = no shared expert — every non-qwen35moe model, and any qwen35moe
-    /// model without `ffn_*_shexp` tensors.
+    /// `seam::runner`). `0` = no shared expert — every model that declares none, and any
+    /// qwen35moe/qwen4exp model without `ffn_*_shexp` tensors.
     pub shexp_ff: usize,
+    /// qwen4exp: `true` only for `arch == "qwen4exp"`. S0 is parse-only: `Config::from_gguf`
+    /// fills the shared hybrid fields (SSM dims, sectioned rope, periodic placement — the same
+    /// fields qwen35moe parses) plus [`Config::hc_low_rank`], the widened `hc_mult` /
+    /// `compress_ratios` / `indexer_*` parses and the `ple_*` group below, and
+    /// [`Config::ensure_forward_supported`] refuses every seam load until a later slice binds
+    /// the hyper-connection / PLE / block-sparse-indexer forward. It deliberately does NOT set
+    /// [`Config::qwen35`]: qwen4exp's hyper-connections replace the norms and residual adds
+    /// that skeleton is built around, so the flags must not be conflated. See
+    /// `docs/plan/33-qwen38-support.md` Stage C.
+    pub qwen4exp: bool,
+    /// qwen4exp PLE (`ple.layers`): the trunk layers carrying per-layer n-gram hash-embedding
+    /// tensors. `[1]` in the verified file (PLE runs at exactly one layer there); empty when a
+    /// qwen4exp file declares none. Recorded at parse only in S0.
+    pub ple_layers: Vec<usize>,
+    /// qwen4exp PLE (`ple.ngram_size`): the n-gram length hashed into the table (2 and 3 both
+    /// gather in the reference). `0` when absent / not qwen4exp.
+    pub ple_ngram_size: usize,
+    /// qwen4exp PLE (`ple.heads_per_ngram`): hash heads gathered per n-gram size. `0` when absent.
+    pub ple_heads_per_ngram: usize,
+    /// qwen4exp PLE (`ple.conv_kernel`): the dilated depthwise causal conv kernel over the
+    /// gathered embedding. `0` when absent.
+    pub ple_conv_kernel: usize,
+    /// qwen4exp PLE (`ple.eos_token_id`): the id the hash treats as a boundary. Distinct from
+    /// [`Config::eos`]. `0` when absent.
+    pub ple_eos_token_id: u32,
+    /// qwen4exp PLE (`ple.image_token_id`): the image-token id the hash special-cases. `0` when
+    /// absent.
+    pub ple_image_token_id: u32,
+    /// qwen4exp PLE (`ple.layer_multipliers`): the 64-bit multipliers mixed into the n-gram
+    /// hash, verbatim (they exceed 32 bits in real files, hence `u64`). Empty when absent.
+    pub ple_layer_multipliers: Vec<u64>,
+    /// qwen4exp PLE (`ple.head_offsets`): per-hash-head row offset into the embedding table.
+    /// Empty when absent.
+    pub ple_head_offsets: Vec<u64>,
+    /// qwen4exp PLE (`ple.head_vocab_sizes`): per-hash-head modulus (`mixed % size + offset`).
+    /// Empty when absent.
+    pub ple_head_vocab_sizes: Vec<u64>,
     /// llama4 (Scout etc.): `true` only for `arch == "llama4"`. Gates every field below plus the
     /// per-layer NoPE / weightless-L2-norm attention wiring and the sigmoid-gated MoE in `seam`.
     pub llama4: bool,
@@ -243,8 +285,8 @@ pub struct Config {
     /// on the rope (non-NoPE) layers only. `use_kq_norm = n_expert != 128` in the reference (`true`
     /// for Scout 16E). `false` for every non-llama4 model.
     pub kq_l2norm: bool,
-    /// Whether the MoE shared expert is GATED by a per-token sigmoid (qwen35moe, Qwen2-MoE style)
-    /// or summed in PLAIN (llama4). Only meaningful when `shexp_ff > 0`. `false` for llama4.
+    /// Whether the MoE shared expert is GATED by a per-token sigmoid (qwen35moe and qwen4exp,
+    /// Qwen2-MoE style) or summed in PLAIN (llama4). Only meaningful when `shexp_ff > 0`.
     pub shexp_gated: bool,
     /// bitnet (BitNet b1.58) SubLN: `true` only for `arch == "bitnet"`. Loads two extra per-layer
     /// RMSNorm weights (`attn_sub_norm` `[n_embd]`, `ffn_sub_norm` `[n_ff]`) and inserts them in the
@@ -294,13 +336,14 @@ pub struct Config {
     /// `seam::runner::generate_dense_backend` emits every tier; the compressed ones (ratio 4 and
     /// 128) on the CPU backend only.
     pub deepseek4: bool,
-    /// DeepSeek V4 (`{arch}.attention.compress_ratios`): the per-layer compression ratio, and the
-    /// MASTER per-layer switch — which caches a layer keeps and which tensors it carries both hang
-    /// off it. Only `{0, 4, 128}` are accepted (`deepseek4.cpp::load_arch_tensors` throws on
-    /// anything else): `0` is a pure sliding-window layer with no compressor at all, `4` adds the
-    /// CSA compressor plus the lightning indexer, `128` adds the HCA compressor alone. Read through
-    /// [`Config::layer_compress_ratio`], which is the accessor every consumer should use. Empty for
-    /// every non-`deepseek4` model.
+    /// Per-layer compression ratio (`{arch}.attention.compress_ratios`), the MASTER per-layer
+    /// switch — which caches a layer keeps and which tensors it carries both hang off it.
+    /// DeepSeek V4 accepts only `{0, 4, 128}` (`deepseek4.cpp::load_arch_tensors` throws on
+    /// anything else): `0` is a pure sliding-window layer, `4` adds the CSA compressor plus the
+    /// lightning indexer, `128` adds the HCA compressor alone. qwen4exp reads the same key into
+    /// this field but accepts only `{0, 4}`: `4` there marks its full-attention layers, whose
+    /// lightning indexer selects whole mean-pooled blocks of 4 (not V4's compressed rows).
+    /// Read through [`Config::layer_compress_ratio`]. Empty for every other model.
     pub compress_ratios: Vec<usize>,
     /// DeepSeek V4 (`{arch}.swiglu_clamp_exp`): per-layer clamp on the routed experts' SwiGLU. The
     /// GGUF may carry ONE value (broadcast to every layer) or a full array, which is why this is a
@@ -327,10 +370,15 @@ pub struct Config {
     /// (ratio 4 / 128) layers use, with YaRN. Ratio-0 layers use plain unscaled rope at
     /// [`Config::rope_theta`]. `0.0` for every non-`deepseek4` model.
     pub compress_rope_theta: f32,
-    /// DeepSeek V4 (`{arch}.hyper_connection.count`): how many parallel residual streams the
-    /// hyper-connection block carries. Every per-layer `hc_*` tensor and the model-level
-    /// `output_hc_*` triple are shaped by it. `0` for every non-`deepseek4` model.
+    /// Hyper-connection stream count (`{arch}.hyper_connection.count`): deepseek4's parallel
+    /// residual streams (every per-layer `hc_*` tensor and the model-level `output_hc_*` triple
+    /// are shaped by it), and qwen4exp's four streams likewise. `0` for every other model.
     pub hc_mult: usize,
+    /// qwen4exp (`{arch}.hyper_connection.low_rank`): the low-rank bottleneck width of its
+    /// hyper-connection mixer — the `hc_*_up`/`hc_*_down` tensors are shaped by it (256 in the
+    /// verified file). deepseek4's hyper-connections are full-rank Sinkhorn with no low rank,
+    /// so this is `0` for every non-qwen4exp model.
+    pub hc_low_rank: usize,
     /// DeepSeek V4 (`{arch}.hyper_connection.sinkhorn_iterations`): how many Sinkhorn normalisation
     /// rounds make the stream-mixing matrix approximately doubly stochastic. `0` for every
     /// non-`deepseek4` model.
@@ -338,19 +386,19 @@ pub struct Config {
     /// DeepSeek V4 (`{arch}.hyper_connection.epsilon`): the epsilon added inside that Sinkhorn
     /// normalisation. `0.0` for every non-`deepseek4` model.
     pub hc_eps: f32,
-    /// DeepSeek lightning indexer: number of indexer QUERY heads
-    /// (`{arch}.attention.indexer.head_count`). One KEY head is shared by all of them (MQA) on V3.2;
-    /// on V4 the keys come from the compressor instead. `0` for every model that is neither
-    /// `deepseek32` nor `deepseek4`.
+    /// Lightning indexer: number of indexer QUERY heads (`{arch}.attention.indexer.head_count`).
+    /// One KEY head is shared by all of them (MQA) on V3.2; on V4 the keys come from the
+    /// compressor instead; on qwen4exp the indexer keeps its own `q`/`k` projections+norms.
+    /// `0` for every model that is neither `deepseek32`, `deepseek4` nor qwen4exp.
     pub indexer_n_head: usize,
-    /// DeepSeek lightning indexer: per-head key/query width
-    /// (`{arch}.attention.indexer.key_length`), the width of V3.2's `indexer.k_norm` and of one
-    /// indexer KV-cache row. `0` for every model that is neither `deepseek32` nor `deepseek4`.
+    /// Lightning indexer: per-head key/query width (`{arch}.attention.indexer.key_length`), the
+    /// width of V3.2's `indexer.k_norm` and of one indexer KV-cache row. `0` for every model
+    /// that is neither `deepseek32`, `deepseek4` nor qwen4exp.
     pub indexer_head_size: usize,
-    /// DeepSeek lightning indexer: how many keys the indexer's top-k keeps for the real attention
-    /// (`{arch}.attention.indexer.top_k`). V4 counts COMPRESSED BLOCKS here, not tokens, because its
-    /// indexer keys come from the compressor. `0` for every model that is neither `deepseek32` nor
-    /// `deepseek4`.
+    /// Lightning indexer: how many keys the indexer's top-k keeps for the real attention
+    /// (`{arch}.attention.indexer.top_k`). V4 and qwen4exp count COMPRESSED BLOCKS here, not
+    /// tokens (V4's indexer keys come from the compressor; qwen4exp's are mean-pooled blocks).
+    /// `0` for every model that is neither `deepseek32`, `deepseek4` nor qwen4exp.
     pub indexer_top_k: usize,
     /// llama.cpp's `hparams.f_norm_eps` — the epsilon of a non-RMS LayerNorm, DISTINCT from
     /// [`Config::rms_eps`] (`f_norm_rms_eps`, read from the GGUF). The lightning indexer's
@@ -709,10 +757,11 @@ impl Config {
         periodic_swa_layer(il, self.swa_window, self.swa_pattern)
     }
 
-    /// deepseek4's per-layer compression ratio (`{arch}.attention.compress_ratios[il]`) — the
-    /// master switch over which caches and which tensors layer `il` has. One of `{0, 4, 128}`;
-    /// `0` for every layer of every other arch, which is also what a ratio-0 V4 layer means (pure
-    /// sliding window, no compressor).
+    /// Per-layer compression ratio (`{arch}.attention.compress_ratios[il]`) — the master switch
+    /// over which caches and which tensors layer `il` has (`{0, 4, 128}` on deepseek4; `{0, 4}`
+    /// on qwen4exp, where `4` marks a block-sparse full-attention layer). `0` for every layer of
+    /// every other arch, which is also what a ratio-0 V4 layer means (pure sliding window, no
+    /// compressor).
     pub fn layer_compress_ratio(&self, il: usize) -> usize {
         self.compress_ratios.get(il).copied().unwrap_or(0)
     }
@@ -958,12 +1007,28 @@ impl Config {
         }
     }
 
-    /// qwen35: whether layer `il` is one of the FULL-attention layers (vs gated-DeltaNet linear
-    /// attention). `false` for every non-qwen35 model. Mirrors the old seam's `Cfg::is_attn_layer`.
+    /// qwen35/qwen4exp hybrid: whether layer `il` is one of the FULL-attention layers (vs
+    /// gated-DeltaNet linear attention), placed by the shared periodic rule. `false` for every
+    /// non-hybrid model. Mirrors the old seam's `Cfg::is_attn_layer`. (The name predates
+    /// qwen4exp; the placement rule is the one both archs' references use.)
     pub fn is_qwen35_attn_layer(&self, il: usize) -> bool {
-        self.qwen35
+        (self.qwen35 || self.qwen4exp)
             && self.full_attn_interval > 0
             && (il + 1).is_multiple_of(self.full_attn_interval)
+    }
+
+    /// The S0 parse-only boundary: a qwen4exp config parses completely (that is the slice's
+    /// scope) but no weight can bind and no forward can run yet — hyper-connections, PLE and
+    /// the block-sparse indexer are later slices of `docs/plan/33-qwen38-support.md` Stage C.
+    /// `SeamModel::load_with` — the only seam constructor — calls this right after the parse,
+    /// so every backend (CPU/Vulkan/Metal), `run` and `serve` fail here with one message
+    /// naming the arch instead of dying later on a missing `hc_*`/`ple_*` tensor. `Ok` for
+    /// every other arch.
+    pub(crate) fn ensure_forward_supported(&self) -> Result<()> {
+        if self.qwen4exp {
+            bail!("architecture qwen4exp is not yet implemented (S0 parse-only): its GGUF metadata parses into Config, but the hyper-connection / PLE / QSA forward has not landed yet (docs/plan/33-qwen38-support.md Stage C)");
+        }
+        Ok(())
     }
     /// LFM3: whether layer `il` is a gated short-convolution layer (vs attention). `false` for
     /// every layer of every other arch.
@@ -972,11 +1037,12 @@ impl Config {
     }
 
     /// Whether layer `il` keeps a fixed-size recurrent state instead of a per-token KV cache: a
-    /// qwen35 gated-DeltaNet layer or an LFM3 short-convolution layer. That state lives in the
+    /// qwen35/qwen4exp gated-DeltaNet layer or an LFM3 short-convolution layer. That state lives in the
     /// layer's two cache slots ([`Config::recurrent_state_elems`]), cannot be rewound to a shorter
     /// prefix, and is what every session path that reuses or rewinds a cache must reset instead.
     pub fn is_recurrent_layer(&self, il: usize) -> bool {
-        (self.qwen35 && !self.is_qwen35_attn_layer(il)) || self.is_shortconv_layer(il)
+        ((self.qwen35 || self.qwen4exp) && !self.is_qwen35_attn_layer(il))
+            || self.is_shortconv_layer(il)
     }
 
     /// Whether any layer keeps a recurrent state ([`Config::is_recurrent_layer`]).
@@ -1143,11 +1209,15 @@ impl Config {
             // (Qwen3.6 MoE) shares the exact same attention/qk-norm shape as dense `QWEN35` — only
             // its FFN differs (see the `moe`/`shexp_ff` parses below).
             crate::arch::QWEN35 | crate::arch::QWEN35_MOE => true,
+            // qwen4exp's full-attention layers carry learned q/k norms like qwen35's (the
+            // verified file's `attn_q_norm`/`attn_k_norm` tensors); parse-only for now (S0).
+            crate::arch::QWEN4EXP => true,
             other => bail!(
-                "infr-llama supports architecture={} (plus {}|{}), got {other:?}",
+                "infr-llama supports architecture={} (plus {}|{}|{}), got {other:?}",
                 crate::arch::TRANSFORMER.join("|"),
                 crate::arch::QWEN35,
                 crate::arch::QWEN35_MOE,
+                crate::arch::QWEN4EXP,
             ),
         };
         // Qwen2/2.5 keep the HF rotate-half q/k row order (see the `permute_qk_neox` field doc).
@@ -1216,6 +1286,12 @@ impl Config {
         // shape (routed-expert bank + shared expert vs plain dense).
         let qwen35_moe = arch == crate::arch::QWEN35_MOE;
         let qwen35 = arch == crate::arch::QWEN35 || qwen35_moe;
+        // Qwen4Exp (S0 parse-only — see `arch::QWEN4EXP`): its own flag, NOT widened into
+        // `qwen35` — hyper-connections replace the norms/residual adds that skeleton assumes.
+        // What the two hybrids genuinely share (SSM dims, sectioned rope, periodic recurrent/
+        // full placement, qk-normed full layers) is gated on `delta_hybrid` below.
+        let qwen4exp = arch == crate::arch::QWEN4EXP;
+        let delta_hybrid = qwen35 || qwen4exp;
         // LFM3 is its own skeleton (short-convolution layers between QK-normed, head-gated
         // attention layers); it gates only its own parses below and shares no other arch's flag.
         let lfm3 = arch == crate::arch::LFM3;
@@ -1464,26 +1540,28 @@ impl Config {
         } else {
             0
         };
-        // DeepSeek lightning indexer (V3.2 and V4 both). All three keys are REQUIRED (both
-        // `load_arch_hparams` read them with a plain `get_key`), and all three are dimensions the
-        // per-layer indexer tensors are shaped by — a zero would mis-shape them with nothing
-        // downstream able to notice. V4's indexer differs structurally (no `indexer.attn_k`, no
-        // `indexer.k_norm` — its keys come from the compressor) but is described by the same three
-        // numbers.
-        let (indexer_n_head, indexer_head_size, indexer_top_k) = if deepseek32 || deepseek4 {
-            let ix = |k: &str| -> Result<usize> {
-                let key = mk(k);
-                let v = meta_u64(g, &key)?.with_context(|| format!("{key} missing"))?;
-                positive_model_dimension(&key, v)
+        // Lightning indexer (DeepSeek V3.2 and V4, and qwen4exp's QSA). All three keys are
+        // REQUIRED (the reference loaders read them with a plain `get_key`), and all three are
+        // dimensions the per-layer indexer tensors are shaped by — a zero would mis-shape them
+        // with nothing downstream able to notice. V4's indexer differs structurally (no
+        // `indexer.attn_k`, no `indexer.k_norm` — its keys come from the compressor) and
+        // qwen4exp's selects whole blocks rather than tokens, but all three are described by
+        // the same three numbers.
+        let (indexer_n_head, indexer_head_size, indexer_top_k) =
+            if deepseek32 || deepseek4 || qwen4exp {
+                let ix = |k: &str| -> Result<usize> {
+                    let key = mk(k);
+                    let v = meta_u64(g, &key)?.with_context(|| format!("{key} missing"))?;
+                    positive_model_dimension(&key, v)
+                };
+                (
+                    ix("attention.indexer.head_count")?,
+                    ix("attention.indexer.key_length")?,
+                    ix("attention.indexer.top_k")?,
+                )
+            } else {
+                (0, 0, 0)
             };
-            (
-                ix("attention.indexer.head_count")?,
-                ix("attention.indexer.key_length")?,
-                ix("attention.indexer.top_k")?,
-            )
-        } else {
-            (0, 0, 0)
-        };
         // The indexer's `k_norm` is a real (mean-centred) LayerNorm and `deepseek32.cpp` hardcodes
         // `hparams.f_norm_eps = 1e-6` for it — a SEPARATE epsilon from `f_norm_rms_eps` (`rms_eps`
         // below), which stays whatever the GGUF declares.
@@ -1508,13 +1586,15 @@ impl Config {
         if n_layer_nextn > 0
             && arch != crate::arch::QWEN35
             && arch != crate::arch::QWEN35_MOE
+            && arch != crate::arch::QWEN4EXP
             && !deepseek32
         {
             bail!(
-                "{arch}.nextn_predict_layers is only supported on arch={}|{}|{} (MTP/NextN); got \
+                "{arch}.nextn_predict_layers is only supported on arch={}|{}|{}|{} (MTP/NextN); got \
                  nextn_predict_layers={n_layer_nextn} on arch={arch:?}",
                 crate::arch::QWEN35,
                 crate::arch::QWEN35_MOE,
+                crate::arch::QWEN4EXP,
                 crate::arch::DEEPSEEK32,
             );
         }
@@ -1525,8 +1605,8 @@ impl Config {
         // (`deepseek32.cpp` asserts only `n_layer_nextn < n_layer_all`, which is the next check).
         if n_layer_nextn > 1 && !deepseek32 {
             bail!(
-                "qwen35 MTP: nextn_predict_layers={n_layer_nextn} > 1 not supported (the \
-                 reference implementation caps at a single MTP block — see docs/models/mtp.md)",
+                "{arch} NextN: nextn_predict_layers={n_layer_nextn} > 1 not supported (only a \
+                 single NextN block is supported — see docs/models/mtp.md)",
             );
         }
         if n_layer_nextn >= n_layer_all {
@@ -1537,7 +1617,7 @@ impl Config {
         let n_layer = n_layer_all - n_layer_nextn;
         // Positive: `qwen35.cpp` places layers by `(i + 1) % full_attn_interval`, which a zero
         // turns into a division by zero there and into "every layer recurrent" here.
-        let full_attn_interval = if qwen35 {
+        let full_attn_interval = if delta_hybrid {
             let key = mk("full_attention_interval");
             match meta_u64(g, &key)? {
                 Some(value) => positive_model_dimension(&key, value)?,
@@ -1549,7 +1629,7 @@ impl Config {
         // A layout infr cannot place is refused here, before any per-layer key is read against
         // the periodic layout: a file whose `head_count_kv` zeros follow its own recurrent layers
         // would otherwise be refused for a zero on an "attention" layer, naming the wrong key.
-        if qwen35 {
+        if delta_hybrid {
             check_recurrent_layers(
                 g,
                 &mk("attention.recurrent_layers"),
@@ -1588,6 +1668,20 @@ impl Config {
             } else {
                 (0, 0, 0, 0, 0)
             };
+        // qwen4exp's hyper-connections read the same `hyper_connection.count` key (its stream
+        // count shapes the `hc_*` tensors exactly as V4's does) plus its own `low_rank`;
+        // both are required there — a missing or zero count is a broken file, and S0 refuses
+        // it by name rather than recording zero streams a later slice would divide by.
+        let hc_mult = if qwen4exp {
+            req_dim("hyper_connection.count")?
+        } else {
+            hc_mult
+        };
+        let hc_low_rank = if qwen4exp {
+            req_dim("hyper_connection.low_rank")?
+        } else {
+            0
+        };
         let (compress_rope_theta, hc_eps) = if deepseek4 {
             (
                 req_f32("attention.compress_rope_freq_base")?,
@@ -1600,8 +1694,11 @@ impl Config {
         // reference reads the array length FIRST and throws when it is shorter than `block_count`,
         // because `load_arch_tensors` then indexes `[il]` for every layer; the extra entries a
         // longer array carries are simply unused, which is why this takes a prefix rather than
-        // demanding an exact length.
-        let compress_ratios: Vec<usize> = if deepseek4 {
+        // demanding an exact length. qwen4exp reads the same key (llama.cpp loads it into the
+        // same `dsv4_compress_ratios` field) over its trunk prefix — the verified file writes
+        // one entry per block, NextN block included, and the trailing entry is dropped here
+        // with the rest of the NextN block.
+        let compress_ratios: Vec<usize> = if deepseek4 || qwen4exp {
             let key = mk("attention.compress_ratios");
             let arr = g
                 .metadata()
@@ -1622,8 +1719,15 @@ impl Config {
                     // `deepseek4.cpp::load_arch_tensors`: "DeepSeek-V4 loader only supports
                     // compression ratios 0, 4, and 128". An unknown ratio is not a wider variant of
                     // a known one — it decides which tensors the layer HAS — so refuse rather than
-                    // round it to the nearest tier.
-                    if !matches!(r, 0 | 4 | 128) {
+                    // round it to the nearest tier. qwen4exp's set is only {0, 4} (0 = recurrent
+                    // layer, 4 = block-sparse full layer), refused naming the arch.
+                    if qwen4exp {
+                        if !matches!(r, 0 | 4) {
+                            bail!(
+                                "arch=qwen4exp: {key}[{il}] = {v:?} is not one of 0, 4 (qwen4exp compress_ratios name only uncompressed and block-sparse ratio-4 layers)"
+                            );
+                        }
+                    } else if !matches!(r, 0 | 4 | 128) {
                         bail!("{key}[{il}] = {v:?} is not one of 0, 4, 128");
                     }
                     Ok(r)
@@ -1729,8 +1833,9 @@ impl Config {
                 let ff = meta_u64(g, &ff_key)?.expect("key present");
                 vec![ff as usize; n_layer]
             }
-            None if qwen35_moe => {
-                // qwen35moe (Qwen3.6 MoE, routed-expert FFN on every layer) carries NO top-level
+            None if qwen35_moe || qwen4exp => {
+                // qwen35moe (Qwen3.6 MoE, routed-expert FFN on every layer) and qwen4exp
+                // (routed MoE on every layer likewise) carry NO top-level
                 // `feed_forward_length` — there's no dense `ffn_*` tensor anywhere in the GGUF, only
                 // the routed bank (`ffn_*_exps`, sized by `expert_feed_forward_length` — parsed into
                 // `MoeConfig` below) and the optional Qwen2-MoE-style shared expert (`ffn_*_shexp`,
@@ -1775,6 +1880,7 @@ impl Config {
             || deepseek2
             || deepseek4
             || ernie4_5_moe
+            || qwen4exp
         {
             let exp_key = mk("expert_count");
             let n_expert = positive_model_dimension(
@@ -1817,8 +1923,23 @@ impl Config {
                     mk("expert_group_count"),
                 );
             }
+            // qwen4exp's reference reads `expert_feed_forward_length` via `get_key_or_arr`
+            // (scalar or per-layer array, like ernie4_5-moe's). `MoeConfig::n_ff_exp` is one
+            // width for every layer, so an array is accepted only when uniform — see
+            // `scalar_or_uniform_expert_ff`. Absent keeps the generic `n_ff / n_used` fallback.
             let n_ff_exp = if ernie4_5_moe {
-                ernie4_5_moe_expert_ff(g, &mk("expert_feed_forward_length"), n_layer)?
+                scalar_or_uniform_expert_ff(g, &mk("expert_feed_forward_length"), n_layer, n_layer)?
+            } else if qwen4exp
+                && g.metadata()
+                    .get(&mk("expert_feed_forward_length"))
+                    .is_some()
+            {
+                scalar_or_uniform_expert_ff(
+                    g,
+                    &mk("expert_feed_forward_length"),
+                    n_layer,
+                    n_layer_all,
+                )?
             } else {
                 meta_u64(g, &mk("expert_feed_forward_length"))?
                     .map(|v| v as usize)
@@ -1934,14 +2055,14 @@ impl Config {
         let rope_theta = meta_f64(g, &mk("rope.freq_base"))?
             .map(|f| f as f32)
             // qwen35's GGUF sets this explicitly (1e7); the fallback only matters if it's absent.
-            .unwrap_or(if qwen35 { 1e7 } else { 10000.0 });
+            .unwrap_or(if delta_hybrid { 1e7 } else { 10000.0 });
         let rms_eps = meta_f64(g, &mk("attention.layer_norm_rms_epsilon"))?.map(|f| f as f32);
         // `lfm3.cpp::load_arch_hparams` reads the epsilon with a plain `get_key`: required there.
         if lfm3 && rms_eps.is_none() {
             bail!("{} missing", mk("attention.layer_norm_rms_epsilon"));
         }
         // qwen35's old seam (`Cfg::from_gguf`) defaults this to 1e-6, not the generic 1e-5.
-        let rms_eps = rms_eps.unwrap_or(if qwen35 { 1e-6 } else { 1e-5 });
+        let rms_eps = rms_eps.unwrap_or(if delta_hybrid { 1e-6 } else { 1e-5 });
         // deepseek4 reads `attention.sliding_window` with a plain `get_key` — its raw attention is
         // sliding-window on EVERY layer, so the window is not optional decoration there.
         // LFM3 reads it with a plain `get_key` too: every LFM3 mixes window and full layers.
@@ -2021,10 +2142,10 @@ impl Config {
                 g,
                 &kv_key,
                 n_layer_all,
-                // A qwen35 file's trailing NextN entries are not held to the trunk's count: what
+                // A hybrid file's trailing NextN entries are not held to the trunk's count: what
                 // a converter writes there is not known from any real file.
                 |il| {
-                    !qwen35
+                    !delta_hybrid
                         || (il < n_layer
                             && !qwen35_recurrent_block(il, n_layer, full_attn_interval))
                 },
@@ -2068,7 +2189,8 @@ impl Config {
                 deepseek2,
                 deepseek4,
                 gemma4,
-                qwen35,
+                // The hybrid sectioned-rope read (qwen35 and qwen4exp share it).
+                qwen35: delta_hybrid,
                 yarn: yarn_file.is_some(),
                 linear: rope_linear_factor != 1.0,
                 head_dim,
@@ -2101,7 +2223,7 @@ impl Config {
         } else {
             0.0
         };
-        let n_embd_per_layer = if gemma4 {
+        let n_embd_per_layer = if gemma4 || qwen4exp {
             meta_u64(g, &mk("embedding_length_per_layer_input"))?.unwrap_or(0) as usize
         } else {
             0
@@ -2151,28 +2273,120 @@ impl Config {
         // qwen35 (gated-DeltaNet hybrid) extras — ports of the old seam's `qwen35::Cfg::from_gguf`.
         // These metadata keys sit directly under `qwen35.*` (NOT `qwen35.attention.*`), matching the
         // old seam's parser exactly.
-        let (ssm_d_conv, ssm_d_state, ssm_d_inner, ssm_n_group, ssm_dt_rank) = if qwen35 {
+        let (ssm_d_conv, ssm_d_state, ssm_d_inner, ssm_n_group, ssm_dt_rank) = if delta_hybrid {
             (
                 // Positive: the conv state keeps `ssm_d_conv - 1` past steps.
                 positive_model_dimension(
                     &mk("ssm.conv_kernel"),
-                    meta_u64(g, &mk("ssm.conv_kernel"))?.context("qwen35 ssm.conv_kernel")?,
+                    meta_u64(g, &mk("ssm.conv_kernel"))?
+                        .with_context(|| format!("{arch} ssm.conv_kernel"))?,
                 )?,
-                meta_u64(g, &mk("ssm.state_size"))?.context("qwen35 ssm.state_size")? as usize,
-                meta_u64(g, &mk("ssm.inner_size"))?.context("qwen35 ssm.inner_size")? as usize,
-                meta_u64(g, &mk("ssm.group_count"))?.context("qwen35 ssm.group_count")? as usize,
-                meta_u64(g, &mk("ssm.time_step_rank"))?.context("qwen35 ssm.time_step_rank")?
+                meta_u64(g, &mk("ssm.state_size"))?
+                    .with_context(|| format!("{arch} ssm.state_size"))? as usize,
+                meta_u64(g, &mk("ssm.inner_size"))?
+                    .with_context(|| format!("{arch} ssm.inner_size"))? as usize,
+                meta_u64(g, &mk("ssm.group_count"))?
+                    .with_context(|| format!("{arch} ssm.group_count"))? as usize,
+                meta_u64(g, &mk("ssm.time_step_rank"))?
+                    .with_context(|| format!("{arch} ssm.time_step_rank"))?
                     as usize,
             )
         } else {
             (0, 0, 0, 0, 0)
         };
-        let rope_sections: [u32; 4] = if qwen35 {
+        let rope_sections: [u32; 4] = if delta_hybrid {
             qwen35_rope_sections(g, &arch)?
         } else {
             [0u32; 4]
         };
-        let attn_out_gate = qwen35;
+        let attn_out_gate = delta_hybrid;
+        // qwen4exp PLE (`ple.*`), recorded at parse only (S0): every key is type-validated
+        // when present and defaults to empty/zero when absent (a qwen4exp file declaring no
+        // PLE still parses; the forward stub refuses it regardless). In particular the PLE
+        // embedding TABLE tensor is not looked for here — its presence is a weight-binding
+        // question for the later slice that binds weights (the verified file carries it in
+        // shard 2, beside shard 1), so a missing table refuses nothing at parse. The warn
+        // below is the parse-level trace of that deferral.
+        let ple_u64_arr = |k: &str| -> Result<Vec<u64>> {
+            let key = mk(k);
+            match g.metadata().get(&key) {
+                None => Ok(Vec::new()),
+                Some(v) => {
+                    let arr = v.as_arr().with_context(|| {
+                        format!("{key} is {}, not an array", meta_value_kind(v))
+                    })?;
+                    arr.iter()
+                        .enumerate()
+                        .map(|(i, e)| {
+                            e.as_u64().with_context(|| {
+                                format!(
+                                    "{key}[{i}] is {}, not a non-negative integer",
+                                    meta_value_kind(e)
+                                )
+                            })
+                        })
+                        .collect()
+                }
+            }
+        };
+        let ple_dim = |k: &str| -> Result<usize> {
+            let key = mk(k);
+            match meta_u64(g, &key)? {
+                Some(v) => positive_model_dimension(&key, v),
+                None => Ok(0),
+            }
+        };
+        let (
+            ple_layers,
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_conv_kernel,
+            ple_eos_token_id,
+            ple_image_token_id,
+            ple_layer_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+        ) = if qwen4exp {
+            let layers_key = mk("ple.layers");
+            let ple_layers: Vec<usize> = ple_u64_arr("ple.layers")?
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    usize::try_from(v)
+                        .with_context(|| format!("{layers_key}[{i}] = {v} does not fit usize"))
+                })
+                .collect::<Result<_>>()?;
+            (
+                ple_layers,
+                ple_dim("ple.ngram_size")?,
+                ple_dim("ple.heads_per_ngram")?,
+                ple_dim("ple.conv_kernel")?,
+                meta_u32(g, &mk("ple.eos_token_id"))?.unwrap_or(0),
+                meta_u32(g, &mk("ple.image_token_id"))?.unwrap_or(0),
+                ple_u64_arr("ple.layer_multipliers")?,
+                ple_u64_arr("ple.head_offsets")?,
+                ple_u64_arr("ple.head_vocab_sizes")?,
+            )
+        } else {
+            (
+                Vec::new(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        if !ple_layers.is_empty() {
+            tracing::warn!(
+                "qwen4exp PLE metadata present (ple.layers={ple_layers:?}): recorded at parse; \
+                 the PLE embedding table is bound (and its presence checked) by the later \
+                 weight-binding slice, not refused here (S0 parse-only)"
+            );
+        }
         let hadamard = crate::hadamard::PrismHadamard::from_gguf(
             g,
             &arch,
@@ -2246,7 +2460,7 @@ impl Config {
         // wider branch — see docs/models/deepseek.md § Stage 1). `0` = no shared expert.
         // ernie4_5-moe reads `expert_shared_feed_forward_length` as qwen35moe does (optional, 0 = no
         // shared expert) and sums the branch in with no gate.
-        let shexp_ff = if qwen35_moe || ernie4_5_moe {
+        let shexp_ff = if qwen35_moe || ernie4_5_moe || qwen4exp {
             meta_u64(g, &mk("expert_shared_feed_forward_length"))?.unwrap_or(0) as usize
         } else if llama4 {
             moe.map(|m| m.n_ff_exp).unwrap_or(0)
@@ -2256,9 +2470,10 @@ impl Config {
         } else {
             0
         };
-        // llama4 shared expert is summed in PLAIN (no per-token gate); qwen35moe gates by sigmoid.
-        // DeepSeek's shared expert is also plain-summed (no gate).
-        let shexp_gated = qwen35_moe;
+        // llama4 shared expert is summed in PLAIN (no per-token gate); qwen35moe and qwen4exp
+        // gate by sigmoid (`ffn_gate_inp_shexp` beside the shared bank). DeepSeek's shared
+        // expert is also plain-summed (no gate).
+        let shexp_gated = qwen35_moe || qwen4exp;
         // llama4 iRoPE + MoE interleave. `interleave_moe_layer_step` defaults to 1 (every layer MoE,
         // as on Scout). The NoPE step: the reference forces the chunked-attention branch whenever
         // `attention.sliding_window` is absent or nonzero, in which case `n_no_rope_layer_step`
@@ -2416,6 +2631,16 @@ impl Config {
             sandwich_norm,
             n_layer_nextn,
             shexp_ff,
+            qwen4exp,
+            ple_layers,
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_conv_kernel,
+            ple_eos_token_id,
+            ple_image_token_id,
+            ple_layer_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
             llama4,
             moe_interleave_step,
             no_rope_step,
@@ -2439,6 +2664,7 @@ impl Config {
             o_lora_rank,
             compress_rope_theta,
             hc_mult,
+            hc_low_rank,
             hc_sinkhorn_iters,
             hc_eps,
             indexer_n_head,
@@ -2576,7 +2802,7 @@ fn check_recurrent_layers(
     let periodic = |i: usize| qwen35_recurrent_block(i, n_layer, full_attn_interval);
     if let Some(i) = (0..n_layer_all).find(|&i| declared[i] != periodic(i)) {
         bail!(
-            "{key} marks block {i} {} but infr places qwen35 layers by \
+            "{key} marks block {i} {} but infr places layers by \
              full_attention_interval = {full_attn_interval}, which makes it {}; only that \
              periodic layout is supported",
             if declared[i] {
@@ -2812,23 +3038,36 @@ const QKV_BIAS_ARCHS: [&str; 10] = [
     crate::arch::ERNIE4_5_MOE,
 ];
 
-/// ernie4_5-moe's routed-expert width from `key` (`expert_feed_forward_length`). The reference
-/// reads it per layer (`get_key_or_arr` into `n_ff_exp_arr`, one entry per block) but sizes every
-/// layer's expert tensors from the FIRST entry alone (`hparams.n_ff_exp()`), ignoring the rest.
-/// infr's single `MoeConfig::n_ff_exp` takes a scalar or an array whose entries all agree, and
-/// refuses an array whose entries differ: what such a file means is unclear (the reference's
-/// reading of it disagrees with its own metadata), so infr does not pick an entry for it.
-fn ernie4_5_moe_expert_ff(g: &Gguf, key: &str, n_layer: usize) -> Result<usize> {
+/// The routed-expert width from `key` (`expert_feed_forward_length`) for an arch whose
+/// reference reads it per layer (`get_key_or_arr`): ernie4_5-moe (which then sizes every
+/// layer's expert tensors from the FIRST entry alone, `hparams.n_ff_exp()`) and qwen4exp.
+/// infr's single `MoeConfig::n_ff_exp` is one width for every layer — there is no per-layer
+/// expert-width field anywhere in the graph (unlike the dense `n_ff_layers`) — so an array
+/// is accepted only when its entries all agree, with one entry per trunk layer (`n_layer`)
+/// or per block (`n_layer_all`, NextN included — the two are equal on ernie4_5-moe). A
+/// non-uniform array is refused by name rather than silently taking an entry: what such a
+/// file means is unclear, so infr does not pick one for it.
+fn scalar_or_uniform_expert_ff(
+    g: &Gguf,
+    key: &str,
+    n_layer: usize,
+    n_layer_all: usize,
+) -> Result<usize> {
     let value = g
         .metadata()
         .get(key)
         .with_context(|| format!("{key} missing"))?;
     if let Some(arr) = value.as_arr() {
-        if arr.len() != n_layer {
-            bail!("{key} has {} entries for {n_layer} layers", arr.len());
+        if arr.len() != n_layer && arr.len() != n_layer_all {
+            bail!(
+                "{key} has {} entries; expected {n_layer} (trunk layers) or {n_layer_all} \
+                 (blocks)",
+                arr.len()
+            );
         }
         let widths: Vec<u64> = arr.iter().filter_map(MetaValue::as_u64).collect();
-        if widths.len() != arr.len() || widths.iter().any(|&w| w != widths[0]) {
+        if widths.is_empty() || widths.len() != arr.len() || widths.iter().any(|&w| w != widths[0])
+        {
             bail!(
                 "{key} = {widths:?}: infr runs one expert width for every layer, and the \
                  reference sizes every layer's experts from the first entry"
@@ -2974,6 +3213,7 @@ struct RopeReads {
     deepseek2: bool,
     deepseek4: bool,
     gemma4: bool,
+    /// The hybrid sectioned-rope read applies (qwen35 and qwen4exp share `dimension_sections`).
     qwen35: bool,
     /// The file declares YaRN on an arch that applies it on the generic path (`Yarn::declared`).
     yarn: bool,
@@ -3837,7 +4077,10 @@ mod tests {
             keys.iter()
                 .map(|(key, value)| (format!("{arch}.{key}"), Meta::U32(*value))),
         );
-        if arch == crate::arch::QWEN35 || arch == crate::arch::QWEN35_MOE {
+        if arch == crate::arch::QWEN35
+            || arch == crate::arch::QWEN35_MOE
+            || arch == crate::arch::QWEN4EXP
+        {
             // The sections llama.cpp requires, rotating every pair of the rope dimension.
             let key = |k: &str| keys.iter().find(|(name, _)| *name == k).map(|&(_, v)| v);
             let rope_dim = key("rope.dimension_count").unwrap_or_else(|| {
@@ -4990,6 +5233,259 @@ mod tests {
             err.to_string(),
             "qwen35.full_attention_interval must be positive"
         );
+    }
+
+    /// A minimal qwen4exp GGUF at the verified ISTA file's geometry: 41 blocks with 1 NextN
+    /// (40 trunk), hidden 2048, 16 heads / 2 KV of 256, SSM + rope dims, hyper-connections
+    /// 4 x low-rank 256, the lightning indexer, the full PLE group, and the periodic
+    /// recurrent/compress arrays (one entry per block, NextN block included). Float keys
+    /// (`rope.freq_base`, the rms epsilon) are left absent so the hybrid fallbacks are
+    /// exercised.
+    fn qwen4exp_fixture() -> SyntheticModel {
+        let mut model = arch_fixture(
+            "qwen4exp",
+            &[
+                ("block_count", 41),
+                ("nextn_predict_layers", 1),
+                ("embedding_length", 2048),
+                ("context_length", 1048576),
+                ("attention.head_count", 16),
+                ("attention.head_count_kv", 2),
+                ("attention.key_length", 256),
+                ("attention.value_length", 256),
+                ("rope.dimension_count", 64),
+                ("ssm.conv_kernel", 4),
+                ("ssm.state_size", 128),
+                ("ssm.inner_size", 4096),
+                ("ssm.group_count", 16),
+                ("ssm.time_step_rank", 32),
+                ("full_attention_interval", 4),
+                ("expert_count", 256),
+                ("expert_used_count", 8),
+                ("expert_feed_forward_length", 512),
+                ("expert_shared_feed_forward_length", 512),
+                ("hyper_connection.count", 4),
+                ("hyper_connection.low_rank", 256),
+                ("attention.indexer.head_count", 4),
+                ("attention.indexer.key_length", 128),
+                ("attention.indexer.top_k", 2048),
+                ("ple.ngram_size", 3),
+                ("ple.heads_per_ngram", 8),
+                ("ple.conv_kernel", 4),
+                ("ple.eos_token_id", 248044),
+                ("ple.image_token_id", 248056),
+                ("embedding_length_per_layer_input", 128),
+            ],
+        );
+        model.meta.push((
+            "qwen4exp.attention.compress_ratios".into(),
+            Meta::I32Arr(
+                (0..41)
+                    .map(|i| if i < 40 && (i + 1) % 4 == 0 { 4 } else { 0 })
+                    .collect(),
+            ),
+        ));
+        model.meta.push((
+            "qwen4exp.attention.recurrent_layers".into(),
+            Meta::BoolArr((0..41).map(|i| i < 40 && (i + 1) % 4 != 0).collect()),
+        ));
+        model
+            .meta
+            .push(("qwen4exp.ple.layers".into(), Meta::I32Arr(vec![1])));
+        model.meta.push((
+            "qwen4exp.ple.layer_multipliers".into(),
+            Meta::U32Arr(vec![111, 222, 333]),
+        ));
+        model.meta.push((
+            "qwen4exp.ple.head_offsets".into(),
+            Meta::U32Arr((0..16).map(|h| h * 10).collect()),
+        ));
+        model.meta.push((
+            "qwen4exp.ple.head_vocab_sizes".into(),
+            Meta::U32Arr((0..16).map(|h| 100 + h).collect()),
+        ));
+        model
+    }
+
+    /// The verified geometry parses onto the expected fields: trunk split 41 - 1 = 40, the
+    /// 3+1 recurrent placement, hyper-connections, indexer, PLE group and MoE shape.
+    #[test]
+    fn qwen4exp_metadata_parses_to_the_expected_config() {
+        let cfg = config_from_fixture("qwen4exp-base", &qwen4exp_fixture())
+            .expect("qwen4exp fixture must parse");
+        assert!(cfg.qwen4exp);
+        assert!(
+            !cfg.qwen35,
+            "qwen4exp must not widen into the qwen35 skeleton flag"
+        );
+        assert_eq!((cfg.n_layer, cfg.n_layer_nextn), (40, 1));
+        assert_eq!(cfg.full_attn_interval, 4);
+        assert_eq!(
+            (0..8)
+                .map(|il| cfg.is_recurrent_layer(il))
+                .collect::<Vec<_>>(),
+            vec![true, true, true, false, true, true, true, false],
+            "3 recurrent + 1 full-attention, periodically"
+        );
+        assert_eq!(
+            (
+                cfg.ssm_d_conv,
+                cfg.ssm_d_state,
+                cfg.ssm_d_inner,
+                cfg.ssm_n_group,
+                cfg.ssm_dt_rank
+            ),
+            (4, 128, 4096, 16, 32)
+        );
+        assert_eq!(
+            (cfg.n_embd, cfg.n_head, cfg.n_kv, cfg.head_dim),
+            (2048, 16, 2, 256)
+        );
+        assert_eq!((cfg.rope_dim, cfg.rope_theta, cfg.rms_eps), (64, 1e7, 1e-6));
+        assert_eq!(cfg.rope_sections, [11, 11, 10, 0]);
+        assert!(cfg.qk_norm && cfg.attn_out_gate);
+        assert_eq!((cfg.hc_mult, cfg.hc_low_rank), (4, 256));
+        assert_eq!(
+            (cfg.indexer_n_head, cfg.indexer_head_size, cfg.indexer_top_k),
+            (4, 128, 2048)
+        );
+        assert_eq!(
+            cfg.compress_ratios.len(),
+            40,
+            "trunk prefix; the NextN entry is dropped"
+        );
+        assert_eq!(cfg.layer_compress_ratio(3), 4);
+        assert_eq!(cfg.layer_compress_ratio(0), 0);
+        assert_eq!(cfg.ple_layers, vec![1]);
+        assert_eq!(
+            (
+                cfg.ple_ngram_size,
+                cfg.ple_heads_per_ngram,
+                cfg.ple_conv_kernel
+            ),
+            (3, 8, 4)
+        );
+        assert_eq!(
+            (cfg.ple_eos_token_id, cfg.ple_image_token_id),
+            (248044, 248056)
+        );
+        assert_eq!(cfg.ple_layer_multipliers, vec![111, 222, 333]);
+        assert_eq!(cfg.ple_head_offsets.len(), 16);
+        assert_eq!(cfg.ple_head_vocab_sizes.len(), 16);
+        assert_eq!(cfg.ple_head_vocab_sizes[0], 100);
+        assert_eq!(cfg.n_embd_per_layer, 128);
+        let moe = cfg.moe.expect("qwen4exp carries a routed-expert MoE");
+        assert_eq!((moe.n_expert, moe.n_used, moe.n_ff_exp), (256, 8, 512));
+        assert_eq!(cfg.shexp_ff, 512);
+        assert!(
+            cfg.shexp_gated,
+            "the shared expert is sigmoid-gated like qwen35moe's"
+        );
+    }
+
+    /// `expert_feed_forward_length` as a per-layer array (the reference's `get_key_or_arr`
+    /// form) parses when uniform — at trunk length or block length — and a non-uniform
+    /// array is refused by name, since infr runs one expert width for every layer.
+    #[test]
+    fn qwen4exp_array_expert_feed_forward_length_must_be_uniform() {
+        let with_widths = |tag: &str, widths: Vec<u32>| {
+            let mut model = qwen4exp_fixture();
+            model
+                .meta
+                .retain(|(k, _)| k.as_str() != "qwen4exp.expert_feed_forward_length");
+            model.meta.push((
+                "qwen4exp.expert_feed_forward_length".into(),
+                Meta::U32Arr(widths),
+            ));
+            config_from_fixture(tag, &model)
+        };
+        let cfg = with_widths("qwen4exp-expff-trunk", vec![512; 40])
+            .expect("a uniform trunk-length array must parse");
+        assert_eq!(cfg.moe.map(|m| m.n_ff_exp), Some(512));
+        let cfg = with_widths("qwen4exp-expff-blocks", vec![512; 41])
+            .expect("a uniform block-length array must parse");
+        assert_eq!(cfg.moe.map(|m| m.n_ff_exp), Some(512));
+        let mut mixed = vec![512; 40];
+        mixed[7] = 256;
+        let Err(err) = with_widths("qwen4exp-expff-mixed", mixed) else {
+            panic!("a non-uniform expert width array must be refused");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("qwen4exp.expert_feed_forward_length") && msg.contains("one expert width"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    /// A compress ratio outside {0, 4} — 128 is DeepSeek V4's HCA tier, not a qwen4exp
+    /// layer kind — is refused naming the arch and the entry.
+    #[test]
+    fn qwen4exp_compress_ratio_outside_0_and_4_is_refused() {
+        let mut model = qwen4exp_fixture();
+        model
+            .meta
+            .retain(|(k, _)| k.as_str() != "qwen4exp.attention.compress_ratios");
+        model.meta.push((
+            "qwen4exp.attention.compress_ratios".into(),
+            Meta::I32Arr((0..41).map(|i| if i == 3 { 128 } else { 0 }).collect()),
+        ));
+        let Err(err) = config_from_fixture("qwen4exp-bad-compress", &model) else {
+            panic!("compress_ratios[3] = 128 must be refused for qwen4exp");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("arch=qwen4exp") && msg.contains("compress_ratios[3]"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    /// Without `hyper_connection.count` (or with it zero) there are no hyper-connection
+    /// streams to shape tensors by: refused by name.
+    #[test]
+    fn qwen4exp_without_hyper_connection_count_is_refused() {
+        let mut model = qwen4exp_fixture();
+        model
+            .meta
+            .retain(|(k, _)| k.as_str() != "qwen4exp.hyper_connection.count");
+        let Err(err) = config_from_fixture("qwen4exp-no-hc", &model) else {
+            panic!("a missing hyper_connection.count must be refused");
+        };
+        assert!(
+            err.to_string()
+                .contains("qwen4exp.hyper_connection.count missing"),
+            "unexpected error: {err}"
+        );
+
+        let mut model = qwen4exp_fixture();
+        for (k, v) in &mut model.meta {
+            if k.as_str() == "qwen4exp.hyper_connection.count" {
+                *v = Meta::U32(0);
+            }
+        }
+        let Err(err) = config_from_fixture("qwen4exp-zero-hc", &model) else {
+            panic!("hyper_connection.count = 0 must be refused");
+        };
+        assert_eq!(
+            err.to_string(),
+            "qwen4exp.hyper_connection.count must be positive"
+        );
+    }
+
+    /// S0's boundary: the parse above succeeds, and the one seam-load gate then refuses the
+    /// arch by name as not yet implemented — and refuses nothing else.
+    #[test]
+    fn qwen4exp_parses_but_the_forward_stub_refuses_it() {
+        let cfg = config_from_fixture("qwen4exp-stub", &qwen4exp_fixture())
+            .expect("qwen4exp fixture must parse");
+        let Err(err) = cfg.ensure_forward_supported() else {
+            panic!("the S0 stub must refuse a qwen4exp config");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("qwen4exp") && msg.contains("not yet implemented (S0 parse-only)"),
+            "unexpected error: {msg}"
+        );
+        assert!(Config::default().ensure_forward_supported().is_ok());
     }
 
     /// Every other arch reads `head_count_kv` as the reference's generic loader does: a scalar,
