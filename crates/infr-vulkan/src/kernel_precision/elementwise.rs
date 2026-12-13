@@ -751,8 +751,10 @@ enum NormKind {
     RmsAdd,
     /// `Op::QkNorm { weight: None }`: `rmsnorm_nw`.
     RmsNoWeight,
-    /// `Op::GatedRmsNorm`: `rmsnorm_gate`.
+    /// `Op::GatedRmsNorm` (SiLU gate): `rmsnorm_gate`.
     RmsGate,
+    /// `Op::GatedRmsNorm` (sigmoid gate): `rmsnorm_gate_sigmoid`.
+    RmsGateSigmoid,
     /// `Op::QkNorm` over an f16 tensor: `rmsnorm_f16`.
     RmsF16,
     /// `Op::LayerNorm`: `layernorm`.
@@ -767,6 +769,7 @@ impl NormKind {
             NormKind::RmsAdd => &["rmsnorm_add"],
             NormKind::RmsNoWeight => &["rmsnorm_nw"],
             NormKind::RmsGate => &["rmsnorm_gate"],
+            NormKind::RmsGateSigmoid => &["rmsnorm_gate_sigmoid"],
             NormKind::RmsF16 => &["rmsnorm_f16"],
             NormKind::Layer => &["layernorm"],
         }
@@ -777,7 +780,10 @@ impl NormKind {
     /// output error is its gate's `exp`, not the reduction's
     /// ([`the_rms_is_judged_only_where_a_conforming_exp_stays_under_it`]).
     fn judges_rms(self) -> bool {
-        !matches!(self, NormKind::RmsF16 | NormKind::RmsGate)
+        !matches!(
+            self,
+            NormKind::RmsF16 | NormKind::RmsGate | NormKind::RmsGateSigmoid
+        )
     }
 }
 
@@ -943,7 +949,7 @@ fn run_norm(be: &VulkanBackend, c: &NormCase, inp: &NormInputs, eps: f32) -> Vec
             });
             run(be, &g, &[(x, bytes(&inp.x))], dst, n)
         }
-        NormKind::RmsGate => {
+        NormKind::RmsGate | NormKind::RmsGateSigmoid => {
             let x = f32_input(&mut g, n);
             let z = f32_input(&mut g, n);
             let w = f32_weight(&mut g, dim);
@@ -957,6 +963,11 @@ fn run_norm(be: &VulkanBackend, c: &NormCase, inp: &NormInputs, eps: f32) -> Vec
                 n_head: NORM_HEADS as u32,
                 head_dim: dim as u32,
                 eps,
+                act: if c.kind == NormKind::RmsGateSigmoid {
+                    Activation::Sigmoid
+                } else {
+                    Activation::Silu
+                },
             });
             let bound = [(x, bytes(&inp.x)), (z, bytes(&inp.z)), (w, bytes(&inp.w))];
             run(be, &g, &bound, dst, n)
@@ -1148,9 +1159,11 @@ fn norm_forms(kind: NormKind) -> &'static [(&'static str, NormForm)] {
     match kind {
         NormKind::RmsWide => &WIDE_NORM_FORMS,
         NormKind::RmsAdd | NormKind::Layer => &ADDING_NORM_FORMS,
-        NormKind::Rms | NormKind::RmsNoWeight | NormKind::RmsGate | NormKind::RmsF16 => {
-            &PLAIN_NORM_FORMS
-        }
+        NormKind::Rms
+        | NormKind::RmsNoWeight
+        | NormKind::RmsGate
+        | NormKind::RmsGateSigmoid
+        | NormKind::RmsF16 => &PLAIN_NORM_FORMS,
     }
 }
 
@@ -1171,6 +1184,15 @@ pub(super) fn silu(g: Bounded) -> Bounded {
 
 fn silu_f32(g: f32, exp32: fn(f32) -> f32) -> f32 {
     g / (1.0 + exp32(-g))
+}
+
+/// Sigmoid as the shader writes it: `1 / (1 + exp(-g))`.
+fn sigmoid(g: Bounded) -> Bounded {
+    Bounded::exact(1.0).div(Bounded::exact(1.0).add(g.neg().exp()))
+}
+
+fn sigmoid_f32(g: f32, exp32: fn(f32) -> f32) -> f32 {
+    1.0 / (1.0 + exp32(-g))
 }
 
 /// The host's own `exp`, which the floors take.
@@ -1231,6 +1253,7 @@ fn norm_reference(
                 NormKind::RmsNoWeight => xs,
                 NormKind::RmsAdd => Bounded::exact(inp.d0[at(i)]).add(xs.mul(w)),
                 NormKind::RmsGate => xs.mul(w).mul(silu(Bounded::exact(inp.z[at(i)]))),
+                NormKind::RmsGateSigmoid => xs.mul(w).mul(sigmoid(Bounded::exact(inp.z[at(i)]))),
                 NormKind::Layer => unreachable!("taken above"),
             };
             mag.push(match c.kind {
@@ -1288,6 +1311,7 @@ fn norm_host(
                 NormKind::RmsNoWeight => x32,
                 NormKind::RmsAdd => out_add(x32, inp.w[i], inp.d0[at(i)]),
                 NormKind::RmsGate => x32 * inp.w[i] * silu_f32(inp.z[at(i)], exp32),
+                NormKind::RmsGateSigmoid => x32 * inp.w[i] * sigmoid_f32(inp.z[at(i)], exp32),
                 NormKind::Layer => unreachable!("taken above"),
             }
         }));
@@ -1304,13 +1328,14 @@ fn norm_floors(c: &NormCase, inp: &NormInputs, eps: f32) -> Floors {
 }
 
 /// The norm cases: kind, rows and width.
-const NORM_SHAPES: [(NormKind, usize, usize); 9] = [
+const NORM_SHAPES: [(NormKind, usize, usize); 10] = [
     (NormKind::Rms, 128, 300),
     (NormKind::Rms, 64, 4096),
     (NormKind::RmsWide, 32, 4096),
     (NormKind::RmsAdd, 128, 300),
     (NormKind::RmsNoWeight, 128, 128),
     (NormKind::RmsGate, 128, 128),
+    (NormKind::RmsGateSigmoid, 128, 128),
     (NormKind::RmsF16, 128, 128),
     (NormKind::Layer, 128, 300),
     (NormKind::Layer, 64, 4096),

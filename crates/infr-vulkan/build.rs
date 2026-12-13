@@ -570,6 +570,14 @@ fn main() {
         // Fused per-head RMSNorm + SiLU gate multiply (qwen35 DeltaNet z-gate, Op::GatedRmsNorm) —
         // same reduction as `rmsnorm`, one extra buffer + the gate multiply on store.
         ("rmsnorm", "rmsnorm_gate", &["-DGATE"]),
+        // The sigmoid-gate twin (qwen4exp DeltaNet z-gate, `Op::GatedRmsNorm { act: Sigmoid }`):
+        // a DISTINCT stem and therefore a distinct kernel-cache entry and pipeline — the two gate
+        // expressions must never share a compiled pipeline.
+        (
+            "rmsnorm",
+            "rmsnorm_gate_sigmoid",
+            &["-DGATE", "-DGATE_SIGMOID"],
+        ),
         ("rmsnorm", "rmsnorm_add", &["-DADD"]),
         // f16-in/f16-out RMSNorm (llama4's post-rope weightless Q/K L2-norm, `Op::QkNorm` on the
         // f16 rope scratch — `w` stays f32).

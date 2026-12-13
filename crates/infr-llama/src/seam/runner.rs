@@ -897,7 +897,7 @@ pub(crate) fn generate_dense_backend_bound(
     let fuse_qkv = stable.fuse_qkv;
     let moe_batched_ok = stable.moe_batched_ok;
 
-    // qwen35 DeltaNet silu-gated RMSNorm fusion (decode op-fusion campaign): QkNorm's per-head
+    // DeltaNet gated-RMSNorm fusion (decode op-fusion campaign): QkNorm's per-head
     // rmsnorm write is immediately read-after-write by the z-gate GatedAct — a real barrier on
     // backends that track hazards (Vulkan). `Op::GatedRmsNorm` collapses the pair into one
     // dispatch with bit-identical math (same reduction, elementwise gate multiply added on
@@ -3691,10 +3691,18 @@ pub(crate) fn generate_dense_backend_bound(
                     eps: 1e-6,
                     src_stride: if delta_strided { q35_cc as u32 } else { 0 },
                 });
-                // silu-gated RMSNorm per v-head: rmsnorm(out, ssm_norm) then * silu(z). Fused into
-                // ONE dispatch when the backend supports it (see `fuse_gated_rmsnorm`'s doc) — the
-                // split form's GatedAct reads QkNorm's freshly-written `dn_out`, a real
-                // read-after-write hazard the fusion removes.
+                // Gated RMSNorm per v-head: rmsnorm(out, ssm_norm) then * act(z). The gate
+                // activation is per-arch: SiLU for qwen35/qwen35moe (llama.cpp's `qwen35.cpp`
+                // arm), sigmoid for qwen4exp (its `qwen4exp.cpp` arm) — `cfg.qwen4exp` is the
+                // S0 parse flag, threaded here so the DeltaNet emit carries it the moment the
+                // qwen4exp forward lands. Fused into ONE dispatch when the backend supports it
+                // (see `fuse_gated_rmsnorm`'s doc) — the split form's GatedAct reads QkNorm's
+                // freshly-written `dn_out`, a real read-after-write hazard the fusion removes.
+                let gate_act = if c.qwen4exp {
+                    Activation::Sigmoid
+                } else {
+                    Activation::Silu
+                };
                 if fuse_gated_rmsnorm {
                     g.push(Op::GatedRmsNorm {
                         x: dn_out,
@@ -3705,6 +3713,7 @@ pub(crate) fn generate_dense_backend_bound(
                         n_head: q35_nv as u32,
                         head_dim: q35_vd as u32,
                         eps,
+                        act: gate_act,
                     });
                 } else {
                     g.push(Op::QkNorm {
@@ -3723,7 +3732,7 @@ pub(crate) fn generate_dense_backend_bound(
                         dst: dn_out,
                         rows: batch as u32,
                         nff: (q35_nv * q35_vd) as u32,
-                        act: Activation::Silu,
+                        act: gate_act,
                         up_off: 0,
                         up_stride: 0,
                         gate_stride: 0,
@@ -8504,6 +8513,135 @@ mod tests {
         )
         .expect("qwen35 synthetic generation");
         logits
+    }
+
+    /// The DeltaNet output gate is per-arch at emit: a `qwen4exp`-flagged DeltaNet layer
+    /// emits `Op::GatedRmsNorm { act: Sigmoid }` fused (or the split `QkNorm` →
+    /// `GatedAct(Sigmoid)` pair when the backend lacks the fused capability), while qwen35
+    /// emits the SiLU forms in both shapes. A real qwen4exp model still refuses to load
+    /// (S0 parse-only), so the qwen4exp cases are the synthetic qwen35 model with the S0
+    /// `cfg.qwen4exp` flag set — its DeltaNet emit is the same branch the qwen4exp forward
+    /// will run, and the flag is what that branch reads.
+    #[test]
+    fn a_qwen4exp_deltanet_layer_gates_with_sigmoid_while_qwen35_gates_with_silu() {
+        use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage, Capabilities, Plan};
+        use infr_core::graph::{Activation, Graph, Op};
+
+        struct SpyCpu {
+            inner: infr_cpu::CpuBackend,
+            fused: bool,
+            graphs: std::sync::Mutex<Vec<Graph>>,
+        }
+        impl Backend for SpyCpu {
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn capabilities(&self) -> Capabilities {
+                let mut caps = self.inner.capabilities();
+                caps.gated_rmsnorm = self.fused;
+                caps
+            }
+            fn alloc(
+                &self,
+                bytes: usize,
+                usage: BufferUsage,
+            ) -> infr_core::Result<Box<dyn Buffer>> {
+                self.inner.alloc(bytes, usage)
+            }
+            fn upload(&self, dst: &dyn Buffer, src: &[u8]) -> infr_core::Result<()> {
+                self.inner.upload(dst, src)
+            }
+            fn download(&self, src: &dyn Buffer, dst: &mut [u8]) -> infr_core::Result<()> {
+                self.inner.download(src, dst)
+            }
+            fn compile(&self, graph: &Graph) -> infr_core::Result<Box<dyn Plan>> {
+                self.graphs.lock().unwrap().push(graph.clone());
+                self.inner.compile(graph)
+            }
+            fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> infr_core::Result<()> {
+                self.inner.execute(plan, bindings)
+            }
+            fn sync(&self) -> infr_core::Result<()> {
+                self.inner.sync()
+            }
+        }
+
+        // (fused gate acts, split gate acts) over every compiled graph. The split DeltaNet
+        // gate is the `GatedAct` whose `up` is the `QkNorm` right before it — the FFN's own
+        // `GatedAct` reads a `Linear` output instead, so adjacency separates the two.
+        let collect = |qwen4exp: bool, fused: bool, tag: &str| {
+            let (g, mut cfg) = open_synthetic(tag, &qwen35_gguf(false));
+            cfg.qwen4exp = qwen4exp;
+            let spy = SpyCpu {
+                inner: infr_cpu::CpuBackend::new(),
+                fused,
+                graphs: std::sync::Mutex::new(Vec::new()),
+            };
+            let embd = std::sync::OnceLock::new();
+            let mut state = None;
+            super::generate_dense_backend(
+                &spy,
+                &crate::seam::cpu_upload_bind(&spy.inner),
+                &g,
+                &cfg,
+                &EngineConfig::default(),
+                TokenEmbd::new(&embd, &g, &cfg),
+                None,
+                &[3, 1, 4],
+                1,
+                |_| {},
+                &mut state,
+                32,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("synthetic DeltaNet generation");
+            let graphs = spy.graphs.lock().unwrap();
+            assert!(!graphs.is_empty(), "{tag}: no graph compiled");
+            let (mut fused_acts, mut split_acts) = (Vec::new(), Vec::new());
+            for graph in graphs.iter() {
+                for op in &graph.ops {
+                    if let Op::GatedRmsNorm { act, .. } = op {
+                        fused_acts.push(*act);
+                    }
+                }
+                for pair in graph.ops.windows(2) {
+                    if let [Op::QkNorm { dst, .. }, Op::GatedAct { up, act, .. }] = pair {
+                        if up == dst {
+                            split_acts.push(*act);
+                        }
+                    }
+                }
+            }
+            (fused_acts, split_acts)
+        };
+
+        let all = |acts: &[Activation], want: Activation| {
+            !acts.is_empty() && acts.iter().all(|a| *a == want)
+        };
+        let (fused, split) = collect(false, true, "q35-gate-fused");
+        assert!(all(&fused, Activation::Silu), "qwen35 fused: {fused:?}");
+        assert!(split.is_empty(), "qwen35 fused must not split: {split:?}");
+        let (fused, split) = collect(false, false, "q35-gate-split");
+        assert!(fused.is_empty(), "qwen35 split must not fuse: {fused:?}");
+        assert!(all(&split, Activation::Silu), "qwen35 split: {split:?}");
+        let (fused, split) = collect(true, true, "q4e-gate-fused");
+        assert!(
+            all(&fused, Activation::Sigmoid),
+            "qwen4exp fused: {fused:?}"
+        );
+        assert!(split.is_empty(), "qwen4exp fused must not split: {split:?}");
+        let (fused, split) = collect(true, false, "q4e-gate-split");
+        assert!(fused.is_empty(), "qwen4exp split must not fuse: {fused:?}");
+        assert!(
+            all(&split, Activation::Sigmoid),
+            "qwen4exp split: {split:?}"
+        );
     }
 
     /// `INFR_DELTA_STRIDED` makes the decode read DeltaNet's q/k/v as slices of the conv output.

@@ -4012,8 +4012,10 @@ fn lower_op(
                 }
             }
         }
-        // Fused per-head RMSNorm + SiLU gate multiply (qwen35 DeltaNet z-gate) — one dispatch
-        // instead of QkNorm→GatedAct's two, removing the read-after-write barrier between them.
+        // Fused per-head RMSNorm + gated multiply (the DeltaNet z-gate: SiLU for qwen35,
+        // sigmoid for qwen4exp) — one dispatch instead of QkNorm→GatedAct's two, removing the
+        // read-after-write barrier between them. The recorder picks the gate's shader build
+        // from `act`.
         Op::GatedRmsNorm {
             x,
             weight,
@@ -4023,7 +4025,14 @@ fn lower_op(
             n_head,
             head_dim,
             eps,
+            act,
         } => {
+            if matches!(act, Activation::Gelu) {
+                return Err(be(
+                    "vulkan adapter: Op::GatedRmsNorm with a Gelu gate has no kernel — the \
+                     gated-RMSNorm arms are SiLU (qwen35) and sigmoid (qwen4exp)",
+                ));
+            }
             rec.rmsnorm_gate(
                 r(*x)?,
                 r(*weight)?,
@@ -4032,6 +4041,7 @@ fn lower_op(
                 (*rows * *n_head) as usize,
                 *head_dim as usize,
                 *eps,
+                *act,
             );
         }
         // Qwen3-Next SSM: depthwise causal conv + SiLU (rolling conv `state` mutated in place).
@@ -12692,6 +12702,7 @@ mod tests {
             n_head: n_head as u32,
             head_dim: head_dim as u32,
             eps,
+            act: Activation::Silu,
         });
         let xb = be_.alloc(rows * dim * 4, BufferUsage::Activations).unwrap();
         let wb = be_.alloc(head_dim * 4, BufferUsage::Weights).unwrap();
@@ -12714,6 +12725,95 @@ mod tests {
             assert!(
                 (got[i] - want[i]).abs() < 1e-3,
                 "gated_rmsnorm mismatch at {i}: got {} want {}",
+                got[i],
+                want[i]
+            );
+        }
+    }
+
+    /// The sigmoid twin of [`gated_rmsnorm_graph_matches_host`]: a one-op `GatedRmsNorm
+    /// { act: Sigmoid }` graph (qwen4exp's DeltaNet z-gate) through the seam must match
+    /// `rmsnorm(x,w) * sigmoid(z)` computed on the host in f64, and must dispatch the
+    /// `rmsnorm_gate_sigmoid` build — never the SiLU `rmsnorm_gate`. The two gate forms
+    /// differ by far more than the tolerance on these inputs, so the value match alone
+    /// separates them; the captured grids name the dispatched kernel outright.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn gated_rmsnorm_sigmoid_graph_matches_host() {
+        let Some(be_) = infr_testkit::gpu_or_skip_noted(VulkanBackend::new()) else {
+            return; // no GPU — self-skip
+        };
+        let (rows, n_head, head_dim, eps) = (2usize, 2usize, 8usize, 1e-6f32);
+        let dim = n_head * head_dim;
+        let x: Vec<f32> = (0..rows * dim).map(|i| i as f32 * 0.1 - 0.4).collect();
+        let w: Vec<f32> = (0..head_dim).map(|i| 1.0 + i as f32 * 0.05).collect();
+        let z: Vec<f32> = (0..rows * dim).map(|i| (i as f32 * 0.37).sin()).collect();
+        // Host reference in f64: per-head rmsnorm, then elementwise sigmoid(z) gate — the
+        // split `QkNorm`→`GatedAct(Sigmoid)` semantics.
+        let mut want = vec![0f32; rows * dim];
+        for r in 0..rows {
+            for h in 0..n_head {
+                let b = (r * n_head + h) * head_dim;
+                let ss: f64 = (0..head_dim)
+                    .map(|i| f64::from(x[b + i]) * f64::from(x[b + i]))
+                    .sum::<f64>()
+                    / head_dim as f64;
+                let s = 1.0 / (ss + f64::from(eps)).sqrt();
+                for i in 0..head_dim {
+                    let gate = 1.0 / (1.0 + (-f64::from(z[b + i])).exp());
+                    want[b + i] = (f64::from(x[b + i]) * s * f64::from(w[i]) * gate) as f32;
+                }
+            }
+        }
+        let mut g = Graph::new();
+        let xi = g.input(TensorDesc::new(vec![rows, dim], DType::F32));
+        let wi = g.weight(TensorDesc::new(vec![head_dim], DType::F32));
+        let zi = g.input(TensorDesc::new(vec![rows, dim], DType::F32));
+        let yi = g.output(TensorDesc::new(vec![rows, dim], DType::F32));
+        g.push(Op::GatedRmsNorm {
+            x: xi,
+            weight: wi,
+            gate: zi,
+            dst: yi,
+            rows: rows as u32,
+            n_head: n_head as u32,
+            head_dim: head_dim as u32,
+            eps,
+            act: Activation::Sigmoid,
+        });
+        let xb = be_.alloc(rows * dim * 4, BufferUsage::Activations).unwrap();
+        let wb = be_.alloc(head_dim * 4, BufferUsage::Weights).unwrap();
+        let zb = be_.alloc(rows * dim * 4, BufferUsage::Activations).unwrap();
+        let yb = be_.alloc(rows * dim * 4, BufferUsage::Activations).unwrap();
+        be_.upload(xb.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+        be_.upload(wb.as_ref(), bytemuck::cast_slice(&w)).unwrap();
+        be_.upload(zb.as_ref(), bytemuck::cast_slice(&z)).unwrap();
+        let plan = be_.compile(&g).unwrap();
+        let mut bind = Bindings::new();
+        bind.bind(xi, xb.as_ref());
+        bind.bind(wi, wb.as_ref());
+        bind.bind(zi, zb.as_ref());
+        bind.bind(yi, yb.as_ref());
+        let (_, grids) = crate::recorder::capture_test_grids(|| {
+            be_.execute(plan.as_ref(), &bind).unwrap();
+        });
+        assert!(
+            grids
+                .iter()
+                .any(|(name, _)| *name == "rmsnorm_gate_sigmoid"),
+            "the sigmoid gate build must dispatch, got {grids:?}"
+        );
+        assert!(
+            !grids.iter().any(|(name, _)| *name == "rmsnorm_gate"),
+            "the SiLU gate build must not dispatch for a sigmoid op, got {grids:?}"
+        );
+        let mut got = vec![0f32; rows * dim];
+        be_.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
+            .unwrap();
+        for i in 0..rows * dim {
+            assert!(
+                (got[i] - want[i]).abs() < 1e-3,
+                "gated_rmsnorm sigmoid mismatch at {i}: got {} want {}",
                 got[i],
                 want[i]
             );

@@ -70,6 +70,7 @@ params_advance
 rmsnorm
 rmsnorm_add
 rmsnorm_gate
+rmsnorm_gate_sigmoid
 rmsnorm_nw
 rmsnorm_wide
 sample_topk

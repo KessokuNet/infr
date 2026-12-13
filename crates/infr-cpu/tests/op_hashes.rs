@@ -509,6 +509,7 @@ fn norm_cases() -> Vec<Case> {
         n_head: 4,
         head_dim: 32,
         eps: 1e-6,
+        act: Activation::Silu,
     }));
     v
 }
