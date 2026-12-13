@@ -259,8 +259,11 @@ pub struct Capabilities {
     /// instead of the `[vocab]` logits + host argmax/softmax scan). Backends without the kernel
     /// leave this false and the MTP driver keeps the host-logits `top1_softmax` path.
     pub argmax_prob: bool,
-    /// The backend executes [`crate::Op::GatedRmsNorm`] (fused per-head RMSNorm + SiLU gate
-    /// multiply — qwen35's DeltaNet z-gate, one dispatch instead of `QkNorm`→`GatedAct`'s two).
+    /// The backend executes [`crate::Op::GatedRmsNorm`] (fused per-head RMSNorm + `act` gate
+    /// multiply — the DeltaNet z-gate, Silu for qwen35 and Sigmoid for qwen4exp, one dispatch
+    /// instead of `QkNorm`→`GatedAct`'s two). Both gate variants ride this one capability:
+    /// they are the same kernel family differing only in the gate expression, so there is no
+    /// second probe to distinguish.
     /// False = the runner keeps emitting the split pair (identical math, one extra
     /// read-after-write barrier on backends that have one).
     pub gated_rmsnorm: bool,

@@ -410,7 +410,8 @@ impl Backend for MetalBackend {
             // draft loop keeps the host `top1_softmax` logits-download path on Metal. See the
             // Op::ArgmaxProb exec arm's Unsupported note.
             argmax_prob: false,
-            // One 32-lane per-head reduction with the SiLU gate folded into its store pass.
+            // One 32-lane per-head reduction with the gate folded into its store pass (SiLU
+            // and sigmoid builds — the capability covers both gate expressions).
             gated_rmsnorm: true,
             // Metal's KV kernels index rows directly by position — no ring mapping; the runner
             // keeps full-context KV allocations for SWA layers here.

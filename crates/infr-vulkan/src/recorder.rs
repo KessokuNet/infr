@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use ash::vk;
 
 use crate::precision::{self as om, Q8_OUTLIER, Q8_PLAIN, Q8_ROW, Q8_TWO_CODE};
+use infr_core::graph::Activation;
 use infr_core::precision::{Part, Precision, Rounds};
 use infr_core::{backend::Buffer, error::Result};
 
@@ -6801,12 +6802,16 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Fused per-head RMSNorm + SiLU gate multiply: `y[i] = rmsnorm(x)[i] * silu(z[i])`, one
+    /// Fused per-head RMSNorm + gated multiply: `y[i] = rmsnorm(x)[i] * act(z[i])`, one
     /// workgroup per (row, head) — `rmsnorm.comp`'s -DGATE build (`Op::GatedRmsNorm`, qwen35
-    /// DeltaNet z-gate). Same reduction as `rmsnorm`; `z` must be the SAME shape/layout as `x`
-    /// (`rows*dim` flat, indexed identically — see `Op::GatedRmsNorm`'s doc). Removes the
-    /// read-after-write barrier a separate `rmsnorm`→`silu_mul` pair would need (GatedAct reading
-    /// QkNorm's freshly-written output).
+    /// DeltaNet z-gate with [`Activation::Silu`], qwen4exp's with [`Activation::Sigmoid`], the
+    /// -DGATE_SIGMOID build). Same reduction as `rmsnorm`; `z` must be the SAME shape/layout as
+    /// `x` (`rows*dim` flat, indexed identically — see `Op::GatedRmsNorm`'s doc). Removes the
+    /// read-after-write barrier a separate `rmsnorm`→`silu_mul` pair would need (GatedAct
+    /// reading QkNorm's freshly-written output). `act` selects the build — each variant is its
+    /// own stem, SPIR-V blob and kernel-cache name, so the two gate expressions can never
+    /// share a compiled pipeline. [`Activation::Gelu`] has no build; the adapter refuses it
+    /// before dispatch.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_gate(
         &self,
@@ -6817,10 +6822,19 @@ impl<'a> Recorder<'a> {
         rows: usize,
         dim: usize,
         eps: f32,
+        act: Activation,
     ) {
-        let k = self
-            .be
-            .kernel_sg("rmsnorm_gate", crate::gemm::rmsnorm_gate_spv(), 4, 12, 32);
+        let (name, spv) = match act {
+            Activation::Silu => ("rmsnorm_gate", crate::gemm::rmsnorm_gate_spv()),
+            Activation::Sigmoid => (
+                "rmsnorm_gate_sigmoid",
+                crate::gemm::rmsnorm_gate_sigmoid_spv(),
+            ),
+            Activation::Gelu => {
+                panic!("rmsnorm_gate: a Gelu gate has no build (the adapter refuses it first)")
+            }
+        };
+        let k = self.be.kernel_sg(name, spv, 4, 12, 32);
         let mut push = [0u8; 12];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
@@ -15275,7 +15289,16 @@ mod tests {
             (
                 "rmsnorm_gate",
                 vec![f(N), f(W), f(N), f(N)],
-                Box::new(|r, b| r.rmsnorm_gate(b[0], b[1], b[2], b[3], ROWS, W, 1e-6)),
+                Box::new(|r, b| {
+                    r.rmsnorm_gate(b[0], b[1], b[2], b[3], ROWS, W, 1e-6, Activation::Silu)
+                }),
+            ),
+            (
+                "rmsnorm_gate_sigmoid",
+                vec![f(N), f(W), f(N), f(N)],
+                Box::new(|r, b| {
+                    r.rmsnorm_gate(b[0], b[1], b[2], b[3], ROWS, W, 1e-6, Activation::Sigmoid)
+                }),
             ),
             (
                 "rmsnorm_add",

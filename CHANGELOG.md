@@ -347,6 +347,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `ple_image_token_id`, `ple_layer_multipliers`, `ple_head_offsets`,
   `ple_head_vocab_sizes`) for the S0 `qwen4exp` parse. Code building
   `Config` field by field needs the new fields.
+- **`infr_core::Op::GatedRmsNorm` gains `pub act: infr_core::Activation`** —
+  the gated-DeltaNet output-gate activation (SiLU for qwen35/qwen35moe,
+  sigmoid for qwen4exp; the runner selects it from the arch, in both the
+  fused op and the split `QkNorm` + `GatedAct` form). Code building
+  `Op::GatedRmsNorm` field by field needs the new field.
+  `Activation::Gelu` on this op remains refused by every backend.
 
 ### Added
 
@@ -384,6 +390,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with "not yet implemented (S0 parse-only)" until the hyper-connection / PLE
   / block-sparse-indexer slices land, so `infr run` on such a file now fails
   at that stub instead of at the arch allowlist.
+- **Selectable gated-DeltaNet output gate.** The gate `Op::GatedRmsNorm`
+  applies after its per-head RMSNorm is no longer baked-in SiLU:
+  `act: Activation::Sigmoid` is qwen4exp's gate (llama.cpp's
+  `qwen4exp.cpp`, where qwen35's arm is SiLU), carried by the CPU backend
+  (`math::sigmoid_slice`, the same helpers `GatedAct` uses), a new Vulkan
+  build of `rmsnorm.comp` (`rmsnorm_gate_sigmoid`, `-DGATE -DGATE_SIGMOID`,
+  its own kernel/pipeline cache entry so the two gate expressions can
+  never share a compiled pipeline) and a Metal twin kernel
+  (`gated_rmsnorm_sigmoid_f32`). The recorder picks the build from
+  `act`; the split emit (`QkNorm` + `GatedAct(Sigmoid)`, e.g. under tensor
+  parallelism with `gated_rmsnorm` forced off) carries the same
+  activation. qwen35/qwen35moe stay SiLU bit-identical — the CPU
+  `GatedRmsNorm` op-hash golden is unchanged. No qwen4exp forward lands
+  with this: a qwen4exp model still refuses to load at the S0 stub above.
 - **`serve.parallel` / `INFR_SERVE_PARALLEL`: a config default for
   `infr serve`'s slot count.** The Vulkan `ParallelSeam` pool was sized only by
   `--parallel`, so a config file or environment could not turn it on, and

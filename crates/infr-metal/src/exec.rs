@@ -8,7 +8,7 @@ use infr_core::backend::{Bindings, Plan};
 use infr_core::config::MetalCfg;
 use infr_core::error::Error;
 use infr_core::exec::Provision;
-use infr_core::graph::{Op, TensorKind};
+use infr_core::graph::{Activation, Op, TensorKind};
 use infr_core::math;
 use infr_core::tensor::{DType, TensorId};
 use infr_core::Result;
@@ -305,6 +305,13 @@ mod tests {
         let src = include_str!("../shaders/elementwise_norms.metal");
         assert!(src.contains("kernel void gated_rmsnorm_f32"));
         assert!(src.contains("float silu = z / (1.0f + exp(-z))"));
+    }
+
+    #[test]
+    fn gated_rmsnorm_msl_fuses_sigmoid_on_store() {
+        let src = include_str!("../shaders/elementwise_norms.metal");
+        assert!(src.contains("kernel void gated_rmsnorm_sigmoid_f32"));
+        assert!(src.contains("float sigmoid = 1.0f / (1.0f + exp(-z))"));
     }
 
     /// Match a shader tripwire on TOKENS, not on exact source formatting — the same helper the
@@ -718,6 +725,7 @@ mod tests {
             n_head: 1,
             head_dim: HD as u32,
             eps: 1e-6,
+            act: Activation::Silu,
         });
 
         let q = g.input(TensorDesc::new(vec![1, 1, HD], DType::F32));
@@ -3078,13 +3086,28 @@ impl MetalBackend {
                 n_head,
                 head_dim,
                 eps,
+                act,
             } => {
+                // The gate activation selects the kernel: `gated_rmsnorm_f32` folds SiLU into
+                // its store pass, `gated_rmsnorm_sigmoid_f32` the sigmoid — same reduction,
+                // distinct pipelines, so a cached pipeline can never serve one gate form for
+                // the other.
+                let kernel = match act {
+                    Activation::Silu => "gated_rmsnorm_f32",
+                    Activation::Sigmoid => "gated_rmsnorm_sigmoid_f32",
+                    Activation::Gelu => {
+                        return Err(Error::Unsupported(format!(
+                            "metal Op::GatedRmsNorm: a Gelu gate has no kernel (the \
+                             gated-RMSNorm arms are SiLU and sigmoid); got {act:?}"
+                        )));
+                    }
+                };
                 let (rows, nh, hd) = (rows as usize, n_head as usize, head_dim as usize);
                 let bx = self.ensure_device(r, x)?;
                 let bw = self.weight_buf(weight, g, bindings)?;
                 let bg = self.ensure_device(r, gate)?;
                 let bd = self.dev_dst(r, dst, rows * nh * hd)?;
-                let pso = self.pipelines.get("gated_rmsnorm_f32")?;
+                let pso = self.pipelines.get(kernel)?;
                 let mut p = (rows as u32).to_ne_bytes().to_vec();
                 p.extend_from_slice(&(nh as u32).to_ne_bytes());
                 p.extend_from_slice(&(hd as u32).to_ne_bytes());

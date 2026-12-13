@@ -2753,6 +2753,8 @@ const ATTN_PV_REDUCE_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_pv_reduce.spv"));
 const RMSNORM_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
 const RMSNORM_GATE_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_gate.spv"));
+const RMSNORM_GATE_SIGMOID_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_gate_sigmoid.spv"));
 const DELTANET_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deltanet.spv"));
 const DELTANET_CHUNKED_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_chunked.spv"));
@@ -3323,6 +3325,15 @@ pub(crate) fn rmsnorm_wide_spv() -> &'static [u32] {
 pub(crate) fn rmsnorm_gate_spv() -> &'static [u32] {
     static RMSNORM_GATE_SPV: OnceLock<Vec<u32>> = OnceLock::new();
     RMSNORM_GATE_SPV.get_or_init(|| spv_words(RMSNORM_GATE_SPV_BYTES))
+}
+/// SPIR-V for the sigmoid-gate twin (`rmsnorm.comp`'s -DGATE -DGATE_SIGMOID build,
+/// `Op::GatedRmsNorm { act: Sigmoid }`) — qwen4exp's DeltaNet z-gate. A separate stem, SPIR-V
+/// blob and kernel-cache name from [`rmsnorm_gate_spv`], so a cached pipeline can never serve
+/// one gate expression for the other.
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn rmsnorm_gate_sigmoid_spv() -> &'static [u32] {
+    static RMSNORM_GATE_SIGMOID_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+    RMSNORM_GATE_SIGMOID_SPV.get_or_init(|| spv_words(RMSNORM_GATE_SIGMOID_SPV_BYTES))
 }
 /// SPIR-V for fused RMSNorm + in-place add (`rmsnorm.comp`'s -DADD build, `Op::RmsNormAdd`).
 #[cfg_attr(feature = "profile", infr_prof::instrument)]

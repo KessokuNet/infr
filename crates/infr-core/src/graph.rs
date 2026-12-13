@@ -57,7 +57,8 @@ pub enum Activation {
     Silu,
     /// GeGLU: `gelu_tanh(gate) * up` (Gemma).
     Gelu,
-    /// `sigmoid(gate) * up` (qwen35 output gate / silu-gated-RMSNorm uses Silu instead).
+    /// `sigmoid(gate) * up` (qwen35moe/qwen4exp shared-expert gate; qwen4exp's DeltaNet
+    /// output gate — qwen35's DeltaNet gate is [`Activation::Silu`] instead).
     Sigmoid,
 }
 
@@ -286,13 +287,13 @@ pub enum Op {
         /// per-head CopyStrided dispatch.
         x_stride: u32,
     },
-    /// Fused per-head RMSNorm + SiLU gate multiply: `QkNorm` immediately followed by an
-    /// `Op::GatedAct` (`Activation::Silu`) consuming QkNorm's own output (qwen35's DeltaNet
-    /// silu-gated RMSNorm — see docs/models/qwen35.md). One pass: for each of `rows * n_head` heads,
-    /// `dst[i] = (x[i] * rms_scale * weight[i]) * silu(gate[i])` where `rms_scale =
-    /// 1/sqrt(mean_head(x^2) + eps)` and `i` ranges over the head's `head_dim` elements. `gate` is
-    /// a same-shape `[rows, n_head*head_dim]` buffer, indexed by the SAME flat element position as
-    /// `x` (not a separate per-head layout). In place when `dst == x`.
+    /// Fused per-head RMSNorm + gated multiply: `QkNorm` immediately followed by an
+    /// `Op::GatedAct` (`act`) consuming QkNorm's own output (qwen35's DeltaNet silu-gated
+    /// RMSNorm, qwen4exp's sigmoid-gated one — see docs/models/qwen35.md). One pass: for each of
+    /// `rows * n_head` heads, `dst[i] = (x[i] * rms_scale * weight[i]) * act(gate[i])` where
+    /// `rms_scale = 1/sqrt(mean_head(x^2) + eps)` and `i` ranges over the head's `head_dim`
+    /// elements. `gate` is a same-shape `[rows, n_head*head_dim]` buffer, indexed by the SAME
+    /// flat element position as `x` (not a separate per-head layout). In place when `dst == x`.
     ///
     /// Exists because `GatedAct` reading `QkNorm`'s freshly-written output is a real
     /// read-after-write hazard (a pipeline barrier on GPU backends) — fusing the two into one
@@ -309,6 +310,10 @@ pub enum Op {
         n_head: u32,
         head_dim: u32,
         eps: f32,
+        /// The output-gate activation: [`Activation::Silu`] for qwen35/qwen35moe,
+        /// [`Activation::Sigmoid`] for qwen4exp (llama.cpp's `qwen4exp.cpp` gated-RMSNorm arm
+        /// vs `qwen35.cpp`'s). [`Activation::Gelu`] has no caller and every backend refuses it.
+        act: Activation,
     },
     /// RoPE over the first `rope_dim` of each head; dims past `rope_dim` pass through unrotated.
     /// `positions` is an i32 tensor of length `rows`. `freq_factors`, if present, divides per-pair
@@ -2398,6 +2403,7 @@ mod tests {
                 n_head: _,
                 head_dim: _,
                 eps: _,
+                act: _,
             } => vec![x, weight, gate, dst],
             Op::Rope {
                 x,
@@ -2869,6 +2875,7 @@ mod tests {
                 n_head: 0,
                 head_dim: 0,
                 eps: 0.0,
+                act: Activation::Silu,
             },
             Op::Rope {
                 x: t(),

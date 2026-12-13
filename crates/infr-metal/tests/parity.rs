@@ -2518,6 +2518,7 @@ fn gated_rmsnorm_in_place_parity() {
         n_head: nh as u32,
         head_dim: hd as u32,
         eps: 1e-6,
+        act: infr_core::graph::Activation::Silu,
     });
     let bound = vec![
         (x, f32_bytes(&rand_f32(n, 107))),

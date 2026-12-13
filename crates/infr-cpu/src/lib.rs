@@ -2011,10 +2011,12 @@ impl CpuBackend {
                     }
                     rc.set(&mut vals, dst.0 as usize, out);
                 }
-                // Fused per-head RMSNorm + SiLU gate multiply (qwen35 DeltaNet z-gate). Reduction
-                // structure is IDENTICAL to the `QkNorm` arm above (bit-stable normalization); the
-                // gate multiply is the extra elementwise step `GatedAct(Silu)` would otherwise do
-                // as a second op.
+                // Fused per-head RMSNorm + gated multiply (the DeltaNet z-gate: SiLU for qwen35,
+                // sigmoid for qwen4exp). Reduction structure is IDENTICAL to the `QkNorm` arm
+                // above (bit-stable normalization); the gate multiply is the extra elementwise
+                // step `GatedAct(act)` would otherwise do as a second op. The gate activation
+                // runs through the same `math::` slice helpers `GatedAct` uses, so each variant
+                // matches its split form exactly.
                 Op::GatedRmsNorm {
                     x,
                     weight: w,
@@ -2024,24 +2026,34 @@ impl CpuBackend {
                     n_head,
                     head_dim,
                     eps,
+                    act,
                 } => {
+                    assert!(
+                        !matches!(act, Activation::Gelu),
+                        "cpu Op::GatedRmsNorm: Gelu gate has no caller (the gated-RMSNorm arms \
+                         are SiLU and sigmoid); got {act:?}"
+                    );
                     let (rows, nh, hd) = (rows as usize, n_head as usize, head_dim as usize);
                     let xs = &vals[x.0 as usize];
                     let zs = &vals[gate.0 as usize];
                     let ws = weight(w);
                     let mut out = rc.zeroed(rows * nh * hd);
-                    let mut silu = vec![0f32; hd];
+                    let mut gated = vec![0f32; hd];
                     for r in 0..rows {
                         for h in 0..nh {
                             let b = (r * nh + h) * hd;
                             let ss: f32 =
                                 (0..hd).map(|i| xs[b + i] * xs[b + i]).sum::<f32>() / hd as f32;
                             let s = 1.0 / (ss + eps).sqrt();
-                            silu.copy_from_slice(&zs[b..b + hd]);
-                            math::silu_slice(&mut silu);
+                            gated.copy_from_slice(&zs[b..b + hd]);
+                            match act {
+                                Activation::Silu => math::silu_slice(&mut gated),
+                                Activation::Sigmoid => math::sigmoid_slice(&mut gated),
+                                Activation::Gelu => unreachable!("refused above"),
+                            }
                             for i in 0..hd {
                                 let normed = xs[b + i] * s * ws[i];
-                                out[b + i] = normed * silu[i];
+                                out[b + i] = normed * gated[i];
                             }
                         }
                     }
@@ -5842,6 +5854,90 @@ mod tests {
             buf[start + 4 * i..start + 4 * (i + 1)].copy_from_slice(&v.to_le_bytes());
         }
         assert_eq!(bytes_to_f32(&buf[start..end], DType::I32), [7.0, -1.0, 3.0]);
+    }
+
+    /// `Op::GatedRmsNorm` honours its `act`: the SiLU and sigmoid gates both match an f64
+    /// reference of `rmsnorm(x, w) * act(z)` (cut per head) to about 1e-6 — the f32
+    /// reduction's and the slice helpers' roundings, nothing more. (The SiLU arm's
+    /// bit-identity against the pre-`act` kernel is pinned separately by
+    /// `tests/op_hashes.rs`'s `GatedRmsNorm` golden, unchanged by this field.)
+    #[test]
+    fn gated_rmsnorm_honours_its_activation_against_an_f64_reference() {
+        let (rows, nh, hd, eps) = (2usize, 3usize, 16usize, 1e-6f32);
+        let n = rows * nh * hd;
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin() * 1.7).collect();
+        let z: Vec<f32> = (0..n).map(|i| (i as f32 * 0.91).cos() * 2.3).collect();
+        let w: Vec<f32> = (0..hd).map(|i| 1.0 + i as f32 * 0.03).collect();
+        let be = CpuBackend::new();
+        let upload = |v: &[f32], usage| {
+            let b = be.alloc(v.len() * 4, usage).unwrap();
+            be.upload(b.as_ref(), bytemuck::cast_slice(v)).unwrap();
+            b
+        };
+        for act in [Activation::Silu, Activation::Sigmoid] {
+            // f64 reference: per-head rmsnorm, then the elementwise gate.
+            let mut want = vec![0f32; n];
+            for r in 0..rows {
+                for h in 0..nh {
+                    let b = (r * nh + h) * hd;
+                    let ss: f64 = (0..hd)
+                        .map(|i| f64::from(x[b + i]) * f64::from(x[b + i]))
+                        .sum::<f64>()
+                        / hd as f64;
+                    let s = 1.0 / (ss + f64::from(eps)).sqrt();
+                    for i in 0..hd {
+                        let zv = f64::from(z[b + i]);
+                        let gate = match act {
+                            Activation::Silu => zv / (1.0 + (-zv).exp()),
+                            Activation::Sigmoid => 1.0 / (1.0 + (-zv).exp()),
+                            Activation::Gelu => unreachable!("not exercised"),
+                        };
+                        want[b + i] = (f64::from(x[b + i]) * s * f64::from(w[i]) * gate) as f32;
+                    }
+                }
+            }
+            let mut g = Graph::new();
+            let xi = g.input(TensorDesc::new(vec![rows, nh * hd], DType::F32));
+            let zi = g.input(TensorDesc::new(vec![rows, nh * hd], DType::F32));
+            let wi = g.weight(TensorDesc::new(vec![hd], DType::F32));
+            let yi = g.output(TensorDesc::new(vec![rows, nh * hd], DType::F32));
+            g.push(Op::GatedRmsNorm {
+                x: xi,
+                weight: wi,
+                gate: zi,
+                dst: yi,
+                rows: rows as u32,
+                n_head: nh as u32,
+                head_dim: hd as u32,
+                eps,
+                act,
+            });
+            let (xb, zb, wb) = (
+                upload(&x, BufferUsage::Activations),
+                upload(&z, BufferUsage::Activations),
+                upload(&w, BufferUsage::Weights),
+            );
+            let yb = be.alloc(n * 4, BufferUsage::Activations).unwrap();
+            let mut bind = Bindings::new();
+            bind.bind(xi, xb.as_ref());
+            bind.bind(zi, zb.as_ref());
+            bind.bind(wi, wb.as_ref());
+            bind.bind(yi, yb.as_ref());
+            let plan = be.compile(&g).unwrap();
+            be.execute(plan.as_ref(), &bind).unwrap();
+            let mut got = vec![0f32; n];
+            be.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
+                .unwrap();
+            let err = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                err < 1e-6,
+                "{act:?}: max abs error {err:e} against the f64 reference"
+            );
+        }
     }
 
     /// `Op::AttnTemp` against an f64 reference of `llm_graph_input_attn_temp`'s factor, out of
