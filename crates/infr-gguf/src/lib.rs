@@ -816,7 +816,30 @@ impl Gguf {
     /// total must equal `split.count`, every shard's zero-based `split.no` must equal the position
     /// its own filename claims, every shard must agree on `split.count`, and the assembled tensor
     /// index must be exactly `split.tensors.count` entries with no name appearing twice. A missing
-    /// shard fails naming the file.
+    /// shard fails naming the file when the set is loaded as a set.
+    ///
+    /// One exception, regardless of filename shape: a lone file that proves itself complete may
+    /// load alone. That covers a merged or repacked file declaring `split.count > 1` under a
+    /// non-shard name, and a correctly named shard 1 whose sibling shards are not (yet) on disk.
+    /// The proof is that the file itself is complete — `split.no` is present and `0`, and its
+    /// tensors tile its data region exactly (in offset order each tensor starts where the previous
+    /// ended, padded to `general.alignment` as GGUF layout requires, the first at `0`, the last
+    /// ending at the end of the file, allowing only its final alignment padding) — because then no
+    /// byte of the data region is unaccounted for and no tensor byte can be missing from this
+    /// file. When every sibling of a named shard 1 IS present the full set loads exactly as
+    /// above — the preference is unchanged; the lone-file path is only the fallthrough when a
+    /// sibling is missing. A lone file accepted this way is assembled like an ordinary single
+    /// file, its stale `split.*` values ignored, and a `tracing::warn!` to stderr names the file,
+    /// its declared `split.count` (including a `split.tensors.count` that disagrees with the
+    /// tensors held), and any missing sibling shard names. The limit of that proof is stated
+    /// plainly: a genuine shard 1 renamed, or a shard 1 whose partner was never downloaded, also
+    /// tiles its own file and carries `split.no = 0`, so it too is accepted under this rule — its
+    /// missing required tensors then fail LATER, at weight binding, naming the missing tensor,
+    /// never with silently wrong weights, so that later failure replaces the refusal here with an
+    /// equally loud one. A lone file that fails the proof is refused naming the file (and, for a
+    /// named shard 1, the missing siblings), because the rest of its set cannot be found; a lone
+    /// LATER shard with siblings missing is refused outright, pointing at shard 1, because it
+    /// carries no model metadata to root the set at and no proof can stand in for shard 1's keys.
     ///
     /// # Hugging Face directories
     /// A DIRECTORY is read as a Hugging Face model checkout instead: `config.json`, the tokenizer
@@ -833,7 +856,106 @@ impl Gguf {
             // `gguf-split` writes `split.count` only when it actually splits, and a count of one
             // names this file and nothing else — so anything below two is the ordinary single-file
             // path, byte for byte what it was before shard sets existed.
-            Some(count) if count > 1 => Self::open_split(first, count),
+            Some(count) if count > 1 => {
+                let fname = first.path.file_name().and_then(|s| s.to_str());
+                let shard = fname.and_then(parse_shard);
+                // The one fallthrough to the lone-file rule: a correctly named shard 1 (its
+                // filename total agrees with `split.count`, its `split.no` is the `0` its name
+                // claims) with at least one sibling absent from disk. Every other disagreement
+                // — total, index range, `split.no` — stays with `open_split`, which diagnoses it
+                // exactly as before; `split.count` here was read from this file's metadata, so
+                // the `shard_set` enumeration below is bounded by the filename's own total.
+                let mut lone_missing: Vec<String> = Vec::new();
+                if let (Some(fname), Some(shard)) = (fname, shard.as_ref()) {
+                    if u64::from(shard.total) == count
+                        && (1..=count).contains(&u64::from(shard.index))
+                    {
+                        let missing = Self::missing_shard_names(&first, fname);
+                        if shard.index > 1 && !missing.is_empty() {
+                            // A lone later shard carries none of the model's metadata, so there is
+                            // nothing to root the set at — and the tiling proof cannot stand in for
+                            // shard 1's keys (it would also need `split.no = 0`, which a later shard
+                            // by definition is not). Point at shard 1 instead.
+                            return Err(Error::Loader(format!(
+                            "GGUF: {} is shard {} of {} but sibling shard(s) {} are missing, and \
+                             a lone later shard cannot be loaded on its own — it carries none of \
+                             the model's metadata, so the set cannot be rooted at shard 1 — point \
+                             `infr` at shard 1 ({}) instead",
+                            first.path.display(),
+                            shard.index,
+                            shard.total,
+                            missing.join(", "),
+                            shard_set(fname)[0]
+                        )));
+                        }
+                        if shard.index == 1
+                            && first.metadata.u64(KEY_SPLIT_NO) == Some(0)
+                            && !missing.is_empty()
+                        {
+                            lone_missing = missing;
+                        }
+                    }
+                }
+                if shard.is_some() && lone_missing.is_empty() {
+                    // A shard-named file with its full set present — or with a name/metadata
+                    // disagreement for `open_split` to diagnose — keeps the shard-set path
+                    // exactly as before: the full set is preferred whenever it is on disk.
+                    Self::open_split(first, count)
+                } else if Self::proves_complete_single_file(&first) {
+                    // A lone file proving itself complete (see `open`'s "Shard sets" section):
+                    // a merged/repacked single file, or a named shard 1 whose siblings are
+                    // missing. Its declared split is ignored and it is assembled like an
+                    // ordinary single file. The warning goes through `tracing` to stderr —
+                    // stdout is program output — and is emitted only after assembly succeeds,
+                    // so a file `assemble` still refuses (duplicate tensor names) is never
+                    // announced as accepted.
+                    let mismatch = first
+                        .metadata
+                        .u64(KEY_SPLIT_TENSORS_COUNT)
+                        .filter(|declared| *declared != first.tensors.len() as u64)
+                        .map(|declared| {
+                            format!(
+                                " ({KEY_SPLIT_TENSORS_COUNT} = {declared} but the file holds {} tensors)",
+                                first.tensors.len()
+                            )
+                        })
+                        .unwrap_or_default();
+                    let missing_note = if lone_missing.is_empty() {
+                        "is not shard-named, and ".to_string()
+                    } else {
+                        format!(
+                            "sibling shard(s) {} are missing, and ",
+                            lone_missing.join(", ")
+                        )
+                    };
+                    let name = first.path.display().to_string();
+                    let gguf = Self::assemble(vec![first], None)?;
+                    tracing::warn!(
+                        "GGUF: {name} declares {KEY_SPLIT_COUNT} = {count}{mismatch}, \
+                         {missing_note}its tensors tile its data region exactly, so it is \
+                         accepted as one complete file on its own"
+                    );
+                    Ok(gguf)
+                } else if !lone_missing.is_empty() {
+                    Err(Error::Loader(format!(
+                        "GGUF: {} declares {KEY_SPLIT_COUNT} = {count} but sibling shard(s) {} \
+                         are missing, and this file is not provably one complete file — that \
+                         needs {KEY_SPLIT_NO} = 0 and tensors tiling the data region exactly to \
+                         the end of the file — so the model is incomplete and cannot be loaded",
+                        first.path.display(),
+                        lone_missing.join(", ")
+                    )))
+                } else {
+                    Err(Error::Loader(format!(
+                        "GGUF: {} declares {KEY_SPLIT_COUNT} = {count}, but its name is not a \
+                         `gguf-split` shard name (`<base>-NNNNN-of-MMMMM.gguf`) and it is not \
+                         provably one complete file — that needs {KEY_SPLIT_NO} = 0 and tensors \
+                         tiling the data region exactly to the end of the file — so the rest of \
+                         the set cannot be found",
+                        first.path.display()
+                    )))
+                }
+            }
             _ => Self::assemble(vec![first], None),
         }
     }
@@ -972,6 +1094,97 @@ impl Gguf {
             )));
         }
         Ok(())
+    }
+
+    /// The sibling shard filenames of `fname` (from [`shard_set`], bounded by the filename's
+    /// five-digit total) that are not present beside `parts`: checked with a plain `exists`
+    /// on the local filesystem, so a shard vanishing between this check and [`Self::open_split`]
+    /// still fails there with the existing missing-shard error rather than loading alone.
+    /// The reverse race (a sibling appearing after the check) loads this file alone; its
+    /// missing tensors then fail loudly at weight binding, as the lone-file rule states.
+    fn missing_shard_names(parts: &ShardParts, fname: &str) -> Vec<String> {
+        let dir = parts.path.parent().unwrap_or(Path::new("."));
+        shard_set(fname)
+            .into_iter()
+            .filter(|name| !dir.join(name).exists())
+            .collect()
+    }
+
+    /// Whether a parsed file proves itself one complete file, so it may load alone despite
+    /// declaring `split.count > 1` — a merged or repacked model under a non-shard name, or a
+    /// named shard 1 whose siblings are missing: `split.no` is present and `0`, and the tensors
+    /// tile the data region exactly.
+    ///
+    /// "Tile" is GGUF's own layout rule, the one [`check_tensor_layout`] enforces: in offset
+    /// order each tensor starts where the previous ended PADDED to `general.alignment`, the
+    /// first at `0` — a raw byte count that ignores that padding would refuse ordinary files
+    /// whose tensor sizes are not alignment multiples. Stored sizes are the ones that occupy
+    /// the file, which for `I2S` is [`i2s_stored_nbytes`], not `TensorInfo::nbytes` (the
+    /// readable size, codes plus the 4-byte scale); every other dtype's stored size is
+    /// [`checked_tensor_nbytes`]'s, cross-checked against the parsed `nbytes`. The last tensor
+    /// must end at the end of the data region, allowing only its final alignment padding to be
+    /// present in full or absent — any other trailing byte is an unaccounted gap, as is any
+    /// gap or overlap between tensors. Duplicate names need no check here: [`Self::assemble`]
+    /// refuses them on either path.
+    fn proves_complete_single_file(parts: &ShardParts) -> bool {
+        if parts.metadata.u64(KEY_SPLIT_NO) != Some(0) || parts.tensors.is_empty() {
+            return false;
+        }
+        // `map_and_parse` already validated this value; the proof stands alone, so nonsense is
+        // refused rather than trusted here too.
+        let alignment = parts
+            .metadata
+            .u64("general.alignment")
+            .unwrap_or(DEFAULT_ALIGNMENT as u64);
+        if alignment == 0 || !alignment.is_power_of_two() || alignment > MAX_ALIGNMENT as u64 {
+            return false;
+        }
+        let Some(region_len) =
+            (parts.mmap.len() as u64).checked_sub(parts.data_region_start as u64)
+        else {
+            return false;
+        };
+        let mut by_offset: Vec<&TensorInfo> = parts.tensors.iter().collect();
+        by_offset.sort_by_key(|t| t.offset);
+        let mut expected: u64 = 0;
+        let mut last_end: u64 = 0;
+        for t in by_offset {
+            if t.offset != expected {
+                return false;
+            }
+            let Some(numel) = t
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            else {
+                return false;
+            };
+            let stored = if t.dtype == DType::I2S {
+                i2s_stored_nbytes(numel)
+            } else {
+                checked_tensor_nbytes(t.dtype, numel)
+            };
+            let Some(stored) = stored.map(|n| n as u64) else {
+                return false;
+            };
+            if t.dtype != DType::I2S && stored != t.nbytes as u64 {
+                return false;
+            }
+            let Some(end) = t.offset.checked_add(stored) else {
+                return false;
+            };
+            if end > region_len {
+                return false;
+            }
+            last_end = end;
+            let Some(next) = end.checked_next_multiple_of(alignment) else {
+                return false;
+            };
+            expected = next;
+        }
+        // `expected` is now the last tensor's end padded to the alignment: the region must end
+        // exactly at the last tensor, or exactly at that padding — nothing beyond it.
+        region_len == last_end || region_len == expected
     }
 
     /// Place mapped shards end to end into one model: shard 1's metadata, every shard's tensors in
@@ -3000,14 +3213,25 @@ mod tests {
     }
 
     /// A shard named by `split.count` that is not on disk must fail naming the file, not silently
-    /// load a model missing a third of its weights.
+    /// load a model missing a third of its weights — unless shard 1 on its own proves complete
+    /// (see `a_shard_one_without_its_partner_opens_when_it_tiles_complete`), in which case it
+    /// loads alone and its missing tensors fail loudly at weight binding instead. The fixture
+    /// here appends a trailing gap to shard 1 so it cannot prove complete, keeping this refusal.
     #[test]
     fn a_missing_shard_errors_by_name() {
         let (_dir, paths) = two_shard_fixture();
         std::fs::remove_file(&paths[1]).expect("remove shard 2");
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths[0])
+            .expect("open shard 1 to append");
+        (&f).write_all(&[0u8; 32]).expect("append gap");
+        drop(f);
         let msg = open_err(&paths[0]);
         assert!(
-            msg.contains("m-Q4_K_M-00002-of-00002.gguf") && msg.contains("shard 2 of 2"),
+            msg.contains("m-Q4_K_M-00002-of-00002.gguf")
+                && msg.contains(KEY_SPLIT_COUNT)
+                && msg.contains("missing"),
             "{msg}"
         );
     }
@@ -3062,15 +3286,316 @@ mod tests {
         );
     }
 
-    /// `split.count` on a file that is not named as a shard leaves the rest of the set unnameable.
+    /// `split.count` on a file that is not named as a shard and does not prove itself one
+    /// complete file leaves the rest of the set unnameable, so it is refused by name. (A
+    /// non-shard-named file whose tensors DO tile its data region with `split.no = 0` opens
+    /// as one file instead — see `a_merged_single_file_with_a_stale_split_count_opens_as_one_file`.
+    /// This fixture carries a trailing gap past its last tensor's final padding, so it does
+    /// not tile.)
     #[test]
     fn a_split_file_without_a_shard_name_errors() {
         let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
         let p = dir.path().join("renamed.gguf");
-        std::fs::write(&p, build_split_shard(0, 2, 3, &[("a", &[1.0])])).expect("write");
+        let mut bytes = build_split_shard(0, 2, 3, &[("a", &[1.0])]);
+        bytes.extend_from_slice(&[0u8; 32]);
+        std::fs::write(&p, bytes).expect("write");
         let msg = open_err(&p);
         assert!(
-            msg.contains("renamed.gguf") && msg.contains("gguf-split"),
+            msg.contains("renamed.gguf")
+                && msg.contains("gguf-split")
+                && msg.contains(KEY_SPLIT_COUNT)
+                && msg.contains("cannot be found"),
+            "{msg}"
+        );
+    }
+
+    /// A merged single file carrying stale split metadata — `split.count = 2`, `split.no = 0`,
+    /// a non-shard filename — whose tensors tile its data region exactly opens as one file,
+    /// tensors and bytes intact, mapped as a single shard.
+    #[test]
+    fn a_merged_single_file_with_a_stale_split_count_opens_as_one_file() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("merged.gguf");
+        std::fs::write(
+            &p,
+            build_split_shard(
+                0,
+                2,
+                2,
+                &[
+                    ("a", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+                    ("b", &[9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]),
+                ],
+            ),
+        )
+        .expect("write");
+        let gguf = Gguf::open(&p).expect("a provably complete merged file opens as one file");
+        let names: Vec<&str> = gguf.tensors().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        assert_eq!(
+            f32s(gguf.tensor_bytes("b").expect("b")),
+            vec![9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+        );
+        assert_eq!(gguf.shard_handles().len(), 1);
+    }
+
+    /// A stale `split.tensors.count` that disagrees with the tensors actually held does not by
+    /// itself refuse a merged file that otherwise proves itself complete.
+    #[test]
+    fn a_merged_single_file_with_a_stale_tensor_total_still_opens() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("merged-stale-total.gguf");
+        std::fs::write(
+            &p,
+            build_split_shard(
+                0,
+                2,
+                99,
+                &[
+                    ("a", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+                    ("b", &[9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]),
+                ],
+            ),
+        )
+        .expect("write");
+        let gguf = Gguf::open(&p).expect("a tensor-total mismatch alone must not refuse it");
+        assert_eq!(gguf.tensors().len(), 2);
+    }
+
+    /// A merged file whose tensors are NOT alignment multiples still tiles: `a` is 4 bytes
+    /// at offset 0 and `b` starts at its padded end, 32, so a raw byte-count tiling (next
+    /// tensor where the previous raw end stops) would refuse it, and the old code refused
+    /// every non-shard-named split file outright.
+    #[test]
+    fn a_merged_file_with_padded_tensor_offsets_opens_as_one_file() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("merged-padded.gguf");
+        std::fs::write(
+            &p,
+            build_split_shard(0, 2, 2, &[("a", &[1.0]), ("b", &[2.0, 3.0, 4.0])]),
+        )
+        .expect("write");
+        let gguf = Gguf::open(&p).expect("padded tiling proves the merged file complete");
+        assert_eq!(gguf.tensors().len(), 2);
+        assert_eq!(f32s(gguf.tensor_bytes("a").expect("a")), vec![1.0]);
+        assert_eq!(
+            f32s(gguf.tensor_bytes("b").expect("b")),
+            vec![2.0, 3.0, 4.0]
+        );
+    }
+
+    /// The same merged file truncated to its last tensor's RAW end — `b`'s 12 bytes end at
+    /// offset 44, dropping the builder's 20 bytes of final padding — still proves complete:
+    /// the data region ends exactly at the last tensor, with no final padding present.
+    #[test]
+    fn a_merged_file_ending_at_its_last_tensors_raw_end_opens_as_one_file() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("merged-raw-end.gguf");
+        let mut bytes = build_split_shard(0, 2, 2, &[("a", &[1.0]), ("b", &[2.0, 3.0, 4.0])]);
+        bytes.truncate(bytes.len() - 20);
+        std::fs::write(&p, bytes).expect("write");
+        let gguf = Gguf::open(&p).expect("ending at the raw end proves the merged file complete");
+        assert_eq!(gguf.tensors().len(), 2);
+        assert_eq!(
+            f32s(gguf.tensor_bytes("b").expect("b")),
+            vec![2.0, 3.0, 4.0]
+        );
+    }
+
+    /// A merged file whose first tensor is i2_s proves complete by its STORED size
+    /// (`numel/4 + 32` = 64 bytes here), not its readable size (`numel/4 + 4` = 36): at
+    /// alignment 4 the next tensor sits at 64, where the readable size would put it at 36
+    /// and refuse the file.
+    #[test]
+    fn a_merged_single_file_with_an_i2_s_tensor_opens_as_one_file() {
+        let numel = dequant::I2S_GROUP_ELEMS as u64;
+        let stored = numel / 4 + 32;
+        let mut b: Vec<u8> = Vec::new();
+        push_u32(&mut b, GGUF_MAGIC);
+        push_u32(&mut b, 3); // version
+        push_u64(&mut b, 2); // tensor_count
+        push_u64(&mut b, 5); // kv_count: architecture, alignment, and the three split.* keys
+        push_gguf_str(&mut b, "general.architecture");
+        push_u32(&mut b, 8); // STRING
+        push_gguf_str(&mut b, "shardtest");
+        push_gguf_str(&mut b, "general.alignment");
+        push_u32(&mut b, 4); // UINT32
+        push_u32(&mut b, 4);
+        push_gguf_str(&mut b, KEY_SPLIT_NO);
+        push_u32(&mut b, 2); // UINT16
+        b.extend_from_slice(&0u16.to_le_bytes());
+        push_gguf_str(&mut b, KEY_SPLIT_COUNT);
+        push_u32(&mut b, 2); // UINT16
+        b.extend_from_slice(&2u16.to_le_bytes());
+        push_gguf_str(&mut b, KEY_SPLIT_TENSORS_COUNT);
+        push_u32(&mut b, 5); // INT32
+        push_u32(&mut b, 2);
+        push_gguf_str(&mut b, "q");
+        push_u32(&mut b, 1); // n_dims
+        push_u64(&mut b, numel);
+        push_u32(&mut b, GGML_I2_S);
+        push_u64(&mut b, 0);
+        push_gguf_str(&mut b, "n");
+        push_u32(&mut b, 1); // n_dims
+        push_u64(&mut b, 4);
+        push_u32(&mut b, GGML_F32);
+        push_u64(&mut b, stored);
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+        // `n` is 4 F32s ending exactly at the stored end plus 16: no final padding needed.
+        b.resize(b.len() + stored as usize + 16, 0);
+
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("merged-i2s.gguf");
+        std::fs::write(&p, b).expect("write");
+        let gguf = Gguf::open(&p).expect("an i2_s merged file tiles by its stored size");
+        assert_eq!(gguf.tensors().len(), 2);
+        let q = gguf.tensors().iter().find(|t| t.name == "q").unwrap();
+        assert_eq!(q.dtype, DType::I2S);
+        assert_eq!(
+            gguf.tensor_bytes("q").expect("q").len(),
+            numel as usize / 4 + 4,
+            "the readable i2_s bytes end after the scale, even though the tensor stores more"
+        );
+        assert_eq!(gguf.tensor_bytes("n").expect("n").len(), 16);
+    }
+
+    /// A non-shard-named split file holding NO tensors at all cannot prove itself complete
+    /// (an empty tensor list would tile an empty region vacuously), so it is refused.
+    #[test]
+    fn a_non_shard_split_file_with_no_tensors_is_refused() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("merged-empty.gguf");
+        std::fs::write(&p, build_split_shard(0, 2, 0, &[])).expect("write");
+        let msg = open_err(&p);
+        assert!(
+            msg.contains("merged-empty.gguf")
+                && msg.contains(KEY_SPLIT_COUNT)
+                && msg.contains("cannot be found"),
+            "{msg}"
+        );
+    }
+
+    /// A gap in the tiling — bytes past the last tensor's final padding that no tensor
+    /// accounts for — means the file does not prove itself complete, so a non-shard-named
+    /// `split.count > 1` file is refused naming the file. (An offset gap between tensors is
+    /// already refused earlier, by `check_tensor_layout` in `map_and_parse`.)
+    #[test]
+    fn a_non_shard_split_file_with_a_gap_after_its_tensors_is_refused() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("merged-with-gap.gguf");
+        let mut bytes = build_split_shard(
+            0,
+            2,
+            2,
+            &[
+                ("a", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+                ("b", &[9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]),
+            ],
+        );
+        bytes.extend_from_slice(&[0u8; 32]);
+        std::fs::write(&p, bytes).expect("write");
+        let msg = open_err(&p);
+        assert!(
+            msg.contains("merged-with-gap.gguf")
+                && msg.contains(KEY_SPLIT_COUNT)
+                && msg.contains("tiling")
+                && msg.contains("cannot be found"),
+            "{msg}"
+        );
+    }
+
+    /// `split.no = 1` on a non-shard-named file is refused even when its tensors tile: a
+    /// merged set starts at shard 0, so this file claims to be a later shard whose earlier
+    /// siblings cannot be found.
+    #[test]
+    fn a_non_shard_split_file_numbered_as_a_later_shard_is_refused_even_when_it_tiles() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("later-shard-renamed.gguf");
+        std::fs::write(
+            &p,
+            build_split_shard(
+                1,
+                2,
+                2,
+                &[
+                    ("a", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+                    ("b", &[9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]),
+                ],
+            ),
+        )
+        .expect("write");
+        let msg = open_err(&p);
+        assert!(
+            msg.contains("later-shard-renamed.gguf")
+                && msg.contains(KEY_SPLIT_COUNT)
+                && msg.contains(KEY_SPLIT_NO)
+                && msg.contains("cannot be found"),
+            "{msg}"
+        );
+    }
+
+    /// A correctly named shard 1 whose partner shard was never downloaded opens alone when its
+    /// own tensors tile its file exactly (declared `split.tensors.count` is one more than held:
+    /// the partner's tensor is the missing one, to fail loudly at weight binding, not here).
+    #[test]
+    fn a_shard_one_without_its_partner_opens_when_it_tiles_complete() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("m-Q4_K_M-00001-of-00002.gguf");
+        std::fs::write(
+            &p,
+            build_split_shard(0, 2, 3, &[("a", &[1.0, 2.0, 3.0, 4.0]), ("b", &[5.0, 6.0])]),
+        )
+        .expect("write");
+        // Deliberately no `-00002-of-00002.gguf` beside it.
+        let gguf = Gguf::open(&p).expect("a tiling shard 1 loads alone when its partner is absent");
+        assert_eq!(
+            gguf.metadata().str("general.architecture"),
+            Some("shardtest")
+        );
+        assert_eq!(gguf.tensors().len(), 2);
+        assert_eq!(
+            f32s(gguf.tensor_bytes("a").expect("a")),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(f32s(gguf.tensor_bytes("b").expect("b")), vec![5.0, 6.0]);
+        assert_eq!(gguf.shard_handles().len(), 1);
+    }
+
+    /// A lone later shard with siblings missing is refused outright, pointing at shard 1: it
+    /// carries no model metadata, so the set cannot be rooted at it however its tensors lie.
+    #[test]
+    fn a_later_shard_without_its_siblings_is_refused() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("m-Q4_K_M-00002-of-00002.gguf");
+        std::fs::write(&p, build_split_shard(1, 2, 3, &[("c", &[7.0, 8.0, 9.0])])).expect("write");
+        let msg = open_err(&p);
+        assert!(
+            msg.contains("m-Q4_K_M-00002-of-00002.gguf")
+                && msg.contains("m-Q4_K_M-00001-of-00002.gguf")
+                && msg.contains("shard 1")
+                && msg.contains("missing"),
+            "{msg}"
+        );
+    }
+
+    /// A named shard 1 that does NOT tile and whose partner is absent is refused naming the
+    /// missing shard file: it cannot prove itself complete, so loading it alone would silently
+    /// drop the partner's tensors.
+    #[test]
+    fn a_shard_one_that_does_not_tile_and_lacks_its_partner_is_refused_naming_the_missing_shard() {
+        let dir = infr_plat::test_support::retry_denied(tempfile::tempdir).expect("tempdir");
+        let p = dir.path().join("m-Q4_K_M-00001-of-00002.gguf");
+        let mut bytes =
+            build_split_shard(0, 2, 3, &[("a", &[1.0, 2.0, 3.0, 4.0]), ("b", &[5.0, 6.0])]);
+        bytes.extend_from_slice(&[0u8; 32]);
+        std::fs::write(&p, bytes).expect("write");
+        let msg = open_err(&p);
+        assert!(
+            msg.contains("m-Q4_K_M-00002-of-00002.gguf")
+                && msg.contains(KEY_SPLIT_COUNT)
+                && msg.contains("missing"),
             "{msg}"
         );
     }
