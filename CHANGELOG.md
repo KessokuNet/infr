@@ -245,6 +245,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A lone GGUF that proves itself complete may load alone despite `split.count > 1`.**
+  Two files were refused for what one rule now covers: a merged or repacked single file
+  carrying stale `split.count` under a non-shard name (refused with "rename the shards",
+  which cannot fix a merged file), and a correctly named shard 1 whose sibling shards are
+  not on disk (refused as a missing shard, however complete the file in hand is). Either
+  now loads as a single file — with a `tracing::warn!` on stderr naming the file, its
+  declared counts, and any missing siblings — only when the file proves itself complete:
+  `split.no` is present and `0`, and its tensors tile its data region exactly to the end
+  of the file. Its missing required tensors then fail loudly at weight binding, never
+  with silently wrong weights. A named shard 1 with every sibling present still loads the
+  full set exactly as before; a lone file that fails the proof is still refused naming
+  the file (and the missing shards), and a lone later shard is refused pointing at
+  shard 1.
 - **`tokenizer.ggml.pre = "seed-coder"` gets its own split.** Seed-Coder 8B and
   Zeta 2/2.1 GGUFs fell through to the GPT-2 regex, which grouped digits in
   threes and split a leading `_` from its word, so identifiers and numbers
