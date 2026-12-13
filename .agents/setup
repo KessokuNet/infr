@@ -1,44 +1,84 @@
 #!/bin/sh
 # Cloud Runner setup for infr (.agents/setup runs once when a runner starts,
 # after prepare, and Delta caches the result per repository for a day).
-# This is the slow, machine-level half: install Flox if absent, build the
-# locked Flox environment into the runner's Nix store so agent turns start
+# This is the slow, machine-level half: install Nix if absent, build the
+# locked flake environment into the runner's Nix store so agent turns start
 # with every tool present, and prefetch Cargo dependencies (including the
 # spv-hoard git dependency) into the shared cargo home. Per-worktree work
 # (shared target symlink, shell hook) is .agents/prepare's job and runs
 # again there; calling it at the end keeps the two in sync.
 #
-# Activation uses the committed .flox/env/manifest.lock and needs no Flox
-# account or token. Only changing the package set (flox install/upgrade)
-# needs a sign-in — see docs/setup.md.
+# Activation uses the committed flake.lock and needs no account or token.
+# Only changing the package set (`nix flake update`) touches the network
+# beyond the binary cache -- see docs/setup.md.
 set -eu
 
 log()  { printf '[infr setup] %s\n' "$*" >&2; }
 warn() { printf '[infr setup] WARNING: %s\n' "$*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+NIX_FEATURES='nix-command flakes'
+
+# Nix may be installed but off PATH in a non-interactive setup shell (the
+# daemon profile is normally sourced by login shells). Check the usual
+# install locations before deciding to install.
+find_nix() {
+  if have nix; then
+    command -v nix
+    return 0
+  fi
+  for candidate in \
+    /nix/var/nix/profiles/default/bin/nix \
+    "$HOME/.nix-profile/bin/nix" \
+    /run/current-system/sw/bin/nix; do
+    if [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
 cd "$root"
 
-if ! have flox; then
-  have curl || { log "ERROR: curl is required to install Flox"; exit 1; }
-  version=${FLOX_VERSION:-1.21.0}
-  log "installing Flox $version"
-  if have bash; then
-    curl -fsSL https://get.flox.dev | FLOX_VERSION="$version" bash
+nix_bin=$(find_nix || true)
+if [ -z "$nix_bin" ]; then
+  # The Determinate installer is the non-interactive-friendly path (it
+  # takes --no-confirm and enables flakes); the legacy installer prompts.
+  # Only attempt it when it cannot ask for a password: root, or
+  # passwordless sudo. Anything else is a hard error with the one-liner,
+  # so a runner that cannot install Nix fails loudly instead of hanging.
+  have curl || { log "ERROR: curl is required to install Nix"; exit 1; }
+  if [ "$(id -u)" -eq 0 ] || sudo -n true >/dev/null 2>&1; then
+    log "installing Nix (Determinate installer, non-interactive)"
+    curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix \
+      | sh -s -- install --no-confirm
   else
-    curl -fsSL https://get.flox.dev | FLOX_VERSION="$version" sh
+    log "ERROR: nix not found and install would need a password prompt;"
+    log "install once with: curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install"
+    log "or the official installer: curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon"
+    exit 1
   fi
+  nix_bin=$(find_nix || true)
+  # The installer puts nix on PATH for login shells; a runner shell may
+  # not have re-read its profile yet, so look in the profile dirs too.
+  [ -n "$nix_bin" ] || { log "ERROR: nix still not found after install"; exit 1; }
 fi
-have flox || { log "ERROR: flox still not on PATH after install"; exit 1; }
-log "flox: $(flox --version 2>/dev/null || echo unknown)"
+PATH="$(dirname "$nix_bin"):$PATH"
+export PATH
+log "nix: $(nix --version 2>/dev/null || echo unknown)"
+
+nix_develop_cmd() { # nix_develop_cmd <shell-command>...
+  nix --extra-experimental-features "$NIX_FEATURES" develop "$root" --command "$@"
+}
 
 # Build the environment closure and prove the required tools run. Podman is
-# in the environment on Linux only (Flox has no Windows support and the
+# in the environment on Linux only (Nix has no Windows support and the
 # macOS env excludes it); report it when present rather than requiring it.
 log "activating environment (downloads the locked closure on a cold runner)"
-flox activate -d "$root" -c '
+nix_develop_cmd sh -c '
   set -eu
   cargo --version; rustc --version; glslc --version; sccache --version
   command -v cc || command -v clang; command -v pkg-config
@@ -48,7 +88,7 @@ flox activate -d "$root" -c '
 # first build in a worktree does not wait on the network. --locked keeps the
 # committed Cargo.lock authoritative.
 log "prefetching cargo dependencies"
-flox activate -d "$root" -c 'cargo fetch --locked'
+nix_develop_cmd sh -c 'cargo fetch --locked'
 
 # Shared target symlink + shell hook + stamp, exactly as prepare does.
 "$root/.agents/prepare"
