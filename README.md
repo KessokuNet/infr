@@ -441,8 +441,8 @@ cargo build --release -p infr-cli   # → target/release/infr
 
 Needs Rust 1.98 or newer and `glslc` (shaderc), which compiles the compute
 shaders at build time; at runtime only a GPU driver is required. On Linux
-and macOS the repository's Flox environment provides both (plus gcc/clang,
-sccache and Podman on Linux): `flox activate` in the checkout — see
+and macOS the repository's Nix flake provides both (plus gcc/clang,
+sccache and Podman on Linux): `nix develop` in the checkout — see
 [`docs/setup.md`](docs/setup.md). Prerequisites per OS (Linux, macOS,
 Windows), the known-good shaderc versions, and Windows setup step by step:
 [`docs/setup.md`](docs/setup.md).

@@ -46,44 +46,56 @@ path is verified only on developer machines.
 - Optional: Node.js for `npx prettier` (the markdown docs and changelog) and
   `cargo-nextest` (`cargo install cargo-nextest --locked`), the runner CI uses.
 
-### The Flox environment (Linux and macOS)
+### The Nix flake environment (Linux and macOS)
 
-The repository carries a [Flox](https://flox.dev) environment that provides
-all of the above build tools at once — stable Rust with clippy and rustfmt,
-gcc, clang/LLVM, `pkg-config`, shaderc 2026.1 (`glslc`), sccache,
-cargo-nextest, and Podman on Linux — resolved once in
-`.flox/env/manifest.lock` and shared through the machine-wide Nix store, so
-it is the same closure on every machine and every worktree. Supported
-systems are `x86_64-linux`, `aarch64-linux` and `aarch64-darwin` (the systems
-with a Rust 1.98+ toolchain in the catalog); Windows and Intel Macs use the
-native installs below.
+The repository carries a [Nix](https://nixos.org) flake (`flake.nix`,
+resolved once in the committed `flake.lock`) that provides all of the
+above build tools at once — stable Rust with clippy and rustfmt, gcc,
+clang/LLVM, `pkg-config`, shaderc 2026.1 (`glslc`, in the locked
+nixpkgs), sccache, cargo-nextest, and
+Podman on Linux — shared through the machine-wide Nix store, so it is the
+same closure on every machine and every worktree. Supported systems are
+`x86_64-linux`, `aarch64-linux` and `aarch64-darwin`; Windows and Intel
+Macs use the native installs below. A plain flake (rather than
+[devenv](https://devenv.sh)) keeps the requirement to Nix alone: no extra
+binary to install per machine, and every package comes from the trusted
+binary cache, which matters for the headless activation below.
 
 ```bash
-curl -fsSL https://get.flox.dev | sh   # once per machine, if flox is absent
-flox activate                          # in the checkout: tools on PATH
+# Once per machine, if nix is absent:
+curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install
+# (or the official multi-user installer: curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon)
+nix develop   # in the checkout: tools on PATH
 ```
 
-Activating needs no Flox account and, once the closure is downloaded, no
-network. Only _changing_ the package set (`flox install`, `flox upgrade`,
-or adding a system) contacts the catalog and requires a one-time
-`flox auth login`; commit the updated `manifest.lock` with the change.
-Non-interactive use (scripts, agents): `flox activate -c '<command>'` runs a
-command with the profile/hook applied, `flox activate -- <command>` execs it
-directly.
+Modern installers enable flakes; if `nix develop` instead complains that
+flakes are experimental, add `experimental-features = nix-command flakes`
+to `~/.config/nix/nix.conf` (or pass
+`--extra-experimental-features 'nix-command flakes'`). Activating needs no
+account and, once the closure is downloaded, no network. Only _changing_
+the package set (`nix flake update`, or editing `flake.nix` and
+re-locking) touches the network beyond the cache; commit the updated
+`flake.lock` with the change. Non-interactive use (scripts, agents):
+`nix develop --command <command>` runs a command inside the environment.
+With [direnv](https://direnv.net) hooked into your shell, the committed
+`.envrc` (`use flake`) activates it on `cd` automatically (after the
+one-time `direnv allow` direnv prompts for).
 
 Delta worktrees are prepared by `.agents/prepare`, which runs on every
-worktree mount and stays fast after the first: it activates (or stamp-skips)
-this environment, points `./target` at one shared Cargo target directory
-for all infr worktrees on the machine — `$INFR_SHARED_TARGET_DIR` if set,
-else an existing `CARGO_TARGET_DIR`, else the cephfs build mount on kikuri
+worktree mount and stays fast after the first: it builds (or stamp-skips,
+by a hash of `flake.nix` + `flake.lock`) this environment, points
+`./target` at one shared Cargo target directory for all infr worktrees on
+the machine — `$INFR_SHARED_TARGET_DIR` if set, else an existing
+`CARGO_TARGET_DIR`, else the cephfs build mount on kikuri
 (`/srv/stuff/cappy/cargo-build/infr`), else
-`${XDG_CACHE_HOME:-~/.cache}/infr/target` — and adds Flox's auto-activation
-prompt hook to `~/.bashrc`/`~/.zshrc`/fish once, so shells in the checkout
-enter the environment on their own. `.agents/setup` is the Cloud Runner
-counterpart: it installs Flox, builds the locked closure, and prefetches
-`cargo fetch --locked` once per runner. If Flox cannot be installed without
-a password prompt, prepare says so and reports whichever native tools
-already exist instead of hanging.
+`${XDG_CACHE_HOME:-~/.cache}/infr/target` — and adds direnv's hook to
+`~/.bashrc`/`~/.zshrc`/fish once when direnv is installed, so shells in
+the checkout enter the environment on their own via `.envrc`.
+`.agents/setup` is the Cloud Runner counterpart: it installs Nix if
+absent (non-interactively, when that needs no password prompt), builds
+the locked closure, and prefetches `cargo fetch --locked` once per
+runner. Prepare never installs Nix: if Nix is missing it says so and
+reports whichever native tools already exist instead of hanging.
 
 Podman is the one tool with a host prerequisite: rootless Podman needs
 setuid `newuidmap`/`newgidmap`, which cannot come from the Nix store.
@@ -91,15 +103,16 @@ Prepare (and therefore setup) installs the distro helper package when
 passwordless sudo allows — `uidmap` on Debian/Ubuntu, `shadow-utils` on
 Fedora — and ensures a subuid/subgid range for the user; otherwise install
 it by hand. Where the distro ships no containers signature policy
-(true of Debian), the environment hook writes upstream's permissive
+(true of Debian), the dev shell's hook writes upstream's permissive
 default to `~/.config/containers/policy.json` only when no system or user
 policy exists. Rootless networking (pasta) additionally needs
 `/dev/net/tun` access, which some sandboxes deny; `--network=none` works
 regardless.
 
 Two consequences of sharing, worth knowing: sccache also needs a live
-TMPDIR (its server caches the directory it started with), so the
-environment hook keeps a persistent one; and a shared target directory can
+TMPDIR (its server caches the directory it started with), so the dev
+shell's hook points TMPDIR at a persistent
+`${XDG_CACHE_HOME:-~/.cache}/infr/tmp`; and a shared target directory can
 reuse another worktree's artifacts when file timestamps do not move,
 which is why AGENTS.md says to touch sources (or use a private
 `CARGO_TARGET_DIR`) before gating a build in a shared tree.

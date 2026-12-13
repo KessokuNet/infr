@@ -8,6 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking
 
+- **Dev environment: Flox replaced by a Nix flake.** `.flox/` is removed
+  and `flox activate` no longer works in this checkout; use `nix develop`
+  or the committed `.envrc` (`use flake`, via direnv) instead. Prepare no
+  longer installs Flox automatically when it is missing — Nix is a
+  machine-level install (`.agents/setup` still installs it on Cloud
+  Runners when that needs no password prompt) — and a host that has only
+  Flox's bundled Nix off PATH is still found via the usual Nix profile
+  locations. Windows is unchanged.
+
 - **Embedding models:** `infr_core::graph::AttnMask` gains `Banded { half }`;
   `infr_llama::Config` gains `pub n_embd_out: usize` and
   `pub non_causal: bool`; `infr_llama::ChatModel` and
@@ -193,20 +202,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - CI verification in `crates/infr-llama/tests/tolerance_offsets.rs` holding
     the checked-in report to its recorded inputs and budgets, plus the
     `INFR_UPDATE_OFFSETS=1` generator test (`generate_tolerance_offsets`).
-- **Flox development environment and Delta worktree preparation.**
-  `.flox/env/manifest.toml`, locked in `.flox/env/manifest.lock`, provides
-  the full build closure on Linux and Apple Silicon — stable Rust with
-  clippy and rustfmt, gcc, clang/LLVM, `pkg-config`, shaderc 2026.1
-  (`glslc`), sccache, cargo-nextest, and Podman on Linux. Activating it
-  needs no Flox account; only changing the package set (`flox install` /
-  `flox upgrade`) requires signing in once. `.agents/prepare` runs on every
-  Delta worktree mount: it builds the environment once per machine
-  (stamp-cached afterwards), points `./target` at one shared Cargo target
-  directory (`INFR_SHARED_TARGET_DIR` overrides; the kikuri cephfs build
-  mount is used when present), and installs Flox's shell auto-activation
-  hook once. `.agents/setup` does the machine-level install on Cloud
-  Runners and prefetches `cargo fetch --locked`. Windows keeps the native
-  installs below. See `docs/setup.md`.
+- **Nix flake development environment and Delta worktree preparation.**
+  `flake.nix`, locked in `flake.lock`, provides the full build closure on
+  Linux and Apple Silicon — stable Rust with clippy and rustfmt, gcc,
+  clang/LLVM, `pkg-config`, shaderc 2026.1 (`glslc`), sccache,
+  cargo-nextest, and Podman on Linux. Activating it needs no account; only changing the
+  package set (`nix flake update`) touches the network beyond the binary
+  cache. `.agents/prepare` runs on every Delta worktree mount: it builds
+  the environment once per machine (stamp-cached afterwards), points
+  `./target` at one shared Cargo target directory (`INFR_SHARED_TARGET_DIR`
+  overrides; the kikuri cephfs build mount is used when present), and adds
+  direnv's shell hook once so the committed `.envrc` (`use flake`)
+  auto-activates the environment. `.agents/setup` does the machine-level
+  Nix install on Cloud Runners and prefetches `cargo fetch --locked`.
+  Windows keeps the native installs below. See `docs/setup.md`.
 
 ### Changed
 

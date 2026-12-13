@@ -22,3 +22,6 @@ target-prof/
 
 # Agents
 .claude/
+
+# direnv's per-directory cache (.envrc + flake.nix/flake.lock are committed)
+.direnv/
