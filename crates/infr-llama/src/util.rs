@@ -82,7 +82,10 @@ pub(crate) struct PerLayerEmbd {
 
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub(crate) fn build_per_layer_embd(g: &Gguf, cfg: &Config) -> Result<Option<PerLayerEmbd>> {
-    if cfg.n_embd_per_layer == 0 {
+    // qwen4exp's `per_layer_token_embd.weight` is its PLE hash table `[ple_head_dim, rows]`,
+    // not an E2B per-token gather table — and PLE is unimplemented this slice (skipped,
+    // warned at load), so there is nothing to gather. Its width would fail the E2B check below.
+    if cfg.qwen4exp || cfg.n_embd_per_layer == 0 {
         return Ok(None);
     }
     // Projection-only per-layer inputs (embeddinggemma-2) carry no token table: the per-layer

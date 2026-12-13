@@ -585,11 +585,33 @@ impl SeamModel {
     ) -> Result<Self> {
         let g = Gguf::open(gguf_path).map_err(|e| anyhow!("open gguf: {e}"))?;
         let mut cfg = Config::from_gguf_with_rope(&g, &ecfg.rope)?;
-        // The S0 parse-only boundary for qwen4exp (plan 33 Stage C): the config above parses
-        // completely, and this — the only seam constructor, before any tokenizer/TTY work and
-        // long before a weight binds — is where it fails loudly until the hyper-connection /
-        // PLE / QSA forward lands. One bail, in `Config::ensure_forward_supported`.
-        cfg.ensure_forward_supported()?;
+        // The qwen4exp backend gate (plan 33 Stage C): the config above parses completely, and
+        // this — the only seam constructor, before any tokenizer/TTY work and long before a
+        // weight binds — is where a non-CPU device spec refuses (the HC/QSA/PLE kernels are
+        // CPU-only this slice). One bail, in `Config::ensure_forward_supported`, keyed on the
+        // configured device spec.
+        cfg.ensure_forward_supported(ecfg.device.dev.as_deref())?;
+        if cfg.qwen4exp {
+            // Bring-up approximations, stated once at load (not silently): the full-attention
+            // layers run DENSE instead of QSA block-sparse. The reference indexer keeps
+            // `indexer_top_k` CELLS' worth of blocks (`top_k / compress_ratio` pooled blocks,
+            // plus the tail), so dense is exact only while `ctx <= indexer_top_k` tokens —
+            // 2048 for the verified file; past it, dense attends MORE than the reference
+            // selects. PLE contributes nothing at its layer (the real PLE slice is S4), so
+            // outputs diverge from the full model even at short context.
+            tracing::warn!(
+                "qwen4exp QSA indexer not yet implemented: full-attention layers run dense \
+                 (exact while ctx <= {} tokens, this file's indexer_top_k cells)",
+                cfg.indexer_top_k
+            );
+            if !cfg.ple_layers.is_empty() {
+                tracing::warn!(
+                    "qwen4exp PLE not implemented yet (ple.layers={:?} skipped): outputs will \
+                     differ from the full model",
+                    cfg.ple_layers
+                );
+            }
+        }
         let tokenizer = crate::tokenizer::load_tokenizer(&g, tokenizer_path)?;
         add_chat_eos(&mut cfg, &tokenizer, infr_core::WeightSource::metadata(&g))?;
         // `token_embd.weight` is NOT dequantized here — see the field's doc. `Config::from_gguf`

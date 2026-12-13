@@ -25,19 +25,31 @@ pub(crate) fn expected_weight_shape(c: &Config, name: &str) -> Option<Vec<usize>
         // is what the graph's `Op::Linear` indexes, so the two must agree here.
         "output.weight" => return Some(vec![ne, c.head_rows()]),
         "output_norm.weight" => return Some(vec![ne]),
+        // qwen4exp's hyper-connection head (the final mixer that replaces `output_norm`):
+        // per-stream gamma over all streams, down `[hc*ne, low_rank]`, up `[low_rank, hc*ne]`.
+        "output_hc_norm.weight" if c.qwen4exp => return Some(vec![c.hc_mult * ne]),
+        "output_hc_down.weight" if c.qwen4exp => {
+            return Some(vec![c.hc_mult * ne, c.hc_low_rank]);
+        }
+        "output_hc_up.weight" if c.qwen4exp => {
+            return Some(vec![c.hc_low_rank, c.hc_mult * ne]);
+        }
         // V4's hyper-connection head, collapsing the `hc_mult` residual streams before
         // `output_norm`.
         "output_hc_fn.weight" if c.deepseek4 => return Some(vec![c.hc_mult * ne, c.hc_mult]),
         "output_hc_base.weight" if c.deepseek4 => return Some(vec![c.hc_mult]),
         "output_hc_scale.weight" if c.deepseek4 => return Some(vec![1]),
-        // gemma4 E2B / E4B top-level per-layer embedding tensors.
-        "per_layer_token_embd.weight" if c.n_embd_per_layer > 0 => {
+        // gemma4 E2B / E4B top-level per-layer embedding tensors. Excluded on qwen4exp: its
+        // `per_layer_token_embd.weight` is the PLE hash table `[ple_head_dim, rows]`, a
+        // different tensor that happens to share the name (and its `n_embd_per_layer` is the
+        // PLE head dim) — the E2B shapes would misjudge it if it were ever checked.
+        "per_layer_token_embd.weight" if c.n_embd_per_layer > 0 && !c.qwen4exp => {
             return Some(vec![c.n_embd_per_layer * c.n_layer, c.vocab]);
         }
-        "per_layer_model_proj.weight" if c.n_embd_per_layer > 0 => {
+        "per_layer_model_proj.weight" if c.n_embd_per_layer > 0 && !c.qwen4exp => {
             return Some(vec![ne, c.n_embd_per_layer * c.n_layer]);
         }
-        "per_layer_proj_norm.weight" if c.n_embd_per_layer > 0 => {
+        "per_layer_proj_norm.weight" if c.n_embd_per_layer > 0 && !c.qwen4exp => {
             return Some(vec![c.n_embd_per_layer]);
         }
         // DiffusionGemma top-level self-conditioning gated-GELU MLP.
@@ -57,7 +69,7 @@ pub(crate) fn expected_weight_shape(c: &Config, name: &str) -> Option<Vec<usize>
         }
         return None;
     }
-    let delta = c.qwen35 && !c.is_qwen35_attn_layer(l);
+    let delta = (c.qwen35 || c.qwen4exp) && !c.is_qwen35_attn_layer(l);
     let shortconv = c.is_shortconv_layer(l);
     let mla = c.deepseek2 && !c.deepseek4;
     // The standard attention mixer (`MixerW::Attn`): every arch but DeltaNet, LFM's short
@@ -93,6 +105,32 @@ pub(crate) fn expected_weight_shape(c: &Config, name: &str) -> Option<Vec<usize>
         "ssm_a" | "ssm_dt.bias" if delta => vec![c.q35_num_v_heads()],
         "ssm_norm.weight" if delta => vec![c.q35_head_v_dim()],
         "ssm_out.weight" if delta => vec![c.ssm_d_inner, ne],
+        // qwen4exp merged mixer projections: `attn_qkv_gate` is `[qkv | z]` over the SSM input,
+        // `ssm_beta_alpha` is `[beta | alpha]`; the binder also accepts the separate tensors
+        // (ruled above/below) and concatenates them into this layout.
+        "attn_qkv_gate.weight" if delta && c.qwen4exp => {
+            vec![ne, c.q35_conv_channels() + c.ssm_d_inner]
+        }
+        "ssm_beta_alpha.weight" if delta && c.qwen4exp => vec![ne, 2 * c.q35_num_v_heads()],
+        // qwen4exp hyper-connections: per-stream gamma `[hc*ne]`, `up` `[low_rank, hc*ne]`, and
+        // the merged down+inject `[hc*ne, low_rank + hc]` (down rows, then one inject row per
+        // stream). The separate `hc_*_down`/`hc_*_inject` tensors the binder also accepts are
+        // ruled just below.
+        "hc_attn_norm.weight" | "hc_ffn_norm.weight" if c.qwen4exp => {
+            vec![c.hc_mult * ne]
+        }
+        "hc_attn_up.weight" | "hc_ffn_up.weight" if c.qwen4exp => {
+            vec![c.hc_low_rank, c.hc_mult * ne]
+        }
+        "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight" if c.qwen4exp => {
+            vec![c.hc_mult * ne, c.hc_low_rank + c.hc_mult]
+        }
+        "hc_attn_down.weight" | "hc_ffn_down.weight" if c.qwen4exp => {
+            vec![c.hc_mult * ne, c.hc_low_rank]
+        }
+        "hc_attn_inject.weight" | "hc_ffn_inject.weight" if c.qwen4exp => {
+            vec![c.hc_mult * ne, c.hc_mult]
+        }
         // LFM's short convolution: B | C | X in-projection, the per-channel kernel, the output.
         "shortconv.in_proj.weight" if shortconv => vec![ne, 3 * ne],
         "shortconv.conv.weight" if shortconv => vec![c.shortconv_l_cache, ne],

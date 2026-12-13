@@ -8,8 +8,8 @@ use super::sc::{
 };
 use super::weights::{
     AttnW, BoundWeights, DeltaW, Dsv4CompW, Dsv4CompressorW, Dsv4IndexerW, Dsv4W, FfnW, HcTriple,
-    IndexerW, LayerHcW, LayerW, MixerW, MlaW, MoeSharedW, SeamKv, SeamWeights, SessionStable,
-    ShortConvW,
+    IndexerW, LayerHcW, LayerQ4HcW, LayerW, MixerW, MlaW, MoeSharedW, Q4HcHeadW, Q4HcMixW, SeamKv,
+    SeamWeights, SessionStable, ShortConvW,
 };
 use super::{common_prefix_len, e2b_ipl_rows, kv_forces_static, BindWeight, WBytes};
 use crate::hadamard::Site;
@@ -115,6 +115,9 @@ const NORM_WEIGHT_STEMS: &[&str] = &[
     "pre_ffw_norm_2",
     "post_norm",
     "output_norm",
+    "hc_attn_norm",
+    "hc_ffn_norm",
+    "output_hc_norm",
     "self_cond_pre_norm",
     "per_layer_proj_norm",
 ];
@@ -745,6 +748,229 @@ impl<T> Drop for GatedPlan<'_, T> {
     }
 }
 
+/// qwen4exp hyper-connection mixer scratch (see [`emit_hc4_mix`]): all f32, declared once per
+/// graph and reused across every sub-block exactly like the DeltaNet scratch above. `xn` is the
+/// grouped-norm output `[batch, hc*ne]`, `gate` the up-projection `[batch, hc*ne]`, `bcast` the
+/// gated/broadcast wide buffer `[batch, hc*ne]`, `lo` the `[batch, hc_low_rank]` bottleneck,
+/// `inject` the `[batch, hc]` scatter logits and `tmp` one `[batch, ne]` stream used by the
+/// mean-collapse.
+#[derive(Clone, Copy)]
+pub(super) struct Hc4Scratch {
+    pub(super) xn: TensorId,
+    pub(super) gate: TensorId,
+    pub(super) bcast: TensorId,
+    pub(super) lo: TensorId,
+    pub(super) inject: TensorId,
+    pub(super) tmp: TensorId,
+}
+
+/// qwen4exp hyper-connection MIX (`build_hc_mix`, llama.cpp `qwen4exp.cpp`): collapse the widened
+/// residual `res` `[batch, hc*ne]` (streams at `s*ne`) to the single `[batch, ne]` vector `dst`
+/// a sublayer consumes, and return the `[batch, hc]` inject logits the matching
+/// [`emit_hc4_combine`] scatters the sublayer output with. The math, scaling point by scaling
+/// point (read off the reference, not summarized):
+///
+/// ```text
+/// xn     = grouped_rmsnorm(res) * norm            (per stream, gamma [hc, ne])
+/// lo     = silu((down_inject[0..lr] · xn) / hc)   (ONE matmul with the inject rows; the
+/// inject    = (down_inject[lr..lr+hc] · xn) / hc   /hc scale applies to the combined output
+///                                                before the split — both halves)
+/// mixed  = mean_s( xn[s] * sigmoid(up · lo)[s] )
+/// ```
+///
+/// `w` is the layer `hc_{attn,ffn}_*` triple; the HEAD form passes `head_down` with
+/// `inject_rows = 0` (down-only, no inject matmul, returns `None`), matching the reference's
+/// `build_hc_mix(..., w_inject = nullptr, w_down_inject = nullptr)` at the model head. The
+/// down/inject split is two `Op::Linear`s into the merged tensor (`w_off = lr*hc*ne` selects the
+/// inject rows) rather than one wide matmul + views — the seam has no row-slice op, and the
+/// arithmetic is identical (each output element is one dot product either way).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_hc4_mix(
+    g: &mut Graph,
+    norm: TensorId,
+    up: TensorId,
+    down_inject: TensorId,
+    inject_rows: u32,
+    res: TensorId,
+    dst: TensorId,
+    batch: usize,
+    ne: usize,
+    hc: usize,
+    low_rank: usize,
+    eps: f32,
+    sc: Hc4Scratch,
+) -> Option<TensorId> {
+    let hcw = hc * ne;
+    g.push(Op::GroupedRmsNorm {
+        x: res,
+        weight: norm,
+        dst: sc.xn,
+        rows: batch as u32,
+        hc: hc as u32,
+        dim: ne as u32,
+        eps,
+    });
+    // The low-rank bottleneck: down rows of the merged tensor, scaled 1/hc, then SiLU.
+    g.push(Op::Linear {
+        x: sc.xn,
+        weight: down_inject,
+        dst: sc.lo,
+        m: batch as u32,
+        in_f: hcw as u32,
+        out_f: low_rank as u32,
+        w_off: 0,
+    });
+    g.push(Op::Scale {
+        x: sc.lo,
+        dst: sc.lo,
+        s: 1.0 / hc as f32,
+        n: (batch * low_rank) as u32,
+    });
+    g.push(Op::Act {
+        x: sc.lo,
+        dst: sc.lo,
+        n: (batch * low_rank) as u32,
+        act: Activation::Silu,
+    });
+    // The inject rows of the same merged matmul (none at the model head).
+    let inject = (inject_rows > 0).then(|| {
+        g.push(Op::Linear {
+            x: sc.xn,
+            weight: down_inject,
+            dst: sc.inject,
+            m: batch as u32,
+            in_f: hcw as u32,
+            out_f: inject_rows,
+            w_off: (low_rank * hcw) as u32,
+        });
+        g.push(Op::Scale {
+            x: sc.inject,
+            dst: sc.inject,
+            s: 1.0 / hc as f32,
+            n: (batch * inject_rows as usize) as u32,
+        });
+        sc.inject
+    });
+    // The per-stream sigmoid gate, applied to the normed streams, collapsed by their mean.
+    g.push(Op::Linear {
+        x: sc.lo,
+        weight: up,
+        dst: sc.gate,
+        m: batch as u32,
+        in_f: low_rank as u32,
+        out_f: hcw as u32,
+        w_off: 0,
+    });
+    g.push(Op::GatedAct {
+        gate: sc.gate,
+        up: sc.xn,
+        dst: sc.bcast,
+        rows: batch as u32,
+        nff: hcw as u32,
+        act: Activation::Sigmoid,
+        up_off: 0,
+        up_stride: 0,
+        gate_stride: 0,
+        gate_block_width: 0,
+        swiglu_clamp: None,
+    });
+    g.push(Op::CopyStrided {
+        src: sc.bcast,
+        src_off: 0,
+        src_stride: hcw as u32,
+        dst,
+        dst_off: 0,
+        dst_stride: ne as u32,
+        rows: batch as u32,
+        n: ne as u32,
+    });
+    for s in 1..hc {
+        g.push(Op::CopyStrided {
+            src: sc.bcast,
+            src_off: (s * ne) as u32,
+            src_stride: hcw as u32,
+            dst: sc.tmp,
+            dst_off: 0,
+            dst_stride: ne as u32,
+            rows: batch as u32,
+            n: ne as u32,
+        });
+        g.push(Op::Add {
+            a: dst,
+            b: sc.tmp,
+            dst,
+            n: (batch * ne) as u32,
+        });
+    }
+    g.push(Op::Scale {
+        x: dst,
+        dst,
+        s: 1.0 / hc as f32,
+        n: (batch * ne) as u32,
+    });
+    inject
+}
+
+/// qwen4exp hyper-connection COMBINE (`build_hc_combine`): scatter the sublayer output `sub`
+/// `[batch, ne]` back across every stream of the widened residual `res` `[batch, hc*ne]`, in
+/// place:
+///
+/// ```text
+/// res[t, s, :] += sub[t, :] * (2 * sigmoid(inject[t, s]))
+/// ```
+///
+/// `inject` is [`emit_hc4_mix`]'s return (already scaled by `1/hc` there — the reference scales
+/// the merged matmul output BEFORE the split, so no second `/hc` here). The ×2 centres the
+/// scatter weights on 1, so a zero inject is a plain residual add. In place is safe (unlike
+/// DeepSeek V4's `HyperConnectPost`): each output element reads only its own stream element.
+/// `sc_bcast` is a `[batch, hc*ne]` scratch the broadcast/gate/scale write before the add.
+pub(super) fn emit_hc4_combine(
+    g: &mut Graph,
+    res: TensorId,
+    sub: TensorId,
+    inject: TensorId,
+    batch: usize,
+    ne: usize,
+    hc: usize,
+    sc_bcast: TensorId,
+) {
+    let hcw = hc * ne;
+    for s in 0..hc {
+        g.push(Op::CopyStrided {
+            src: sub,
+            src_off: 0,
+            src_stride: ne as u32,
+            dst: sc_bcast,
+            dst_off: (s * ne) as u32,
+            dst_stride: hcw as u32,
+            rows: batch as u32,
+            n: ne as u32,
+        });
+    }
+    // One sigmoid(gate) per (token, stream), broadcast over the stream's `ne` lanes — exactly
+    // `Op::HeadGate` with the streams as heads; the ×2 is a plain scale after.
+    g.push(Op::HeadGate {
+        x: sc_bcast,
+        gate: inject,
+        dst: sc_bcast,
+        rows: batch as u32,
+        n_head: hc as u32,
+        head_dim: ne as u32,
+    });
+    g.push(Op::Scale {
+        x: sc_bcast,
+        dst: sc_bcast,
+        s: 2.0,
+        n: (batch * hcw) as u32,
+    });
+    g.push(Op::Add {
+        a: res,
+        b: sc_bcast,
+        dst: res,
+        n: (batch * hcw) as u32,
+    });
+}
+
 /// The dense forward. `prebound`, when given, is what an earlier call on this same `be` bound (see
 /// [`BoundWeights`]): a cold `state` then takes those weights and session-stable derivations
 /// instead of binding and deriving its own, and allocates only its KV and IO buffers.
@@ -872,8 +1098,10 @@ pub(crate) fn generate_dense_backend_bound(
     } else {
         Activation::Silu
     };
-    // gemma4 E2B (gemma3n): per-layer input embeddings + KV-layer sharing.
-    let e2b = c.n_embd_per_layer > 0;
+    // gemma4 E2B (gemma3n): per-layer input embeddings + KV-layer sharing. qwen4exp also
+    // parses a nonzero `n_embd_per_layer` (its PLE head dim) — a different mechanism whose
+    // table this slice never binds, so it must not enter the E2B paths.
+    let e2b = c.n_embd_per_layer > 0 && !c.qwen4exp;
     let npl = c.n_embd_per_layer;
 
     // Session-stable derivations (per-layer tensor scans + real dequants, all pure in
@@ -983,6 +1211,22 @@ pub(crate) fn generate_dense_backend_bound(
                 be.name()
             ));
         }
+    }
+
+    // qwen4exp on a non-CPU backend through the LIBRARY path: `SeamModel::load_with`'s device-spec
+    // gate cannot see a session built with an explicit device (`vulkan_session*`/`metal_session`/
+    // `ParallelSeam::new` take their backend as a parameter, bypassing `device.dev`), so a model
+    // loaded under `dev = "cpu"` and handed to a GPU session would otherwise upload every weight
+    // and die on the first unsupported HC op. Refuse here — before the weight upload and cache
+    // allocation, like the V4 guard above — naming the CPU-only status (plan 33 Stage C S1/S2a).
+    // `be.name()` is the backend's own name (`"cpu"` for `CpuBackend`).
+    if c.qwen4exp && be.name() != "cpu" {
+        return Err(anyhow!(
+            "arch=qwen4exp: the hyper-connection trunk runs on the CPU backend only so far \
+             (plan 33 Stage C S1/S2a), and this is the {} backend. Select the CPU backend with \
+             `--dev cpu` / `INFR_DEV=cpu`.",
+            be.name()
+        ));
     }
 
     // ── one-time session init: weights, KV cache, per-step IO (skipped when `state` is warm) ──
@@ -1232,7 +1476,7 @@ pub(crate) fn generate_dense_backend_bound(
                 let p = |s: &str| format!("blk.{l}.{s}");
                 // qwen35 gated-DeltaNet linear-attention layer (see docs/models/qwen35.md): a wholly different
                 // mixer, no q/k/v/qk_norm/attn_output/bias at all. `false` for every non-qwen35 model.
-                let is_delta = c.qwen35 && !c.is_qwen35_attn_layer(l);
+                let is_delta = (c.qwen35 || c.qwen4exp) && !c.is_qwen35_attn_layer(l);
                 // LFM short-convolution layer: in_proj, conv, out_proj and no attention tensor at all.
                 let is_sc = c.is_shortconv_layer(l);
                 let is_mla = c.deepseek2;
@@ -1241,7 +1485,13 @@ pub(crate) fn generate_dense_backend_bound(
                 // per layer. `false` for every other arch. See docs/models/deepseek-v4.md
                 // § "What V4 changes".
                 let is_dsv4 = c.deepseek4;
-                wload(&[&p("attn_norm.weight")])?;
+                if c.qwen4exp {
+                    // The `attn_norm` slot carries the attention mixer's grouped-norm gamma
+                    // (`hc_attn_norm`); no plain RMSNorm ever reads it (see `emit_hc4_mix`).
+                    wload(&[&p("hc_attn_norm.weight")])?;
+                } else {
+                    wload(&[&p("attn_norm.weight")])?;
+                }
                 if is_mla {
                     // MLA: wq_a → q_a_norm → wq_b (or wq for lite), wkv_a_mqa, kv_a_norm, wk_b, wv_b, wo.
                     if !c.is_lite {
@@ -1330,15 +1580,43 @@ pub(crate) fn generate_dense_backend_bound(
                         }
                     }
                 } else if is_delta {
-                    wload(&[&p("attn_qkv.weight")])?;
-                    wload(&[&p("attn_gate.weight")])?;
-                    wload(&[&p("ssm_conv1d.weight")])?;
-                    wload(&[&p("ssm_alpha.weight")])?;
-                    wload(&[&p("ssm_beta.weight")])?;
-                    wload(&[&p("ssm_a")])?;
-                    wload(&[&p("ssm_dt.bias")])?;
-                    wload(&[&p("ssm_norm.weight")])?;
-                    wload(&[&p("ssm_out.weight")])?;
+                    if c.qwen4exp {
+                        // The merged tensors the ISTA file carries (`attn_qkv_gate` =
+                        // `[qkv | z]`, `ssm_beta_alpha` = `[beta | alpha]`), or the separate
+                        // pair concatenated into the same layout — one upload either way,
+                        // sliced by `w_off` in the DeltaNet emit (see `DeltaW`).
+                        if g.tensors()
+                            .iter()
+                            .any(|t| t.name == p("attn_qkv_gate.weight"))
+                        {
+                            wload(&[&p("attn_qkv_gate.weight")])?;
+                        } else {
+                            wload(&[&p("attn_qkv.weight"), &p("attn_gate.weight")])?;
+                        }
+                        wload(&[&p("ssm_conv1d.weight")])?;
+                        if g.tensors()
+                            .iter()
+                            .any(|t| t.name == p("ssm_beta_alpha.weight"))
+                        {
+                            wload(&[&p("ssm_beta_alpha.weight")])?;
+                        } else {
+                            wload(&[&p("ssm_beta.weight"), &p("ssm_alpha.weight")])?;
+                        }
+                        wload(&[&p("ssm_a")])?;
+                        wload(&[&p("ssm_dt.bias")])?;
+                        wload(&[&p("ssm_norm.weight")])?;
+                        wload(&[&p("ssm_out.weight")])?;
+                    } else {
+                        wload(&[&p("attn_qkv.weight")])?;
+                        wload(&[&p("attn_gate.weight")])?;
+                        wload(&[&p("ssm_conv1d.weight")])?;
+                        wload(&[&p("ssm_alpha.weight")])?;
+                        wload(&[&p("ssm_beta.weight")])?;
+                        wload(&[&p("ssm_a")])?;
+                        wload(&[&p("ssm_dt.bias")])?;
+                        wload(&[&p("ssm_norm.weight")])?;
+                        wload(&[&p("ssm_out.weight")])?;
+                    }
                 } else if is_sc {
                     wload(&[&p("shortconv.in_proj.weight")])?;
                     wload(&[&p("shortconv.conv.weight")])?;
@@ -1376,6 +1654,21 @@ pub(crate) fn generate_dense_backend_bound(
                 if !is_delta && !is_sc && !is_mla && !is_dsv4 {
                     wload(&[&p("attn_output.weight")])?;
                 }
+                if c.qwen4exp {
+                    // The attention mixer's up + down/inject, uploaded right after the mixer
+                    // weights (the `wpush` order below mirrors it at the `hc` slot). The merged
+                    // `hc_attn_down_inject`, or the separate down+inject pair concatenated
+                    // into the same `[down | inject]` row layout.
+                    wload(&[&p("hc_attn_up.weight")])?;
+                    if g.tensors()
+                        .iter()
+                        .any(|t| t.name == p("hc_attn_down_inject.weight"))
+                    {
+                        wload(&[&p("hc_attn_down_inject.weight")])?;
+                    } else {
+                        wload(&[&p("hc_attn_down.weight"), &p("hc_attn_inject.weight")])?;
+                    }
+                }
                 // LFM3's per-head output gate on every attention layer.
                 if c.lfm3 && !is_sc {
                     wload(&[&p("attn_gate.weight")])?;
@@ -1393,10 +1686,24 @@ pub(crate) fn generate_dense_backend_bound(
                 // kinds (not `ffn_norm.weight`) — same role (`lw.ffn_norm`), different tensor name.
                 let ffn_norm_name = if c.qwen35 {
                     "post_attention_norm.weight"
+                } else if c.qwen4exp {
+                    // The `ffn_norm` slot carries the FFN mixer's grouped-norm gamma.
+                    "hc_ffn_norm.weight"
                 } else {
                     "ffn_norm.weight"
                 };
                 wload(&[&p(ffn_norm_name)])?;
+                if c.qwen4exp {
+                    wload(&[&p("hc_ffn_up.weight")])?;
+                    if g.tensors()
+                        .iter()
+                        .any(|t| t.name == p("hc_ffn_down_inject.weight"))
+                    {
+                        wload(&[&p("hc_ffn_down_inject.weight")])?;
+                    } else {
+                        wload(&[&p("hc_ffn_down.weight"), &p("hc_ffn_inject.weight")])?;
+                    }
+                }
                 if c.dual_moe() {
                     // Dual FFN: dense GeGLU (n_ff=2112) ∥ 128-expert MoE (fused gate_up_exps + a
                     // per-expert down scale), summed — see docs/models/diffusion-gemma.md's FFN wiring. Shared
@@ -1487,7 +1794,13 @@ pub(crate) fn generate_dense_backend_bound(
             // Globals: output_norm, lm_head. lm_head = `output.weight`, or (tied) the quantized
             // `token_embd.weight` mapped from the mmap and dequantized per-row by `Op::Linear` — same f32
             // values as the host `token_embd`, but zero-copy.
-            wload(&["output_norm.weight"])?;
+            if c.qwen4exp {
+                // No `output_norm` in a qwen4exp file: the head mixer's grouped-norm gamma
+                // rides this slot (the mixer itself loads after the lm_head, below).
+                wload(&["output_hc_norm.weight"])?;
+            } else {
+                wload(&["output_norm.weight"])?;
+            }
             if g.tensors().iter().any(|t| t.name == "output.weight") {
                 wload(&["output.weight"])?;
             } else {
@@ -1501,6 +1814,12 @@ pub(crate) fn generate_dense_backend_bound(
                 wload(&["output_hc_fn.weight"])?;
                 wload(&["output_hc_base.weight"])?;
                 wload(&["output_hc_scale.weight"])?;
+            }
+            if c.qwen4exp {
+                // The head mixer's down (down-only: no inject rows) + up, after the lm_head
+                // like V4's head triple above.
+                wload(&["output_hc_down.weight"])?;
+                wload(&["output_hc_up.weight"])?;
             }
             // GPU embed gather: untied models upload the quantized token_embd as one extra weight
             // slot (tied models reuse the lm_head slot above — same tensor). Order-sensitive:
@@ -2399,7 +2718,7 @@ pub(crate) fn generate_dense_backend_bound(
         // widened from. A PARTIAL layer span therefore carries the wide stream itself, in a
         // caller-owned Input (`DecodeHandles::hc_resid`): the span that starts the stack widens
         // `hidden` into it, every span advances it in place, and no partial span runs the head.
-        let hc_carry = c.deepseek4 && (l_first, l_end) != (0, c.n_layer);
+        let hc_carry = (c.deepseek4 || c.qwen4exp) && (l_first, l_end) != (0, c.n_layer);
         let mut g = Graph::new();
         g.mtp_verify = mtp_verify;
         // A layer span is a part of the model's forward: it answers `has_routed_experts` for the
@@ -2562,7 +2881,7 @@ pub(crate) fn generate_dense_backend_bound(
             let attn_norm = wpush(&mut g, &mut weights);
             // qwen35 gated-DeltaNet layer: 9 mixer weights, no q/k/v/qk_norm/bias/wo at all (mirrors
             // the `wload` skip above). `is_delta` is `false` for every non-qwen35 model.
-            let is_delta = c.qwen35 && !c.is_qwen35_attn_layer(l);
+            let is_delta = (c.qwen35 || c.qwen4exp) && !c.is_qwen35_attn_layer(l);
             let is_sc = c.is_shortconv_layer(l);
             let is_mla = c.deepseek2;
             let mut mixer = if c.deepseek4 {
@@ -2620,11 +2939,23 @@ pub(crate) fn generate_dense_backend_bound(
                     indexer,
                 })
             } else if is_delta {
-                let qkv = wpush(&mut g, &mut weights);
-                let gate = wpush(&mut g, &mut weights);
+                // qwen4exp uploads each merged pair as ONE tensor (merged file tensor or the
+                // concatenated separate pair — see the matching `wload` arm): one handle serves
+                // both projections, the second sliced by `w_off`. qwen35 pushes a handle each,
+                // offsets 0, exactly as before.
+                let (qkv, gate, gate_w_off) = if c.qwen4exp {
+                    let h = wpush(&mut g, &mut weights);
+                    (h, h, (c.q35_conv_channels() * ne) as u32)
+                } else {
+                    (wpush(&mut g, &mut weights), wpush(&mut g, &mut weights), 0)
+                };
                 let conv1d = wpush(&mut g, &mut weights);
-                let alpha = wpush(&mut g, &mut weights);
-                let beta = wpush(&mut g, &mut weights);
+                let (alpha, beta, alpha_w_off) = if c.qwen4exp {
+                    let h = wpush(&mut g, &mut weights);
+                    (h, h, (c.ssm_dt_rank * ne) as u32)
+                } else {
+                    (wpush(&mut g, &mut weights), wpush(&mut g, &mut weights), 0)
+                };
                 let ssm_a = wpush(&mut g, &mut weights);
                 let dt_bias = wpush(&mut g, &mut weights);
                 let ssm_norm = wpush(&mut g, &mut weights);
@@ -2639,6 +2970,8 @@ pub(crate) fn generate_dense_backend_bound(
                     dt_bias,
                     ssm_norm,
                     out,
+                    gate_w_off,
+                    alpha_w_off,
                 })
             } else if is_sc {
                 // `wload`'s `is_sc` arm: in_proj, conv, out_proj.
@@ -2720,6 +3053,14 @@ pub(crate) fn generate_dense_backend_bound(
                     scale: wpush(&mut g, &mut weights),
                 },
             });
+            // qwen4exp's attention mixer pair, pushed where its `wload` uploads them (right
+            // after `attn_output`); the gamma rides the `attn_norm` slot above. The FFN pair
+            // pushes at the `ffn_norm` slot below and the two combine into `lw.hc4` there.
+            let hc4_attn = c.qwen4exp.then(|| Q4HcMixW {
+                norm: attn_norm,
+                up: wpush(&mut g, &mut weights),
+                down_inject: wpush(&mut g, &mut weights),
+            });
             // A compressed V4 layer's compressor, then a ratio-4 layer's indexer: `wload`'s
             // `ratio != 0` and `ratio == 4` blocks, which upload right after the two triples.
             if let MixerW::Dsv4(d) = &mut mixer {
@@ -2758,6 +3099,16 @@ pub(crate) fn generate_dense_backend_bound(
                 None
             };
             let ffn_norm = wpush(&mut g, &mut weights);
+            // qwen4exp's FFN mixer pair (gamma rides `ffn_norm`, pushed above) — see
+            // `hc4_attn` for the push order.
+            let hc4_ffn = c.qwen4exp.then(|| Q4HcMixW {
+                norm: ffn_norm,
+                up: wpush(&mut g, &mut weights),
+                down_inject: wpush(&mut g, &mut weights),
+            });
+            let hc4 = hc4_attn
+                .zip(hc4_ffn)
+                .map(|(attn, ffn)| LayerQ4HcW { attn, ffn });
             let ffn = if c.dual_moe() {
                 let d_gate = wpush(&mut g, &mut weights);
                 // fused: `d_up` is the SAME handle as `d_gate` (one concatenated upload, see the
@@ -2856,6 +3207,7 @@ pub(crate) fn generate_dense_backend_bound(
                 attn_norm,
                 mixer,
                 hc,
+                hc4,
                 attn_sub_norm,
                 post_attn,
                 ffn_norm,
@@ -2878,6 +3230,13 @@ pub(crate) fn generate_dense_backend_bound(
             w_fn: wpush(&mut g, &mut weights),
             base: wpush(&mut g, &mut weights),
             scale: wpush(&mut g, &mut weights),
+        });
+        // qwen4exp's head mixer (down-only form): gamma rides the `w_out_norm` slot above,
+        // down/up push where their `wload`s upload them (after the lm_head).
+        let hc4_head = c.qwen4exp.then(|| Q4HcHeadW {
+            norm: w_out_norm,
+            down: wpush(&mut g, &mut weights),
+            up: wpush(&mut g, &mut weights),
         });
         // GPU embed gather table: tied-lm_head models read the w_lm slot (same tensor); untied
         // models declare the extra upload here (mirrors the wload order).
@@ -3201,6 +3560,19 @@ pub(crate) fn generate_dense_backend_bound(
                 g.internal(f32d(batch * nh)),
             )
         });
+        // qwen4exp HC-mixer scratch, declared only for qwen4exp (like `lfm_scratch`): the wide
+        // buffers are `hc_mult*ne` (the `hcw` above, 0-guarded by `.max(1)` only through the
+        // arch gate). The widened residual itself is `hcr[0]` — unlike DeepSeek V4's
+        // ping-pong, the qwen4exp combine reads each stream element to write that same
+        // element, so one buffer carries the whole stack (`emit_hc4_combine`).
+        let q4_scratch = c.qwen4exp.then(|| Hc4Scratch {
+            xn: g.internal(f32d(batch * hcw.max(1))),
+            gate: g.internal(f32d(batch * hcw.max(1))),
+            bcast: g.internal(f32d(batch * hcw.max(1))),
+            lo: g.internal(f32d(batch * c.hc_low_rank.max(1))),
+            inject: g.internal(f32d(batch * c.hc_mult.max(1))),
+            tmp: g.internal(f32d(batch * ne)),
+        });
 
         let eps = c.rms_eps;
 
@@ -3492,7 +3864,7 @@ pub(crate) fn generate_dense_backend_bound(
         // hyper-connections formulation calls for and what makes the head's collapse a partition of
         // unity at depth 0. Part of the prologue: a span past layer 0 reads the stream an earlier
         // span left in `hcr[0]`.
-        if c.deepseek4 && prologue {
+        if (c.deepseek4 || c.qwen4exp) && prologue {
             for h in 0..c.hc_mult {
                 g.push(Op::CopyStrided {
                     src: hidden,
@@ -3591,20 +3963,45 @@ pub(crate) fn generate_dense_backend_bound(
             // attn input norm. DeepSeek V4 reads the widened residual through its attention
             // hyper-connection wrap instead of reading `hidden` directly: the wrap collapses the
             // `hc_mult` streams into `hn`, and `attn_norm` then normalises that.
+            // qwen4exp: the attention HC mix collapses the widened stream `hcr[0]` into `hn`
+            // and its inject logits wait in `hc4_attn_inject` for the combine after the mixer.
+            // (A PLE layer's `build_ple` in the reference runs just before this mix; this slice
+            // skips PLE — warned once at load — so the stream passes through unchanged.)
+            let mut hc4_attn_inject: Option<TensorId> = None;
             let attn_in = if let Some(hcl) = &lw.hc {
                 hc_wrap_pre(&mut g, &hcl.attn, hcr[0], hn);
+                hn
+            } else if let Some(h4) = &lw.hc4 {
+                let sc = q4_scratch.expect("a qwen4exp layer declares its HC scratch");
+                hc4_attn_inject = emit_hc4_mix(
+                    &mut g,
+                    h4.attn.norm,
+                    h4.attn.up,
+                    h4.attn.down_inject,
+                    c.hc_mult as u32,
+                    hcr[0],
+                    hn,
+                    batch,
+                    ne,
+                    c.hc_mult,
+                    c.hc_low_rank,
+                    eps,
+                    sc,
+                );
                 hn
             } else {
                 hidden
             };
-            g.push(Op::RmsNorm {
-                x: attn_in,
-                weight: lw.attn_norm,
-                dst: hn,
-                rows: batch as u32,
-                dim: ne as u32,
-                eps,
-            });
+            if lw.hc4.is_none() {
+                g.push(Op::RmsNorm {
+                    x: attn_in,
+                    weight: lw.attn_norm,
+                    dst: hn,
+                    rows: batch as u32,
+                    dim: ne as u32,
+                    eps,
+                });
+            }
             // gemma4 E2B KV-layer sharing: shared layers compute Q only and attend to an earlier
             // layer's cache. `own_kv`/`kv_src` are `true`/`l` for every layer of a non-sharing model.
             let own_kv = c.has_own_kv(l);
@@ -3637,7 +4034,7 @@ pub(crate) fn generate_dense_backend_bound(
                     m: batch as u32,
                     in_f: ne as u32,
                     out_f: q35_di as u32,
-                    w_off: 0,
+                    w_off: dw.gate_w_off,
                 });
                 g.push(Op::Conv1dSilu {
                     x: dn_qkvbuf,
@@ -3701,7 +4098,7 @@ pub(crate) fn generate_dense_backend_bound(
                     m: batch as u32,
                     in_f: ne as u32,
                     out_f: q35_nv as u32,
-                    w_off: 0,
+                    w_off: dw.alpha_w_off,
                 });
                 let (q_src, k_src, v_src) = if delta_strided {
                     (dn_convout, dn_convout, dn_convout)
@@ -4853,7 +5250,8 @@ pub(crate) fn generate_dense_backend_bound(
                 };
                 lin(&mut g, out_x, aw.wo, sub, batch, qrow, ne);
             } // else (MixerW::Attn) — matches the `if let MixerW::DeltaNet` above
-              // gemma sandwich: post-attention norm on the sublayer output BEFORE the residual add.
+            let mut hc4_ffn_inject: Option<TensorId> = None;
+            // gemma sandwich: post-attention norm on the sublayer output BEFORE the residual add.
             if let Some(pa) = lw.post_attn {
                 g.push(Op::RmsNorm {
                     x: sub,
@@ -4890,6 +5288,36 @@ pub(crate) fn generate_dense_backend_bound(
                     dim: ne as u32,
                     eps,
                 });
+            } else if let Some(h4) = &lw.hc4 {
+                // qwen4exp: scatter the mixer output back across the streams in place, then
+                // the FFN mix collapses the updated stream into `hn` for the FFN below (its
+                // inject logits wait for the FFN-tail combine).
+                let sc = q4_scratch.expect("a qwen4exp layer declares its HC scratch");
+                emit_hc4_combine(
+                    &mut g,
+                    hcr[0],
+                    sub,
+                    hc4_attn_inject.expect("the qwen4exp attn mix emits its inject"),
+                    batch,
+                    ne,
+                    c.hc_mult,
+                    sc.bcast,
+                );
+                hc4_ffn_inject = emit_hc4_mix(
+                    &mut g,
+                    h4.ffn.norm,
+                    h4.ffn.up,
+                    h4.ffn.down_inject,
+                    c.hc_mult as u32,
+                    hcr[0],
+                    hn,
+                    batch,
+                    ne,
+                    c.hc_mult,
+                    c.hc_low_rank,
+                    eps,
+                    sc,
+                );
             } else {
                 #[cfg(feature = "mutations")]
                 let keep_residual = crate::mutation::keeps_attn_residual(c, l);
@@ -5384,6 +5812,20 @@ pub(crate) fn generate_dense_backend_bound(
                     hc: c.hc_mult as u32,
                     n_embd: ne as u32,
                 });
+            } else if lw.hc4.is_some() {
+                // qwen4exp: scatter the FFN output back across the streams in place; the
+                // stream stands in `hcr[0]` for the next layer (or the head mix below).
+                let sc = q4_scratch.expect("a qwen4exp layer declares its HC scratch");
+                emit_hc4_combine(
+                    &mut g,
+                    hcr[0],
+                    sub,
+                    hc4_ffn_inject.expect("the qwen4exp ffn mix emits its inject"),
+                    batch,
+                    ne,
+                    c.hc_mult,
+                    sc.bcast,
+                );
             } else {
                 g.push(Op::Add {
                     a: hidden,
@@ -5504,17 +5946,44 @@ pub(crate) fn generate_dense_backend_bound(
                 n_embd: ne as u32,
             });
         }
+        // qwen4exp's hyper-connection HEAD: the final mix (down-only form, no inject) collapses
+        // the widened stream into `hn`, which the LM-head tail below reads directly — there is
+        // no `output_norm` to apply after it (the mixer IS the output norm). A partial span
+        // stops at a layer boundary with the stream left in `hcr[0]`, like V4's head above.
+        if c.qwen4exp && !hc_carry {
+            let head = hc4_head.expect("a qwen4exp build always declares its head mixer");
+            let sc = q4_scratch.expect("a qwen4exp build declares its HC scratch");
+            emit_hc4_mix(
+                &mut g,
+                head.norm,
+                head.up,
+                head.down,
+                0,
+                hcr[0],
+                hn,
+                batch,
+                ne,
+                c.hc_mult,
+                c.hc_low_rank,
+                eps,
+                sc,
+            );
+        }
         // LM-head tail — skipped entirely for headless builds (`logits_rows == 0`, the batched
         // prefill chunks: see `logits`' declaration above).
         let (h_out, tok_id, u_in) = if let Some(logits) = logits {
-            g.push(Op::RmsNorm {
-                x: hidden,
-                weight: w_out_norm,
-                dst: hn,
-                rows: batch as u32,
-                dim: ne as u32,
-                eps,
-            });
+            // qwen4exp: `hn` already holds the head mixer's output (there is no
+            // `output_norm`); every other arch norms `hidden` here.
+            if !c.qwen4exp {
+                g.push(Op::RmsNorm {
+                    x: hidden,
+                    weight: w_out_norm,
+                    dst: hn,
+                    rows: batch as u32,
+                    dim: ne as u32,
+                    eps,
+                });
+            }
             // For logits_rows < batch: the LM head runs only on the LAST `logits_rows` tokens'
             // hidden states — extract them via Op::Copy before the projection so the logits output
             // is [logits_rows, vocab] (production decode asks for one row). Speculative verify
@@ -6599,7 +7068,7 @@ pub(crate) fn generate_dense_backend_bound(
                             None
                         };
                         // Every span of a split V4 stack reads and advances it; the first fills it.
-                        let wide = if c.deepseek4 && layer_major {
+                        let wide = if (c.deepseek4 || c.qwen4exp) && layer_major {
                             Some(
                                 be.alloc(pf_m * c.hc_mult * ne * 4, BufferUsage::Activations)
                                     .map_err(|e| anyhow!("{e}"))?,
@@ -6699,7 +7168,7 @@ pub(crate) fn generate_dense_backend_bound(
                         let wide = ch
                             .wide
                             .as_deref()
-                            .expect("a split V4 stack's chunk owns its wide residual");
+                            .expect("a split wide-residual stack's chunk owns its wide residual");
                         pf_b.bind(hr, wide);
                     }
                     // gemma4's proportional-RoPE divisors + the K/V caches + the weights
@@ -8154,11 +8623,448 @@ mod tests {
         (cfg, logits)
     }
 
+    /// The library-path guard: a qwen4exp model handed to a non-CPU backend (its device param
+    /// bypasses the load-time `device.dev` gate) is refused in `generate_dense_backend_bound`
+    /// before any weight upload, naming the CPU-only status — not dying later on an
+    /// unsupported op. The spy wraps the CPU backend and only renames it, so everything else
+    /// about the run is the CPU path.
+    #[test]
+    fn qwen4exp_on_a_non_cpu_backend_is_refused_up_front() {
+        use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage, Plan};
+        struct RenamedCpu {
+            inner: infr_cpu::CpuBackend,
+        }
+        impl Backend for RenamedCpu {
+            fn name(&self) -> &str {
+                "vulkan-spy"
+            }
+            fn capabilities(&self) -> infr_core::backend::Capabilities {
+                self.inner.capabilities()
+            }
+            fn alloc(
+                &self,
+                bytes: usize,
+                usage: BufferUsage,
+            ) -> infr_core::Result<Box<dyn Buffer>> {
+                self.inner.alloc(bytes, usage)
+            }
+            fn upload(&self, dst: &dyn Buffer, src: &[u8]) -> infr_core::Result<()> {
+                self.inner.upload(dst, src)
+            }
+            fn download(&self, src: &dyn Buffer, dst: &mut [u8]) -> infr_core::Result<()> {
+                self.inner.download(src, dst)
+            }
+            fn compile(&self, graph: &Graph) -> infr_core::Result<Box<dyn Plan>> {
+                self.inner.compile(graph)
+            }
+            fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> infr_core::Result<()> {
+                self.inner.execute(plan, bindings)
+            }
+            fn sync(&self) -> infr_core::Result<()> {
+                self.inner.sync()
+            }
+        }
+        use infr_core::graph::Graph;
+        let (g, cfg) = open_synthetic("qwen4exp-non-cpu", &qwen4exp_gguf());
+        let spy = RenamedCpu {
+            inner: infr_cpu::CpuBackend::new(),
+        };
+        let embd = std::sync::OnceLock::new();
+        let mut state = None;
+        let err = super::generate_dense_backend(
+            &spy,
+            &crate::seam::cpu_upload_bind(&spy.inner),
+            &g,
+            &cfg,
+            &EngineConfig::default(),
+            TokenEmbd::new(&embd, &g, &cfg),
+            None,
+            &[3, 1, 4],
+            1,
+            |_| {},
+            &mut state,
+            32,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("a qwen4exp run on a non-CPU backend must refuse up front");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("qwen4exp") && msg.contains("CPU backend only"),
+            "unexpected error: {msg}"
+        );
+    }
+
     /// A `prism.hadamard` file gives the logits of the model it was folded from, on both the
     /// decode and the prefill graph: version 2 (latent embedding tied to the head) in each sign
     /// mode and with the grouped `ssm_out` regrouping, and version 1 (a folded `output.weight`)
     /// with the embedding latent and not. The folded weights read without any transform give
     /// logits far from them, so the fold is not a no-op. Missing a single site is caught only by
+    /// Deterministic pseudo-random f32 values in `[-0.5, 0.5)` offset by `base` (the q35
+    /// synthetic value stream, reused for the qwen4exp HC reference test below).
+    fn hc4_values(n: usize, seed: u64, base: f32) -> Vec<f32> {
+        q35_values(n, seed, base)
+    }
+
+    /// The qwen4exp HC mix + combine against an independent f64 reference of
+    /// `build_hc_mix`/`build_hc_combine` (tiny dims: hc=2 streams, low_rank=2), in BOTH forms:
+    /// the layer form (merged down+inject, inject returned and scattered) and the head form
+    /// (down-only, no inject). The `/hc` scale lands on the merged matmul output before the
+    /// split and the scatter is `2*sigmoid(inject)` — both pinned here against values computed
+    /// straight from the reference formulas, not from the emit code.
+    #[test]
+    fn hc4_mix_and_combine_match_the_f64_reference() {
+        use super::{emit_hc4_combine, emit_hc4_mix, Hc4Scratch};
+        use infr_core::backend::{Bindings, BufferUsage};
+        use infr_core::graph::{Graph, Op};
+        use infr_core::tensor::{DType, TensorDesc};
+        let (rows, ne, hc, lr, eps) = (2usize, 4usize, 2usize, 2usize, 1e-6f64);
+        let hcw = hc * ne;
+        let x = hc4_values(rows * hcw, 31, 0.4);
+        let sub = hc4_values(rows * ne, 37, -0.2);
+        let norm_w = hc4_values(hcw, 41, 1.0);
+        // Merged `[down | inject]` rows: (lr + hc) rows of `hcw`, down rows first.
+        let down_inject = hc4_values((lr + hc) * hcw, 43, 0.0);
+        let up = hc4_values(hcw * lr, 47, 0.0);
+        // f64 reference.
+        let sig = |v: f64| 1.0 / (1.0 + (-v).exp());
+        let silu = |v: f64| v * sig(v);
+        let mut xn = vec![0f64; rows * hcw];
+        for r in 0..rows {
+            for s in 0..hc {
+                let b = (r * hc + s) * ne;
+                let ss: f64 = (0..ne).map(|i| f64::from(x[b + i]).powi(2)).sum::<f64>() / ne as f64;
+                let scale = 1.0 / (ss + eps).sqrt();
+                for i in 0..ne {
+                    xn[(r * hc + s) * ne + i] =
+                        f64::from(x[b + i]) * scale * f64::from(norm_w[s * ne + i]);
+                }
+            }
+        }
+        let dot = |w: &[f32], o: usize, rows_in: usize, v: &[f64], r: usize| -> f64 {
+            (0..rows_in)
+                .map(|k| f64::from(w[o * rows_in + k]) * v[r * hcw + k])
+                .sum::<f64>()
+                / hc as f64
+        };
+        let mut lo = vec![0f64; rows * lr];
+        let mut inject = vec![0f64; rows * hc];
+        for r in 0..rows {
+            for o in 0..lr {
+                lo[r * lr + o] = silu(dot(&down_inject, o, hcw, &xn, r));
+            }
+            for s in 0..hc {
+                inject[r * hc + s] = dot(&down_inject, lr + s, hcw, &xn, r);
+            }
+        }
+        let mut mixed = vec![0f32; rows * ne];
+        for r in 0..rows {
+            for s in 0..hc {
+                for i in 0..ne {
+                    let gate: f64 = (0..lr)
+                        .map(|j| f64::from(up[(s * ne + i) * lr + j]) * lo[r * lr + j])
+                        .sum();
+                    mixed[r * ne + i] += (xn[(r * hc + s) * ne + i] * sig(gate) / hc as f64) as f32;
+                }
+            }
+        }
+        let mut combined = vec![0f32; rows * hcw];
+        for r in 0..rows {
+            for s in 0..hc {
+                let w = (2.0 * sig(inject[r * hc + s])) as f32;
+                for i in 0..ne {
+                    combined[(r * hc + s) * ne + i] =
+                        x[(r * hc + s) * ne + i] + sub[r * ne + i] * w;
+                }
+            }
+        }
+        // The graphs: layer form (mix + combine) and head form (mix only, inject_rows = 0,
+        // down = the merged tensor's first `lr` rows).
+        for (inject_rows, want_combined) in [(hc as u32, true), (0u32, false)] {
+            let be = infr_cpu::CpuBackend::new();
+            let upload = |v: &[f32], usage| {
+                let b = be.alloc(v.len() * 4, usage).unwrap();
+                be.upload(b.as_ref(), bytemuck::cast_slice(v)).unwrap();
+                b
+            };
+            let mut g = Graph::new();
+            let f32d = |n: usize| TensorDesc::new(vec![n], DType::F32);
+            let res = g.input(f32d(rows * hcw));
+            let sub_in = g.input(f32d(rows * ne));
+            let w_norm = g.weight(f32d(hcw));
+            let w_down = g.weight(f32d((lr + hc) * hcw));
+            let w_up = g.weight(f32d(hcw * lr));
+            let mixed_out = g.output(f32d(rows * ne));
+            let combined_out = g.output(f32d(rows * hcw));
+            let sc = Hc4Scratch {
+                xn: g.internal(f32d(rows * hcw)),
+                gate: g.internal(f32d(rows * hcw)),
+                bcast: g.internal(f32d(rows * hcw)),
+                lo: g.internal(f32d(rows * lr)),
+                inject: g.internal(f32d(rows * hc)),
+                tmp: g.internal(f32d(rows * ne)),
+            };
+            let inject = emit_hc4_mix(
+                &mut g,
+                w_norm,
+                w_up,
+                w_down,
+                inject_rows,
+                res,
+                mixed_out,
+                rows,
+                ne,
+                hc,
+                lr,
+                eps as f32,
+                sc,
+            );
+            if want_combined {
+                let inject = inject.expect("the layer form emits its inject");
+                emit_hc4_combine(&mut g, res, sub_in, inject, rows, ne, hc, sc.bcast);
+            }
+            g.push(Op::Copy {
+                src: res,
+                src_off: 0,
+                dst: combined_out,
+                dst_off: 0,
+                n: (rows * hcw) as u32,
+            });
+            let (xb, sb, nb, db, ub) = (
+                upload(&x, BufferUsage::Activations),
+                upload(&sub, BufferUsage::Activations),
+                upload(&norm_w, BufferUsage::Weights),
+                upload(&down_inject, BufferUsage::Weights),
+                upload(&up, BufferUsage::Weights),
+            );
+            let (mb, cb) = (
+                be.alloc(rows * ne * 4, BufferUsage::Activations).unwrap(),
+                be.alloc(rows * hcw * 4, BufferUsage::Activations).unwrap(),
+            );
+            let mut bind = Bindings::new();
+            bind.bind(res, xb.as_ref());
+            bind.bind(sub_in, sb.as_ref());
+            bind.bind(w_norm, nb.as_ref());
+            bind.bind(w_down, db.as_ref());
+            bind.bind(w_up, ub.as_ref());
+            bind.bind(mixed_out, mb.as_ref());
+            bind.bind(combined_out, cb.as_ref());
+            let plan = be.compile(&g).unwrap();
+            be.execute(plan.as_ref(), &bind).unwrap();
+            let mut got_mixed = vec![0f32; rows * ne];
+            be.download(mb.as_ref(), bytemuck::cast_slice_mut(&mut got_mixed))
+                .unwrap();
+            let err = max_abs_diff(&got_mixed, &mixed);
+            assert!(
+                err < 1e-5,
+                "hc4 mix (inject_rows={inject_rows}): mixed max abs error {err:e} vs f64"
+            );
+            if want_combined {
+                let mut got_combined = vec![0f32; rows * hcw];
+                be.download(cb.as_ref(), bytemuck::cast_slice_mut(&mut got_combined))
+                    .unwrap();
+                let err = max_abs_diff(&got_combined, &combined);
+                assert!(
+                    err < 1e-5,
+                    "hc4 combine: max abs error {err:e} vs the f64 reference"
+                );
+            }
+        }
+    }
+
+    /// The synthetic tiny qwen4exp model: 2 trunk layers (one DeltaNet with the MERGED
+    /// `attn_qkv_gate`/`ssm_beta_alpha`, one full-attention), hc=2 streams, a small routed MoE +
+    /// gated shared expert on both layers, PLE tensors present on blk.0 and indexer tensors on
+    /// blk.1 (both must be ignored by the binder), globals the head mixer + no `output_norm`.
+    fn qwen4exp_gguf() -> SyntheticModel {
+        let (ne, vocab, hcw, lr) = (32usize, 16usize, 64usize, 4usize);
+        let cc = 64usize; // conv channels: 2*2*8 + 32
+        let t = |name: &str, shape: Vec<usize>, base: f32| (name.to_string(), shape, base);
+        let mut tensors = vec![
+            t("token_embd.weight", vec![ne, vocab], 0.0),
+            t("output.weight", vec![ne, vocab], 0.0),
+            t("output_hc_norm.weight", vec![hcw], 1.0),
+            t("output_hc_down.weight", vec![hcw, lr], 0.0),
+            t("output_hc_up.weight", vec![lr, hcw], 0.0),
+        ];
+        let hc = |tensors: &mut Vec<(String, Vec<usize>, f32)>, l: usize| {
+            for (name, shape, base) in [
+                ("hc_attn_norm", vec![hcw], 1.0),
+                ("hc_attn_up", vec![lr, hcw], 0.0),
+                ("hc_attn_down_inject", vec![hcw, lr + 2], 0.0),
+                ("hc_ffn_norm", vec![hcw], 1.0),
+                ("hc_ffn_up", vec![lr, hcw], 0.0),
+                ("hc_ffn_down_inject", vec![hcw, lr + 2], 0.0),
+            ] {
+                tensors.push((format!("blk.{l}.{name}.weight"), shape, base));
+            }
+        };
+        let moe = |tensors: &mut Vec<(String, Vec<usize>, f32)>, l: usize| {
+            for (name, shape, base) in [
+                ("ffn_gate_inp", vec![ne, 8], 0.0),
+                ("ffn_gate_exps", vec![ne, 8, 8], 0.0),
+                ("ffn_up_exps", vec![ne, 8, 8], 0.0),
+                ("ffn_down_exps", vec![8, ne, 8], 0.0),
+                ("ffn_gate_inp_shexp", vec![ne], 0.0),
+                ("ffn_gate_shexp", vec![ne, 8], 0.0),
+                ("ffn_up_shexp", vec![ne, 8], 0.0),
+                ("ffn_down_shexp", vec![8, ne], 0.0),
+            ] {
+                tensors.push((format!("blk.{l}.{name}.weight"), shape, base));
+            }
+        };
+        hc(&mut tensors, 0);
+        for (name, shape, base) in [
+            ("attn_qkv_gate", vec![ne, cc + ne], 0.0),
+            ("ssm_conv1d", vec![4, cc], 0.0),
+            ("ssm_beta_alpha", vec![ne, 8], 0.0),
+            ("ssm_a", vec![4], -1.0),
+            ("ssm_dt.bias", vec![4], 0.0),
+            ("ssm_norm", vec![8], 1.0),
+            ("ssm_out", vec![ne, ne], 0.0),
+            // PLE (skipped by the binder this slice — present but never loaded).
+            ("ple_key", vec![ne, hcw], 0.0),
+            ("ple_value", vec![ne, ne], 0.0),
+            ("ple_norm_key", vec![hcw], 1.0),
+            ("ple_norm_query", vec![hcw], 1.0),
+            ("ple_norm_conv", vec![hcw], 1.0),
+            ("ple_conv1d", vec![4, hcw], 0.0),
+        ] {
+            let suffix = if name == "ssm_a" || name == "ssm_dt.bias" {
+                name.to_string()
+            } else {
+                format!("{name}.weight")
+            };
+            tensors.push((format!("blk.0.{suffix}"), shape, base));
+        }
+        moe(&mut tensors, 0);
+        hc(&mut tensors, 1);
+        for (name, shape, base) in [
+            ("attn_q", vec![ne, 64], 0.0),
+            ("attn_k", vec![ne, 16], 0.0),
+            ("attn_v", vec![ne, 16], 0.0),
+            ("attn_q_norm", vec![8], 1.0),
+            ("attn_k_norm", vec![8], 1.0),
+            ("attn_output", vec![ne, ne], 0.0),
+            // Indexer (skipped this slice — dense fallback; present but never loaded).
+            ("indexer.q_proj", vec![ne, 16], 0.0),
+            ("indexer.k_proj", vec![ne, 8], 0.0),
+            ("indexer.q_norm", vec![8], 1.0),
+            ("indexer.k_norm", vec![8], 1.0),
+        ] {
+            tensors.push((format!("blk.1.{name}.weight"), shape, base));
+        }
+        moe(&mut tensors, 1);
+        let k = |key: &str, v: usize| (format!("qwen4exp.{key}"), v);
+        let u32_keys = vec![
+            k("block_count", 3),
+            k("nextn_predict_layers", 1),
+            k("context_length", 64),
+            k("embedding_length", ne),
+            k("attention.head_count", 4),
+            k("attention.head_count_kv", 2),
+            k("attention.key_length", 8),
+            k("attention.value_length", 8),
+            k("rope.dimension_count", 8),
+            k("ssm.conv_kernel", 4),
+            k("ssm.state_size", 8),
+            k("ssm.inner_size", 32),
+            k("ssm.group_count", 2),
+            k("ssm.time_step_rank", 4),
+            k("full_attention_interval", 2),
+            k("expert_count", 8),
+            k("expert_used_count", 2),
+            k("expert_feed_forward_length", 8),
+            k("expert_shared_feed_forward_length", 8),
+            k("hyper_connection.count", 2),
+            k("hyper_connection.low_rank", lr),
+            k("attention.indexer.head_count", 2),
+            k("attention.indexer.key_length", 4),
+            k("attention.indexer.top_k", 2),
+            k("ple.ngram_size", 3),
+            k("ple.heads_per_ngram", 2),
+            k("ple.conv_kernel", 4),
+            k("ple.eos_token_id", 15),
+            k("ple.image_token_id", 14),
+            ("tokenizer.ggml.eos_token_id".to_string(), vocab - 1),
+        ];
+        let mut model = synthetic_gguf("qwen4exp", &u32_keys, &tensors, &[]);
+        model.meta.push((
+            "qwen4exp.attention.compress_ratios".to_string(),
+            Meta::I32Arr(vec![0, 4, 0]),
+        ));
+        model.meta.push((
+            "qwen4exp.attention.recurrent_layers".to_string(),
+            Meta::BoolArr(vec![true, false, false]),
+        ));
+        model
+            .meta
+            .push(("qwen4exp.ple.layers".to_string(), Meta::I32Arr(vec![0])));
+        model.meta.push((
+            "qwen4exp.ple.layer_multipliers".to_string(),
+            Meta::U32Arr(vec![111, 222, 333]),
+        ));
+        model.meta.push((
+            "qwen4exp.ple.head_offsets".to_string(),
+            Meta::U32Arr(vec![0, 10, 20, 30]),
+        ));
+        model.meta.push((
+            "qwen4exp.ple.head_vocab_sizes".to_string(),
+            Meta::U32Arr(vec![100, 101, 102, 103]),
+        ));
+        model.meta.push((
+            "qwen4exp.rope.dimension_sections".to_string(),
+            Meta::U32Arr(crate::config::qwen35_text_sections(4).to_vec()),
+        ));
+        model
+    }
+
+    /// The synthetic qwen4exp trunk runs end to end on the CPU seam: finite logits of vocab
+    /// width, bit-identical on a repeat (the same session path twice), and a stable argmax.
+    /// PLE/indexer tensors ride along unbound, exercising the skip.
+    #[test]
+    fn qwen4exp_synthetic_cpu_logits_are_finite_and_deterministic() {
+        let (g, cfg) = open_synthetic("qwen4exp-tiny", &qwen4exp_gguf());
+        assert!(cfg.qwen4exp && cfg.ensure_forward_supported(Some("cpu")).is_ok());
+        let be = infr_cpu::CpuBackend::new();
+        let bind = crate::seam::cpu_upload_bind(&be);
+        let ec = EngineConfig::default();
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        let mut first = None;
+        for _ in 0..2 {
+            let logits = fresh_logits(&be, &bind, &g, &cfg, &ec, &[3, 1, 4, 1]);
+            assert_eq!(logits.len(), 16, "one vocab-wide logits row");
+            assert!(
+                logits.iter().all(|v| v.is_finite()),
+                "non-finite logits: {logits:?}"
+            );
+            let spread = logits.iter().fold(f32::MIN, |m, &v| m.max(v))
+                - logits.iter().fold(f32::MAX, |m, &v| m.min(v));
+            assert!(
+                spread > 0.0,
+                "logits are constant — the trunk graph did not run"
+            );
+            match &first {
+                None => first = Some((logits.clone(), argmax(&logits))),
+                Some((want, want_argmax)) => {
+                    assert_eq!(&logits, want, "repeat run diverged");
+                    assert_eq!(argmax(&logits), *want_argmax, "argmax moved on repeat");
+                }
+            }
+        }
+    }
+
     /// the bound; the single-site checks that were run by hand are listed in plan 28 S2a.
     #[test]
     fn qwen35_hadamard_folded_matches_unfolded_on_cpu() {
@@ -8554,10 +9460,10 @@ mod tests {
     /// The DeltaNet output gate is per-arch at emit: a `qwen4exp`-flagged DeltaNet layer
     /// emits `Op::GatedRmsNorm { act: Sigmoid }` fused (or the split `QkNorm` →
     /// `GatedAct(Sigmoid)` pair when the backend lacks the fused capability), while qwen35
-    /// emits the SiLU forms in both shapes. A real qwen4exp model still refuses to load
-    /// (S0 parse-only), so the qwen4exp cases are the synthetic qwen35 model with the S0
-    /// `cfg.qwen4exp` flag set — its DeltaNet emit is the same branch the qwen4exp forward
-    /// will run, and the flag is what that branch reads.
+    /// emits the SiLU forms in both shapes. The qwen4exp cases run the synthetic qwen4exp model
+    /// (`qwen4exp_gguf`): since the CPU trunk slice the flag also routes the binder/emit into
+    /// the hyper-connection path, so flipping it on a qwen35-shaped file no longer reaches
+    /// this branch.
     #[test]
     fn a_qwen4exp_deltanet_layer_gates_with_sigmoid_while_qwen35_gates_with_silu() {
         use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage, Capabilities, Plan};
@@ -8606,8 +9512,11 @@ mod tests {
         // gate is the `GatedAct` whose `up` is the `QkNorm` right before it — the FFN's own
         // `GatedAct` reads a `Linear` output instead, so adjacency separates the two.
         let collect = |qwen4exp: bool, fused: bool, tag: &str| {
-            let (g, mut cfg) = open_synthetic(tag, &qwen35_gguf(false));
-            cfg.qwen4exp = qwen4exp;
+            let (g, cfg) = if qwen4exp {
+                open_synthetic(tag, &qwen4exp_gguf())
+            } else {
+                open_synthetic(tag, &qwen35_gguf(false))
+            };
             let spy = SpyCpu {
                 inner: infr_cpu::CpuBackend::new(),
                 fused,

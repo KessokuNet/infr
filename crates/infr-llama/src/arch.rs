@@ -92,10 +92,12 @@ pub const QWEN35_MOE: &str = "qwen35moe";
 /// per-token selection; same field name in llama.cpp, different selection). See
 /// `docs/plan/33-qwen38-support.md` Stage C.
 ///
-/// **S0 is parse-only.** `Config::from_gguf` parses the metadata above into `Config` (via its
-/// own arm, like `QWEN35` — it is deliberately NOT in [`TRANSFORMER`], because it does not go
-/// through the shared transformer path yet), and `SeamModel::load_with` then refuses it loudly
-/// (`Config::ensure_forward_supported`). Weight binding and the forward land in later slices.
+/// `Config::from_gguf` parses the metadata above into `Config` (via its own arm, like
+/// `QWEN35` — it is deliberately NOT in [`TRANSFORMER`], because it does not go through the
+/// shared transformer path unchanged: hyper-connections replace its norms and residual adds).
+/// The CPU trunk slice runs the forward on the CPU backend only; `SeamModel::load_with`
+/// refuses every non-CPU load (`Config::ensure_forward_supported`) until the Vulkan/Metal
+/// HC/QSA/PLE slices land.
 pub const QWEN4EXP: &str = "qwen4exp";
 /// DiffusionGemma: block text-diffusion MoE on a Gemma-4 backbone (shares gemma4's heterogeneous
 /// per-layer dims, V-norm, freq_factors, softcap, sandwich norms), plus a per-layer DUAL FFN
@@ -172,8 +174,9 @@ pub fn is_bitnet(arch: &str) -> bool {
 
 /// What `Config::from_gguf` — the shared TRANSFORMER-skeleton path — accepts, MINUS `QWEN35`,
 /// `QWEN35_MOE` and `QWEN4EXP` (each kept as its own match arm since its flag gates a handful
-/// of arch-only fields — see `Config::from_gguf`; `QWEN4EXP` does not run this skeleton at
-/// all yet, S0 parse-only). The split is by code path, not FFN sparsity: this list includes the
+/// of arch-only fields — see `Config::from_gguf`; `QWEN4EXP` runs the shared mixer/FFN emits
+/// inside its hyper-connection wraps on the CPU backend). The split is by code path, not FFN
+/// sparsity: this list includes the
 /// routed-MoE `qwen3moe` (same attention/KV machinery, an expert FFN swapped in).
 pub const TRANSFORMER: &[&str] = &[
     LLAMA,
