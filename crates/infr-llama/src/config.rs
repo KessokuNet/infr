@@ -222,17 +222,17 @@ pub struct Config {
     /// qwen4exp: `true` only for `arch == "qwen4exp"`. `Config::from_gguf` fills the shared
     /// hybrid fields (SSM dims, sectioned rope, periodic placement — the same fields
     /// qwen35moe parses) plus [`Config::hc_low_rank`], the widened `hc_mult` /
-    /// `compress_ratios` / `indexer_*` parses and the `ple_*` group below. The forward runs on
-    /// the CPU backend only this slice (hyper-connection trunk; PLE skipped, QSA full layers
-    /// dense — see `SeamModel::load_with`'s load warnings), and
-    /// [`Config::ensure_forward_supported`] refuses every non-CPU seam load. It deliberately
+    /// compress_ratios` / `indexer_*` parses and the `ple_*` group below. The forward runs on
+    /// the CPU and Vulkan backends (hyper-connection trunk; PLE skipped, QSA full layers
+    /// dense on both — see `SeamModel::load_with`'s load warnings), and
+    /// [`Config::ensure_forward_supported`] refuses a Metal seam load. It deliberately
     /// does NOT set [`Config::qwen35`]: qwen4exp's hyper-connections replace the norms and
     /// residual adds that skeleton is built around, so the flags must not be conflated. See
     /// `docs/plan/33-qwen38-support.md` Stage C.
     pub qwen4exp: bool,
     /// qwen4exp PLE (`ple.layers`): the trunk layers carrying per-layer n-gram hash-embedding
     /// tensors. `[1]` in the verified file (PLE runs at exactly one layer there); empty when a
-    /// qwen4exp file declares none. (The CPU trunk slice skips PLE — see
+    /// qwen4exp file declares none. (The trunk slices skip PLE on every backend — see
     /// `SeamModel::load_with`.)
     pub ple_layers: Vec<usize>,
     /// qwen4exp PLE (`ple.ngram_size`): the n-gram length hashed into the table (2 and 3 both
@@ -730,13 +730,15 @@ fn qwen35_recurrent_block(il: usize, n_layer: usize, full_attn_interval: usize) 
     il < n_layer && full_attn_interval > 0 && !(il + 1).is_multiple_of(full_attn_interval)
 }
 
-/// Whether a raw `device.dev` spec (`INFR_DEV`/`--dev`) names the CPU backend ALONE: the
-/// trimmed spec equals `cpu` in any case, mirroring `vulkan_dev_spec`'s reading of the same
-/// string in `infr_core::config`. Anything else — unset/empty (the default device), a Vulkan
-/// index, `metal`, a multi-device list — is not CPU-only, so a qwen4exp load under it refuses
-/// at [`Config::ensure_forward_supported`].
-fn dev_spec_is_cpu_only(spec: Option<&str>) -> bool {
-    spec.is_some_and(|s| s.trim().eq_ignore_ascii_case("cpu"))
+/// Whether a raw `device.dev` spec (`INFR_DEV`/`--dev`) names the Metal backend: any
+/// comma-separated element of the spec, trimmed, equals `metal` in any case, mirroring
+/// `vulkan_dev_spec`'s reading of the same string in `infr_core::config`. Unset/empty (the
+/// default device — the first discrete Vulkan GPU), a Vulkan index (`Vulkan0`, a bare `N`, a
+/// multi-device list), and `cpu` do not name Metal, so a qwen4exp load under those proceeds
+/// at [`Config::ensure_forward_supported`]; an unparseable spec proceeds there too and is
+/// refused by the device resolver that parses it for real.
+fn dev_spec_names_metal(spec: Option<&str>) -> bool {
+    spec.is_some_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("metal")))
 }
 
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
@@ -1030,21 +1032,23 @@ impl Config {
             && (il + 1).is_multiple_of(self.full_attn_interval)
     }
 
-    /// The qwen4exp backend gate (plan 33 Stage C): the CPU trunk slice runs the full
-    /// hyper-connection trunk on the seam's CPU backend, but the Vulkan/Metal HC/QSA/PLE
-    /// kernels do not exist yet, so a GPU load is refused HERE — one bail, at load, naming the
-    /// missing slices — instead of dying later on an unsupported op. `SeamModel::load_with`
-    /// (the only seam constructor) calls this right after the parse with the configured device
-    /// spec (`device.dev`, `INFR_DEV`/`--dev`): only a spec naming exactly `cpu` proceeds;
-    /// every other spec (a Vulkan device, `metal`, a multi-device list, or unset — the default
-    /// device) refuses. `Ok` for every other arch on every spec.
+    /// The qwen4exp backend gate (plan 33 Stage C): the hyper-connection trunk runs on the
+    /// seam's CPU and Vulkan backends (PLE still skipped and QSA dense on both — the load
+    /// warnings in `SeamModel::load_with` state both), but no Metal HC kernels exist, so a
+    /// Metal load is refused HERE — one bail, at load, naming the missing backend — instead
+    /// of dying later on an unsupported op. `SeamModel::load_with` (the only seam constructor)
+    /// calls this right after the parse with the configured device spec (`device.dev`,
+    /// `INFR_DEV`/`--dev`): a spec naming `metal` refuses; unset (the default discrete Vulkan
+    /// device), a Vulkan index or list, and `cpu` proceed. `Ok` for every other arch on every
+    /// spec.
     pub(crate) fn ensure_forward_supported(&self, dev_spec: Option<&str>) -> Result<()> {
-        if self.qwen4exp && !dev_spec_is_cpu_only(dev_spec) {
+        if self.qwen4exp && dev_spec_names_metal(dev_spec) {
             bail!(
-                "architecture qwen4exp is not yet implemented on this backend: the \
-                     hyper-connection / QSA-indexer / PLE forward runs on the CPU backend only \
-                     (this slice) — select the CPU device (INFR_DEV=cpu / --dev cpu) \
-                     (docs/plan/33-qwen38-support.md Stage C)"
+                "architecture qwen4exp is not yet implemented on the Metal backend: the \
+                     hyper-connection trunk runs on the CPU and Vulkan backends (PLE still \
+                     skipped and QSA dense on both — see the load warnings) — select the CPU \
+                     device (INFR_DEV=cpu / --dev cpu) or a Vulkan device \
+                     (INFR_DEV=Vulkan0 / --dev Vulkan0) (docs/plan/33-qwen38-support.md Stage C)"
             );
         }
         Ok(())
@@ -2322,7 +2326,7 @@ impl Config {
         // qwen4exp PLE (`ple.*`), recorded at parse: every key is type-validated when present
         // and defaults to empty/zero when absent (a qwen4exp file declaring no PLE still
         // parses). In particular the PLE embedding TABLE tensor is not looked for here — the
-        // CPU trunk slice never binds it (PLE is skipped, warned at load; the verified file
+        // trunk slices never bind it (PLE is skipped, warned at load; the verified file
         // carries it in shard 2, beside shard 1), so a missing table refuses nothing at parse.
         // The warn below is the parse-level trace of that deferral.
         let ple_u64_arr = |k: &str| -> Result<Vec<u64>> {
@@ -2401,8 +2405,8 @@ impl Config {
         if !ple_layers.is_empty() {
             tracing::warn!(
                 "qwen4exp PLE metadata present (ple.layers={ple_layers:?}): recorded at parse; \
-                 the PLE forward is not implemented yet — the CPU trunk slice skips PLE \
-                 (warned again at load)"
+                 the PLE forward is not implemented yet — the trunk slices skip PLE on \
+                 every backend (warned again at load)"
             );
         }
         let hadamard = crate::hadamard::PrismHadamard::from_gguf(
@@ -5490,36 +5494,41 @@ mod tests {
     }
 
     /// The backend gate: the parse above succeeds, and the one seam-load gate then refuses a
-    /// qwen4exp config on every non-CPU device spec — and refuses nothing else (the CPU spec
-    /// proceeds, and every other arch proceeds everywhere).
+    /// qwen4exp config only on a Metal device spec — unset (the default discrete Vulkan
+    /// device), a Vulkan spec and the CPU spec all proceed, and every other arch proceeds
+    /// everywhere.
     #[test]
-    fn qwen4exp_loads_only_on_the_cpu_device_spec() {
+    fn qwen4exp_load_gate_refuses_only_the_metal_device_spec() {
         let cfg = config_from_fixture("qwen4exp-stub", &qwen4exp_fixture())
             .expect("qwen4exp fixture must parse");
-        for spec in [
-            None,
-            Some(""),
-            Some("Vulkan0"),
-            Some("metal"),
-            Some("cpu,Vulkan0"),
-        ] {
+        for spec in [Some("metal"), Some("Metal"), Some(" metal ")] {
             let Err(err) = cfg.ensure_forward_supported(spec) else {
-                panic!("the gate must refuse a qwen4exp config on spec {spec:?}");
+                panic!("the gate must refuse a qwen4exp config on the Metal spec {spec:?}");
             };
             assert!(
-                err.to_string().contains("qwen4exp") && err.to_string().contains("CPU"),
+                err.to_string().contains("qwen4exp") && err.to_string().contains("Metal"),
                 "unexpected error for spec {spec:?}: {err}"
             );
         }
-        for spec in [Some("cpu"), Some("CPU"), Some(" cpu ")] {
+        for spec in [
+            None,
+            Some(""),
+            Some("cpu"),
+            Some("CPU"),
+            Some(" cpu "),
+            Some("Vulkan0"),
+            Some("vulkan"),
+            Some("Vulkan1"),
+            Some("Vulkan0,Vulkan1"),
+        ] {
             assert!(
                 cfg.ensure_forward_supported(spec).is_ok(),
-                "the CPU spec {spec:?} must proceed"
+                "the spec {spec:?} must proceed"
             );
         }
         assert!(Config::default().ensure_forward_supported(None).is_ok());
         assert!(Config::default()
-            .ensure_forward_supported(Some("Vulkan0"))
+            .ensure_forward_supported(Some("metal"))
             .is_ok());
     }
 

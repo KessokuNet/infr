@@ -56,8 +56,11 @@ DeepSeek line — `deepseek`, `deepseek2`, `deepseek32`, `deepseek4` (status per
 stage in [`docs/models/deepseek.md`](models/deepseek.md) and, for V4,
 [`docs/models/deepseek-v4.md`](models/deepseek-v4.md): `deepseek4` runs every
 layer tier on the CPU backend only; the shipped V4-Flash file runs there from
-disk, timings in [`docs/perf/cpu.md`](perf/cpu.md), unchecked by any oracle). `qwen4exp` parses (S0, plan 33 Stage C) but does not run yet: the seam refuses it loudly
-until its forward lands.
+disk, timings in [`docs/perf/cpu.md`](perf/cpu.md), unchecked by any oracle).
+
+`qwen4exp` parses and runs its hyper-connection trunk on the CPU and Vulkan backends
+(S0–S2b, plan 33 Stage C), with PLE skipped and QSA full layers dense (both
+warned at load); Metal loads refuse.
 
 Fine-tunes on those backbones run with no code change (Ornith-1.0 and
 Ternary-Bonsai are the validated examples — see the root

@@ -435,10 +435,13 @@ fn graph_decode_refusal(graph: &Graph) -> Option<DecodeRefusal> {
             // the recorded tape re-reads the live state every replay, and the tape's leading
             // global barrier orders iteration i's state write before i+1's read under replay_n.
             // GatedRmsNorm (qwen35 DeltaNet z-gate) is pos-independent elementwise like QkNorm —
-            // same replay-safety argument. ShortConv (LFM) is Conv1dSilu's argument again, and
-            // HeadGate (LFM3) is pos-independent elementwise.
+            // same replay-safety argument. GroupedRmsNorm and Act (qwen4exp's HC mixer) are the
+            // same again: shape-only push constants, no position read. ShortConv (LFM) is
+            // Conv1dSilu's argument again, and HeadGate (LFM3) is pos-independent elementwise.
             Op::MoeFfn { .. }
             | Op::QkNorm { .. }
+            | Op::GroupedRmsNorm { .. }
+            | Op::Act { .. }
             | Op::GatedRmsNorm { .. }
             | Op::Softcap { .. }
             | Op::Conv1dSilu { .. }
@@ -1834,6 +1837,29 @@ fn lower_op(
                 *eps,
             );
         }
+        // Per-stream RMSNorm with a per-stream gamma (qwen4exp's HC mixer norm):
+        // `rmsnorm_grouped` reduces each (row, stream) chunk over `dim` and scales it by
+        // that stream's gamma slice — never the plain `rmsnorm` build, whose shared `w[i]`
+        // would silently apply stream 0's gamma to every stream.
+        Op::GroupedRmsNorm {
+            x,
+            weight,
+            dst,
+            rows,
+            hc,
+            dim,
+            eps,
+        } => {
+            rec.rmsnorm_grouped(
+                r(*x)?,
+                r(*weight)?,
+                r(*dst)?,
+                *rows as usize,
+                *hc as usize,
+                *dim as usize,
+                *eps,
+            );
+        }
         // Mean-centred LayerNorm (deepseek32's `indexer_k_norm`) — the family's one non-RMS norm.
         Op::LayerNorm {
             x,
@@ -2227,24 +2253,18 @@ fn lower_op(
                 *offset,
             )?;
         }
-        // qwen4exp's hyper-connection mixer ops (plan 33 Stage C): the CPU backend runs them;
-        // Vulkan has no kernels yet (the grouped norm would need a per-stream-gamma build of
-        // rmsnorm, the bare `Act` a plain-activation dispatch). Refused by name here — and the
-        // seam load gate refuses qwen4exp on this backend before any graph is built — so a
-        // future Vulkan arm that grows a qwen4exp graph fails at this op, not with garbage.
-        Op::GroupedRmsNorm { .. } => {
-            return Err(be(
-                "vulkan adapter: Op::GroupedRmsNorm (qwen4exp hyper-connection mixer) not yet \
-                 implemented on Vulkan — qwen4exp runs on the CPU backend this slice"
-                    .to_string(),
-            ));
-        }
-        Op::Act { .. } => {
-            return Err(be(
-                "vulkan adapter: Op::Act (qwen4exp hyper-connection mixer) not yet implemented \
-                 on Vulkan — qwen4exp runs on the CPU backend this slice"
-                    .to_string(),
-            ));
+        // Bare elementwise activation (qwen4exp's HC bottleneck `silu`): `act_silu` /
+        // `act_sigmoid` — never the gated pair, which would multiply by a second tensor this
+        // op does not have. GELU has no bare build and no caller; refused by name (the CPU
+        // backend's tanh form stays the reference for any future graph that emits it).
+        Op::Act { x, dst, n, act } => {
+            if matches!(act, Activation::Gelu) {
+                return Err(be(
+                    "vulkan adapter: Op::Act with a Gelu activation has no kernel — the bare \
+                     activation builds are SiLU and sigmoid (qwen4exp's HC mixer)",
+                ));
+            }
+            rec.act(r(*x)?, r(*dst)?, *n as usize, *act);
         }
         Op::MoeSharedExpertAdd {
             moe,
@@ -13689,6 +13709,181 @@ mod tests {
                 got[i],
                 want[i]
             );
+        }
+    }
+
+    /// A one-op `GroupedRmsNorm` graph (qwen4exp's HC mixer norm: per-stream RMSNorm with a
+    /// PER-STREAM gamma) through the seam must match an f64 host reference, and must dispatch
+    /// the `rmsnorm_grouped` build — never the plain `rmsnorm`, whose shared `w[i]` would
+    /// apply stream 0's gamma to every stream. The gamma varies strongly by stream (and the
+    /// reference reads stream `s` at `weight[s*dim + i]`), so a stream mix-up moves the
+    /// result by far more than the tolerance; the captured grids name the dispatched kernel
+    /// outright on top of that.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn grouped_rmsnorm_graph_matches_host() {
+        let Some(be_) = infr_testkit::gpu_or_skip_noted(VulkanBackend::new()) else {
+            return; // no GPU — self-skip
+        };
+        let (rows, hc, dim, eps) = (2usize, 3usize, 8usize, 1e-6f32);
+        let x: Vec<f32> = (0..rows * hc * dim).map(|i| i as f32 * 0.1 - 0.7).collect();
+        let w: Vec<f32> = (0..hc * dim)
+            .map(|i| 1.0 + (i / dim) as f32 * 0.5 + (i % dim) as f32 * 0.05)
+            .collect();
+        // f64 host reference: chunk (r, s) normalized over its own dim, scaled by stream s.
+        let mut want = vec![0f32; rows * hc * dim];
+        for r in 0..rows {
+            for s in 0..hc {
+                let b = (r * hc + s) * dim;
+                let ss: f64 = (0..dim)
+                    .map(|i| f64::from(x[b + i]) * f64::from(x[b + i]))
+                    .sum::<f64>()
+                    / dim as f64;
+                let scale = 1.0 / (ss + f64::from(eps)).sqrt();
+                for i in 0..dim {
+                    want[b + i] = (f64::from(x[b + i]) * scale * f64::from(w[s * dim + i])) as f32;
+                }
+            }
+        }
+        let mut g = Graph::new();
+        let xi = g.input(TensorDesc::new(vec![rows, hc, dim], DType::F32));
+        let wi = g.weight(TensorDesc::new(vec![hc * dim], DType::F32));
+        let yi = g.output(TensorDesc::new(vec![rows, hc, dim], DType::F32));
+        g.push(Op::GroupedRmsNorm {
+            x: xi,
+            weight: wi,
+            dst: yi,
+            rows: rows as u32,
+            hc: hc as u32,
+            dim: dim as u32,
+            eps,
+        });
+        let xb = be_
+            .alloc(rows * hc * dim * 4, BufferUsage::Activations)
+            .unwrap();
+        let wb = be_.alloc(hc * dim * 4, BufferUsage::Weights).unwrap();
+        let yb = be_
+            .alloc(rows * hc * dim * 4, BufferUsage::Activations)
+            .unwrap();
+        be_.upload(xb.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+        be_.upload(wb.as_ref(), bytemuck::cast_slice(&w)).unwrap();
+        let plan = be_.compile(&g).unwrap();
+        let mut bind = Bindings::new();
+        bind.bind(xi, xb.as_ref());
+        bind.bind(wi, wb.as_ref());
+        bind.bind(yi, yb.as_ref());
+        let (_, grids) = crate::recorder::capture_test_grids(|| {
+            be_.execute(plan.as_ref(), &bind).unwrap();
+        });
+        assert!(
+            grids.iter().any(|(name, _)| *name == "rmsnorm_grouped"),
+            "the grouped build must dispatch, got {grids:?}"
+        );
+        assert!(
+            !grids.iter().any(|(name, _)| *name == "rmsnorm"),
+            "the shared-gamma build must not dispatch for a grouped norm, got {grids:?}"
+        );
+        let mut got = vec![0f32; rows * hc * dim];
+        be_.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
+            .unwrap();
+        for i in 0..rows * hc * dim {
+            assert!(
+                (got[i] - want[i]).abs() < 1e-3,
+                "grouped_rmsnorm mismatch at {i}: got {} want {}",
+                got[i],
+                want[i]
+            );
+        }
+    }
+
+    /// One-op `Act` graphs (bare SiLU and sigmoid over a flat buffer — no second operand)
+    /// through the seam must match f64 host references, dispatch their own `act_silu` /
+    /// `act_sigmoid` builds (never each other's, never the gated pair, which would multiply
+    /// by a phantom second tensor), and run in place (`dst == x`, the HC mixer's shape).
+    /// SiLU and sigmoid differ by far more than the tolerance on these inputs, so the value
+    /// match alone separates the builds; the captured grids name them outright.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn act_graph_matches_host() {
+        let Some(be_) = infr_testkit::gpu_or_skip_noted(VulkanBackend::new()) else {
+            return; // no GPU — self-skip
+        };
+        let n = 37usize;
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.53).sin() * 6.0).collect();
+        for (act, stem) in [
+            (Activation::Silu, "act_silu"),
+            (Activation::Sigmoid, "act_sigmoid"),
+        ] {
+            let want: Vec<f32> = x
+                .iter()
+                .map(|&v| {
+                    let v = f64::from(v);
+                    (match act {
+                        Activation::Silu => v / (1.0 + (-v).exp()),
+                        _ => 1.0 / (1.0 + (-v).exp()),
+                    }) as f32
+                })
+                .collect();
+            for in_place in [false, true] {
+                let mut g = Graph::new();
+                let xi = g.input(TensorDesc::new(vec![n], DType::F32));
+                let yi = if in_place {
+                    xi
+                } else {
+                    g.output(TensorDesc::new(vec![n], DType::F32))
+                };
+                g.push(Op::Act {
+                    x: xi,
+                    dst: yi,
+                    n: n as u32,
+                    act,
+                });
+                let xb = be_.alloc(n * 4, BufferUsage::Activations).unwrap();
+                let yb = be_.alloc(n * 4, BufferUsage::Activations).unwrap();
+                be_.upload(xb.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+                let plan = be_.compile(&g).unwrap();
+                let mut bind = Bindings::new();
+                bind.bind(xi, xb.as_ref());
+                if !in_place {
+                    bind.bind(yi, yb.as_ref());
+                }
+                let (_, grids) = crate::recorder::capture_test_grids(|| {
+                    be_.execute(plan.as_ref(), &bind).unwrap();
+                });
+                let other = if stem == "act_silu" {
+                    "act_sigmoid"
+                } else {
+                    "act_silu"
+                };
+                assert!(
+                    grids.iter().any(|(name, _)| *name == stem),
+                    "the {act:?} build must dispatch, got {grids:?}"
+                );
+                assert!(
+                    !grids.iter().any(|(name, _)| *name == other),
+                    "the twin build must not dispatch for a {act:?} op, got {grids:?}"
+                );
+                assert!(
+                    !grids
+                        .iter()
+                        .any(|(name, _)| *name == "silu_mul" || *name == "mul_sigmoid"),
+                    "a bare Act must not dispatch a gated build, got {grids:?}"
+                );
+                let mut got = vec![0f32; n];
+                be_.download(
+                    if in_place { xb.as_ref() } else { yb.as_ref() },
+                    bytemuck::cast_slice_mut(&mut got),
+                )
+                .unwrap();
+                for i in 0..n {
+                    assert!(
+                        (got[i] - want[i]).abs() < 1e-3,
+                        "act {act:?} (in_place={in_place}) mismatch at {i}: got {} want {}",
+                        got[i],
+                        want[i]
+                    );
+                }
+            }
         }
     }
 

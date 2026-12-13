@@ -1,0 +1,28 @@
+#version 460
+// Bare elementwise activation over a flat buffer: y[i] = act(x[i]) (`Op::Act`) — no second
+// operand, unlike `silu_mul`/`mul_sigmoid` (the gated pair always multiplies by `up`/`a`;
+// this kernel's whole point is the multiply's absence, strides and clamp included).
+// Default act = SiLU (qwen4exp's HC low-rank bottleneck, `silu(down·xn / hc)`);
+// -DSIGMOID build (`act_sigmoid`): y[i] = 1 / (1 + exp(-x[i])). The two builds are distinct
+// stems (`act_silu`/`act_sigmoid`) with distinct kernel-cache entries, so the two activation
+// expressions can never share a compiled pipeline. GELU has no build: the adapter refuses
+// `Op::Act { act: Gelu }` by name (no caller emits it).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC { uint n; } pc;
+layout(binding = 0) readonly buffer XB { float x[]; };
+layout(binding = 1) buffer YB { float y[]; };
+
+void main() {
+    // Flat index across `Recorder::dispatch_wide`'s 2-D split of a grid wider than
+    // `maxComputeWorkGroupCount[0]`; equal to `gl_GlobalInvocationID.x` when unsplit.
+    uint i = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * gl_WorkGroupSize.x
+        + gl_LocalInvocationID.x;
+    if (i >= pc.n) { return; }
+    float v = x[i];
+#ifdef SIGMOID
+    y[i] = 1.0 / (1.0 + exp(-v));
+#else
+    y[i] = v / (1.0 + exp(-v));
+#endif
+}

@@ -355,8 +355,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Activation::Gelu` on this op remains refused by every backend.
 - **`infr_core::Op` gains `GroupedRmsNorm` and `Act`** — the per-stream-gamma RMSNorm and the
   bare elementwise activation qwen4exp's hyper-connection mixer composes from. Code matching
-  `Op` exhaustively needs the two new arms (the CPU backend implements both; Vulkan and Metal
-  refuse them by name for now).
+  `Op` exhaustively needs the two new arms (the CPU and Vulkan backends implement both;
+  Metal refuses them by name).
 
 ### Added
 
@@ -380,6 +380,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   direct (including gemma-3's `k = 6912`) and split-K (`2`, `4`, and `8` slices
   with exact dispatched grid width and `splitk_reduce` verified), and wired
   `native_gemm_kq_` and `splitk_reduce` in `precision_table.rs`.
+- **Qwen4Exp runs on the Vulkan backend (plan 33 Stage C, S2b).**
+  `Op::GroupedRmsNorm` gets its Vulkan kernel as `rmsnorm.comp`'s `-DGROUPED` build
+  (`rmsnorm_grouped`, a distinct stem/cache entry like the sigmoid gate twin: one workgroup
+  per (row, stream) chunk, each chunk scaled by its own stream's gamma slice), and
+  `Op::Act` gets a new bare-activation shader (`act.comp`, `act_silu` / `act_sigmoid`
+  stems — no second operand, unlike the gated `silu_mul`/`mul_sigmoid` pair; GELU stays
+  refused by name). The load gate flips accordingly: a `qwen4exp` load now proceeds on
+  the Vulkan backend (including the `vulkan-*` multi-device composites) and still refuses
+  on Metal, at the same two gates (the `device.dev` load gate and the runner's backend-name
+  guard). PLE is still skipped and QSA still dense on both backends (both still warned at
+  load). The CPU path is bit-identical — the `op_hashes` golden is unchanged. One
+  placement-pricing fix rides along: VRAM fits no longer price tensors the qwen4exp trunk
+  never binds (the 21.7 GB PLE table shard and the per-layer `ple_*` / `indexer.*` tensors)
+  as resident — the generic all-tensors footprint counted them, which refused every
+  qwen4exp load on a device smaller than table-plus-weights.
 - **Qwen4Exp runs on the CPU backend (plan 33 Stage C, S1/S2a).** The
   hyper-connection trunk forward lands on the seam's CPU backend: per-stream
   grouped RMSNorm (`Op::GroupedRmsNorm`), the low-rank
@@ -391,9 +406,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   shared expert reuse the qwen35 emits. Two approximations, both warned once
   at load: PLE contributes nothing at its layer (outputs diverge from the
   full model; S4 lands it), and QSA full layers run dense (exact while
-  `ctx <= indexer_top_k` tokens — the indexer keeps that many cells). Vulkan and Metal loads
-  still refuse at the one load gate — select the CPU device
-  (`INFR_DEV=cpu`) to run the file.
+  `ctx <= indexer_top_k` tokens — the indexer keeps that many cells). At that slice Vulkan and
+  Metal loads still refused at the one load gate — the Vulkan slice above lifts the Vulkan
+  refusal; Metal loads still refuse (select the CPU or a Vulkan device,
+  `INFR_DEV=cpu` / `INFR_DEV=Vulkan0`).
 - **Qwen4Exp metadata parses (S0, parse-only; plan 33 Stage C).** A `qwen4exp`
   GGUF now clears the architecture refusal in `Config::from_gguf`: the
   gated-DeltaNet hybrid fields are shared with `qwen35moe` (SSM dims, sectioned

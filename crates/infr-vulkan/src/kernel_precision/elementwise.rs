@@ -755,6 +755,8 @@ enum NormKind {
     RmsGate,
     /// `Op::GatedRmsNorm` (sigmoid gate): `rmsnorm_gate_sigmoid`.
     RmsGateSigmoid,
+    /// `Op::GroupedRmsNorm`: `rmsnorm_grouped` (per-stream gamma).
+    RmsGrouped,
     /// `Op::QkNorm` over an f16 tensor: `rmsnorm_f16`.
     RmsF16,
     /// `Op::LayerNorm`: `layernorm`.
@@ -770,6 +772,7 @@ impl NormKind {
             NormKind::RmsNoWeight => &["rmsnorm_nw"],
             NormKind::RmsGate => &["rmsnorm_gate"],
             NormKind::RmsGateSigmoid => &["rmsnorm_gate_sigmoid"],
+            NormKind::RmsGrouped => &["rmsnorm_grouped"],
             NormKind::RmsF16 => &["rmsnorm_f16"],
             NormKind::Layer => &["layernorm"],
         }
@@ -796,12 +799,15 @@ const NORM_HEADS: usize = 32;
 /// `rmsnorm.wide` pinned on, so a one-row norm takes the 1024-wide build.
 const NORM_WIDE: &[(&str, &str)] = &[("rmsnorm.wide", "true")];
 
-/// One norm case.
+/// One norm case. `rows` counts reduction chunks (rows of `dim`): for `RmsGrouped` a chunk is
+/// one (row, stream) pair, so the op's rows are `rows / hc` and chunk `r` takes stream
+/// `r % hc` of the `[hc, dim]` weight; every other kind reads `hc == 1` (one shared gamma).
 #[derive(Clone, Copy, Debug)]
 struct NormCase {
     kind: NormKind,
     rows: usize,
     dim: usize,
+    hc: usize,
 }
 
 /// A norm case's operands: the rows, the weight and bias, the gate and the tensor an add lands
@@ -838,7 +844,7 @@ fn norm_inputs(c: &NormCase, seed: u64) -> NormInputs {
         x.iter_mut().for_each(|v| *v = f16::from_f32(*v).to_f32());
     }
     NormInputs {
-        w: spread(&mut rng, c.dim, 1.0),
+        w: spread(&mut rng, c.hc * c.dim, 1.0),
         b: spread(&mut rng, c.dim, 2.0)
             .into_iter()
             .map(|v| v * 0.1)
@@ -970,6 +976,22 @@ fn run_norm(be: &VulkanBackend, c: &NormCase, inp: &NormInputs, eps: f32) -> Vec
                 },
             });
             let bound = [(x, bytes(&inp.x)), (z, bytes(&inp.z)), (w, bytes(&inp.w))];
+            run(be, &g, &bound, dst, n)
+        }
+        NormKind::RmsGrouped => {
+            let x = f32_input(&mut g, n);
+            let w = f32_weight(&mut g, c.hc * dim);
+            let dst = f32_output(&mut g, n);
+            g.push(Op::GroupedRmsNorm {
+                x,
+                weight: w,
+                dst,
+                rows: (rows / c.hc) as u32,
+                hc: c.hc as u32,
+                dim: dim as u32,
+                eps,
+            });
+            let bound = [(x, bytes(&inp.x)), (w, bytes(&inp.w))];
             run(be, &g, &bound, dst, n)
         }
         NormKind::RmsF16 => {
@@ -1163,6 +1185,7 @@ fn norm_forms(kind: NormKind) -> &'static [(&'static str, NormForm)] {
         | NormKind::RmsNoWeight
         | NormKind::RmsGate
         | NormKind::RmsGateSigmoid
+        | NormKind::RmsGrouped
         | NormKind::RmsF16 => &PLAIN_NORM_FORMS,
     }
 }
@@ -1247,9 +1270,16 @@ fn norm_reference(
         let scale = rms_scale(row, eps);
         for (i, &x) in row.iter().enumerate() {
             let xs = Bounded::exact(x).mul(scale);
-            let w = Bounded::exact(inp.w[i]);
+            // The grouped norm's chunk `r` reads its own stream's gamma slice.
+            let wi = match c.kind {
+                NormKind::RmsGrouped => (r % c.hc) * dim + i,
+                _ => i,
+            };
+            let w = Bounded::exact(inp.w[wi]);
             let out = match c.kind {
-                NormKind::Rms | NormKind::RmsWide | NormKind::RmsF16 => xs.mul(w),
+                NormKind::Rms | NormKind::RmsWide | NormKind::RmsGrouped | NormKind::RmsF16 => {
+                    xs.mul(w)
+                }
                 NormKind::RmsNoWeight => xs,
                 NormKind::RmsAdd => Bounded::exact(inp.d0[at(i)]).add(xs.mul(w)),
                 NormKind::RmsGate => xs.mul(w).mul(silu(Bounded::exact(inp.z[at(i)]))),
@@ -1308,6 +1338,7 @@ fn norm_host(
             let x32 = x * scale32;
             match c.kind {
                 NormKind::Rms | NormKind::RmsWide | NormKind::RmsF16 => x32 * inp.w[i],
+                NormKind::RmsGrouped => x32 * inp.w[(r % c.hc) * dim + i],
                 NormKind::RmsNoWeight => x32,
                 NormKind::RmsAdd => out_add(x32, inp.w[i], inp.d0[at(i)]),
                 NormKind::RmsGate => x32 * inp.w[i] * silu_f32(inp.z[at(i)], exp32),
@@ -1327,28 +1358,42 @@ fn norm_floors(c: &NormCase, inp: &NormInputs, eps: f32) -> Floors {
         .collect()
 }
 
-/// The norm cases: kind, rows and width.
-const NORM_SHAPES: [(NormKind, usize, usize); 10] = [
-    (NormKind::Rms, 128, 300),
-    (NormKind::Rms, 64, 4096),
-    (NormKind::RmsWide, 32, 4096),
-    (NormKind::RmsAdd, 128, 300),
-    (NormKind::RmsNoWeight, 128, 128),
-    (NormKind::RmsGate, 128, 128),
-    (NormKind::RmsGateSigmoid, 128, 128),
-    (NormKind::RmsF16, 128, 128),
-    (NormKind::Layer, 128, 300),
-    (NormKind::Layer, 64, 4096),
+/// The norm cases: kind, chunks, width and streams per row.
+const NORM_SHAPES: [(NormKind, usize, usize, usize); 11] = [
+    (NormKind::Rms, 128, 300, 1),
+    (NormKind::Rms, 64, 4096, 1),
+    (NormKind::RmsWide, 32, 4096, 1),
+    (NormKind::RmsAdd, 128, 300, 1),
+    (NormKind::RmsNoWeight, 128, 128, 1),
+    (NormKind::RmsGate, 128, 128, 1),
+    (NormKind::RmsGateSigmoid, 128, 128, 1),
+    // 32 chunks of 128 at hc=4: 8 rows x 4 streams, each stream judged on its own RMS.
+    (NormKind::RmsGrouped, 32, 128, 4),
+    (NormKind::RmsF16, 128, 128, 1),
+    (NormKind::Layer, 128, 300, 1),
+    (NormKind::Layer, 64, 4096, 1),
 ];
 
 fn norm_cases() -> Vec<Case> {
     NORM_SHAPES
         .into_iter()
-        .map(|(kind, rows, dim)| {
-            let c = NormCase { kind, rows, dim };
+        .map(|(kind, rows, dim, hc)| {
+            let c = NormCase {
+                kind,
+                rows,
+                dim,
+                hc,
+            };
             Case {
                 family: "norm",
-                label: format!("{kind:?} rows={rows} dim={dim}"),
+                label: format!(
+                    "{kind:?} rows={rows} dim={dim}{}",
+                    if hc > 1 {
+                        format!(" hc={hc}")
+                    } else {
+                        String::new()
+                    }
+                ),
                 stems: kind.stems(),
                 tune: if kind == NormKind::RmsWide {
                     NORM_WIDE
@@ -1390,6 +1435,10 @@ enum ActKind {
     SiluFused,
     /// `Op::GatedActFused` GELU: `gelu_mul_fused`.
     GeluFused,
+    /// `Op::Act` bare SiLU: `act_silu` (no second operand).
+    PlainSilu,
+    /// `Op::Act` bare sigmoid: `act_sigmoid` (no second operand).
+    PlainSigmoid,
 }
 
 impl ActKind {
@@ -1400,15 +1449,24 @@ impl ActKind {
             ActKind::Sigmoid => &["mul_sigmoid"],
             ActKind::SiluFused => &["silu_mul_fused"],
             ActKind::GeluFused => &["gelu_mul_fused"],
+            ActKind::PlainSilu => &["act_silu"],
+            ActKind::PlainSigmoid => &["act_sigmoid"],
         }
     }
 
     fn act(self) -> Activation {
         match self {
-            ActKind::Silu | ActKind::SiluClamped | ActKind::SiluFused => Activation::Silu,
+            ActKind::Silu | ActKind::SiluClamped | ActKind::SiluFused | ActKind::PlainSilu => {
+                Activation::Silu
+            }
             ActKind::Gelu | ActKind::GeluFused => Activation::Gelu,
-            ActKind::Sigmoid => Activation::Sigmoid,
+            ActKind::Sigmoid | ActKind::PlainSigmoid => Activation::Sigmoid,
         }
+    }
+
+    /// Bare `Op::Act` (one operand, no gated multiply) rather than the `GatedAct` pair.
+    fn plain(self) -> bool {
+        matches!(self, ActKind::PlainSilu | ActKind::PlainSigmoid)
     }
 
     fn clamp(self) -> Option<f32> {
@@ -1476,6 +1534,16 @@ fn run_act(be: &VulkanBackend, kind: ActKind, gate: &[f32], up: &[f32]) -> Vec<f
                 .collect();
             run(be, &g, &[(gu, bytes(&packed))], dst, n)
         }
+        ActKind::PlainSilu | ActKind::PlainSigmoid => {
+            let gt = f32_input(&mut g, n);
+            g.push(Op::Act {
+                x: gt,
+                dst,
+                n: n as u32,
+                act: kind.act(),
+            });
+            run(be, &g, &[(gt, bytes(gate))], dst, n)
+        }
         _ => {
             let (gt, ut) = (f32_input(&mut g, n), f32_input(&mut g, n));
             g.push(Op::GatedAct {
@@ -1515,30 +1583,57 @@ fn act_reference(act: Activation, clamp: Option<f32>, gate: &[f32], up: &[f32]) 
         .collect()
 }
 
-fn activation_cases() -> Vec<Case> {
-    use ActKind::*;
-    [Silu, SiluClamped, Gelu, Sigmoid, SiluFused, GeluFused]
-        .into_iter()
-        .map(|kind| Case {
-            family: "activation",
-            label: format!("{kind:?} rows={ACT_ROWS} nff={ACT_NFF}"),
-            stems: kind.stems(),
-            tune: &[],
-            run: Box::new(move |be| {
-                let (gate, up) = act_inputs(0xac7);
-                let got = run_act(be, kind, &gate, &up);
-                let want = act_reference(kind.act(), kind.clamp(), &gate, &up);
-                Outcome {
-                    got,
-                    mag: own_mag(&want),
-                    want,
-                    floor: None,
-                    conforming: None,
-                    row_sums: None,
-                }
-            }),
+/// The reference of a bare `Op::Act`: the activation of the gate alone, no `up` multiply.
+fn plain_act_reference(act: Activation, gate: &[f32]) -> Vec<Bounded> {
+    gate.iter()
+        .map(|&g| {
+            let g = Bounded::exact(g);
+            match act {
+                Activation::Silu => silu(g),
+                Activation::Gelu => gelu(g),
+                Activation::Sigmoid => sigmoid(g),
+            }
         })
         .collect()
+}
+
+fn activation_cases() -> Vec<Case> {
+    use ActKind::*;
+    [
+        Silu,
+        SiluClamped,
+        Gelu,
+        Sigmoid,
+        SiluFused,
+        GeluFused,
+        PlainSilu,
+        PlainSigmoid,
+    ]
+    .into_iter()
+    .map(|kind| Case {
+        family: "activation",
+        label: format!("{kind:?} rows={ACT_ROWS} nff={ACT_NFF}"),
+        stems: kind.stems(),
+        tune: &[],
+        run: Box::new(move |be| {
+            let (gate, up) = act_inputs(0xac7);
+            let got = run_act(be, kind, &gate, &up);
+            let want = if kind.plain() {
+                plain_act_reference(kind.act(), &gate)
+            } else {
+                act_reference(kind.act(), kind.clamp(), &gate, &up)
+            };
+            Outcome {
+                got,
+                mag: own_mag(&want),
+                want,
+                floor: None,
+                conforming: None,
+                row_sums: None,
+            }
+        }),
+    })
+    .collect()
 }
 
 // ─── rope ─────────────────────────────────────────────────────────────────────────────────────
@@ -2284,6 +2379,7 @@ const PLANTED_LAYER: NormCase = NormCase {
     kind: NormKind::Layer,
     rows: 128,
     dim: 300,
+    hc: 1,
 };
 
 /// A norm that adds the wrong epsilon (ten times too large, as a misread config key would) is
@@ -2532,13 +2628,18 @@ fn a_planted_f16_sum_of_squares_exceeds_the_bound() {
         say!("SKIPPED the planted f16 sum of squares: no Vulkan device");
         return;
     };
-    let (kind, rows, dim) = NORM_SHAPES[1];
+    let (kind, rows, dim, hc) = NORM_SHAPES[1];
     assert_eq!(
         (kind, dim),
         (NormKind::Rms, 4096),
         "the 4096-wide rmsnorm case"
     );
-    let c = NormCase { kind, rows, dim };
+    let c = NormCase {
+        kind,
+        rows,
+        dim,
+        hc,
+    };
     let inp = norm_inputs(&c, 0x0e5);
     let (want, mag, floor) = norm_reference(&c, &inp, NORM_EPS, host_exp);
     let row = row_of(TABLE, "rmsnorm").expect("a row");
@@ -2714,6 +2815,7 @@ fn a_planted_rsqrt_as_one_over_sqrt_is_measured() {
         kind: NormKind::Rms,
         rows: 128,
         dim: 300,
+        hc: 1,
     };
     let inp = norm_inputs(&c, 0x0e5);
     let (want, mag, floor) = norm_reference(&c, &inp, NORM_EPS, host_exp);
@@ -3342,11 +3444,16 @@ fn host_rms(stem: &str, host: &[f32], want: &[Bounded], mag: &[f64]) -> f64 {
 #[test]
 fn every_enumerated_norm_form_stays_within_the_multiple_of_the_floor() {
     let (mut checked, mut moved) = (0, 0);
-    for (kind, rows, dim) in NORM_SHAPES {
+    for (kind, rows, dim, hc) in NORM_SHAPES {
         if !kind.judges_rms() {
             continue;
         }
-        let c = NormCase { kind, rows, dim };
+        let c = NormCase {
+            kind,
+            rows,
+            dim,
+            hc,
+        };
         let inp = norm_inputs(&c, 0x0e5);
         let (want, mag, floor) = norm_reference(&c, &inp, NORM_EPS, host_exp);
         let floors = norm_floors(&c, &inp, NORM_EPS);
@@ -3391,11 +3498,16 @@ fn the_rms_is_judged_only_where_a_conforming_exp_stays_under_it() {
             say!("{stem}: RMS {host:.4} with the host's exp, {spec:.4} with the spec's worst bias");
             spec > bound::RMS_MULTIPLE * host
         };
-    for (kind, rows, dim) in NORM_SHAPES {
+    for (kind, rows, dim, hc) in NORM_SHAPES {
         if kind == NormKind::RmsF16 {
             continue;
         }
-        let c = NormCase { kind, rows, dim };
+        let c = NormCase {
+            kind,
+            rows,
+            dim,
+            hc,
+        };
         let inp = norm_inputs(&c, 0x0e5);
         let (want, mag, _) = norm_reference(&c, &inp, NORM_EPS, host_exp);
         let exp_bound = dominated(kind.stems()[0], &want, &mag, &|e| {

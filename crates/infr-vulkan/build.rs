@@ -586,6 +586,12 @@ fn main() {
         // deepseek4's bare per-head `ggml_rms_norm` on Q). f32 only; the adapter refuses a
         // weightless f16 QkNorm rather than carry a build nothing dispatches.
         ("rmsnorm", "rmsnorm_nw", &["-DNO_WEIGHT"]),
+        // Per-stream-gamma twin (qwen4exp's HC mixer norm, `Op::GroupedRmsNorm`): same
+        // reduction, but the workgroup chunk selects its stream's gamma slice
+        // (`r % hc`). A DISTINCT stem — distinct spv-hoard key and kernel-cache name —
+        // because a cached plain `rmsnorm` pipeline (shared `w[i]`) must never serve
+        // a grouped norm.
+        ("rmsnorm", "rmsnorm_grouped", &["-DGROUPED"]),
         // Mean-centred LayerNorm (deepseek32's `indexer_k_norm`, Op::LayerNorm) — a separate
         // shader, not an rmsnorm build: it needs two cooperative reductions and a bias binding.
         ("layernorm", "layernorm", &[]),
@@ -664,6 +670,12 @@ fn main() {
         ("softcap", "softcap", &[]),
         ("silu_mul", "silu_mul", &[]),
         ("silu_mul", "gelu_mul", &["-DGELU"]),
+        // Bare (ungated) activations (`Op::Act`): `act.comp` states the op with no second
+        // operand — a `-DPLAIN` on the gated pair would keep their stride/clamp push fields
+        // (all-zero by convention) and an unused `up`/`a` binding. SiLU default, sigmoid
+        // twin; distinct stems, so the two expressions never share a pipeline.
+        ("act", "act_silu", &[]),
+        ("act", "act_sigmoid", &["-DSIGMOID"]),
         ("silu_mul_fused", "silu_mul_fused", &[]),
         ("silu_mul_fused", "gelu_mul_fused", &["-DGELU"]),
         ("store_f16", "store_f16", &[]),
