@@ -26,7 +26,7 @@ GPU seam test.
 | 29    | [Image input: one pipeline, a family per projector](29-image-input.md) (Gemma 4 first, then the Qwen line)               | not started                                                                                   |
 | 30    | [Image generation: diffusion pipelines and models that emit images](30-image-generation.md) (Bonsai Image first)         | not started                                                                                   |
 | 31    | [Model formats beyond GGUF](31-model-formats.md) (safetensors, FP8, MLX, EXL3)                                           | S1, S2a, S2b and S7a to S7d-3 done (EXL3 runs on CPU and Vulkan); S7d-4 to S7f not started    |
-| 33    | [Qwen 3.8 support](33-qwen38-support.md) (dense 27B on `qwen35`, 2.4T on `qwen35moe`, Flash-Next `qwen4exp`)             | not started: Stage A verification not run; Stage B blocked on hardware; Stage C after plan 09 |
+| 33    | [Qwen 3.8 support](33-qwen38-support.md) (dense 27B on `qwen35`, 2.4T on `qwen35moe`, Flash-Next `qwen4exp`)             | not started: Stage A verification not run; Stage B blocked on hardware; Stage C S0 (parse-only) landed, forward slices pending                                                                                                                   |
 | 37    | [Embedding models](37-embedding-models.md) (EmbeddingGemma 2, `infr embed`, `POST /v1/embeddings`) | text on CPU, Vulkan and Metal done; image embeddings wait on plan 29 |
 
 ## Streaming and paging

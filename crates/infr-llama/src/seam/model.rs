@@ -585,6 +585,11 @@ impl SeamModel {
     ) -> Result<Self> {
         let g = Gguf::open(gguf_path).map_err(|e| anyhow!("open gguf: {e}"))?;
         let mut cfg = Config::from_gguf_with_rope(&g, &ecfg.rope)?;
+        // The S0 parse-only boundary for qwen4exp (plan 33 Stage C): the config above parses
+        // completely, and this — the only seam constructor, before any tokenizer/TTY work and
+        // long before a weight binds — is where it fails loudly until the hyper-connection /
+        // PLE / QSA forward lands. One bail, in `Config::ensure_forward_supported`.
+        cfg.ensure_forward_supported()?;
         let tokenizer = crate::tokenizer::load_tokenizer(&g, tokenizer_path)?;
         add_chat_eos(&mut cfg, &tokenizer, infr_core::WeightSource::metadata(&g))?;
         // `token_embd.weight` is NOT dequantized here — see the field's doc. `Config::from_gguf`

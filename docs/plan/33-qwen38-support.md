@@ -188,6 +188,16 @@ issue plus several correctness reports. **The specification is still moving.**
 Re-read it before implementing, and prefer the HuggingFace
 `modular_qwen4_exp.py` where the two disagree.
 
+> **S0 landed (parse-only).** `qwen4exp` now parses in `Config::from_gguf` like
+> `qwen35moe` (SSM dims, 3+1 recurrent placement, sectioned rope, MoE + gated shared
+> expert, hyper-connection count/low-rank, indexer, PLE metadata recorded; `41/1`
+> splits to a 40-layer trunk, bad `compress_ratios` and a missing/zero
+> `hyper_connection.count` refused by name) and `SeamModel::load_with` refuses it
+> loudly — "not yet implemented (S0 parse-only)" — as the one stub boundary.
+> PLE table presence/binding stays pending the weight-binding slices (S1/S4).
+> Verified against the ISTA `Qwen4-35B-A3B` IQ2_S file (hidden 2048, 256 experts),
+> **not** the Flash-Next dims in the table below; the arch does same maths at both.
+
 ### Shape
 
 48 layers, hidden 2560, 24 heads / 2 KV, head_dim 256, vocab 248320, ctx 262144.
