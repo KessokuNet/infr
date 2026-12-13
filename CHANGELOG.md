@@ -62,8 +62,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `copy_buffer_at` (byte-range transfers, with host-bounce defaults) and
   `kv_q8_planar` (default `false`; the Vulkan backend overrides all four).
 
+- **`infr_core::config::ServeCfg` gains `pub parallel: Option<usize>`**
+  (default `None`). Code building `ServeCfg` field by field needs the new
+  field.
+
 ### Added
 
+- **`serve.parallel` / `INFR_SERVE_PARALLEL`: a config default for
+  `infr serve`'s slot count.** The Vulkan `ParallelSeam` pool was sized only by
+  `--parallel`, so a config file or environment could not turn it on, and
+  `kv.slots` /
+  `INFR_KV_SLOTS` silently did not widen it (that key sizes the serial session
+  pool used by `infr run` and CPU/Metal serve). Now an explicit `--parallel`
+  wins, else `serve.parallel`, else 1 slot; `0` from any source clamps to 1,
+  like `--parallel 0`. On the serialised CPU/Metal/diffusion backends a value
+  above 1 from either source warns that it is ignored. See `docs/config.md`.
 - **Tuning parameter `gemv_sg.wave64_native`** (default `false`;
   `INFR_TUNE=gemv_sg.wave64_native=true`,
   `--set kernels.vulkan.tune.gemv_sg.wave64_native=true`): on a wave64-only

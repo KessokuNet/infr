@@ -90,6 +90,9 @@ fn default_config_matches_documented_defaults() {
     assert!(d.kernels.metal.pipeline_cache);
     assert_eq!(d.serve.max_tokens_cap, 131_072);
     assert_eq!(d.serve.api_keys, None);
+    // Unset, so `infr serve` resolves one slot: a default above 1 would divide the fit
+    // window for every user, including single-request ones.
+    assert_eq!(d.serve.parallel, None);
     // The prefix cache is shared by every request unless the operator partitions it per key.
     assert!(!d.serve.prefix_cache_per_key);
     // A per-request wall-clock deadline is OFF unless the operator asks for one: it truncates a
@@ -686,6 +689,50 @@ fn serve_host_list_keepalive_and_body_limit_grammars() {
     assert!(try_env_layer(&[("INFR_SERVE_MAX_BODY_BYTES", "0")]).is_err());
     let cfg = Config::load_from_layers(&[env_layer(&[("INFR_SERVE_MAX_BODY_BYTES", "8388608")])]);
     assert_eq!(cfg.serve.max_body_bytes, 8 << 20);
+}
+
+/// `serve.parallel` is unset by default and reads the same from every layer; `0` is kept as
+/// a value (the `infr serve` resolution clamps it to 1, like `--parallel 0`), and garbage
+/// is refused rather than defaulted (env and `--set` asserted below; the file layer
+/// rides the shared parse machinery).
+#[test]
+fn serve_parallel_is_unset_by_default_and_reads_from_every_layer() {
+    assert_eq!(Config::default().serve.parallel, None);
+    let parallel = |layer: PartialConfig| Config::load_from_layers(&[layer]).serve.parallel;
+    assert_eq!(
+        parallel(env_layer(&[("INFR_SERVE_PARALLEL", "3")])),
+        Some(3)
+    );
+    assert_eq!(parallel(cli_layer(&["serve.parallel=5"])), Some(5));
+    assert_eq!(parallel(file_layer("[serve]\nparallel = 2\n")), Some(2));
+    // Later layers win, and `none` clears an `Option` back to unset over a file that set it.
+    let cfg = Config::load_from_layers(&[
+        file_layer("[serve]\nparallel = 2\n"),
+        env_layer(&[("INFR_SERVE_PARALLEL", "3")]),
+    ]);
+    assert_eq!(cfg.serve.parallel, Some(3));
+    let cfg = Config::load_from_layers(&[
+        file_layer("[serve]\nparallel = 2\n"),
+        cli_layer(&["serve.parallel=none"]),
+    ]);
+    assert_eq!(cfg.serve.parallel, None);
+    // `0` survives every layer as `Some(0)`; the clamp to one slot is the serve site's policy
+    // (pinned in `infr-cli`'s resolution test), shared with `--parallel 0`.
+    assert_eq!(
+        parallel(env_layer(&[("INFR_SERVE_PARALLEL", "0")])),
+        Some(0)
+    );
+    assert_eq!(parallel(cli_layer(&["serve.parallel=0"])), Some(0));
+    assert_eq!(parallel(file_layer("[serve]\nparallel = 0\n")), Some(0));
+    // Garbage is refused loudly, naming the variable in the environment.
+    let err = try_env_layer(&[("INFR_SERVE_PARALLEL", "banana")]).unwrap_err();
+    assert!(err.to_string().contains("INFR_SERVE_PARALLEL"), "{err}");
+    let err = cli::parse_reporting(&ConfigOverrides {
+        sets: vec!["serve.parallel=banana".to_string()],
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Value { .. }), "{err:?}");
 }
 
 /// An unparseable KV dtype still counts as SPECIFIED (so it keeps suppressing auto-q8) while
@@ -1769,6 +1816,7 @@ fn migrated_keys_are_exactly_the_landed_slices() {
         "INFR_TUNE_FILE",
         "INFR_TUNE_NO_ROWS",
         "INFR_SERVE_ALLOWED_HOSTS",
+        "INFR_SERVE_PARALLEL",
         "INFR_SERVE_SSE_KEEPALIVE_SECS",
         "INFR_SERVE_MAX_BODY_BYTES",
         "INFR_SERVE_PREFIX_CACHE_PER_KEY",

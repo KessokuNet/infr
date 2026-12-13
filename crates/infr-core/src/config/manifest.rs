@@ -297,6 +297,9 @@ knobs! {
     "INFR_CPU_OP_HASH"         => "debug.cpu_op_hash",     Path,     Ignored, "/tmp/h.txt", migrated;
 
     // ── serve ────────────────────────────────────────────────────────────────
+    // `0` is accepted and clamped to 1 at serve resolution, like `--parallel 0` — see
+    // `ServeCfg::parallel` — so this row is `Error` for garbage, not for zero.
+    "INFR_SERVE_PARALLEL" => "serve.parallel", Int, Error, "4", migrated;
     // A comma-separated list, as `INFR_SERVE_ALLOWED_HOSTS` below; an empty value means no auth.
     "INFR_API_KEYS"       => "serve.api_keys",       Text, Ignored, "hunter2,swordfish", migrated;
     "INFR_SERVE_PREFIX_CACHE_PER_KEY" => "serve.prefix_cache_per_key", Flag, Ignored, "1", migrated;
