@@ -19877,3 +19877,49 @@ rediscover them
   decode submit against `WATCHDOG_NS` on the 64 GB machine
   (`raphael-radv-ddr5-6000-64gb`, the Linux box), or on the 32 GB one with
   weight streaming.
+
+### B-PREFILL-VM-FAULT-0.4.0 — prefill VM faults on RX 580 under 0.4.0; fixed by HEAD, fix commit not pinned (2026-12-13)
+
+**Tag:** vulkan · **Needs:** a bisect (7 bench runs) to pin the fix commit;
+the production binary upgrade is Cappy's call
+
+**Symptom (kikuri, RX 580 / RADV POLARIS10).** Kernel log clusters of
+`VM_CONTEXT1_PROTECTION_FAULT_ADDR 0x00000000` + `VM fault at page 0, read
+from 'TC4'` on PREFILL dispatches, plus write faults at one buffer-end page
+per event (absolute page varies per allocation; ~8.1 GiB VA each time).
+71 faults on 2026-12-13 before diagnosis (21:16–21:26 ICT clusters). The
+process survives and replies stay coherent. Trigger: any fresh prefill
+(serve first request per new prompt; `infr bench -p 8`); prefix-cache hits
+and pure decode never fault; the ParallelSeam warmup generation never
+faults. Per prefill event on 0.4.0: 1 VA-0 read + a write burst at the
+buffer-end page (f16 KV: 9 faults/pp8; q8_0 KV: 1 fault/pp8). Exonerated
+by differential runs on 0.4.0: `paging.release_uploaded=false` and
+`INFR_SEAM_NO_REPLAY=1` change nothing.
+
+**HEAD (6448b62a) does not fault** in the same shapes: bench pp8/pp512
+0 faults with KV f16 and q8_0; serve first/identical/different requests
+0 faults. Neither 2026-12-13 commit (serve.parallel config, gguf loader)
+touches Vulkan, so the fix landed between v0.4.0 (`f9048cc8`, the binary
+infr-proxy spawns from `~/.local/bin/infr`) and HEAD.
+
+**Prime candidate:** `138ae757 fix(vulkan): host barriers, ring drain,
+coherent maps` (92nd commit after v0.4.0) — `end_for_host` dependencies
+before host readbacks, `settle_staging_ring()` on recorder open (every
+64-dispatch segment cut), and the hard `HOST_VISIBLE|HOST_COHERENT`
+mapped-access guard; all three absent in 0.4.0, present at HEAD.
+Secondary: `80f5306d` (push-block under-fill refusal — matches the
+VA-0-read / oversized-offset shapes), `d3520545` (partial-init cleanup).
+A per-op audit at HEAD found no remaining VA-0/unuploaded-buffer window
+on the batched-prefill path (full binding writes per dispatch, fence-
+waited one-shot uploads, bounded padded-row stores).
+
+**To pin it:** bisect `f9048cc8..138ae757` (92 commits, ~7 builds) with
+the pp8-f16 repro (`infr bench <Qwen3-0.6B> -p 8 -n 1 -r 1 --ctx 8192
+--set kv.type_k=f16 --set kv.type_v=f16`, faults counted in
+`journalctl -k --since @<t0>`); A/B builds via `git archive` per
+AGENTS.md. If 138ae757 is not the fix, widen the bisect to `80f5306d`.
+
+**Action until pinned:** infr-proxy should serve from a binary at or
+after the fix (HEAD verified clean on this hardware); 0.4.0 stays as the
+faulting reference. Reopen if a fault recurs at HEAD — the audit says
+the class is closed, the bisect is what proves which leg closed it.
