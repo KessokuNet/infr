@@ -6823,6 +6823,49 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Per-stream RMSNorm with a per-stream gamma (`rmsnorm.comp`'s -DGROUPED build,
+    /// `Op::GroupedRmsNorm` — qwen4exp's HC mixer norm): `x`/`y` are `[rows, hc, dim]` flat
+    /// (stream `s` of row `r` at `(r*hc + s)*dim`), each stream normalized over its own `dim`
+    /// and scaled by `w[s*dim + i]` from the stream-major `[hc, dim]` weight. One workgroup
+    /// per (row, stream) chunk — the push block's `rows` field counts CHUNKS (`rows*hc`,
+    /// chunk `r*hc + s` is stream `s`, which is what the shader's `r % hc` reads) and `hc`
+    /// carries the stream count the plain builds' 12-byte block has no room for. Same
+    /// 256-thread subgroup reduction (and required subgroup 32) as [`Self::rmsnorm`]; no
+    /// -DWIDE twin (the decode shape is `hc` workgroups, not one, and nothing has measured
+    /// a wide grouped build owing its keep).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_grouped(
+        &self,
+        x: &dyn Buffer,
+        w: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        hc: usize,
+        dim: usize,
+        eps: f32,
+    ) {
+        let k = self.be.kernel_sg(
+            "rmsnorm_grouped",
+            crate::gemm::rmsnorm_grouped_spv(),
+            3,
+            16,
+            32,
+        );
+        let mut push = [0u8; 16];
+        push[0..4].copy_from_slice(&((rows * hc) as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        push[12..16].copy_from_slice(&(hc as u32).to_ne_bytes());
+        self.neutral();
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(w), Self::vkb(y)],
+            1,
+            &push,
+            (rows * hc) as u32, // one workgroup per (row, stream) chunk
+        );
+    }
+
     /// Row-wise softmax: `y[r,:] = softmax(x[r,:] * scale)` over `dim` columns, one workgroup per
     /// row (diffusion-gemma's in-graph self-conditioning — see docs/models/diffusion-gemma.md's Phase-B
     /// and the reference's `dg_canvas_embed`). Same 256-thread subgroup-reduction shape as
@@ -10516,6 +10559,35 @@ impl<'a> Recorder<'a> {
             1,
             &push,
             ((rows * nff) as u32).div_ceil(64),
+        );
+    }
+
+    /// Bare elementwise activation over a flat buffer: `y[i] = act(x[i])` (`act.comp`,
+    /// `Op::Act` — qwen4exp's HC bottleneck SiLU; the sigmoid build serves `Act` graphs
+    /// generally). No second operand, unlike [`Self::silu_mul`]/[`Self::mul_sigmoid`]: two
+    /// bindings, `x` readonly and `y` last (the write binding, so `y == x` in place is the
+    /// same aliasing every in-place norm here relies on). `act` selects the build — each is
+    /// its own stem, SPIR-V blob and kernel-cache name, so the two expressions can never
+    /// share a compiled pipeline. [`Activation::Gelu`] has no build; the adapter refuses
+    /// it before dispatch.
+    pub fn act(&self, x: &dyn Buffer, y: &dyn Buffer, n: usize, act: Activation) {
+        let (name, spv) = match act {
+            Activation::Silu => ("act_silu", crate::gemm::act_silu_spv()),
+            Activation::Sigmoid => ("act_sigmoid", crate::gemm::act_sigmoid_spv()),
+            Activation::Gelu => {
+                panic!("act: a Gelu activation has no build (the adapter refuses it first)")
+            }
+        };
+        let k = self.be.kernel(name, spv, 2, 4);
+        let mut push = [0u8; 4];
+        push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        self.neutral();
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(y)],
+            1,
+            &push,
+            (n as u32).div_ceil(64),
         );
     }
 
@@ -14719,6 +14791,16 @@ mod tests {
                 Box::new(|r, b| r.mul_sigmoid(b[0], b[1], b[2], N, 0, 0, 0)),
             ),
             (
+                "act_silu",
+                vec![f(N), f(N)],
+                Box::new(|r, b| r.act(b[0], b[1], N, Activation::Silu)),
+            ),
+            (
+                "act_sigmoid",
+                vec![f(N), f(N)],
+                Box::new(|r, b| r.act(b[0], b[1], N, Activation::Sigmoid)),
+            ),
+            (
                 "copy_strided",
                 vec![f(N256), f(N256)],
                 Box::new(|r, b| r.copy_strided(b[0], b[1], 5, 513, 0, 513, 0, 513)),
@@ -15286,6 +15368,11 @@ mod tests {
                 "rmsnorm_add",
                 vec![f(N), f(W), f(N)],
                 Box::new(|r, b| r.rmsnorm_add(b[0], b[1], b[2], ROWS, W, 1e-6)),
+            ),
+            (
+                "rmsnorm_grouped",
+                vec![f(ROWS * 3 * W), f(3 * W), f(ROWS * 3 * W)],
+                Box::new(|r, b| r.rmsnorm_grouped(b[0], b[1], b[2], ROWS, 3, W, 1e-6)),
             ),
         ];
         // Pinned to two PV splits so the non-flash prefill attention reaches `attn_pv_reduce`.

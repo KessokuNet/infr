@@ -3356,8 +3356,59 @@ pub(crate) fn weight_upload_units(
     weight_upload_units_of(g, cfg, ec, combined_gu, exl3, |_| true)
 }
 
+/// Whether tensor `name` is one the `cfg` arch's trunk never binds, so no load uploads it and
+/// no fit may price it resident. Today only qwen4exp has such tensors: the PLE table
+/// (`per_layer_token_embd.weight`, its own multi-GB shard in the ISTA file) and the per-layer
+/// `ple_*` tensors PLE's skipped forward never reads, and the `indexer.*` tensors the dense
+/// QSA fallback never reads. Pricing the table resident refuses every qwen4exp load on a
+/// device smaller than the file's PLE shard plus weights — the over-count [`weight_arena_floor`]
+/// calls the safe direction is only safe while the unbound tensor is small.
+fn tensor_never_bound(name: &str, cfg: &Config) -> bool {
+    cfg.qwen4exp
+        && (name == "per_layer_token_embd.weight"
+            || name.contains(".ple_")
+            || name.contains(".indexer."))
+}
+
+#[cfg(test)]
+mod never_bound_tests {
+    use super::{tensor_never_bound, Config};
+
+    /// qwen4exp's PLE table + per-layer PLE tensors and its dense-fallback indexer tensors
+    /// are never bound, so fits must not price them resident; bound tensors and every other
+    /// arch (gemma4 E2B binds the same-named table) keep pricing.
+    #[test]
+    fn qwen4exp_unbound_ple_and_indexer_tensors_are_not_priced() {
+        let q4e = Config {
+            qwen4exp: true,
+            ..Config::default()
+        };
+        for name in [
+            "per_layer_token_embd.weight",
+            "blk.1.ple_key.weight",
+            "blk.1.ple_conv1d.weight",
+            "blk.3.indexer.q_proj.weight",
+            "blk.3.indexer.k_norm.weight",
+        ] {
+            assert!(tensor_never_bound(name, &q4e), "{name} must be unbound");
+        }
+        for name in [
+            "token_embd.weight",
+            "blk.0.hc_attn_norm.weight",
+            "blk.0.attn_qkv_gate.weight",
+            "blk.3.attn_q_norm.weight",
+        ] {
+            assert!(!tensor_never_bound(name, &q4e), "{name} must stay priced");
+        }
+        let other = Config::default();
+        assert!(!tensor_never_bound("per_layer_token_embd.weight", &other));
+        assert!(!tensor_never_bound("blk.0.indexer.proj.weight", &other));
+    }
+}
+
 /// [`weight_upload_units`] of the tensors whose names `keep` accepts: the units a load that
-/// uploads only those makes, such as the weights a streamed session keeps resident.
+/// uploads only those makes, such as the weights a streamed session keeps resident. Tensors
+/// the arch never binds ([`tensor_never_bound`]) are excluded on top of `keep`.
 pub(crate) fn weight_upload_units_of(
     g: &Gguf,
     cfg: &Config,
@@ -3370,7 +3421,9 @@ pub(crate) fn weight_upload_units_of(
     // The runner uploads native EXL3 linears unfused (each has its own rotation signs).
     let native = exl3 == infr_core::Exl3Weights::Native && !g.exl3_weights().is_empty();
     let fuse_gu = runner::fuse_gu_decision(combined_gu, g, cfg) && !native;
-    upload_units_of_tensors(g.tensors(), fuse_qkv, fuse_gu, exl3, keep)
+    upload_units_of_tensors(g.tensors(), fuse_qkv, fuse_gu, exl3, |name| {
+        keep(name) && !tensor_never_bound(name, cfg)
+    })
 }
 
 /// [`weight_upload_units_of`] over `tensors`, given the fusion decisions: the pricing itself, with

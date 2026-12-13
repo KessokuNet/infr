@@ -1140,6 +1140,7 @@ pub(crate) static TABLE: &[Row] = &[
             Stem::Exact("rmsnorm_add"),
             Stem::Exact("rmsnorm_gate"),
             Stem::Exact("rmsnorm_gate_sigmoid"),
+            Stem::Exact("rmsnorm_grouped"),
             Stem::Exact("rmsnorm_nw"),
             Stem::Exact("rmsnorm_wide"),
         ],
@@ -1152,6 +1153,8 @@ pub(crate) static TABLE: &[Row] = &[
     },
     Row {
         stems: &[
+            Stem::Exact("act_sigmoid"),
+            Stem::Exact("act_silu"),
             Stem::Exact("gelu_mul"),
             Stem::Exact("gelu_mul_fused"),
             Stem::Exact("mul_sigmoid"),

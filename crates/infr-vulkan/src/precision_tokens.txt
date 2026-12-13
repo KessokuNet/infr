@@ -1,3 +1,5 @@
+act_sigmoid
+act_silu
 add
 add_bias
 add_scaled
@@ -71,6 +73,7 @@ rmsnorm
 rmsnorm_add
 rmsnorm_gate
 rmsnorm_gate_sigmoid
+rmsnorm_grouped
 rmsnorm_nw
 rmsnorm_wide
 sample_topk

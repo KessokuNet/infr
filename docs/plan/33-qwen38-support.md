@@ -198,9 +198,25 @@ documented approximations, both warned once at load: **PLE contributes nothing**
 (S4 lands the real hash-embedding + conv; outputs diverge from the full model until then), and
 **QSA full layers run dense** — exact only while `ctx <= indexer_top_k` tokens (the indexer
 keeps `top_k / compress_ratio` pooled blocks = `top_k` cells; 2048 for the verified file),
-past which dense attends more than the reference selects. Vulkan/Metal loads still refuse at the one load gate (`INFR_DEV=cpu` runs it); the
-GPU HC/QSA/PLE kernels are later slices. CPU-only means slow is fine: a 35B IQ2_S file loads and
-generates, which is the slice's proof, not a perf claim.
+past which dense attends more than the reference selects. At that slice Vulkan/Metal loads
+still refused at the one load gate (`INFR_DEV=cpu` ran it). CPU-only meant slow was fine: a
+35B IQ2_S file loads and generates, which was the slice's proof, not a perf claim.
+
+**S2b landed (Vulkan slice).** The two HC-only ops now have Vulkan kernels and the load gate
+flips: a `qwen4exp` load proceeds on CPU and Vulkan (including the `vulkan-*` multi-device
+composites, which execute through Vulkan ranks) and still refuses on Metal, by name, at the
+same two gates. `Op::GroupedRmsNorm` is `rmsnorm.comp`'s `-DGROUPED` build
+(`rmsnorm_grouped`, its own stem/cache entry like the sigmoid gate twin: one workgroup per
+(row, stream) chunk, chunk `r % hc` selecting its stream's gamma slice, the plain shared-
+gamma `rmsnorm` never substituted). `Op::Act` is a new tiny `act.comp` (`act_silu` /
+`act_sigmoid` stems — a define on the gated `silu_mul`/`mul_sigmoid` pair would have kept
+their stride/clamp push fields and a phantom second binding; GELU stays refused by name).
+The approximations are unchanged on both backends — PLE still skipped (warned), QSA still
+dense (warned) — and the CPU path is bit-identical (`op_hashes` unchanged). One pricing fix
+rides along: fits no longer count the tensors the trunk never binds (the 21.7 GB PLE table
+in its own shard, the per-layer `ple_*` and `indexer.*` tensors) as resident weights — the
+all-tensors footprint did, refusing the load on any card under ~26 GB. Metal kernels
+for the two ops are the remaining GPU slice before Metal loads.
 
 ### Shape
 

@@ -971,6 +971,21 @@ pub(super) fn emit_hc4_combine(
     });
 }
 
+/// Whether a backend NAME may run the qwen4exp hyper-connection trunk (plan 33 Stage C):
+/// the CPU reference and the Vulkan family. The Vulkan composites are named here because
+/// each executes the graph through Vulkan ranks — expert/pipeline parallelism split the
+/// graph and lower every segment on a `VulkanBackend`, whose adapter implements the HC ops;
+/// tensor parallelism reaches its own lowering first and refuses MoE/DeltaNet graphs by name
+/// there, as it already does for qwen35moe. An exact set, not a `vulkan` prefix: a backend
+/// that merely starts with "vulkan" has not earned the trunk. Metal (no HC kernels) and
+/// every other name refuse at the guard in [`generate_dense_backend_bound`].
+fn qwen4exp_backend_supported(name: &str) -> bool {
+    matches!(
+        name,
+        "cpu" | "vulkan" | "vulkan-tensor-parallel" | "vulkan-expert-parallel" | "vulkan-pipeline"
+    )
+}
+
 /// The dense forward. `prebound`, when given, is what an earlier call on this same `be` bound (see
 /// [`BoundWeights`]): a cold `state` then takes those weights and session-stable derivations
 /// instead of binding and deriving its own, and allocates only its KV and IO buffers.
@@ -1214,18 +1229,21 @@ pub(crate) fn generate_dense_backend_bound(
         }
     }
 
-    // qwen4exp on a non-CPU backend through the LIBRARY path: `SeamModel::load_with`'s device-spec
-    // gate cannot see a session built with an explicit device (`vulkan_session*`/`metal_session`/
-    // `ParallelSeam::new` take their backend as a parameter, bypassing `device.dev`), so a model
-    // loaded under `dev = "cpu"` and handed to a GPU session would otherwise upload every weight
-    // and die on the first unsupported HC op. Refuse here — before the weight upload and cache
-    // allocation, like the V4 guard above — naming the CPU-only status (plan 33 Stage C S1/S2a).
-    // `be.name()` is the backend's own name (`"cpu"` for `CpuBackend`).
-    if c.qwen4exp && be.name() != "cpu" {
+    // qwen4exp on an unsupported backend through the LIBRARY path: `SeamModel::load_with`'s
+    // device-spec gate cannot see a session built with an explicit device (`vulkan_session*`/
+    // `metal_session`/`ParallelSeam::new` take their backend as a parameter, bypassing
+    // `device.dev`), so a model loaded under `dev = "cpu"` and handed to a Metal session would
+    // otherwise upload every weight and die on the first unsupported HC op. Refuse here —
+    // before the weight upload and cache allocation, like the V4 guard above — naming the
+    // supported backends (plan 33 Stage C). `be.name()` is the backend's own name (`"cpu"`
+    // for `CpuBackend`, `"vulkan"` for `VulkanBackend`, the `vulkan-*` composites for the
+    // multi-device wrappers — see `qwen4exp_backend_supported`).
+    if c.qwen4exp && !qwen4exp_backend_supported(be.name()) {
         return Err(anyhow!(
-            "arch=qwen4exp: the hyper-connection trunk runs on the CPU backend only so far \
-             (plan 33 Stage C S1/S2a), and this is the {} backend. Select the CPU backend with \
-             `--dev cpu` / `INFR_DEV=cpu`.",
+            "arch=qwen4exp: the hyper-connection trunk runs on the CPU and Vulkan backends so \
+             far (plan 33 Stage C), and this is the {} backend. Select the CPU backend \
+             (`--dev cpu` / `INFR_DEV=cpu`) or a Vulkan backend (`--dev Vulkan0` / \
+             `INFR_DEV=Vulkan0`).",
             be.name()
         ));
     }
@@ -8587,20 +8605,20 @@ mod tests {
         (cfg, logits)
     }
 
-    /// The library-path guard: a qwen4exp model handed to a non-CPU backend (its device param
-    /// bypasses the load-time `device.dev` gate) is refused in `generate_dense_backend_bound`
-    /// before any weight upload, naming the CPU-only status — not dying later on an
-    /// unsupported op. The spy wraps the CPU backend and only renames it, so everything else
-    /// about the run is the CPU path.
+    /// The library-path guard: a qwen4exp model handed to an unsupported backend (its device
+    /// param bypasses the load-time `device.dev` gate) is refused in
+    /// `generate_dense_backend_bound` before any weight upload, naming the supported
+    /// backends — not dying later on an unsupported op. The spy wraps the CPU backend and
+    /// only renames it, so everything else about the run is the CPU path.
     #[test]
-    fn qwen4exp_on_a_non_cpu_backend_is_refused_up_front() {
+    fn qwen4exp_on_an_unsupported_backend_is_refused_up_front() {
         use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage, Plan};
         struct RenamedCpu {
             inner: infr_cpu::CpuBackend,
         }
         impl Backend for RenamedCpu {
             fn name(&self) -> &str {
-                "vulkan-spy"
+                "metal-spy"
             }
             fn capabilities(&self) -> infr_core::backend::Capabilities {
                 self.inner.capabilities()
@@ -8659,9 +8677,35 @@ mod tests {
         .expect_err("a qwen4exp run on a non-CPU backend must refuse up front");
         let msg = err.to_string();
         assert!(
-            msg.contains("qwen4exp") && msg.contains("CPU backend only"),
+            msg.contains("qwen4exp") && msg.contains("metal-spy"),
             "unexpected error: {msg}"
         );
+    }
+
+    /// The guard's name set: the CPU reference and the whole Vulkan family (the plain
+    /// backend plus the TP/EP/pipeline composites, each of which executes through Vulkan
+    /// ranks) may run the qwen4exp trunk; Metal and every other name — including a
+    /// `vulkan`-prefixed impostor — may not.
+    #[test]
+    fn qwen4exp_backend_gate_admits_cpu_and_the_vulkan_family() {
+        for name in [
+            "cpu",
+            "vulkan",
+            "vulkan-tensor-parallel",
+            "vulkan-expert-parallel",
+            "vulkan-pipeline",
+        ] {
+            assert!(
+                super::qwen4exp_backend_supported(name),
+                "{name} must be admitted"
+            );
+        }
+        for name in ["metal", "mock", "vulkan-spy", ""] {
+            assert!(
+                !super::qwen4exp_backend_supported(name),
+                "{name:?} must be refused"
+            );
+        }
     }
 
     /// A `prism.hadamard` file gives the logits of the model it was folded from, on both the
@@ -8868,16 +8912,19 @@ mod tests {
                 tensors.push((format!("blk.{l}.{name}.weight"), shape, base));
             }
         };
+        // The expert FFN width is 32, not 8: the Vulkan native-block expert GEMV loops whole
+        // 32-wide sub-blocks (`in_f / 32`) and asserts off-grid K, so a narrower synthetic
+        // experts' down-projection cannot run on a GPU at all (the CPU test never noticed).
         let moe = |tensors: &mut Vec<(String, Vec<usize>, f32)>, l: usize| {
             for (name, shape, base) in [
                 ("ffn_gate_inp", vec![ne, 8], 0.0),
-                ("ffn_gate_exps", vec![ne, 8, 8], 0.0),
-                ("ffn_up_exps", vec![ne, 8, 8], 0.0),
-                ("ffn_down_exps", vec![8, ne, 8], 0.0),
+                ("ffn_gate_exps", vec![ne, 32, 8], 0.0),
+                ("ffn_up_exps", vec![ne, 32, 8], 0.0),
+                ("ffn_down_exps", vec![32, ne, 8], 0.0),
                 ("ffn_gate_inp_shexp", vec![ne], 0.0),
-                ("ffn_gate_shexp", vec![ne, 8], 0.0),
-                ("ffn_up_shexp", vec![ne, 8], 0.0),
-                ("ffn_down_shexp", vec![8, ne], 0.0),
+                ("ffn_gate_shexp", vec![ne, 32], 0.0),
+                ("ffn_up_shexp", vec![ne, 32], 0.0),
+                ("ffn_down_shexp", vec![32, ne], 0.0),
             ] {
                 tensors.push((format!("blk.{l}.{name}.weight"), shape, base));
             }
@@ -8943,8 +8990,8 @@ mod tests {
             k("full_attention_interval", 2),
             k("expert_count", 8),
             k("expert_used_count", 2),
-            k("expert_feed_forward_length", 8),
-            k("expert_shared_feed_forward_length", 8),
+            k("expert_feed_forward_length", 32),
+            k("expert_shared_feed_forward_length", 32),
             k("hyper_connection.count", 2),
             k("hyper_connection.low_rank", lr),
             k("attention.indexer.head_count", 2),
@@ -9026,6 +9073,52 @@ mod tests {
                     assert_eq!(argmax(&logits), *want_argmax, "argmax moved on repeat");
                 }
             }
+        }
+    }
+
+    /// The Vulkan half of `qwen4exp_synthetic_cpu_logits_are_finite_and_deterministic`: the
+    /// synthetic qwen4exp trunk (HC mix/combine, sigmoid DeltaNet gate, dense QSA fallback,
+    /// MoE + shared expert) on a Vulkan device scores like the CPU seam on the same file —
+    /// finite logits within the synthetic Vulkan-vs-CPU bound the hadamard test above uses,
+    /// on both the one-token decode graph and a batched prefill. The dispatched kernels
+    /// themselves (`rmsnorm_grouped`, `act_silu`, …) are pinned by the adapter's capture
+    /// tests; this holds the whole trunk together on the device.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn qwen4exp_synthetic_vulkan_logits_match_cpu() {
+        let Some(vk) = infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new()) else {
+            return;
+        };
+        let (g, cfg) = open_synthetic("qwen4exp-vulkan", &qwen4exp_gguf());
+        assert!(cfg.qwen4exp);
+        let ec = EngineConfig::default();
+        let cpu = infr_cpu::CpuBackend::new();
+        let _scope = crate::seam::enter_backend_scope(&vk);
+        let bind = crate::seam::vulkan_moe_binder(&vk, &g, &cfg, &ec, true, 64)
+            .expect("vulkan weight binder");
+        for prompt in [&[3u32][..], &[3, 1, 4, 1, 5, 9, 2, 6]] {
+            let want = fresh_logits(
+                &cpu,
+                &crate::seam::cpu_upload_bind(&cpu),
+                &g,
+                &cfg,
+                &ec,
+                prompt,
+            );
+            let got = fresh_logits(&vk, &*bind, &g, &cfg, &ec, prompt);
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "non-finite Vulkan logits: {got:?}"
+            );
+            let err = max_abs_diff(&got, &want);
+            println!(
+                "qwen4exp synthetic vulkan-vs-cpu ({} tokens) max err {err:e}",
+                prompt.len()
+            );
+            assert!(
+                err < 2e-2,
+                "the synthetic qwen4exp trunk on Vulkan misses the CPU by {err}"
+            );
         }
     }
 

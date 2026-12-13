@@ -2728,6 +2728,10 @@ const RMSNORM_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsno
 const RMSNORM_GATE_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_gate.spv"));
 const RMSNORM_GATE_SIGMOID_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_gate_sigmoid.spv"));
+const RMSNORM_GROUPED_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_grouped.spv"));
+const ACT_SILU_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/act_silu.spv"));
+const ACT_SIGMOID_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/act_sigmoid.spv"));
 const DELTANET_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deltanet.spv"));
 const DELTANET_CHUNKED_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_chunked.spv"));
@@ -3281,6 +3285,31 @@ pub(crate) fn rmsnorm_gate_spv() -> &'static [u32] {
 pub(crate) fn rmsnorm_gate_sigmoid_spv() -> &'static [u32] {
     static RMSNORM_GATE_SIGMOID_SPV: OnceLock<Vec<u32>> = OnceLock::new();
     RMSNORM_GATE_SIGMOID_SPV.get_or_init(|| spv_words(RMSNORM_GATE_SIGMOID_SPV_BYTES))
+}
+/// SPIR-V for the per-stream-gamma RMSNorm (`rmsnorm.comp`'s -DGROUPED build,
+/// `Op::GroupedRmsNorm`) — qwen4exp's HC mixer norm. A separate stem, SPIR-V blob and
+/// kernel-cache name from [`rmsnorm_spv`], so a cached pipeline that reads the shared
+/// `w[i]` can never serve a grouped norm (and vice versa).
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn rmsnorm_grouped_spv() -> &'static [u32] {
+    static RMSNORM_GROUPED_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+    RMSNORM_GROUPED_SPV.get_or_init(|| spv_words(RMSNORM_GROUPED_SPV_BYTES))
+}
+/// SPIR-V for the bare SiLU (`act.comp`'s default build, `Op::Act { act: Silu }`) —
+/// qwen4exp's HC bottleneck activation. A separate stem and kernel-cache name from
+/// [`silu_mul_spv`], whose pipeline multiplies a second tensor this op does not have.
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn act_silu_spv() -> &'static [u32] {
+    static ACT_SILU_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+    ACT_SILU_SPV.get_or_init(|| spv_words(ACT_SILU_SPV_BYTES))
+}
+/// SPIR-V for the bare sigmoid (`act.comp`'s -DSIGMOID build, `Op::Act { act: Sigmoid }`).
+/// A separate stem, SPIR-V blob and kernel-cache name from [`act_silu_spv`], so the two
+/// activation expressions can never share a compiled pipeline.
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn act_sigmoid_spv() -> &'static [u32] {
+    static ACT_SIGMOID_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+    ACT_SIGMOID_SPV.get_or_init(|| spv_words(ACT_SIGMOID_SPV_BYTES))
 }
 /// SPIR-V for fused RMSNorm + in-place add (`rmsnorm.comp`'s -DADD build, `Op::RmsNormAdd`).
 #[cfg_attr(feature = "profile", infr_prof::instrument)]

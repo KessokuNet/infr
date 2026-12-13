@@ -594,9 +594,9 @@ impl SeamModel {
         let mut cfg = Config::from_gguf_with_rope(&g, &ecfg.rope)?;
         // The qwen4exp backend gate (plan 33 Stage C): the config above parses completely, and
         // this — the only seam constructor, before any tokenizer/TTY work and long before a
-        // weight binds — is where a non-CPU device spec refuses (the HC/QSA/PLE kernels are
-        // CPU-only this slice). One bail, in `Config::ensure_forward_supported`, keyed on the
-        // configured device spec.
+        // weight binds — is where a Metal device spec refuses (the HC kernels run on CPU and
+        // Vulkan; Metal has none yet). One bail, in `Config::ensure_forward_supported`, keyed
+        // on the configured device spec.
         cfg.ensure_forward_supported(ecfg.device.dev.as_deref())?;
         if cfg.qwen4exp {
             // Bring-up approximations, stated once at load (not silently): the full-attention
