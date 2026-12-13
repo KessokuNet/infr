@@ -103,7 +103,11 @@ no_think = false
 # type_k = "q8_0"
 # type_v = "q8_0"
 
-# Prefix-cache slots (`infr serve` reuses a matching prefix across requests).
+# Conversation slots of the SERIAL session pool (`SlotPool`): `infr run` on any
+# backend and the serialised CPU/Metal `infr serve` path reuse a matching prefix
+# across requests from these. This does NOT size the Vulkan `infr serve` pool --
+# that is `serve.parallel` below (or `--parallel`); setting only `slots` leaves
+# Vulkan serve on one slot. Default: 4.
 slots = 4
 
 # The sliding-window ring cache (INFR_NO_KV_RING inverted).
@@ -604,6 +608,13 @@ metal_debug = false
 # ── serve ────────────────────────────────────────────────────────────────────
 
 [serve]
+# Concurrent slots for `infr serve` on the Vulkan engine (each slot owns a full
+# KV cache; the per-slot context is the fit window divided by the count unless
+# `--ctx` pins it). An explicit `--parallel` flag wins over this. Default: unset
+# = 1 slot. On a CPU/Metal/diffusion backend a value above 1 is ignored with a
+# warning (no multi-slot engine there). 0 clamps to 1, like `--parallel 0`.
+# parallel = 4
+
 # Bearer tokens for the HTTP API, one per client. Unset, empty, or only empty
 # entries means NO auth. Default: unset = no auth.
 # api_keys = ["hunter2", "swordfish"]

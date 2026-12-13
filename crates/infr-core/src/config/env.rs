@@ -413,6 +413,10 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     p.debug.full_barrier = presence(get, "INFR_FULLBARRIER");
 
     // ── serve ────────────────────────────────────────────────────────────────
+    // `opt_num`, not `num_pos`: `0` is kept here and clamped to 1 when `infr serve` resolves
+    // the slot count, exactly like `--parallel 0` (`.max(1)`), so every layer means the same
+    // by `0` — one slot — instead of the environment alone refusing it.
+    p.serve.parallel = opt_num(get, "INFR_SERVE_PARALLEL")?;
     // The `--set` list grammar, as for the host list below: a value with no names in it (``, ` `,
     // `,`, `none`) means "no auth", not "unset".
     p.serve.api_keys = get("INFR_API_KEYS").map(|v| {

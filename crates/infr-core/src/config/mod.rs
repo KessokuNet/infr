@@ -149,7 +149,14 @@ cfg_struct! {
         type_v: Option<DType> = None,
         /// Was `INFR_KV_TYPE_V` supplied at all (see [`KvCfg::type_k_specified`])?
         type_v_specified: bool = false,
-        /// `INFR_KV_SLOTS`: prefix-cache slots.
+        /// `INFR_KV_SLOTS`: conversation slots of the SERIAL session pool
+        /// (`SlotPool` in `infr-llama`'s seam) — the pool `infr run` chats on any backend and
+        /// the serialised CPU/Metal (`infr serve`) path reuse across requests, forking and
+        /// seeding prefixes instead of re-prefilling them. Default `4`.
+        ///
+        /// This does NOT size the Vulkan `infr serve` pool: the concurrent `ParallelSeam`
+        /// engine's KV slots are `serve.parallel` (`INFR_SERVE_PARALLEL`, CLI `--parallel`),
+        /// which defaults to 1 slot. Setting `kv.slots` alone leaves that pool at one slot.
         slots: usize = 4,
         /// `INFR_NO_KV_RING` (inverted): the SWA ring cache.
         ring: bool = true,
@@ -860,6 +867,20 @@ cfg_struct! {
     /// `infr serve` process-level knobs. Per-request sampling is NOT here — it stays on
     /// `RequestCtx`.
     ServeCfg / PartialServeCfg {
+        /// `INFR_SERVE_PARALLEL`: the default concurrent-slot count for `infr serve` on the
+        /// Vulkan `ParallelSeam` engine — each slot owns a full KV cache, and the per-slot
+        /// context is the VRAM-fit window divided by the count unless `--ctx` pins it. An
+        /// explicit `--parallel` flag wins over this key; unset (`None`) means 1 slot, so one
+        /// request gets the whole fit window.
+        ///
+        /// This is NOT [`KvCfg::slots`] (`INFR_KV_SLOTS`): that sizes the serial session's
+        /// conversation pool (`infr run`, CPU/Metal serve), while this sizes only `infr
+        /// serve`'s concurrent engine. On a backend with no multi-slot engine (CPU, Metal,
+        /// diffusion) a value above 1 is ignored with a warning, exactly like an explicit
+        /// `--parallel N` there. `0` is kept by the config layers and clamped to 1 when
+        /// `infr serve` resolves the count — the same `.max(1)` `--parallel 0` has always
+        /// had — so it means one slot from every layer, never a zero-slot pool.
+        parallel: Option<usize> = None,
         /// `INFR_API_KEYS`: the bearer tokens the HTTP API accepts, one per client (a "tenant"; see
         /// `prefix_cache_per_key`). In the environment and `--set` a comma-separated list, in the
         /// file a list. Unset, empty, or holding only empty entries means NO auth — the opposite of

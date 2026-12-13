@@ -503,12 +503,15 @@ enum Cmd {
         /// `--np` is accepted as an alias (llama-server spells this `-np`; clap shorts are a single
         /// character, so `-n` is the short form and `--np` the familiar long one).
         ///
-        /// Unset means ONE slot, which gives a single request the whole VRAM-fit context window.
-        /// Concurrency is opt-in: a default above 1 divides that window N ways for every user,
-        /// including the ones serving a single request at a time, and `infr multi` already spells
-        /// the same flag with the same default. `Option` (rather than a `default_value_t`) so the
-        /// CPU/Metal/diffusion serialised backends can tell an EXPLICIT `--parallel` (worth a "no
-        /// multi-slot engine, ignored" note) from the default (silent).
+        /// Unset falls back to `serve.parallel` (`INFR_SERVE_PARALLEL`, `--set
+        /// serve.parallel=N`), and unset there too means ONE slot, which gives a single
+        /// request the whole VRAM-fit context window. Concurrency is opt-in: a default above
+        /// 1 divides that window N ways for every user, including the ones serving a single
+        /// request at a time, and `infr multi` already spells the same flag with the same
+        /// default. `Option` (rather than a `default_value_t`) so the CPU/Metal/diffusion
+        /// serialised backends can tell an EXPLICITLY requested count — this flag, or
+        /// `serve.parallel` above 1 (worth a "no multi-slot engine, ignored" note) — from
+        /// the default (silent). `0` clamps to 1, from either source.
         #[arg(long = "parallel", visible_alias = "np", short = 'n', value_name = "N")]
         parallel: Option<usize>,
         /// `--ctx` here is the PER-SLOT window (divided from the VRAM fit by `--parallel` when
@@ -2280,7 +2283,7 @@ fn metal_chat_model(
 /// parser.
 /// SERIALISED: the backend is a `&mut`-only `ChatModel` with a single KV session, so concurrent
 /// requests take turns behind a `Mutex`. Used for CPU / Metal / diffusion-gemma, which have no
-/// multi-slot engine — `cmd_serve` pins those to `--parallel 1` so the queueing is explicit rather
+/// multi-slot engine — `cmd_serve` pins those to one slot so the queueing is explicit rather
 /// than a silent serialisation of a server the user asked to parallelise.
 struct SeamGenerator {
     model: std::sync::Mutex<Box<dyn infr_llama::chat::ChatModel + Send>>,
@@ -5708,6 +5711,21 @@ fn model_id_of(arg: &str, resolved: &std::path::Path) -> String {
         .to_string()
 }
 
+/// Resolve `infr serve`'s slot count and the explicitly requested count behind it.
+///
+/// Precedence: the `--parallel` flag, then `serve.parallel` (file / `INFR_SERVE_PARALLEL` /
+/// `--set`, already folded into the resolved [`Config`]), then 1 — so an unconfigured serve
+/// hands one request the whole context window rather than a quarter of it, and raising it
+/// stays the operator's call, in config or on the command line. The second return is that
+/// requested count, unclamped: the serialised CPU/Metal/diffusion path warns only when the
+/// user explicitly asked for more than one, from either source, and stays silent at the
+/// default. `0` from any source resolves to 1 (`.max(1)`), exactly as `--parallel 0` always
+/// has — a flag that asked for no slots must not build a zero-slot engine, nor warn.
+fn serve_slots(cli_parallel: Option<usize>, cfg_parallel: Option<usize>) -> (usize, Option<usize>) {
+    let requested = cli_parallel.or(cfg_parallel);
+    (requested.unwrap_or(1).max(1), requested)
+}
+
 fn cmd_serve(
     model: &str,
     addr: &str,
@@ -5718,11 +5736,12 @@ fn cmd_serve(
     let (gguf, tok) = resolve(model, cfg)?;
     let model_id = model_id_of(model, &gguf);
     let sockaddr: std::net::SocketAddr = addr.parse().context("invalid --addr")?;
-    // `--parallel` was EXPLICITLY set iff `Some`; the concurrent-path slot count defaults to 1, so
-    // an unflagged `infr serve` hands one request the whole context window rather than a quarter of
-    // it. Raising it is the user's call, and `--ctx` still pins the per-slot window either way.
-    let parallel_explicit = parallel;
-    let parallel = parallel.unwrap_or(1).max(1);
+    // The slot count is the flag's if given, else `serve.parallel`'s, else 1 (see
+    // `serve_slots`): an unconfigured `infr serve` hands one request the whole context
+    // window rather than a quarter of it. Raising it is the user's call — `--parallel`,
+    // `INFR_SERVE_PARALLEL`, `--set` or the file — and `--ctx` still pins the per-slot
+    // window either way.
+    let (parallel, requested_parallel) = serve_slots(parallel, cfg.serve.parallel);
 
     // `--ctx` is the PER-SLOT context. `DeviceOpts::overrides` already validated it into
     // `device.ctx` (shared size grammar `8192`/`256k`/`50%`); the ParallelSeam below takes it from
@@ -5777,13 +5796,16 @@ fn cmd_serve(
     // ── the SERIALISED path: CPU / Metal / diffusion-gemma ────────────────────────────
     // These have no multi-slot engine (one `&mut` ChatModel, one KV session), so concurrent
     // requests would only queue behind a Mutex. Warn ONLY when the user EXPLICITLY asked for
-    // parallelism (`--parallel N>1`) — the default (unset) must stay silent, since every
-    // CPU/Metal/diffusion serve would otherwise print a spurious "ignored" note.
-    if matches!(parallel_explicit, Some(n) if n > 1) {
+    // parallelism (`--parallel N` or `serve.parallel` above 1) — the default (unset, or an
+    // explicit 1/0 from either source) must stay silent, since every CPU/Metal/diffusion
+    // serve would otherwise print a spurious "ignored" note. A config-only request warns
+    // too: it is just as explicit, and just as silently unhonoured, as the flag.
+    if matches!(requested_parallel, Some(n) if n > 1) {
         tracing::warn!(
-            "note: --parallel {} ignored on the CPU/Metal/diffusion backends (no multi-slot \
-             engine); serving 1 request at a time. The Vulkan seam is the concurrent engine.",
-            parallel_explicit.unwrap()
+            "note: serve parallelism {} (--parallel / serve.parallel / INFR_SERVE_PARALLEL) \
+             ignored on the CPU/Metal/diffusion backends (no multi-slot engine); serving 1 \
+             request at a time. The Vulkan seam is the concurrent engine.",
+            requested_parallel.unwrap()
         );
     }
 
@@ -6019,6 +6041,34 @@ mod tests {
         .0;
         let out = apply_model_sampling_defaults(&Arc::new(cfg), &specified, &path);
         assert_eq!((out.sampling.temp, out.sampling.top_p), (0.3, 0.4));
+    }
+
+    /// The serve slot count prefers the `--parallel` flag over `serve.parallel`, defaults to
+    /// one slot, and clamps `0` to one from either source — while the requested count it
+    /// reports back still distinguishes an explicit ask (worth the serialised path's
+    /// "ignored" note when above 1) from the silent default.
+    #[test]
+    fn the_serve_slot_count_prefers_the_flag_over_the_config_and_defaults_to_one() {
+        // (flag, config) → (resolved slots, explicitly requested)
+        for (flag, cfg, want) in [
+            (None, None, (1, None)),
+            (Some(2), None, (2, Some(2))),
+            (None, Some(4), (4, Some(4))),
+            (Some(3), Some(2), (3, Some(3))),
+            // An explicit flag pins the count over the config, even down to one slot.
+            (Some(1), Some(4), (1, Some(1))),
+            // `0` clamps to one slot from either source, as `--parallel 0` always has, and
+            // is no explicit ask for parallelism.
+            (Some(0), Some(4), (1, Some(0))),
+            (None, Some(0), (1, Some(0))),
+            (Some(0), None, (1, Some(0))),
+        ] {
+            assert_eq!(
+                serve_slots(flag, cfg),
+                want,
+                "flag {flag:?}, config {cfg:?}"
+            );
+        }
     }
 
     /// The exit report is armed with `prof.ops` on, for the commands that can run a model here,

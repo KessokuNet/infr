@@ -103,8 +103,10 @@ and the value (`INFR_CTX=banana`, or `INFR_REQUEST_TIMEOUT_SECS=30s` where a
 plain number is expected). It never falls back to the default, so a typo in a
 limit cannot leave the server without one. Where `0` means nothing, it is
 refused too: `INFR_UBATCH_PARALLEL`, `INFR_KV_SLOTS`, `INFR_MAX_TOKENS_CAP`,
-`INFR_SERVE_MAX_BODY_BYTES`, and a `INFR_BDA_CHUNK_*` below 2. `INFR_UBATCH=0`
-stays accepted as "pinned, no usable height", as `--ubatch 0` is. The device
+`INFR_SERVE_MAX_BODY_BYTES`, and a `INFR_BDA_CHUNK_*` below 2.
+`INFR_SERVE_PARALLEL=0` is not refused: it clamps to 1 when `infr serve`
+resolves the slot count, exactly like `--parallel 0`. `INFR_UBATCH=0` stays
+accepted as "pinned, no usable height", as `--ubatch 0` is. The device
 lists, `INFR_SUBMIT_DISPATCHES`, `INFR_GPU_WAIT_TIMEOUT_MS`, `INFR_VRAM_LIMIT`,
 `INFR_CPU_MAX_TIER` and `INFR_TUNE` (see
 [Vulkan kernel tuning](kernel-tuning.md)) are strict the same way. Presence and
@@ -242,7 +244,9 @@ server's request check: `temp` 0 to 2, `top_p` 0 to 1, both ends included. A
 `NaN`, an infinity or a value outside the range is a startup error naming the
 key: ``config `sampling.temp`: must be between 0 and 2, got NaN``.
 
-**`[kv]`** — cache element format (`type_k` / `type_v`), prefix-cache `slots`,
+**`[kv]`** — cache element format (`type_k` / `type_v`), prefix-cache `slots` (`INFR_KV_SLOTS`, default 4 — the serial session's conversation pool,
+shared by `infr run` on any backend and the serialised CPU/Metal `infr serve` path; it does **not**
+size the Vulkan `infr serve` pool, which is `serve.parallel` / `--parallel`),
 the sliding-window `ring`, and the host-overflow trio (`overflow`,
 `overflow_vram_mb`, `overflow_reserve_mb`) that spills KV to system RAM when
 VRAM runs out. `overflow` is on by default (`INFR_KV_OVERFLOW`: unset is on, `0`
@@ -697,7 +701,8 @@ all `stages`. Old spellings were dropped cleanly and are simply no longer read.
 one per client — a comma-separated list in the environment and `--set`, a list
 in the file; unset, **empty** or only empty entries means no auth. It gates
 `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/metrics` and
-`/status`, never `/health`), `prefix_cache_per_key` (below), `max_tokens_cap`,
+`/status`, never `/health`), `parallel` (below), `prefix_cache_per_key`
+(below), `max_tokens_cap`,
 `request_timeout_secs` (per-request wall-clock deadline in seconds; `0`, the
 default, means no deadline — a deadline truncates a legitimate slow reply, so it
 is opt-in), and `stats_interval_secs` (`INFR_SERVE_STATS_SECS` — how often the
@@ -711,6 +716,21 @@ the HTTP surface:
 | `allowed_hosts`        | `INFR_SERVE_ALLOWED_HOSTS`        | host names a request's `Host` header may carry (comma-separated in the environment, a list in the file); `*` turns the check off             |
 | `sse_keepalive_secs`   | `INFR_SERVE_SSE_KEEPALIVE_SECS`   | how long a streamed reply may stay silent before the server sends an SSE comment line; `0` sends none                                        |
 | `max_body_bytes`       | `INFR_SERVE_MAX_BODY_BYTES`       | the largest request body accepted; a larger one is a `413`                                                                                   |
+
+**`parallel` (`INFR_SERVE_PARALLEL`) defaults `infr serve`'s slot count.** It
+sizes the Vulkan engine's KV-slot pool: that many requests generate at once,
+each in its own KV cache, and the (N+1)th queues. Precedence is the `--parallel`
+flag first, then this key (however it was set: file, environment or `--set`),
+then 1 — so an unconfigured serve gives a single request the whole VRAM-fit
+context window, and the window is divided by the resolved count unless `--ctx`
+pins the per-slot window. `0` from any source clamps to 1, exactly like
+`--parallel 0`. This key is not `kv.slots` (`INFR_KV_SLOTS`): that sizes the
+serial session's conversation pool (`infr run`, CPU/Metal serve), and setting
+only that key leaves the Vulkan serve pool at one slot. On a backend with no multi-slot engine
+(CPU, Metal, diffusion), a value above 1 — from the flag or from this key — is
+ignored with a warning naming both, and the server serves one request at a time;
+no explicit ask from either source stays silent. `infr multi`'s `--parallel` is a
+separate per-model flag with its own default of 1 and does not read this key.
 
 **`prefix_cache_per_key` keeps one client from probing another's prompts.** With
 the cache shared, a request whose prompt starts with something an earlier
