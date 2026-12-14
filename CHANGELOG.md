@@ -60,6 +60,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Emulation::with_sum_order` and `Emulation::sum_order`. `Emulation` gains a
   field, so a struct-literal construction no longer compiles.
 
+- **`infr_core::config::KvCfg` gains `pub block: Vec<KvBlock>`** (the
+  `[[kv.block]]` list, with the new `KvBlock`, `KvBackend`,
+  `KV_REDB_DEFAULT_BYTES` and `redact_url`), and `Config::resolve` now runs
+  `KvCfg::check`, so a malformed `[[kv.block]]` entry is a load error naming
+  `kv.block.<i>.<field>`. Code building `KvCfg` field by field needs the new
+  field. `infr_core::backend::Backend` gains `upload_at`, `download_at`,
+  `copy_buffer_at` (byte-range transfers, with host-bounce defaults) and
+  `kv_q8_planar` (default `false`; the Vulkan backend overrides all four).
+
+- **`infr_core::config::ServeCfg` gains `pub parallel: Option<usize>`**
+  (default `None`). Code building `ServeCfg` field by field needs the new
+  field.
+- **`infr_llama::Config` gains `pub qwen4exp: bool`, `pub hc_low_rank: usize`
+  and the `pub ple_*` fields** (`ple_layers`, `ple_ngram_size`,
+  `ple_heads_per_ngram`, `ple_conv_kernel`, `ple_eos_token_id`,
+  `ple_image_token_id`, `ple_layer_multipliers`, `ple_head_offsets`,
+  `ple_head_vocab_sizes`) for the S0 `qwen4exp` parse. Code building
+  `Config` field by field needs the new fields.
+- **`infr_core::Op::GatedRmsNorm` gains `pub act: infr_core::Activation`** —
+  the gated-DeltaNet output-gate activation (SiLU for qwen35/qwen35moe,
+  sigmoid for qwen4exp; the runner selects it from the arch, in both the
+  fused op and the split `QkNorm` + `GatedAct` form). Code building
+  `Op::GatedRmsNorm` field by field needs the new field.
+  `Activation::Gelu` on this op remains refused by every backend.
+- **`infr_core::Op` gains `GroupedRmsNorm` and `Act`** — the per-stream-gamma RMSNorm and the
+  bare elementwise activation qwen4exp's hyper-connection mixer composes from. Code matching
+  `Op` exhaustively needs the two new arms (the CPU and Vulkan backends implement both;
+  Metal refuses them by name).
+
 ### Changed
 
 - **PRNGs come from the new `rngr` dependency**; every sequence is unchanged.
@@ -188,6 +217,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `infr_server::ChatGenerator` gain a defaulted `embed` method; and
   `infr_llama::EmbedBackend` is new.
 
+- **Shader builds go through the `spv-hoard` SPIR-V cache.**
+  `crates/infr-vulkan/build.rs` compiles every variant through
+  `spv_hoard::Cache`, a git dependency pinned at
+  `git.cappuchino.xyz/KessokuNet/spv-hoard` `v0.2.3`: a hit is copied out of
+  `<target>/shader-cache/v3`, a miss is compiled and published. The key is
+  SHA-256 over the compiler's identity, the flags and defines, the source and
+  every file in `glslc -MD`'s dependency list, so an edited, deleted or
+  unreadable include is a miss, never a stale `.spv`. After a touch with no
+  content change, the next build compiles none (`SPV_HOARD_STATS=1` prints the
+  counts). See `docs/spv-hoard.md`.
 
 ### Removed
 
@@ -273,6 +312,193 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   8.10 for the plain tiles in the harness cases). The default build of every
   kernel is unchanged.
 
+- **Qwen4Exp runs on the Vulkan backend (plan 33 Stage C, S2b).**
+  `Op::GroupedRmsNorm` gets its Vulkan kernel as `rmsnorm.comp`'s `-DGROUPED` build
+  (`rmsnorm_grouped`, a distinct stem/cache entry like the sigmoid gate twin: one workgroup
+  per (row, stream) chunk, each chunk scaled by its own stream's gamma slice), and
+  `Op::Act` gets a new bare-activation shader (`act.comp`, `act_silu` / `act_sigmoid`
+  stems — no second operand, unlike the gated `silu_mul`/`mul_sigmoid` pair; GELU stays
+  refused by name). The load gate flips accordingly: a `qwen4exp` load now proceeds on
+  the Vulkan backend (including the `vulkan-*` multi-device composites) and still refuses
+  on Metal, at the same two gates (the `device.dev` load gate and the runner's backend-name
+  guard). PLE is still skipped and QSA still dense on both backends (both still warned at
+  load). The CPU path is bit-identical — the `op_hashes` golden is unchanged. One
+  placement-pricing fix rides along: VRAM fits no longer price tensors the qwen4exp trunk
+  never binds (the 21.7 GB PLE table shard and the per-layer `ple_*` / `indexer.*` tensors)
+  as resident — the generic all-tensors footprint counted them, which refused every
+  qwen4exp load on a device smaller than table-plus-weights.
+- **Qwen4Exp runs on the CPU backend (plan 33 Stage C, S1/S2a).** The
+  hyper-connection trunk forward lands on the seam's CPU backend: per-stream
+  grouped RMSNorm (`Op::GroupedRmsNorm`), the low-rank
+  `silu(down·xn/hc)` + `sigmoid(up·lo)` gate collapsed by mean-over-streams,
+  and the `2·sigmoid(inject/hc)` scatter back across the streams, with the
+  merged `hc_*_down_inject` / `attn_qkv_gate` / `ssm_beta_alpha` tensors
+  (or their separate pairs, concatenated to the same layout) sliced by
+  `Op::Linear::w_off`. DeltaNet, dense full attention and the MoE + gated
+  shared expert reuse the qwen35 emits. Two approximations, both warned once
+  at load: PLE contributes nothing at its layer (outputs diverge from the
+  full model; S4 lands it), and QSA full layers run dense (exact while
+  `ctx <= indexer_top_k` tokens — the indexer keeps that many cells). At that slice Vulkan and
+  Metal loads still refused at the one load gate — the Vulkan slice above lifts the Vulkan
+  refusal; Metal loads still refuse (select the CPU or a Vulkan device,
+  `INFR_DEV=cpu` / `INFR_DEV=Vulkan0`).
+- **Qwen4Exp metadata parses (S0, parse-only; plan 33 Stage C).** A `qwen4exp`
+  GGUF now clears the architecture refusal in `Config::from_gguf`: the
+  gated-DeltaNet hybrid fields are shared with `qwen35moe` (SSM dims, sectioned
+  rope, 3+1 recurrent placement, gated shared expert), the NextN split applies
+  (`block_count 41` / `nextn_predict_layers 1` gives a 40-layer trunk), and
+  `hyper_connection.{count,low_rank}`, the lightning-indexer keys, the
+  `attention.compress_ratios` per-layer switch (only `{0, 4}` accepted, refused
+  by name otherwise) and the whole `ple.*` group are recorded on `Config`
+  (`qwen4exp`, `hc_low_rank`, `ple_*`). `expert_feed_forward_length` accepts
+  the reference's scalar-or-per-layer-array form when the array is uniform.
+  No forward exists yet: `SeamModel::load_with` refuses a `qwen4exp` model
+  with "not yet implemented (S0 parse-only)" until the hyper-connection / PLE
+  / block-sparse-indexer slices land, so `infr run` on such a file now fails
+  at that stub instead of at the arch allowlist.
+- **`serve.parallel` / `INFR_SERVE_PARALLEL`: a config default for
+  `infr serve`'s slot count.** The Vulkan `ParallelSeam` pool was sized only by
+  `--parallel`, so a config file or environment could not turn it on, and
+  `kv.slots` /
+  `INFR_KV_SLOTS` silently did not widen it (that key sizes the serial session
+  pool used by `infr run` and CPU/Metal serve). Now an explicit `--parallel`
+  wins, else `serve.parallel`, else 1 slot; `0` from any source clamps to 1,
+  like `--parallel 0`. On the serialised CPU/Metal/diffusion backends a value
+  above 1 from either source warns that it is ignored. See `docs/config.md`.
+- **Tuning parameter `gemv_sg.wave64_native`** (default `false`;
+  `INFR_TUNE=gemv_sg.wave64_native=true`,
+  `--set kernels.vulkan.tune.gemv_sg.wave64_native=true`): on a wave64-only
+  device (AMD GCN), the Q6_K subgroup decode GEMV runs new `-DSG=64` builds with
+  native full-wave subgroup ops instead of emulated 32-lane halves. Not
+  bit-identical to the SG=32 build; `tests/wave64_sg64_parity.rs` checks both
+  against a host reference. Every tuning hash and snapshot gains the new key.
+- **Cross-conversation KV prefix store, `[[kv.block]]`.** `infr serve` keeps the
+  K/V rows of every finished request in 128-token blocks, chained by a hash of
+  the block's tokens and its predecessor and keyed by the model's tensor table,
+  metadata and rope settings, and a later request that starts with at least 256
+  of the same tokens uploads them instead of prefilling, even after the slot was
+  recycled or the server restarted. Entries are stores, fastest first, each
+  demoting into the next: `backend = "redb"` (in memory, or a file with `path`;
+  `size` default 1 GiB) and `backend = "redis"` (`url`; last entry only; built
+  with the new optional `kv-redis` feature of `infr-llama` and `infr-cli`). A
+  sliding-window ring is restored at each block's own ring position, with the
+  rows a prefill wrote past the prompt, and a restore that cannot fill the ring
+  it needs is a miss. Off by default and for models whose cache holds state its
+  rows do not (recurrent layers, DeepSeek V4's compressor rings); a request with
+  a tenant neither reads nor feeds it. `ParallelSeam::kv_store_stats` reports
+  restores, restored tokens and captures. See `docs/config.md`.
+- **`infr ls` and `infr rm` for the model cache.** `infr ls` (alias `list`)
+  prints every cached GGUF (a shard set counts once) with its size and shard
+  count, named as a copyable `org/repo:quant` reference (`UD-` prefixes kept),
+  or `org/repo:<file>` when a quant would resolve to a different cached file.
+  `infr rm org/repo[:quant]` (alias `remove`) deletes one quant's links and the
+  blobs nothing else references, or the whole repo directory.
+- **Gemma 4 MTP through the `gemma4-assistant` draft model (Vulkan).**
+  `INFR_MTP=1` on a gemma4 target loads `spec.draft` / `INFR_SPEC_DRAFT`, or
+  else the first `mtp-*.gguf` beside the target, and runs greedy draft/verify
+  with the assistant's Q-only layers attending the target's KV; the target
+  session and both models' weights persist across turns. Opt-in and separate
+  from the parked qwen35 head; dense non-PLE gemma4 targets only (the verify
+  path refuses E2B/E4B and MoE). `SeamModel::path` is new public API.
+- **Span timeline as Chrome Trace JSON.** `prof.trace` / `INFR_PROF_TRACE`
+  names a file that a `--features profile` build writes at exit: one `"ph":"X"`
+  slice per instrumented span of 5 µs or more, on one track per thread, for
+  `ui.perfetto.dev`. A 1.5M-event ring drops the oldest half on overflow, so a
+  long run keeps its tail.
+- **Per-request thinking switch.** `/v1/chat/completions` accepts
+  `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`),
+  `chat_template_kwargs.enable_thinking`, `think` and `think_max_tokens`. The
+  levels resolve to the `sampling.think_budget_*` table (512/2048/8192, `0`
+  disables a level; `think_budget_tokens` overrides all three), and the decode
+  loop enforces the budget by emitting the template's own think-block close at
+  the limit instead of sampling. `infr run` renders with the request's switch
+  too.
+- **Idle exit and systemd socket activation for `infr serve`.**
+  `serve.idle_timeout_secs` / `INFR_SERVE_IDLE_SECS` exits the server cleanly
+  after that many seconds with no request in flight (`0`, the default, never
+  exits), and an inherited systemd listener (`LISTEN_FDS`, TCP or Unix) is
+  served instead of binding `--addr`, so the next connection starts the process
+  again. `pkg/systemd/infr@.service` / `infr@.socket` and `docs/systemd.md`
+  describe the contract.
+
+- **Selectable gated-DeltaNet output gate.** The gate `Op::GatedRmsNorm`
+  applies after its per-head RMSNorm is no longer baked-in SiLU:
+  `act: Activation::Sigmoid` is qwen4exp's gate (llama.cpp's
+  `qwen4exp.cpp`, where qwen35's arm is SiLU), carried by the CPU backend
+  (`math::sigmoid_slice`, the same helpers `GatedAct` uses), a new Vulkan
+  build of `rmsnorm.comp` (`rmsnorm_gate_sigmoid`, `-DGATE -DGATE_SIGMOID`,
+  its own kernel/pipeline cache entry so the two gate expressions can
+  never share a compiled pipeline) and a Metal twin kernel
+  (`gated_rmsnorm_sigmoid_f32`). The recorder picks the build from
+  `act`; the split emit (`QkNorm` + `GatedAct(Sigmoid)`, e.g. under tensor
+  parallelism with `gated_rmsnorm` forced off) carries the same
+  activation. qwen35/qwen35moe stay SiLU bit-identical — the CPU
+  `GatedRmsNorm` op-hash golden is unchanged. No qwen4exp forward lands
+  with this: a qwen4exp model still refuses to load at the S0 stub above.
+- **Partial-block hits in the KV prefix store.** A later request that forks a
+  stored conversation inside a 128-token block now reuses the shared leading rows
+  up to the divergence instead of stopping at the last whole block: the walk
+  falls back to the longest stored block chained after the same predecessor
+  sharing a leading run with the prompt, and `restore` uploads only the matched
+  prefix of it (reading the block whole and slicing, so a tiered store never
+  promotes a truncated extent). Block metadata moves to v5, recording each
+  block's `held_from` floor -- the first row its window layers still held at
+  capture -- so the ring-seeding check is per block from the index; a v4 store
+  still loads, its floors derived from the capture position. The store also now
+  backs serial sessions: `DenseSession` (Vulkan and Metal) opens the same
+  `[[kv.block]]` chain `ParallelSeam` does and restores/captures around each
+  generation, so `infr run` chats and serial serve switch prefixes the same way.
+  A model with unrewindable state opens no store on either path, and a tenant's
+  request still neither reads nor feeds it.
+- **Text embeddings.** `infr embed <model> -p <text> [--dimensions N]` prints an
+  OpenAI-shaped JSON list, and `POST /v1/embeddings` serves the same (`input` as
+  a string or up to 256 strings, `dimensions`, `encoding_format`
+  `float`/`base64`, behind the API key). The first model is EmbeddingGemma 2
+  (`gemma-embedding2`): bidirectional attention with a symmetric sliding window
+  (`AttnMask::Banded`) on the CPU, Vulkan (`attn_partial`) and Metal, the
+  `embedding_length_out` projection as the head, mean pooling, L2 normalization
+  and Matryoshka truncation. Chat routes refuse an embedding model. See
+  `docs/embeddings.md` and plan 37.
+- **Nix flake development environment and Delta worktree preparation.**
+  `flake.nix`, locked in `flake.lock`, provides the full build closure on
+  Linux and Apple Silicon — stable Rust with clippy and rustfmt, gcc,
+  clang/LLVM, `pkg-config`, shaderc 2026.1 (`glslc`), sccache,
+  cargo-nextest, and Podman on Linux. Activating it needs no account; only changing the
+  package set (`nix flake update`) touches the network beyond the binary
+  cache. `.agents/prepare` runs on every Delta worktree mount: it builds
+  the environment once per machine (stamp-cached afterwards), points
+  `./target` at one shared Cargo target directory (`INFR_SHARED_TARGET_DIR`
+  overrides; the kikuri cephfs build mount is used when present), and adds
+  direnv's shell hook once so the committed `.envrc` (`use flake`)
+  auto-activates the environment. `.agents/setup` does the machine-level
+  Nix install on Cloud Runners and prefetches `cargo fetch --locked`.
+  Windows keeps the native installs below. See `docs/setup.md`.
+
+### Fixed
+
+- **A lone GGUF that proves itself complete may load alone despite `split.count > 1`.**
+  Two files were refused for what one rule now covers: a merged or repacked single file
+  carrying stale `split.count` under a non-shard name (refused with "rename the shards",
+  which cannot fix a merged file), and a correctly named shard 1 whose sibling shards are
+  not on disk (refused as a missing shard, however complete the file in hand is). Either
+  now loads as a single file — with a `tracing::warn!` on stderr naming the file, its
+  declared counts, and any missing siblings — only when the file proves itself complete:
+  `split.no` is present and `0`, and its tensors tile its data region exactly to the end
+  of the file. Its missing required tensors then fail loudly at weight binding, never
+  with silently wrong weights. A named shard 1 with every sibling present still loads the
+  full set exactly as before; a lone file that fails the proof is still refused naming
+  the file (and the missing shards), and a lone later shard is refused pointing at
+  shard 1.
+- **`tokenizer.ggml.pre = "seed-coder"` gets its own split.** Seed-Coder 8B and
+  Zeta 2/2.1 GGUFs fell through to the GPT-2 regex, which grouped digits in
+  threes and split a leading `_` from its word, so identifiers and numbers
+  tokenized to ids the model was never trained on. The pre-type now uses
+  llama.cpp's `SEED_CODER` regex (one digit at a time).
+
+- **An explicit `org/repo:<dir>/<file>.gguf` selects that directory's file.** A
+  filename selector with a directory matched any cached file with the same
+  basename, so `Q8_0/model.gguf` could resolve to `Q4_K_M/model.gguf`. A
+  selector that names a cached file exactly now wins over a basename match.
 ## [0.7.0] - 2026-12-12
 
 ### Breaking
@@ -329,34 +555,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Result<EmulatedOutcome>`; and `Reference::emulated_scored` adds
   `reference_run: &ForcedLogits`, changes `near` from `(f64, f64)` to
   `(f64, f64, f64)`, and adds `route_share: f64`.
-- **`infr_core::config::KvCfg` gains `pub block: Vec<KvBlock>`** (the
-  `[[kv.block]]` list, with the new `KvBlock`, `KvBackend`,
-  `KV_REDB_DEFAULT_BYTES` and `redact_url`), and `Config::resolve` now runs
-  `KvCfg::check`, so a malformed `[[kv.block]]` entry is a load error naming
-  `kv.block.<i>.<field>`. Code building `KvCfg` field by field needs the new
-  field. `infr_core::backend::Backend` gains `upload_at`, `download_at`,
-  `copy_buffer_at` (byte-range transfers, with host-bounce defaults) and
-  `kv_q8_planar` (default `false`; the Vulkan backend overrides all four).
-
-- **`infr_core::config::ServeCfg` gains `pub parallel: Option<usize>`**
-  (default `None`). Code building `ServeCfg` field by field needs the new
-  field.
-- **`infr_llama::Config` gains `pub qwen4exp: bool`, `pub hc_low_rank: usize`
-  and the `pub ple_*` fields** (`ple_layers`, `ple_ngram_size`,
-  `ple_heads_per_ngram`, `ple_conv_kernel`, `ple_eos_token_id`,
-  `ple_image_token_id`, `ple_layer_multipliers`, `ple_head_offsets`,
-  `ple_head_vocab_sizes`) for the S0 `qwen4exp` parse. Code building
-  `Config` field by field needs the new fields.
-- **`infr_core::Op::GatedRmsNorm` gains `pub act: infr_core::Activation`** —
-  the gated-DeltaNet output-gate activation (SiLU for qwen35/qwen35moe,
-  sigmoid for qwen4exp; the runner selects it from the arch, in both the
-  fused op and the split `QkNorm` + `GatedAct` form). Code building
-  `Op::GatedRmsNorm` field by field needs the new field.
-  `Activation::Gelu` on this op remains refused by every backend.
-- **`infr_core::Op` gains `GroupedRmsNorm` and `Act`** — the per-stream-gamma RMSNorm and the
-  bare elementwise activation qwen4exp's hyper-connection mixer composes from. Code matching
-  `Op` exhaustively needs the two new arms (the CPU and Vulkan backends implement both;
-  Metal refuses them by name).
 
 ### Added
 
@@ -380,153 +578,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   direct (including gemma-3's `k = 6912`) and split-K (`2`, `4`, and `8` slices
   with exact dispatched grid width and `splitk_reduce` verified), and wired
   `native_gemm_kq_` and `splitk_reduce` in `precision_table.rs`.
-- **Qwen4Exp runs on the Vulkan backend (plan 33 Stage C, S2b).**
-  `Op::GroupedRmsNorm` gets its Vulkan kernel as `rmsnorm.comp`'s `-DGROUPED` build
-  (`rmsnorm_grouped`, a distinct stem/cache entry like the sigmoid gate twin: one workgroup
-  per (row, stream) chunk, each chunk scaled by its own stream's gamma slice), and
-  `Op::Act` gets a new bare-activation shader (`act.comp`, `act_silu` / `act_sigmoid`
-  stems — no second operand, unlike the gated `silu_mul`/`mul_sigmoid` pair; GELU stays
-  refused by name). The load gate flips accordingly: a `qwen4exp` load now proceeds on
-  the Vulkan backend (including the `vulkan-*` multi-device composites) and still refuses
-  on Metal, at the same two gates (the `device.dev` load gate and the runner's backend-name
-  guard). PLE is still skipped and QSA still dense on both backends (both still warned at
-  load). The CPU path is bit-identical — the `op_hashes` golden is unchanged. One
-  placement-pricing fix rides along: VRAM fits no longer price tensors the qwen4exp trunk
-  never binds (the 21.7 GB PLE table shard and the per-layer `ple_*` / `indexer.*` tensors)
-  as resident — the generic all-tensors footprint counted them, which refused every
-  qwen4exp load on a device smaller than table-plus-weights.
-- **Qwen4Exp runs on the CPU backend (plan 33 Stage C, S1/S2a).** The
-  hyper-connection trunk forward lands on the seam's CPU backend: per-stream
-  grouped RMSNorm (`Op::GroupedRmsNorm`), the low-rank
-  `silu(down·xn/hc)` + `sigmoid(up·lo)` gate collapsed by mean-over-streams,
-  and the `2·sigmoid(inject/hc)` scatter back across the streams, with the
-  merged `hc_*_down_inject` / `attn_qkv_gate` / `ssm_beta_alpha` tensors
-  (or their separate pairs, concatenated to the same layout) sliced by
-  `Op::Linear::w_off`. DeltaNet, dense full attention and the MoE + gated
-  shared expert reuse the qwen35 emits. Two approximations, both warned once
-  at load: PLE contributes nothing at its layer (outputs diverge from the
-  full model; S4 lands it), and QSA full layers run dense (exact while
-  `ctx <= indexer_top_k` tokens — the indexer keeps that many cells). At that slice Vulkan and
-  Metal loads still refused at the one load gate — the Vulkan slice above lifts the Vulkan
-  refusal; Metal loads still refuse (select the CPU or a Vulkan device,
-  `INFR_DEV=cpu` / `INFR_DEV=Vulkan0`).
-- **Qwen4Exp metadata parses (S0, parse-only; plan 33 Stage C).** A `qwen4exp`
-  GGUF now clears the architecture refusal in `Config::from_gguf`: the
-  gated-DeltaNet hybrid fields are shared with `qwen35moe` (SSM dims, sectioned
-  rope, 3+1 recurrent placement, gated shared expert), the NextN split applies
-  (`block_count 41` / `nextn_predict_layers 1` gives a 40-layer trunk), and
-  `hyper_connection.{count,low_rank}`, the lightning-indexer keys, the
-  `attention.compress_ratios` per-layer switch (only `{0, 4}` accepted, refused
-  by name otherwise) and the whole `ple.*` group are recorded on `Config`
-  (`qwen4exp`, `hc_low_rank`, `ple_*`). `expert_feed_forward_length` accepts
-  the reference's scalar-or-per-layer-array form when the array is uniform.
-  No forward exists yet: `SeamModel::load_with` refuses a `qwen4exp` model
-  with "not yet implemented (S0 parse-only)" until the hyper-connection / PLE
-  / block-sparse-indexer slices land, so `infr run` on such a file now fails
-  at that stub instead of at the arch allowlist.
-- **Selectable gated-DeltaNet output gate.** The gate `Op::GatedRmsNorm`
-  applies after its per-head RMSNorm is no longer baked-in SiLU:
-  `act: Activation::Sigmoid` is qwen4exp's gate (llama.cpp's
-  `qwen4exp.cpp`, where qwen35's arm is SiLU), carried by the CPU backend
-  (`math::sigmoid_slice`, the same helpers `GatedAct` uses), a new Vulkan
-  build of `rmsnorm.comp` (`rmsnorm_gate_sigmoid`, `-DGATE -DGATE_SIGMOID`,
-  its own kernel/pipeline cache entry so the two gate expressions can
-  never share a compiled pipeline) and a Metal twin kernel
-  (`gated_rmsnorm_sigmoid_f32`). The recorder picks the build from
-  `act`; the split emit (`QkNorm` + `GatedAct(Sigmoid)`, e.g. under tensor
-  parallelism with `gated_rmsnorm` forced off) carries the same
-  activation. qwen35/qwen35moe stay SiLU bit-identical — the CPU
-  `GatedRmsNorm` op-hash golden is unchanged. No qwen4exp forward lands
-  with this: a qwen4exp model still refuses to load at the S0 stub above.
-- **`serve.parallel` / `INFR_SERVE_PARALLEL`: a config default for
-  `infr serve`'s slot count.** The Vulkan `ParallelSeam` pool was sized only by
-  `--parallel`, so a config file or environment could not turn it on, and
-  `kv.slots` /
-  `INFR_KV_SLOTS` silently did not widen it (that key sizes the serial session
-  pool used by `infr run` and CPU/Metal serve). Now an explicit `--parallel`
-  wins, else `serve.parallel`, else 1 slot; `0` from any source clamps to 1,
-  like `--parallel 0`. On the serialised CPU/Metal/diffusion backends a value
-  above 1 from either source warns that it is ignored. See `docs/config.md`.
-- **Tuning parameter `gemv_sg.wave64_native`** (default `false`;
-  `INFR_TUNE=gemv_sg.wave64_native=true`,
-  `--set kernels.vulkan.tune.gemv_sg.wave64_native=true`): on a wave64-only
-  device (AMD GCN), the Q6_K subgroup decode GEMV runs new `-DSG=64` builds with
-  native full-wave subgroup ops instead of emulated 32-lane halves. Not
-  bit-identical to the SG=32 build; `tests/wave64_sg64_parity.rs` checks both
-  against a host reference. Every tuning hash and snapshot gains the new key.
-- **Cross-conversation KV prefix store, `[[kv.block]]`.** `infr serve` keeps the
-  K/V rows of every finished request in 128-token blocks, chained by a hash of
-  the block's tokens and its predecessor and keyed by the model's tensor table,
-  metadata and rope settings, and a later request that starts with at least 256
-  of the same tokens uploads them instead of prefilling, even after the slot was
-  recycled or the server restarted. Entries are stores, fastest first, each
-  demoting into the next: `backend = "redb"` (in memory, or a file with `path`;
-  `size` default 1 GiB) and `backend = "redis"` (`url`; last entry only; built
-  with the new optional `kv-redis` feature of `infr-llama` and `infr-cli`). A
-  sliding-window ring is restored at each block's own ring position, with the
-  rows a prefill wrote past the prompt, and a restore that cannot fill the ring
-  it needs is a miss. Off by default and for models whose cache holds state its
-  rows do not (recurrent layers, DeepSeek V4's compressor rings); a request with
-  a tenant neither reads nor feeds it. `ParallelSeam::kv_store_stats` reports
-  restores, restored tokens and captures. See `docs/config.md`.
-- **Partial-block hits in the KV prefix store.** A later request that forks a
-  stored conversation inside a 128-token block now reuses the shared leading rows
-  up to the divergence instead of stopping at the last whole block: the walk
-  falls back to the longest stored block chained after the same predecessor
-  sharing a leading run with the prompt, and `restore` uploads only the matched
-  prefix of it (reading the block whole and slicing, so a tiered store never
-  promotes a truncated extent). Block metadata moves to v5, recording each
-  block's `held_from` floor -- the first row its window layers still held at
-  capture -- so the ring-seeding check is per block from the index; a v4 store
-  still loads, its floors derived from the capture position. The store also now
-  backs serial sessions: `DenseSession` (Vulkan and Metal) opens the same
-  `[[kv.block]]` chain `ParallelSeam` does and restores/captures around each
-  generation, so `infr run` chats and serial serve switch prefixes the same way.
-  A model with unrewindable state opens no store on either path, and a tenant's
-  request still neither reads nor feeds it.
-- **`infr ls` and `infr rm` for the model cache.** `infr ls` (alias `list`)
-  prints every cached GGUF (a shard set counts once) with its size and shard
-  count, named as a copyable `org/repo:quant` reference (`UD-` prefixes kept),
-  or `org/repo:<file>` when a quant would resolve to a different cached file.
-  `infr rm org/repo[:quant]` (alias `remove`) deletes one quant's links and the
-  blobs nothing else references, or the whole repo directory.
-- **Gemma 4 MTP through the `gemma4-assistant` draft model (Vulkan).**
-  `INFR_MTP=1` on a gemma4 target loads `spec.draft` / `INFR_SPEC_DRAFT`, or
-  else the first `mtp-*.gguf` beside the target, and runs greedy draft/verify
-  with the assistant's Q-only layers attending the target's KV; the target
-  session and both models' weights persist across turns. Opt-in and separate
-  from the parked qwen35 head; dense non-PLE gemma4 targets only (the verify
-  path refuses E2B/E4B and MoE). `SeamModel::path` is new public API.
-- **Span timeline as Chrome Trace JSON.** `prof.trace` / `INFR_PROF_TRACE`
-  names a file that a `--features profile` build writes at exit: one `"ph":"X"`
-  slice per instrumented span of 5 µs or more, on one track per thread, for
-  `ui.perfetto.dev`. A 1.5M-event ring drops the oldest half on overflow, so a
-  long run keeps its tail.
-- **Text embeddings.** `infr embed <model> -p <text> [--dimensions N]` prints an
-  OpenAI-shaped JSON list, and `POST /v1/embeddings` serves the same (`input` as
-  a string or up to 256 strings, `dimensions`, `encoding_format`
-  `float`/`base64`, behind the API key). The first model is EmbeddingGemma 2
-  (`gemma-embedding2`): bidirectional attention with a symmetric sliding window
-  (`AttnMask::Banded`) on the CPU, Vulkan (`attn_partial`) and Metal, the
-  `embedding_length_out` projection as the head, mean pooling, L2 normalization
-  and Matryoshka truncation. Chat routes refuse an embedding model. See
-  `docs/embeddings.md` and plan 37.
-
-- **Per-request thinking switch.** `/v1/chat/completions` accepts
-  `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`),
-  `chat_template_kwargs.enable_thinking`, `think` and `think_max_tokens`. The
-  levels resolve to the `sampling.think_budget_*` table (512/2048/8192, `0`
-  disables a level; `think_budget_tokens` overrides all three), and the decode
-  loop enforces the budget by emitting the template's own think-block close at
-  the limit instead of sampling. `infr run` renders with the request's switch
-  too.
-- **Idle exit and systemd socket activation for `infr serve`.**
-  `serve.idle_timeout_secs` / `INFR_SERVE_IDLE_SECS` exits the server cleanly
-  after that many seconds with no request in flight (`0`, the default, never
-  exits), and an inherited systemd listener (`LISTEN_FDS`, TCP or Unix) is
-  served instead of binding `--addr`, so the next connection starts the process
-  again. `pkg/systemd/infr@.service` / `infr@.socket` and `docs/systemd.md`
-  describe the contract.
 - **Known-defects list and staleness enforcement for the shadow GPU tolerance
   gate (plan 23 S8):**
   - `infr_llama::tolerance::known_defects` (`KnownDefect`, `KNOWN_DEFECTS`,
@@ -585,20 +636,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - CI verification in `crates/infr-llama/tests/tolerance_offsets.rs` holding
     the checked-in report to its recorded inputs and budgets, plus the
     `INFR_UPDATE_OFFSETS=1` generator test (`generate_tolerance_offsets`).
-- **Nix flake development environment and Delta worktree preparation.**
-  `flake.nix`, locked in `flake.lock`, provides the full build closure on
-  Linux and Apple Silicon — stable Rust with clippy and rustfmt, gcc,
-  clang/LLVM, `pkg-config`, shaderc 2026.1 (`glslc`), sccache,
-  cargo-nextest, and Podman on Linux. Activating it needs no account; only changing the
-  package set (`nix flake update`) touches the network beyond the binary
-  cache. `.agents/prepare` runs on every Delta worktree mount: it builds
-  the environment once per machine (stamp-cached afterwards), points
-  `./target` at one shared Cargo target directory (`INFR_SHARED_TARGET_DIR`
-  overrides; the kikuri cephfs build mount is used when present), and adds
-  direnv's shell hook once so the committed `.envrc` (`use flake`)
-  auto-activates the environment. `.agents/setup` does the machine-level
-  Nix install on Cloud Runners and prefetches `cargo fetch --locked`.
-  Windows keeps the native installs below. See `docs/setup.md`.
 
 ### Changed
 
@@ -660,17 +697,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   1.9 and so indicative only (within the spread of so few rounds); there the
   Q6_K tile's device time fell 25% and the Q4_K tile's 11%.
 
-- **Shader builds go through the `spv-hoard` SPIR-V cache.**
-  `crates/infr-vulkan/build.rs` compiles every variant through
-  `spv_hoard::Cache`, a git dependency pinned at
-  `git.cappuchino.xyz/KessokuNet/spv-hoard` `v0.2.3`: a hit is copied out of
-  `<target>/shader-cache/v3`, a miss is compiled and published. The key is
-  SHA-256 over the compiler's identity, the flags and defines, the source and
-  every file in `glslc -MD`'s dependency list, so an edited, deleted or
-  unreadable include is a miss, never a stale `.spv`. After a touch with no
-  content change, the next build compiles none (`SPV_HOARD_STATS=1` prints the
-  counts). See `docs/spv-hoard.md`.
-
 ### Removed
 
 - **`splitk_reduce_kahan` (`splitk_reduce.comp -DKAHAN`) and pre-plan-23
@@ -680,30 +706,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `nc_kq_fma_splitk_is_as_accurate_as_the_gemv` from
   `crates/infr-vulkan/tests/nc_gemm_parity.rs` (replaced by
   `kernel_precision::kq_fma_gemm_matches_its_emulation`).
-### Fixed
-
-- **A lone GGUF that proves itself complete may load alone despite `split.count > 1`.**
-  Two files were refused for what one rule now covers: a merged or repacked single file
-  carrying stale `split.count` under a non-shard name (refused with "rename the shards",
-  which cannot fix a merged file), and a correctly named shard 1 whose sibling shards are
-  not on disk (refused as a missing shard, however complete the file in hand is). Either
-  now loads as a single file — with a `tracing::warn!` on stderr naming the file, its
-  declared counts, and any missing siblings — only when the file proves itself complete:
-  `split.no` is present and `0`, and its tensors tile its data region exactly to the end
-  of the file. Its missing required tensors then fail loudly at weight binding, never
-  with silently wrong weights. A named shard 1 with every sibling present still loads the
-  full set exactly as before; a lone file that fails the proof is still refused naming
-  the file (and the missing shards), and a lone later shard is refused pointing at
-  shard 1.
-- **`tokenizer.ggml.pre = "seed-coder"` gets its own split.** Seed-Coder 8B and
-  Zeta 2/2.1 GGUFs fell through to the GPT-2 regex, which grouped digits in
-  threes and split a leading `_` from its word, so identifiers and numbers
-  tokenized to ids the model was never trained on. The pre-type now uses
-  llama.cpp's `SEED_CODER` regex (one digit at a time).
-- **An explicit `org/repo:<dir>/<file>.gguf` selects that directory's file.** A
-  filename selector with a directory matched any cached file with the same
-  basename, so `Q8_0/model.gguf` could resolve to `Q4_K_M/model.gguf`. A
-  selector that names a cached file exactly now wins over a basename match.
 
 ## [0.6.0] - 2026-12-11
 
