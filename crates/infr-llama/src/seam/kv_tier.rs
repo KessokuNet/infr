@@ -626,6 +626,8 @@ impl SeamKv {
             kv_committed: None,
             room_after_weights: None,
             staging_ring: None,
+            heaps_after_weights: None,
+            heaps_after_kv: None,
             kv_ring,
             ubatch,
             cached: Vec::new(),
