@@ -3745,13 +3745,16 @@ fn lower_op(
                 };
                 // Canvas forces the split-K tier regardless of row count (see `canvas_lo` above) —
                 // `attn_partial` carries the fixed `lo` override this mask needs; flash/nonfa don't.
-                let split_ok =
-                    (rows < SPLIT_K_ROW_LIMIT || canvas_lo.is_some() || ring_past || cap_short)
-                        && chunk <= chunk_max
-                        && span > chunk
-                        && hd % 4 == 0
-                        && hd <= 512
-                        && (rows == 1 || !(k_q8_eff || v_q8_eff));
+                let split_ok = (rows < SPLIT_K_ROW_LIMIT
+                    || canvas_lo.is_some()
+                    || banded.is_some()
+                    || ring_past
+                    || cap_short)
+                    && chunk <= chunk_max
+                    && span > chunk
+                    && hd % 4 == 0
+                    && hd <= 512
+                    && (rows == 1 || !(k_q8_eff || v_q8_eff));
                 if flash_ok {
                     let mpad = rows.div_ceil(64) * 64;
                     // Opt-in coopmat-prefill BDA (`attn_flash.kv_bda`): fork to the `_bda` builds
