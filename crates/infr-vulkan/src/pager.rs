@@ -1767,9 +1767,10 @@ impl MoePagerSession {
     /// Within-batch eviction safety (`infr_core::pager::Pager`'s invariant) holds across
     /// rotations: a rotation performs no touches, and every id staged earlier in this batch is
     /// MRU-protected from the batch's later touches exactly as in the one-shot path.
-    /// `scan` selects the residency policy: `true` = the touch-all full-set sweep (batched
-    /// prefill) → scan-resistant cold-end insertion; `false` = classic LRU (decode's routed-only
-    /// readback path). See `infr_core::pager::Pager::touch_cold`.
+    /// `scan` selects the residency policy: `true` = a prefill-shaped set (the touch-all
+    /// full-set sweep, or a multi-row chunk's deduped routed union) → scan-resistant cold-end
+    /// insertion; `false` = classic LRU (single-row decode's routed-only readback path). See
+    /// `infr_core::pager::Pager::touch_cold`.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_role(
         &mut self,

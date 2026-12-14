@@ -8635,6 +8635,33 @@ fn stage_dense_linear<'a>(
     }
 }
 
+/// The distinct ids of a multi-row chunk's router readback, in first-appearance order — the
+/// union of experts the chunk's rows routed to. Dedupe here (rather than letting the pager's
+/// per-id touch absorb repeats as hits) so a prefill chunk stages each expert of the layer at
+/// most once per role: the duplicate touches bought nothing — a repeat is a hit by construction
+/// once its first occurrence staged it in the same epoch batch — but they still paid a hash
+/// lookup and a recency move per routed pair, and they made the scan policy below apply per
+/// row instead of per layer. An out-of-range id is kept (once): `stage_role` refuses the whole
+/// batch before touching anything, and dropping it here would turn that loud error into a
+/// silently short staging set. The GEMV math never sees this list (it reads the GPU ids buffer
+/// directly); only residency resolution does, and the resident SET is unchanged — every expert
+/// any row routed to is still resolved into the arena before the frozen window is taken.
+fn expert_id_union(ids: &[u32], n_expert: usize) -> Vec<u32> {
+    let mut seen = vec![false; n_expert];
+    let mut union = Vec::with_capacity(ids.len().min(n_expert));
+    for &id in ids {
+        if let Some(flag) = seen.get_mut(id as usize) {
+            if !*flag {
+                *flag = true;
+                union.push(id);
+            }
+        } else if !union.contains(&id) {
+            union.push(id);
+        }
+    }
+    union
+}
+
 /// Stage `ids` (layer-LOCAL) of `buf_id`'s role — recorded ring→arena copies for the misses,
 /// rotating the stream whenever the ring half fills (`MoePagerSession::stage_role` never splits
 /// one expert across a rotation, so progress per iteration is guaranteed) — then freeze the
@@ -8698,8 +8725,17 @@ fn stage_and_window<'a>(
 ///     recorded inline — zero host syncs. The residency check is O(1) per role too
 ///     (`MoePagerSession::all_resident`).
 ///   - Small-m layers with any absent expert: the ONE remaining blocking sync (`sync_stream`) to
-///     read the router's ids — a mapped memcpy, the ids buffer is `Staging` — then routed-only
-///     staging into the fresh ambient segment (which stays open for the next layer). Where every
+///     read the router's ids (once per layer per chunk, all rows — a mapped memcpy, the ids
+///     buffer is `Staging`) — then routed-only staging into the fresh ambient segment (which
+///     stays open for the next layer). A multi-row chunk that will NOT take the batched arm
+///     (see below — e.g. a Polaris prefill whose expert dtypes have no paged mmq build, capped
+///     at 64 rows by the seam) stages the readback's UNION once per layer (each distinct expert
+///     resolved a single time per role, [`expert_id_union`]) with the sweep arm's scan-resistant
+///     cold insertion, instead of touching every routed pair in row order: the chunk revisits
+///     this layer in the same fixed order every chunk, which is exactly the cyclic-sweep shape
+///     cold insertion is scan-resistant against, and the batch epoch still guards the union
+///     against evicting itself mid-stage. Single-row decode is untouched (routed ids as read,
+///     MRU touches). Where every
 ///     role's pool can hold every expert of the model, such a layer also asks the session's
 ///     background reader for its experts no token routed to (`MoePagerSession::request_fills`),
 ///     and admits what the reader has ready into free slots just before its sync, until every
@@ -8880,7 +8916,35 @@ fn execute_paged_moe<'a>(
 
     // ── Residency: pick the staging strategy (see the fn doc), ending with every needed expert
     // resident-at-execution and a frozen per-role LUT window in the session tape.
+    //
+    // Whether the batched arm below will take this op — the SAME predicate it gates on,
+    // computed here because it also decides the readback staging policy: a multi-row chunk
+    // the batched arm will NOT take (no i8 dot, or no paged mmq build for an expert dtype —
+    // the Polaris IQ1_M/IQ2_XS prefill shape) stages its readback union once per layer with
+    // cold insertion (`union_stage`); a chunk the batched arm WILL take keeps today's
+    // routed-pairs staging untouched, and single-row decode never enters either branch.
+    let paged_mmq_ok = infr_core::tensor::moe_paged_mmq_ok;
+    let act_ok = if *fused_gate_up {
+        // Fused callers ship GeGLU (gemma-4 MoE / DiffusionGemma) or SwiGLU — same set the
+        // resident fused arm accepts.
+        matches!(act, Activation::Silu | Activation::Gelu)
+    } else {
+        matches!(act, Activation::Silu)
+    };
+    let batched_arm = rows > moe_small_m_threshold(be_)
+        && be_.caps().i8_dot
+        && act_ok
+        && paged_mmq_ok(gdt)
+        && paged_mmq_ok(udt)
+        && paged_mmq_ok(ddt)
+        && infr_core::tensor::moe_expert_gemm_widths_ok(gu_width, ne);
+    let union_stage = rows > 1 && !batched_arm;
     let touch_all = rows * n_used >= 3 * n_expert;
+    // `stage_role`'s scan policy for this op: the touch-all sweep and the multi-row union
+    // both insert cold (a prefill chunk's per-layer working set is visited cyclically, chunk
+    // after chunk); the single-row routed readback keeps classic MRU. Empty `stage_ids`
+    // (the all-resident inline arm) touches nothing either way.
+    let stage_scan = touch_all || union_stage;
     // Layer-LOCAL ids to stage; empty = residency already guaranteed (all-resident inline path).
     let mut stage_ids: Vec<u32> = Vec::new();
     // Whether this layer fills its experts no token has routed to (see below), and its roles'
@@ -8938,7 +9002,20 @@ fn execute_paged_moe<'a>(
             let mut id_bytes = vec![0u8; n_slots * 4];
             be_.download(pool[&ids_key].as_ref(), &mut id_bytes)
                 .map_err(|e| be(e.to_string()))?;
-            stage_ids = bytemuck::cast_slice(&id_bytes).to_vec();
+            let read_ids: Vec<u32> = bytemuck::cast_slice(&id_bytes).to_vec();
+            // Multi-row small-m prefill: resolve the chunk's union once per layer (see
+            // `union_stage` above). The per-row GEMVs below still read the untouched GPU ids
+            // buffer row by row — only which experts get touched/staged changed, and the set
+            // is the same, so no row's math can change. A union wider than the ring half
+            // needs no special casing: `stage_and_window`'s existing rotation loop re-calls
+            // `stage_role` on the remainder inside the same epoch batch, and a union wider
+            // than the pool fails in the pager exactly as a routed set that wide does today
+            // (the batch-larger-than-cache panic — never a silent mid-chunk eviction).
+            stage_ids = if union_stage {
+                expert_id_union(&read_ids, n_expert)
+            } else {
+                read_ids
+            };
         }
     }
     // WAR: order every arena read recorded so far (this layer's prior roles, or an earlier
@@ -8950,13 +9027,13 @@ fn execute_paged_moe<'a>(
     rec.as_ref()
         .expect("segment always Some between ops")
         .arena_stream_barrier();
-    let gate_w = stage_and_window(be_, rec, ps, gate_id, &stage_ids, n_expert, touch_all)?;
+    let gate_w = stage_and_window(be_, rec, ps, gate_id, &stage_ids, n_expert, stage_scan)?;
     let up_w = if *fused_gate_up {
         gate_w // never dispatched (no Up GEMV on the fused shape) — placeholder
     } else {
-        stage_and_window(be_, rec, ps, up_id, &stage_ids, n_expert, touch_all)?
+        stage_and_window(be_, rec, ps, up_id, &stage_ids, n_expert, stage_scan)?
     };
-    let down_w = stage_and_window(be_, rec, ps, down_id, &stage_ids, n_expert, touch_all)?;
+    let down_w = stage_and_window(be_, rec, ps, down_id, &stage_ids, n_expert, stage_scan)?;
     if fill {
         // Ask the reader for this layer's absent experts, now that its routed ones are staged.
         // The reads run off this thread, and a later readback layer admits them — in this
@@ -8988,22 +9065,9 @@ fn execute_paged_moe<'a>(
     // below, which is shape-general (the seam caps such a model's prefill chunk, as for the
     // resident arm).
     {
-        let paged_mmq_ok = infr_core::tensor::moe_paged_mmq_ok;
-        let act_ok = if *fused_gate_up {
-            // Fused callers ship GeGLU (gemma-4 MoE / DiffusionGemma) or SwiGLU — same set the
-            // resident fused arm accepts.
-            matches!(act, Activation::Silu | Activation::Gelu)
-        } else {
-            matches!(act, Activation::Silu)
-        };
-        if rows > moe_small_m_threshold(be_)
-            && be_.caps().i8_dot
-            && act_ok
-            && paged_mmq_ok(gdt)
-            && paged_mmq_ok(udt)
-            && paged_mmq_ok(ddt)
-            && infr_core::tensor::moe_expert_gemm_widths_ok(gu_width, ne)
-        {
+        // `batched_arm` is this gate, computed with the residency policy above so the two can
+        // never disagree about which arm a chunk takes.
+        if batched_arm {
             let n_pairs = n_slots;
             // The GEMM As stage reads up to 63 rows past a segment end — pad the packed row
             // dimension so the LAST expert's overread stays in-bounds (the resident arm's npad).
@@ -9376,6 +9440,30 @@ mod tests {
     use infr_core::graph::Graph;
     use infr_core::tensor::TensorDesc;
     use infr_core::DType;
+
+    /// A multi-row chunk's router readback dedupes to its expert union in first-appearance
+    /// order: every expert any row routed to appears exactly once, at the position of its
+    /// first routed pair — the order the old per-pair staging first missed on, so the staged
+    /// set and its copy order are the same, minus the duplicate touches.
+    #[test]
+    fn the_chunk_union_dedupes_ids_in_first_appearance_order() {
+        assert_eq!(
+            expert_id_union(&[3, 1, 3, 2, 1, 3, 2, 0], 4),
+            vec![3, 1, 2, 0]
+        );
+        // Already-distinct ids (a single row's routed set) pass through unchanged.
+        assert_eq!(expert_id_union(&[2, 0, 1], 4), vec![2, 0, 1]);
+        assert!(expert_id_union(&[], 4).is_empty());
+        assert_eq!(expert_id_union(&[1, 1, 1], 4), vec![1]);
+    }
+
+    /// An out-of-range routed id survives the union once, so `stage_role`'s range refusal
+    /// still fires on it instead of the union silently staging a short set the LUT window
+    /// would then read as resident.
+    #[test]
+    fn the_chunk_union_keeps_an_out_of_range_id_once_for_the_pagers_refusal() {
+        assert_eq!(expert_id_union(&[1, 9, 1, 9, 2], 4), vec![1, 9, 2]);
+    }
 
     /// The measured flash-prefill boundary at a 32k depth (`attn_flash.min_head_rows` = 64,
     /// `attn_flash.min_kv_deep` = 8192): 8 query rows of an 8-KV-head model take the flash tier
