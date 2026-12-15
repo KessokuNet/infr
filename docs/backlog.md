@@ -18134,7 +18134,10 @@ IQ2_XS, IQ2_XXS and IQ3_XXS dispatches unchanged; tg128@d2048 unchanged at
 14.6 t/s (the IQ1-only fix took it 13.3 → 14.6). Staging is not IQ2_S's
 remaining cost. Next device-side targets by profile share (tg32@d2048,
 `INFR_PROF_OP_SHAPES=1`): `gemv_streamed` across its shapes ~500 ms of 1.77 s
-device time (dense trunk weights streamed from the DRAM tier every token),
+device time (dense trunk GEMVs on the resident-BDA arena — this MoE model
+does not dense-stream; the label is the recorder's for `linear_native_at`.
+The 256x8192 and 512x2048 shapes run at ~39-54 GB/s effective, i.e.
+latency-bound small-in GEMVs; 2048x8192 reaches ~144 GB/s),
 `deltanet` 216 ms at ~225 µs/dispatch, `lin_vocab_out` ~4.3 ms/token.
 
 **Next measurement:** LRU-K2 is implemented behind `paging.moe_lru_k2`
