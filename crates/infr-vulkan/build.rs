@@ -2808,6 +2808,11 @@ fn main() {
         // grid_init() — the shared-staging fix that invalidated the original grid-mmq exclusion
         // (see the shaders' doc comments + MOE_MMQ_DTYPES's EXCLUSIONS doc).
         ("native_gemm_mmq_iq2_s", "native_gemm_mmq_iq2_s", &[]),
+        // IQ2_XS / IQ2_XXS (the ISTA Qwen4-35B-A3B IQ2_S file's other two expert-bank grid
+        // formats): same shared-LUT staging as IQ2_S/IQ3_S, KSIGNS-packed signs (see the
+        // shaders' doc comments for each format's packed fields).
+        ("native_gemm_mmq_iq2_xs", "native_gemm_mmq_iq2_xs", &[]),
+        ("native_gemm_mmq_iq2_xxs", "native_gemm_mmq_iq2_xxs", &[]),
         ("native_gemm_mmq_iq3_s", "native_gemm_mmq_iq3_s", &[]),
         // Q2_0 / PQ2_0 (Bonsai ternary): symmetric small-int — codes-1 = {-1,0,+1,+2} feed dp4a
         // directly (IQ4_NL's treatment minus the codebook; see the shader's doc comment).
@@ -3511,10 +3516,21 @@ fn main() {
             "native_gemm_mmq_pq2_0_xp",
             &["-DQ2_0_QK=128u", "-DEXPERT_GRID"],
         ),
-        // IQ2_S (gate/up) / IQ3_S (down) — the Qwen3.6-35B-A3B-UD-IQ3_S expert pair.
+        // IQ2_S (gate/up) / IQ3_S (down) — the Qwen3.6-35B-A3B-UD-IQ3_S expert pair;
+        // IQ2_XS / IQ2_XXS — the ISTA Qwen4-35B-A3B IQ2_S file's other grid expert banks.
         (
             "native_gemm_mmq_iq2_s",
             "native_gemm_mmq_iq2_s_xp",
+            &["-DEXPERT_GRID"],
+        ),
+        (
+            "native_gemm_mmq_iq2_xs",
+            "native_gemm_mmq_iq2_xs_xp",
+            &["-DEXPERT_GRID"],
+        ),
+        (
+            "native_gemm_mmq_iq2_xxs",
+            "native_gemm_mmq_iq2_xxs_xp",
             &["-DEXPERT_GRID"],
         ),
         (
@@ -3528,6 +3544,16 @@ fn main() {
             &["-DEXPERT_GRID", "-DBM_TILE=32u"],
         ),
         (
+            "native_gemm_mmq_iq2_xs",
+            "native_gemm_mmq_iq2_xs_xp32",
+            &["-DEXPERT_GRID", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq2_xxs",
+            "native_gemm_mmq_iq2_xxs_xp32",
+            &["-DEXPERT_GRID", "-DBM_TILE=32u"],
+        ),
+        (
             "native_gemm_mmq_iq3_s",
             "native_gemm_mmq_iq3_s_xp32",
             &["-DEXPERT_GRID", "-DBM_TILE=32u"],
@@ -3538,6 +3564,16 @@ fn main() {
             &["-DEXPERT_GRID", "-DPAGED"],
         ),
         (
+            "native_gemm_mmq_iq2_xs",
+            "native_gemm_mmq_iq2_xs_xpg",
+            &["-DEXPERT_GRID", "-DPAGED"],
+        ),
+        (
+            "native_gemm_mmq_iq2_xxs",
+            "native_gemm_mmq_iq2_xxs_xpg",
+            &["-DEXPERT_GRID", "-DPAGED"],
+        ),
+        (
             "native_gemm_mmq_iq3_s",
             "native_gemm_mmq_iq3_s_xpg",
             &["-DEXPERT_GRID", "-DPAGED"],
@@ -3545,6 +3581,16 @@ fn main() {
         (
             "native_gemm_mmq_iq2_s",
             "native_gemm_mmq_iq2_s_xpg32",
+            &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq2_xs",
+            "native_gemm_mmq_iq2_xs_xpg32",
+            &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq2_xxs",
+            "native_gemm_mmq_iq2_xxs_xpg32",
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
         (

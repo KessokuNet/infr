@@ -1175,6 +1175,8 @@ pub(crate) fn native_gemm_mmq_dense_spv(
         Iq4Nl => spv!("native_gemm_mmq_iq4_nl"),
         Iq4Xs => spv!("native_gemm_mmq_iq4_xs"),
         Iq2S => spv!("native_gemm_mmq_iq2_s"),
+        Iq2Xs => spv!("native_gemm_mmq_iq2_xs"),
+        Iq2Xxs => spv!("native_gemm_mmq_iq2_xxs"),
         Iq3S => spv!("native_gemm_mmq_iq3_s"),
         Mxfp4 => spv!("native_gemm_mmq_mxfp4"),
         Nvfp4 => spv!("native_gemm_mmq_nvfp4"),
@@ -3584,6 +3586,38 @@ pub(crate) fn native_gemm_mmq_iq2_s_xpg32_spv() -> &'static [u32] {
     S.get_or_init(|| spv_words(BYTES))
 }
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_iq2_xs_xpg_spv() -> &'static [u32] {
+    const BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_iq2_xs_xpg.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_iq2_xs_xpg32_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native_gemm_mmq_iq2_xs_xpg32.spv"
+    ));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_iq2_xxs_xpg_spv() -> &'static [u32] {
+    const BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_iq2_xxs_xpg.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_iq2_xxs_xpg32_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native_gemm_mmq_iq2_xxs_xpg32.spv"
+    ));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub(crate) fn native_gemm_mmq_iq3_s_xpg_spv() -> &'static [u32] {
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_iq3_s_xpg.spv"));
     static S: OnceLock<Vec<u32>> = OnceLock::new();
@@ -3925,6 +3959,35 @@ pub(crate) fn native_gemm_mmq_iq2_s_xp_spv() -> &'static [u32] {
 pub(crate) fn native_gemm_mmq_iq2_s_xp32_spv() -> &'static [u32] {
     const BYTES: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_iq2_s_xp32.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_iq2_xs_xp_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_iq2_xs_xp.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_iq2_xs_xp32_spv() -> &'static [u32] {
+    const BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_iq2_xs_xp32.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_iq2_xxs_xp_spv() -> &'static [u32] {
+    const BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_iq2_xxs_xp.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_gemm_mmq_iq2_xxs_xp32_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native_gemm_mmq_iq2_xxs_xp32.spv"
+    ));
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(BYTES))
 }

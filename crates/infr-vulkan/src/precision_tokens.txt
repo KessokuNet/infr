@@ -1503,6 +1503,12 @@ native_gemm_kq_fma_q6k_t64
 native_gemm_mmq_iq2_s
 native_gemm_mmq_iq2_s_xp
 native_gemm_mmq_iq2_s_xpg
+native_gemm_mmq_iq2_xs
+native_gemm_mmq_iq2_xs_xp
+native_gemm_mmq_iq2_xs_xpg
+native_gemm_mmq_iq2_xxs
+native_gemm_mmq_iq2_xxs_xp
+native_gemm_mmq_iq2_xxs_xpg
 native_gemm_mmq_iq3_s
 native_gemm_mmq_iq3_s_xp
 native_gemm_mmq_iq3_s_xpg
@@ -1537,6 +1543,10 @@ native_gemm_mmq_q6k_xpg
 
 native_gemm_mmq_iq2_s_xp32
 native_gemm_mmq_iq2_s_xpg32
+native_gemm_mmq_iq2_xs_xp32
+native_gemm_mmq_iq2_xs_xpg32
+native_gemm_mmq_iq2_xxs_xp32
+native_gemm_mmq_iq2_xxs_xpg32
 native_gemm_mmq_iq3_s_xp32
 native_gemm_mmq_iq3_s_xpg32
 native_gemm_mmq_iq4_nl_xp32

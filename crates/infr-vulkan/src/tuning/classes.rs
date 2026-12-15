@@ -126,6 +126,8 @@ pub(crate) static SHADER_CLASSES: &[(&str, ShaderClass)] = &[
     ("native_gemm_i8cm_kq", C4),
     ("native_gemm_i8cm_q8_0", C4),
     ("native_gemm_mmq_iq2_s", C5b),
+    ("native_gemm_mmq_iq2_xs", C5b),
+    ("native_gemm_mmq_iq2_xxs", C5b),
     ("native_gemm_mmq_iq3_s", C5b),
     ("native_gemm_mmq_iq4_nl", C5b),
     ("native_gemm_mmq_iq4_xs", C5b),

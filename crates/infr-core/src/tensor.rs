@@ -228,17 +228,26 @@ impl DType {
 ///     staging loop would degenerate into the same scalar decode the idm fallback already does;
 ///     TQ2_0 would map, but no shipped MoE GGUF quantizes expert banks ternary, so neither earns
 ///     a kernel until one does.
-///   * `Iq1S`/`Iq1M`/`Iq2Xxs`/`Iq2Xs`/`Iq3Xxs` (remaining grid i-quants): NOT ALU-impossible —
+///   * `Iq1S`/`Iq1M`/`Iq3Xxs` (remaining grid i-quants): NOT ALU-impossible —
 ///     the original "grid gather + sign staging is ALU-bound" rationale was DISPROVEN by the
 ///     shared-memory grid-LUT staging fix (grid_init(); see build.rs::gen_grids) and the shipped
 ///     `Iq2S`/`Iq3S` mmq kernels (one shared gather serves four staged int8 bytes, reused BM
 ///     times by the dp4a loop — same ~20% staging overhead Q3_K carries, near-Q3_K throughput
-///     measured). These five stay out only because no audited MoE GGUF quantizes expert banks
-///     with them (unsloth UD mixes use IQ2_S/IQ3_S/IQ4_XS + K-quants); each maps to the same
-///     recipe (IQ2_XS/IQ2_XXS ≙ IQ2_S with KSIGNS-packed signs at BLK=16; IQ3_XXS ≙ IQ3_S with
-///     KSIGNS at BLK=32; IQ1_S/IQ1_M add the ±0.125 delta as a per-sub-block `sact`-style
-///     correction since Σ±delta·x needs the activation sum). They keep the idm fallback until a
-///     real model ships them.
+///     measured). These three stay out because their recipes are not implemented yet
+///     (IQ3_XXS ≙ IQ3_S with KSIGNS at BLK=32; IQ1_S/IQ1_M add the ±0.125 delta as a
+///     per-sub-block `sact`-style correction since Σ±delta·x needs the activation sum).
+///     The ISTA Qwen4-35B-A3B file ships a few banks of each (IQ1_M 6, IQ1_S 6, IQ3_XXS 2
+///     of 123), so they earn kernels when the delta-correction recipe is implemented.
+///     They keep the idm fallback until then.
+///
+/// `Iq2Xs`/`Iq2Xxs` LANDED by the IQ2_S recipe (61 of the ISTA Qwen4-35B-A3B IQ2_S file's 123
+/// expert banks are these two formats, so they earned kernels first): IQ2_XS ≙ IQ2_S with the
+/// 9-bit grid index + 7-bit KSIGNS index packed in one u16 per group and `scales` at byte 66
+/// (74-byte blocks, two 4-bit scale nibbles per 32-block — BLK=32 merge as IQ2_S); IQ2_XXS ≙
+/// IQ2_S with 8-bit grid indexes in `aux0` and 7-bit KSIGNS indexes + the ONE per-32-block
+/// 4-bit scale magnitude in `aux1` bits 28..31 (66-byte blocks — its scale granularity is 32,
+/// not 16, so both BLK halves fold under one `db`). Both are symmetric (no min term), so
+/// neither joins `MOE_MMQ_SACT_DTYPES`.
 ///   * `Bf16`/`F16`/`F32` (float weights): not dp4a material at all — no integer codes to feed
 ///     the packed int8 dot; they ride the float GEMM/GEMV routes.
 pub const MOE_MMQ_DTYPES: &[DType] = &[
@@ -255,6 +264,8 @@ pub const MOE_MMQ_DTYPES: &[DType] = &[
     DType::Iq4Nl,
     DType::Iq4Xs,
     DType::Iq2S,
+    DType::Iq2Xs,
+    DType::Iq2Xxs,
     DType::Iq3S,
     DType::Mxfp4,
     DType::Nvfp4,
@@ -278,8 +289,9 @@ pub fn moe_mmq_ok(dt: DType) -> bool {
 /// convention). Q2_K is ALSO min-carrying but is deliberately excluded — its 16-elem sub-block is
 /// HALF the activation's 32-elem `sact` granularity, so it self-computes its own narrower Σx
 /// in-shader instead (see `native_gemm_mmq_q2_k.comp`'s doc); Q3_K/Q6_K/Q8_0/Q5_0/Q4_0/IQ4_NL/
-/// IQ4_XS/IQ2_S/IQ3_S/MXFP4/NVFP4 are symmetric (no min term at all — the fp4 formats share
-/// IQ4_NL's signed-codebook treatment, the grid formats' sign-flipped codes are already signed).
+/// IQ4_XS/IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S/MXFP4/NVFP4 are symmetric (no min term at all — the fp4
+/// formats share IQ4_NL's signed-codebook treatment, the grid formats' sign-flipped codes are
+/// already signed).
 pub const MOE_MMQ_SACT_DTYPES: &[DType] = &[DType::Q4K, DType::Q5K, DType::Q5_1, DType::Q4_1];
 
 /// True for [`MOE_MMQ_DTYPES`] members whose mmq kernel reads the activation's `sact` buffer.
@@ -309,6 +321,8 @@ pub const MOE_MMQ_PAGED_DTYPES: &[DType] = &[
     DType::Iq4Nl,
     DType::Iq4Xs,
     DType::Iq2S,
+    DType::Iq2Xs,
+    DType::Iq2Xxs,
     DType::Iq3S,
     DType::Mxfp4,
     DType::Nvfp4,
@@ -455,8 +469,12 @@ mod moe_mmq_drift_tests {
             assert!(moe_paged_mmq_ok(d));
         }
         // A format NOT in MOE_MMQ_DTYPES must read as uncovered everywhere.
-        assert!(!moe_mmq_ok(DType::Iq2Xxs));
-        assert!(!moe_mmq_needs_sact(DType::Iq2Xxs));
-        assert!(!moe_paged_mmq_ok(DType::Iq2Xxs));
+        assert!(!moe_mmq_ok(DType::Iq3Xxs));
+        assert!(!moe_mmq_needs_sact(DType::Iq3Xxs));
+        assert!(!moe_paged_mmq_ok(DType::Iq3Xxs));
+        // IQ2_XS/IQ2_XXS landed covered and symmetric (see MOE_MMQ_DTYPES's doc).
+        assert!(moe_mmq_ok(DType::Iq2Xs) && moe_paged_mmq_ok(DType::Iq2Xs));
+        assert!(moe_mmq_ok(DType::Iq2Xxs) && moe_paged_mmq_ok(DType::Iq2Xxs));
+        assert!(!moe_mmq_needs_sact(DType::Iq2Xs) && !moe_mmq_needs_sact(DType::Iq2Xxs));
     }
 }

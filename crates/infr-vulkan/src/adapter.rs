@@ -4684,8 +4684,9 @@ fn lower_op(
             // (Q3_K) — every dtype routes through the SAME dtype-generic `matmul_mmq_experts` dp4a
             // kernel table, so there's no per-role dtype restriction beyond that shared set —
             // MXFP4/NVFP4 joined it via the IQ4_NL signed-codebook treatment, IQ2_S/IQ3_S (the
-            // UD-IQ3_S expert pair) via shared-LUT grid staging. The remaining non-mmq formats
-            // (IQ1_*/IQ2_XXS/IQ2_XS/IQ3_XXS, ternary, floats — see `MOE_MMQ_DTYPES`'s DELIBERATE
+            // UD-IQ3_S expert pair) via shared-LUT grid staging, and IQ2_XS/IQ2_XXS (the ISTA
+            // Qwen4-35B-A3B file's other grid expert banks) likewise. The remaining non-mmq
+            // formats (IQ1_*/IQ3_XXS, ternary, floats — see `MOE_MMQ_DTYPES`'s DELIBERATE
             // EXCLUSIONS doc) route through the per-token path below regardless of role.
             //
             // Fused gate_up (diffusion-gemma): native block formats can't be split at an
@@ -4720,7 +4721,7 @@ fn lower_op(
                 // `infr_core::tensor::MOE_MMQ_DTYPES` — that's why `down_ok` already covered the
                 // wider set) and role-agnostic (gate/up/down all call the SAME function, just with
                 // a different weight handle and stride) — so gate/up get the SAME coverage as
-                // down. The uncovered grid i-quants (IQ1_*/IQ2_XXS/IQ2_XS/IQ3_XXS), ternary (TQ*),
+                // down. The uncovered grid i-quants (IQ1_*/IQ3_XXS), ternary (TQ*),
                 // and float banks have no dp4a-mmq kernel (deliberate — see `MOE_MMQ_DTYPES`'s
                 // EXCLUSIONS doc) and stay out; those experts keep the per-token path below.
                 //
@@ -8920,7 +8921,7 @@ fn execute_paged_moe<'a>(
     // Whether the batched arm below will take this op — the SAME predicate it gates on,
     // computed here because it also decides the readback staging policy: a multi-row chunk
     // the batched arm will NOT take (no i8 dot, or no paged mmq build for an expert dtype —
-    // the Polaris IQ1_M/IQ2_XS prefill shape) stages its readback union once per layer with
+    // the Polaris IQ1_M/IQ1_S prefill shape) stages its readback union once per layer with
     // cold insertion (`union_stage`); a chunk the batched arm WILL take keeps today's
     // routed-pairs staging untouched, and single-row decode never enters either branch.
     let paged_mmq_ok = infr_core::tensor::moe_paged_mmq_ok;

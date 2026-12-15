@@ -2,9 +2,9 @@
 //! `nc_mmq`/`nc_fma` — the Intel Arc route, exercisable anywhere since these kernels use no
 //! coopmat):
 //!
-//!  • the 12 NEWLY WIRED dense (non-expert-grid) dp4a mmq GEMM builds (`matmul_mmq` over every
+//!  • the NEWLY WIRED dense (non-expert-grid) dp4a mmq GEMM builds (`matmul_mmq` over every
 //!    `MOE_MMQ_DTYPES` member — Q4_K/Q6_K's dense builds pre-existed but ride the same dispatch
-//!    here, so all 16 run — incl. the IQ2_S/IQ3_S grid pair);
+//!    here, so all of them run — incl. the IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S grid set);
 //!  • the 3 fma-warp float GEMMs (`matmul_fma`: f16/bf16/f32 weights, native_gemm_fma.comp).
 //!
 //! Each config dispatches the SAME GEMM three times in one submission — bitwise-identical
@@ -76,7 +76,9 @@ fn synth_bank(dt: DType, n_elems: usize, seed: u64) -> Vec<u8> {
             DType::Q6K => b[208..210].copy_from_slice(&d16(&mut rng)),
             DType::Iq4Xs => b[0..2].copy_from_slice(&d16(&mut rng)),
             // grid i-quants: leading f16 d; grid-index/sign bits cover their full table ranges
-            DType::Iq2S | DType::Iq3S => b[0..2].copy_from_slice(&d16(&mut rng)),
+            DType::Iq2S | DType::Iq2Xs | DType::Iq2Xxs | DType::Iq3S => {
+                b[0..2].copy_from_slice(&d16(&mut rng))
+            }
             // e8m0 scale byte: 122..=125 → 2^-6..2^-3
             DType::Mxfp4 => b[0] = 122 + (rng.byte() & 3),
             // ue4m3 scale bytes: [0x18, 0x37] → small positive, never 0/0x7F

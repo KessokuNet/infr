@@ -267,6 +267,24 @@ pool lines, host reads 69,885 vs 69,828). Peak VRAM sampled at 0.2 s
 Landing: default ON for the paged-small-m shape, knob kept as the revert
 (`INFR_NO_MOE_CHUNK_PREFILL`).
 
+**Follow-up (IQ2_XS/IQ2_XXS batched mmq):** the two grid formats above that this note's
+file carries most (61 of its 123 expert banks: IQ2_XXS 33, IQ2_XS 28) now have batched
+dp4a mmq expert GEMMs (`native_gemm_mmq_iq2_xs` / `native_gemm_mmq_iq2_xxs`, plain +
+`_xp`/`_xp32`/`_xpg`/`_xpg32`, mirroring IQ2_S; both symmetric, so no `sact` term) and
+join `MOE_MMQ_DTYPES`/`MOE_MMQ_PAGED_DTYPES`. IQ1_M (6 banks), IQ1_S (6) and IQ3_XXS (2)
+stay excluded, so `moe_batched_ok` for this file as a whole is still false and the
+chunked-prefill path above still carries its uncovered layers — but a layer whose banks
+are IQ2_XS/IQ2_XXS now takes the paged batched arm instead of the small-m id-GEMV arm
+on i8_dot devices. On Polaris the adapter's `i8_dot` gate keeps the small-m arm, so an
+alternating-arms A/B there (RX 580, RADV Polaris10, Vulkan0; `infr bench -p 512 -n 0
+-r 2` and `-p 0 -n 128 -d 2048 -r 2`, `--ctx 8192`, two invocations per arm) measured
+no change: pp512 25.8 t/s before and after, tg128@d2048 13.3 t/s both, peak VRAM
+7141 MB both, 0 VM faults.
+Verified on RX 580 (Vulkan0) by `grid_mmq_parity` (worst error 1.34e-4 of the existing
+mmq bound, dispatched kernels asserted) and `nc_gemm_parity`'s dense tier; off-grid
+shapes are refused on both expert entry points (k%32 at record time, n%64 at
+`finish`, nothing built).
+
 ### Shape
 
 48 layers, hidden 2560, 24 heads / 2 KV, head_dim 256, vocab 248320, ctx 262144.

@@ -664,6 +664,48 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_iq2_s_xpg32_spv(),
             ),
         },
+        D::Iq2Xs => MoeMmqDesc {
+            resident_nb: 6,
+            xp: (
+                "native_gemm_mmq_iq2_xs_xp",
+                g::native_gemm_mmq_iq2_xs_xp_spv(),
+            ),
+            xp32: (
+                "native_gemm_mmq_iq2_xs_xp32",
+                g::native_gemm_mmq_iq2_xs_xp32_spv(),
+            ),
+            xp_wide: None,
+            xp_hi: None,
+            xpg: (
+                "native_gemm_mmq_iq2_xs_xpg",
+                g::native_gemm_mmq_iq2_xs_xpg_spv(),
+            ),
+            xpg32: (
+                "native_gemm_mmq_iq2_xs_xpg32",
+                g::native_gemm_mmq_iq2_xs_xpg32_spv(),
+            ),
+        },
+        D::Iq2Xxs => MoeMmqDesc {
+            resident_nb: 6,
+            xp: (
+                "native_gemm_mmq_iq2_xxs_xp",
+                g::native_gemm_mmq_iq2_xxs_xp_spv(),
+            ),
+            xp32: (
+                "native_gemm_mmq_iq2_xxs_xp32",
+                g::native_gemm_mmq_iq2_xxs_xp32_spv(),
+            ),
+            xp_wide: None,
+            xp_hi: None,
+            xpg: (
+                "native_gemm_mmq_iq2_xxs_xpg",
+                g::native_gemm_mmq_iq2_xxs_xpg_spv(),
+            ),
+            xpg32: (
+                "native_gemm_mmq_iq2_xxs_xpg32",
+                g::native_gemm_mmq_iq2_xxs_xpg32_spv(),
+            ),
+        },
         D::Iq3S => MoeMmqDesc {
             resident_nb: 6,
             xp: (
@@ -12258,7 +12300,8 @@ impl<'a> Recorder<'a> {
         let desc = moe_mmq_desc(dtype).unwrap_or_else(|| {
             unreachable!(
                 "batched MoE expert GEMM (streamed): the MOE_MMQ_DTYPES set only (Q4_0/Q4_1/Q4_K/\
-                 Q5_K/Q6_K/Q8_0/Q5_0/Q5_1/Q2_K/Q3_K/Q2_0/IQ4_NL/IQ4_XS/IQ2_S/IQ3_S/MXFP4/NVFP4)"
+                 Q5_K/Q6_K/Q8_0/Q5_0/Q5_1/Q2_K/Q3_K/Q2_0/IQ4_NL/IQ4_XS/IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S/\
+                 MXFP4/NVFP4)"
             )
         });
         let (name, spv) = if hres.is_some() {
@@ -12371,7 +12414,7 @@ impl<'a> Recorder<'a> {
             unreachable!(
                 "paged batched MoE expert GEMM: the MOE_MMQ_PAGED_DTYPES set only \
                  (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q2_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/IQ2_S/\
-                 IQ3_S/MXFP4/NVFP4)"
+                 IQ2_XS/IQ2_XXS/IQ3_S/MXFP4/NVFP4)"
             )
         });
         let (name, spv) = if small_tile { desc.xpg32 } else { desc.xpg };
@@ -16215,6 +16258,8 @@ mod tests {
             (D::Iq4Nl, "iq4_nl", 6),
             (D::Iq4Xs, "iq4_xs", 6),
             (D::Iq2S, "iq2_s", 6),
+            (D::Iq2Xs, "iq2_xs", 6),
+            (D::Iq2Xxs, "iq2_xxs", 6),
             (D::Iq3S, "iq3_s", 6),
             (D::Mxfp4, "mxfp4", 6),
             (D::Nvfp4, "nvfp4", 6),

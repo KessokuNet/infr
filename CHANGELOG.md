@@ -86,6 +86,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Batched dp4a MMQ expert GEMMs for IQ2_XS and IQ2_XXS expert banks.** New
+  `native_gemm_mmq_iq2_xs` / `native_gemm_mmq_iq2_xxs` shaders in the plain, `_xp`,
+  `_xp32`, `_xpg` and `_xpg32` builds, mirroring the IQ2_S family (shared-memory grid/
+  KSIGNS staging via `grid_init()`, BLK=32 k-loop, PAGED arena addressing). IQ2_XS packs
+  its 9-bit grid index and 7-bit KSIGNS index into one u16 per group with `scales` at
+  byte 66 (74-byte blocks); IQ2_XXS packs four 8-bit grid indexes in `aux0` and four
+  7-bit KSIGNS indexes plus the one per-32-block scale magnitude in `aux1` (66-byte
+  blocks). Both are symmetric (no min term), so `MOE_MMQ_SACT_DTYPES` is unchanged;
+  both join `MOE_MMQ_DTYPES` and `MOE_MMQ_PAGED_DTYPES`, which also puts them on the
+  dense non-coopmat (`nc_mmq`) tier. Parity on RX 580 (RADV Polaris10, Vulkan0)
+  against the CPU dequant reference: resident cases pass 3x-dispatch determinism and
+  paged-under-eviction cases pass parity under forced eviction, with a worst error of
+  1.34e-4 of the existing mmq bound
+  (`5e-2 + 2e-3·|want|`), dispatched kernels asserted by name; off-grid shapes
+  (k%32≠0, n%64≠0) are refused as IQ2_S's are on both expert entry points.
+  Alternating-arms A/B on RX 580 (RADV Polaris10, Vulkan0; `infr bench -p 512 -n 0
+-r 2` and `-p 0 -n 128 -d 2048 -r 2`, `--ctx 8192`, two invocations per arm):
+  pp512 25.8 t/s before and after, tg128@d2048 13.3 t/s both, peak VRAM 7141 MB
+  both, 0 VM faults — no change on this device because the paged batched arm stays
+  gated on `caps.i8_dot`, which Polaris lacks; the kernels engage on i8_dot
+  hardware and are proven here by the direct-dispatch parity tests.
+
 - **Paged MoE models without a batched-mmq expert build now prefill in chunk graphs
   (`paging.moe_chunk_prefill`, `INFR_NO_MOE_CHUNK_PREFILL`, default on).** Placement-paged
   models whose `moe_batched_ok` fails solely on expert-dtype coverage (e.g. the ISTA
