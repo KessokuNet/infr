@@ -304,6 +304,62 @@ pub(crate) fn native_streamed_build_spv(
     }
 }
 
+/// The multi-output (`-DOUTS4`) twin of [`native_streamed_build_spv`]'s plain build: 4 consecutive
+/// outputs per workgroup with the (output, sub-block) pairs spread across the workgroup's lanes,
+/// bit-identical per output (see `native_gemv.comp`). Plain (non-residual) only — the fused-residual route
+/// ([`crate::recorder::Recorder::linear_add_native_at`]) keeps the plain builds, so there is no
+/// `_outs4_res` arm. Every `native_gemv.comp` dtype of the plain table has a twin; `Bf16` has none
+/// (its dedicated `native_gemv_bf16.comp` shader is untouched), and neither does any dtype the
+/// plain table lacks (`None` for both).
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn native_streamed_outs4_build_spv(
+    dtype: infr_core::DType,
+) -> Option<(&'static str, &'static [u32])> {
+    use infr_core::DType::*;
+    macro_rules! v {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            let s = S
+                .get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice();
+            Some(($name, s))
+        }};
+    }
+    match dtype {
+        Q8_0 => v!("native_q8_0_outs4"),
+        Q4_0 => v!("native_q4_0_outs4"),
+        Q4_1 => v!("native_q4_1_outs4"),
+        Q5_0 => v!("native_q5_0_outs4"),
+        Q5_1 => v!("native_q5_1_outs4"),
+        Q2K => v!("native_q2k_outs4"),
+        Q3K => v!("native_q3k_outs4"),
+        Q4K => v!("native_q4k_outs4"),
+        Q5K => v!("native_q5k_outs4"),
+        Q6K => v!("native_q6k_outs4"),
+        Iq4Nl => v!("native_iq4nl_outs4"),
+        Iq4Xs => v!("native_iq4xs_outs4"),
+        Mxfp4 => v!("native_mxfp4_outs4"),
+        Nvfp4 => v!("native_nvfp4_outs4"),
+        Tq1_0 => v!("native_tq1_0_outs4"),
+        Ptq1_0 => v!("native_ptq1_0_outs4"),
+        Q1_0 => v!("native_q1_0_outs4"),
+        Pq1_0 => v!("native_pq1_0_outs4"),
+        Tq2_0 => v!("native_tq2_0_outs4"),
+        Q2_0 => v!("native_q2_0_outs4"),
+        Pq2_0 => v!("native_pq2_0_outs4"),
+        Iq2Xxs => v!("native_iq2xxs_outs4"),
+        Iq2Xs => v!("native_iq2xs_outs4"),
+        Iq2S => v!("native_iq2s_outs4"),
+        Iq3Xxs => v!("native_iq3xxs_outs4"),
+        Iq3S => v!("native_iq3s_outs4"),
+        Iq1S => v!("native_iq1s_outs4"),
+        Iq1M => v!("native_iq1m_outs4"),
+        _ => None,
+    }
+}
+
 /// SPIR-V (kernel-cache name + words) for [`native_mrow_kernel_name`]'s pick — the multi-row GEMV's
 /// weight read from a `bufferDeviceAddress` arena; the sole weight build. Production dispatches it
 /// via [`crate::recorder::Recorder::linear_native_mrow`]; parity tests call the streamed entry
@@ -5359,6 +5415,31 @@ mod tests {
         }
         for bogus in ["", " ", "none", "o4", "REG"] {
             assert!(native_rm_v2_streamed_build_spv(bogus, Q4K, false).is_none());
+        }
+    }
+
+    /// Every dtype with a plain streamed GEMV build except BF16 (its own shader) has an
+    /// `_outs4` twin under the plain build's name, and nothing else does: a dtype added to
+    /// `native_streamed_build_spv` without a twin (or BF16 gaining one by accident) fails here
+    /// instead of at a missing-build panic in the recorder.
+    #[test]
+    fn streamed_outs4_builds_mirror_the_plain_table() {
+        use infr_core::DType::*;
+        for dtype in [
+            Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Nl, Iq4Xs, Mxfp4, Nvfp4,
+            Tq1_0, Ptq1_0, Q1_0, Pq1_0, Tq2_0, Q2_0, Pq2_0, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S,
+            Iq1S, Iq1M,
+        ] {
+            let (plain, _) = native_streamed_build_spv(dtype, false).expect("plain build");
+            let (outs4, _) =
+                native_streamed_outs4_build_spv(dtype).expect("outs4 twin of the plain build");
+            assert_eq!(outs4, format!("{plain}_outs4"), "{dtype:?}");
+        }
+        for dtype in [Bf16, F16, F32] {
+            assert!(
+                native_streamed_outs4_build_spv(dtype).is_none(),
+                "{dtype:?}: no outs4 build (BF16 has its own shader; the rest have no plain one)"
+            );
         }
     }
 

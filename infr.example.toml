@@ -232,6 +232,15 @@ act_recycle_mb = 64
 # (radv-rx7900xtx-logits-direct).
 # "logits.decode_row" = "auto"
 # "gemv_sg.rows" = 4
+# Multi-output (OUTS=4) streamed native decode GEMV for small-input shapes:
+# 4 consecutive outputs per workgroup, grid out_f/4, bit-identical per output to
+# the plain streamed GEMV; only linear_native_at routes to it (rows==1,
+# out_f % 4 == 0, in_f at/below max_in, never the chunked-BDA path; no RES/BF16
+# builds). Default: false (measured +2.5% tg128 on RX 580/RADV at in_f=256).
+# "gemv_outs.enabled" = false
+# Largest input width that takes the OUTS=4 streamed GEMV. Default: 256
+# (in_f=512 measured neutral-to-slightly-worse on RX 580/RADV).
+# "gemv_outs.max_in" = 256
 # 1-warp (32-lane), zero-barrier fp32 Q4_K/Q6_K decode GEMV
 # (native_gemv_kq_warp + bit-identical MTP verify twin native_gemv_kq_warp_mrow).
 # Default: false (enabled on NVIDIA MX550 via nvidia-mx550-gemv-kq-warp and on

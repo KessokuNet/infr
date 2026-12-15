@@ -471,7 +471,10 @@ The Vulkan kernel tuning parameters (`[kernels.vulkan.tune]`, `INFR_TUNE`,
 the levels their values come from, ladder values, `queue.family` and the tuning
 file are documented in [kernel-tuning.md](kernel-tuning.md). `infr tune list`
 names every parameter and `infr tune show` prints the values in force on your
-device.
+device. The multi-output streamed GEMV is `gemv_outs.enabled` (default `false`)
+with its `gemv_outs.max_in` input-width threshold (default `256`), settable as
+`INFR_TUNE=gemv_outs.enabled=true` or
+`--set kernels.vulkan.tune.gemv_outs.enabled=true`.
 
 **`[spec]`** — MTP / speculative decode: `mtp`, `k`, `decode_chain`, `draft` (a
 draft-model path), the GPU-side sampling steps (`gpu_argmax`, `gpu_sample`,

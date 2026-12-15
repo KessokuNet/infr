@@ -1318,6 +1318,132 @@ fn main() {
         ("native_gemv", "native_q5k_res", &["-DFMT_Q5K", "-DUSE_RES"]),
         ("native_gemv", "native_q6k", &["-DFMT_Q6K"]),
         ("native_gemv", "native_q6k_res", &["-DFMT_Q6K", "-DUSE_RES"]),
+        // Multi-output (`-DOUTS4`) twins of the plain streamed GEMV above: 4 consecutive outputs
+        // per workgroup, (output, sub-block) pairs spread across lanes, bit-identical per output
+        // (`gemv_outs.*`, default off). Plain (non-residual) only — `linear_native_at` is the
+        // sole route, and the fused-residual path (`linear_add_native_at`) keeps the plain
+        // builds; BF16 keeps its dedicated shader (`native_gemv_bf16.comp`) and has no OUTS4
+        // build. One entry per dtype in `native_streamed_build_spv` minus BF16.
+        (
+            "native_gemv",
+            "native_q8_0_outs4",
+            &["-DFMT_Q8_0", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_q4_0_outs4",
+            &["-DFMT_Q4_0", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_q4_1_outs4",
+            &["-DFMT_Q4_1", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_q5_0_outs4",
+            &["-DFMT_Q5_0", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_q5_1_outs4",
+            &["-DFMT_Q5_1", "-DOUTS4"],
+        ),
+        ("native_gemv", "native_q2k_outs4", &["-DFMT_Q2K", "-DOUTS4"]),
+        ("native_gemv", "native_q3k_outs4", &["-DFMT_Q3K", "-DOUTS4"]),
+        ("native_gemv", "native_q4k_outs4", &["-DFMT_Q4K", "-DOUTS4"]),
+        ("native_gemv", "native_q5k_outs4", &["-DFMT_Q5K", "-DOUTS4"]),
+        ("native_gemv", "native_q6k_outs4", &["-DFMT_Q6K", "-DOUTS4"]),
+        (
+            "native_gemv",
+            "native_iq4nl_outs4",
+            &["-DFMT_IQ4NL", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_iq4xs_outs4",
+            &["-DFMT_IQ4XS", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_mxfp4_outs4",
+            &["-DFMT_MXFP4", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_nvfp4_outs4",
+            &["-DFMT_NVFP4", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_tq1_0_outs4",
+            &["-DFMT_TQ1_0", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_ptq1_0_outs4",
+            &["-DFMT_TQ1_0", "-DTQ1_0_QK=128u", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_q1_0_outs4",
+            &["-DFMT_Q1_0", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_pq1_0_outs4",
+            &["-DFMT_Q1_0", "-DQ1_0_QK=64u", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_tq2_0_outs4",
+            &["-DFMT_TQ2_0", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_q2_0_outs4",
+            &["-DFMT_Q2_0", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_pq2_0_outs4",
+            &["-DFMT_Q2_0", "-DQ2_0_QK=128u", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_iq2xxs_outs4",
+            &["-DFMT_IQ2XXS", "-DUSE_GRID", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_iq2xs_outs4",
+            &["-DFMT_IQ2XS", "-DUSE_GRID", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_iq2s_outs4",
+            &["-DFMT_IQ2S", "-DUSE_GRID", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_iq3xxs_outs4",
+            &["-DFMT_IQ3XXS", "-DUSE_GRID", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_iq3s_outs4",
+            &["-DFMT_IQ3S", "-DUSE_GRID", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_iq1s_outs4",
+            &["-DFMT_IQ1S", "-DUSE_GRID", "-DOUTS4"],
+        ),
+        (
+            "native_gemv",
+            "native_iq1m_outs4",
+            &["-DFMT_IQ1M", "-DUSE_GRID", "-DOUTS4"],
+        ),
         // Multi-output-row decode GEMV (RM rows/workgroup) — bit-identical to the RM=1 GEMV per
         // row, but RM× the in-flight weight streams per wave to saturate DRAM on the low-out_f
         // (out_f≈4096) projection GEMVs. K-quant dense/MoE-hot formats only.

@@ -98,6 +98,26 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   `vulkanMemoryModel` feature, beyond the `cooperativeVector` feature bit
   (`cvec:y`). Activations are rounded to f16 on the way in, so one past 65504
   becomes inf. Default: `false`.
+- `gemv_outs.enabled` turns on the multi-output (`OUTS=4`) streamed native decode GEMV
+  (`native_*_outs4`, built from `native_gemv.comp -DOUTS4`): one workgroup computes 4
+  consecutive outputs of the single decode row (grid `out_f/4`), the `(output, sub-block)`
+  pairs spread across the workgroup's 64 lanes so small-input shapes (in_f=256: 8 of 64
+  lanes busy in the plain kernel) fill the wave. Each pair's dot lands in its logical
+  `(output, lane)` slot in the plain kernel's accumulation order, so the output is
+  bit-identical to the plain streamed GEMV. Only `Recorder::linear_native_at` routes to
+  it (rows==1, `out_f % 4 == 0`, `in_f` at/below `gemv_outs.max_in`, never the
+  chunked-BDA path); the fused-residual route (`linear_add_native_at`) and BF16 (its own
+  shader) keep their plain builds, and there are no `_outs4_res` builds. The SG/RM-v2/RM
+  routes upstream of it (`linear_native_routed_at`) still preempt OUTS4 for the Q4_K/Q6_K
+  shapes they claim. Plain builds exist for every `native_gemv.comp` dtype. Measured on the RX 580 (RADV POLARIS10,
+  Vulkan0, Qwen4-35B-A3B IQ2_S, tg128 at depth 2048, alternating arms, loads <1, 0 VM
+  faults): 14.3-14.4 t/s off against 14.7-14.8 t/s on; per-shape device time under
+  `INFR_PROF_OPS=1` (averages over thousands of dispatches) `gemv_streamed:m1:256x8192`
+  57-58 µs off against 37-38 µs on. At in_f=512 (`512x2048`) the OUTS4 build measured
+  neutral-to-slightly-worse (21-22 µs either way), which is why the default threshold
+  stops at 256. Default: `false`.
+- `gemv_outs.max_in` is the largest input width that takes the OUTS=4 streamed GEMV when
+  `gemv_outs.enabled` is set. Default: `256`.
 - `moe.coopvec` turns on the opt-in `VK_NV_cooperative_vector` MoE expert GEMV
   over an F16 expert bank (`native_idm_f16_coopvec`, built from
   `native_gemv_id_f16_coopvec.comp`, `M = 16, K = 32`), for MoE decode and the

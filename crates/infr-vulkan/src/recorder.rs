@@ -153,6 +153,28 @@ fn native_rm_choice(
     (rm == 2 || rm == 4).then_some(rm)
 }
 
+/// Whether the multi-output (`OUTS=4`) streamed native GEMV may dispatch for this shape and
+/// tuning: decode (`rows == 1`) only, whole output groups of 4, `in_f` at or below
+/// `gemv_outs.max_in`, and a dtype with an `_outs4` build ([`crate::gemm::native_streamed_outs4_build_spv`]
+/// — every plain-table dtype except BF16, whose dedicated shader has no twin). The chunked-BDA
+/// exclusion is the caller's (`linear_native_at` checks `bda_gemv_needs_chunk` before routing
+/// here), since it needs the backend's caps. `gemv_outs.enabled = false` (the default) keeps
+/// every shape on the plain build.
+fn native_outs4_ok(
+    dtype: infr_core::DType,
+    rows: usize,
+    in_f: usize,
+    out_f: usize,
+    t: &crate::tuning::Tuning,
+) -> bool {
+    t.gemv_outs_enabled
+        && rows == 1
+        && out_f > 0
+        && out_f.is_multiple_of(4)
+        && in_f <= t.gemv_outs_max_in
+        && crate::gemm::native_streamed_outs4_build_spv(dtype).is_some()
+}
+
 /// NUM_ROWS for the reassociation-tolerant subgroup decode GEMV (`native_gemv_sg.comp`), or `None`
 /// to keep the bit-identical tree/RM path. The subgroup form (wave32 + subgroupAdd, NR output rows)
 /// keeps 32×NR weight-load requests in flight per wave — the extra MLP that the shallow low-out_f
@@ -5146,6 +5168,17 @@ impl<'a> Recorder<'a> {
     ) {
         assert_native_k("linear_native_at", in_f);
         self.label_gemv("gemv_streamed", rows, in_f, out_f);
+        // Multi-output route (`gemv_outs.*`, default off): small-input decode shapes take the
+        // OUTS=4 build (4 outputs per workgroup, grid out_f/4). The chunked-BDA path keeps the
+        // plain build (its per-chunk row decomposition is the plain kernel's), as do BF16 (no
+        // twin build) and every shape `native_outs4_ok` refuses. This is the ONLY entry that
+        // routes here — `linear_add_native_at`'s fused-residual route keeps the plain builds.
+        if native_outs4_ok(dtype, rows, in_f, out_f, self.tuning())
+            && !bda_gemv_needs_chunk(dtype, in_f, out_f, w_base, self.chunk_caps())
+        {
+            self.linear_native_outs4_at(dtype, arena_addr, w_base, x, y, in_f, out_f);
+            return;
+        }
         let (name, spv, math) = if dtype == infr_core::DType::Bf16 {
             let v = crate::gemm::bf16_gemv_variant(self.be.caps(), self.tuning());
             let (name, spv) = crate::gemm::native_bf16_build_spv(v, false);
@@ -5207,6 +5240,52 @@ impl<'a> Recorder<'a> {
             1,
             &push,
             (rows * out_f) as u32,
+        );
+    }
+
+    /// The multi-output (`-DOUTS4`) twin of [`Self::linear_native_at`]: one workgroup computes 4
+    /// consecutive outputs of the single decode row, the (output, sub-block) pairs spread across
+    /// its lanes (grid `out_f/4`; a ragged tail from a direct call is guarded per-output in
+    /// the shader). Bit-identical per output to the plain streamed GEMV — each pair's dot lands
+    /// in its logical (output, lane) slot in the plain kernel's accumulation order, and the
+    /// per-output tree-reduce is the plain kernel's. Same arena-by-
+    /// address convention and push layout as [`Self::linear_native_at`]; `rows` rides as 1
+    /// (decode only, like the RM route). Reached from `linear_native_at` when
+    /// `native_outs4_ok` admits the shape and the weight fits one dispatch (never chunked);
+    /// parity tests call it directly. No fused-residual twin: `linear_add_native_at` keeps the
+    /// plain `_res` builds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_native_outs4_at(
+        &self,
+        dtype: infr_core::DType,
+        arena_addr: u64,
+        w_base: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        assert_native_k("linear_native_outs4_at", in_f);
+        self.label_gemv("gemv_streamed", 1, in_f, out_f);
+        let (name, spv) =
+            crate::gemm::native_streamed_outs4_build_spv(dtype).expect("native outs4 streamed spv");
+        let k = self.be.kernel(name, spv, 3, 24);
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&1u32.to_ne_bytes()); // rows: OUTS4 serves m=1 decode only
+        push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        // Binding 0 = `x` (small filler, unread by the STREAMED shader); 1 = x; 2 = y — the
+        // same layout as `linear_native_at`'s plain dispatch.
+        self.math(om::F32_LINEAR);
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
+            1,
+            &push,
+            (out_f as u32).div_ceil(4),
         );
     }
 
@@ -21377,6 +21456,144 @@ mod tests {
             assert_chunk_parity(&be, dtype, 1, 512, 200, 64, 4096);
             // m>1 (per-input-row decompose), out_f 64-aligned, non-zero offset.
             assert_chunk_parity(&be, dtype, 3, 512, 256, 64, 8192);
+        }
+    }
+
+    /// The OUTS=4 gate (`gemv_outs.*`): on only when enabled, for one decode row, whole output
+    /// groups of 4, `in_f` at/below `gemv_outs.max_in`, and a dtype with an `_outs4` build
+    /// (BF16/F16 have none). The shipped default (off) admits nothing — every other case here
+    /// flips exactly one term.
+    #[test]
+    fn native_outs4_gate_admits_only_enabled_small_in_decode_shapes() {
+        use infr_core::DType;
+        let base = crate::tuning::tests::fixture_tuning("unknown");
+        assert!(!base.gemv_outs_enabled, "gemv_outs.enabled defaults off");
+        assert_eq!(
+            base.gemv_outs_max_in, 256,
+            "gemv_outs.max_in defaults to 256"
+        );
+        let on = crate::tuning::Tuning {
+            gemv_outs_enabled: true,
+            gemv_outs_max_in: 512,
+            ..base.clone()
+        };
+        assert!(
+            native_outs4_ok(DType::Q8_0, 1, 256, 8192, &on),
+            "small-in decode shape"
+        );
+        assert!(
+            native_outs4_ok(DType::Q8_0, 1, 512, 2048, &on),
+            "at the max_in threshold"
+        );
+        assert!(
+            native_outs4_ok(DType::Iq2S, 1, 256, 8192, &on),
+            "IQ2_S has a twin build"
+        );
+        assert!(
+            !native_outs4_ok(DType::Q8_0, 1, 256, 8192, &base),
+            "default off"
+        );
+        assert!(
+            !native_outs4_ok(DType::Q8_0, 2, 256, 8192, &on),
+            "rows > 1 keeps mrow/plain"
+        );
+        assert!(
+            !native_outs4_ok(DType::Q8_0, 1, 1024, 8192, &on),
+            "in_f above max_in"
+        );
+        assert!(
+            !native_outs4_ok(DType::Q8_0, 1, 256, 8190, &on),
+            "out_f % 4 != 0"
+        );
+        assert!(
+            !native_outs4_ok(DType::Q8_0, 1, 256, 0, &on),
+            "empty output"
+        );
+        assert!(
+            !native_outs4_ok(DType::Bf16, 1, 256, 8192, &on),
+            "BF16 has no outs4 twin"
+        );
+        assert!(
+            !native_outs4_ok(DType::F16, 1, 256, 8192, &on),
+            "F16 has no plain build"
+        );
+        let wide = crate::tuning::Tuning {
+            gemv_outs_enabled: true,
+            gemv_outs_max_in: 2048,
+            ..base
+        };
+        assert!(
+            native_outs4_ok(DType::Q8_0, 1, 1024, 8192, &wide),
+            "raised max_in admits"
+        );
+    }
+
+    /// `linear_native_at` dispatches the OUTS=4 kernel at grid `out_f/4` only when the gate
+    /// admits the shape under `gemv_outs.enabled`; off, above `max_in`, ragged `out_f`, and the
+    /// chunked-BDA path all stay on the plain kernel/grid. Asserts the DISPATCHED pipeline and
+    /// grid (the recorder capture), never an output difference.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn linear_native_at_dispatches_outs4_only_when_gated() {
+        use infr_core::backend::BufferUsage;
+        use infr_core::DType;
+        let be_on = be_with(|v| v.tune.pin("gemv_outs.enabled", "true"));
+        let be_off = be_with(|_| {});
+        // One recorded `linear_native_at` of `in_f x out_f` Q8_0 against a real arena weight
+        // (the recorded dispatch executes on finish, so the arena must hold real bytes).
+        let grids_for = |be: &VulkanBackend, in_f: usize, out_f: usize| {
+            let (blk_elems, blk_bytes) = infr_gguf::block_layout(DType::Q8_0);
+            let w = synth_w_bytes(in_f * out_f / blk_elems * blk_bytes, in_f * 31 + out_f);
+            let (arena, addr) = be.alloc_arena_bda(w.len()).unwrap();
+            be.upload(arena.as_ref(), &w).unwrap();
+            let x = be.alloc(in_f * 4, BufferUsage::Activations).unwrap();
+            let y = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
+            let (_, grids) = record_counting_grids(be, None, |r| {
+                r.linear_native_at(DType::Q8_0, addr, 0, x.as_ref(), y.as_ref(), 1, in_f, out_f)
+            });
+            grids
+        };
+        assert_eq!(
+            grids_for(&be_on, 256, 256),
+            [("native_q8_0_outs4", [64, 1, 1])],
+            "enabled + eligible: OUTS4 kernel at out_f/4 workgroups"
+        );
+        assert_eq!(
+            grids_for(&be_off, 256, 256),
+            [("native_q8_0", [256, 1, 1])],
+            "default off: plain kernel at out_f workgroups"
+        );
+        assert_eq!(
+            grids_for(&be_on, 256, 254),
+            [("native_q8_0", [254, 1, 1])],
+            "out_f % 4 != 0 falls back to plain even when enabled"
+        );
+        assert_eq!(
+            grids_for(&be_on, 1024, 256),
+            [("native_q8_0", [256, 1, 1])],
+            "in_f above the default max_in (256) falls back to plain"
+        );
+        // Chunked-BDA keeps the plain build: force the element cap below one 64-row chunk so
+        // the dispatch decomposes, and every recorded grid must name the plain kernel.
+        {
+            let (in_f, out_f) = (256usize, 256usize);
+            let (blk_elems, blk_bytes) = infr_gguf::block_layout(DType::Q8_0);
+            let w = synth_w_bytes(in_f * out_f / blk_elems * blk_bytes, 7);
+            let (arena, addr) = be_on.alloc_arena_bda(w.len()).unwrap();
+            be_on.upload(arena.as_ref(), &w).unwrap();
+            let x = be_on.alloc(in_f * 4, BufferUsage::Activations).unwrap();
+            let y = be_on.alloc(out_f * 4, BufferUsage::Activations).unwrap();
+            let grids = with_bda_chunk_caps((64 * in_f + 1) as u64, u64::MAX, || {
+                record_counting_grids(&be_on, None, |r| {
+                    r.linear_native_at(DType::Q8_0, addr, 0, x.as_ref(), y.as_ref(), 1, in_f, out_f)
+                })
+                .1
+            });
+            assert!(grids.len() >= 2, "forced cap must chunk: {grids:?}");
+            assert!(
+                grids.iter().all(|(name, _)| *name == "native_q8_0"),
+                "chunked-BDA path must keep the plain kernel: {grids:?}"
+            );
         }
     }
 

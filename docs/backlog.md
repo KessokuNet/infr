@@ -18148,3 +18148,24 @@ pp512 26.0 vs 25.8 t/s, peak VRAM unchanged, 0 VM faults — a small win, so the
 default remains off. In parallel, split the ~80 ms/token text decode into GPU
 kernel time vs host staging wait (`INFR_SEAM_NO_REPLAY=1 INFR_PROF_OPS=1`,
 tg32 @ d2048).
+
+## B-GEMV-OUTS4-SMALL-IN 2026-12-16
+
+The OUTS=4 multi-output streamed GEMV (`gemv_outs.enabled`, default off;
+`native_gemv.comp -DOUTS4`, routed only from `Recorder::linear_native_at`) landed
+behind its tuning parameter. On the RX 580 (RADV POLARIS10, Vulkan0,
+Qwen4-35B-A3B IQ2_S, tg128@d2048, alternating arms, load <1, 0 VM faults): clean
+14.3-14.4 t/s off against 14.7-14.8 t/s on, and `gemv_streamed:m1:256x8192`
+57-58 µs off against 37-38 µs on under the profiler. in_f=512
+(`512x2048`) measured neutral-to-slightly-worse both ways tried (same-thread
+register-shared activations regressed outright: 60.8 µs at 256x8192), so
+`gemv_outs.max_in` defaults to 256; tuning row `radv-gcn-gemv-outs4`
+enables the parameter by default on discrete GCN under RADV
+(orchestrator-verified alternating arms: tg128 14.5/14.6 → 15.1/15.1 t/s),
+opt-in elsewhere. Open threads: (a) whether in_f=512 with large out_f (more OUTS4
+workgroups) wins where `512x2048` (only 512 workgroups) did not; (b) an
+RMSNorm-style subgroup reduction for the OUTS4 tree (the segment tree is the
+plain kernel's 6-barrier shape, kept for bit-identity — a reassociating
+variant would need its own gate); (c) measuring on a wave32 RDNA part and an
+integrated part before any further device row.
+`docs/perf/devices/rx580-radv.md` carries the dated entry.

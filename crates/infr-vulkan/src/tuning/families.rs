@@ -654,6 +654,38 @@ pub(crate) static PARAMS: &[Param] = &[
         set: |t, _, v| t.gemv_id_sg_max_out = v.usize(),
     },
     Param {
+        family: "gemv_outs",
+        name: "enabled",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "multi-output (OUTS=4) streamed native decode GEMV for small-input shapes: one \
+              workgroup computes 4 consecutive outputs, the (output, sub-block) pairs spread \
+              across its lanes (native_*_outs4, bit-identical per output to the plain streamed \
+              GEMV); only \
+              `linear_native_at` routes to it (rows==1, out_f % 4 == 0, in_f at/below \
+              gemv_outs.max_in, never the chunked-BDA path), so the fused-residual route and BF16 \
+              keep their plain builds; the SG/RM-v2/RM routes in \
+              `linear_native_routed_at` still preempt it for the shapes they claim",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemv_outs_enabled),
+        set: |t, _, v| t.gemv_outs_enabled = v.flag(),
+    },
+    Param {
+        family: "gemv_outs",
+        name: "max_in",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "largest input width that takes the OUTS=4 streamed GEMV (measured on \
+              RX 580/RADV: in_f=256 wins big, in_f=512 neutral, so the default stops at 256)",
+        rule: "256",
+        default: |_, _| Value::Uint(256),
+        get: |t, _| Value::Uint(t.gemv_outs_max_in as u64),
+        set: |t, _, v| t.gemv_outs_max_in = v.usize(),
+    },
+    Param {
         family: "mmv_mw",
         name: "decode_int8",
         kind: Kind::Variant,

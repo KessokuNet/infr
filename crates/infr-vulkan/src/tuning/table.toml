@@ -107,6 +107,20 @@ command = "infr bench <Qwen3-0.6B-exl3 3.0bpw> --dev Vulkan0 -p 0 -n 128 [-d 409
 evidence = "means [min-max] false -> true (raw t/s): tg128 124.14 [123.99-124.23] -> 131.71 [131.69-131.75] (1.061x, +6.1%); tg128@d4096 117.14 [116.97-117.25] -> 123.83 [123.74-123.96] (1.057x, +5.7%); tg128@d16384 98.72 [98.55-98.87] -> 103.30 [103.21-103.40] (1.046x, +4.6%); pp512 8637.85 [8586.99-8699.95] -> 8643.45 [8619.37-8684.88] (1.001x, unchanged). Same sweep on Raphael iGPU (Vulkan1, RADV, 2 CUs) lost: tg128 8.66 [8.66-8.67] -> 7.62 [7.61-7.62] (0.879x), tg128@d4096 7.85 [7.85-7.86] -> 6.97 [6.97-6.97] (0.888x); Xe1 ANV (0.931-0.941x) and MX550 (0.958x) also lost, so default stays false and this row enables discrete RDNA3 under RADV only. Output is bit-identical to the four-dispatch sequence (the_rotated_gemv_is_the_four_dispatches_bit_for_bit, exl3_mmv_fuse_had_routes_and_matches_bit_for_bit) and passes gpu_seam_tolerance_exl3_qwen3 on Vulkan0"
 
 [[row]]
+id = "radv-gcn-gemv-outs4"
+match = { vendor = "amd", arch = "AmdGcn", driver = "MESA_RADV", integrated = false }
+verified = "maintainer"
+params = { "gemv_outs.enabled" = true }
+
+[row.source]
+by = "infr maintainers"
+device = "AMD Radeon RX 580 Series (RADV POLARIS10, 36 CUs)"
+driver = "Mesa 26.3.1 RADV (MESA_RADV)"
+date = "2026-12-16"
+command = "INFR_DEV=Vulkan0 infr bench <Qwen4-35B-A3B IQ2_S shard 1> -p 0 -n 128 -d 2048 -r 1 --ctx 8192 with INFR_TUNE=gemv_outs.enabled=false|true alternating; INFR_SEAM_NO_REPLAY=1 INFR_PROF_OPS=1 INFR_PROF_OP_SHAPES=1 tg32@d2048 profile"
+evidence = "tg128@d2048 14.5/14.6 t/s off -> 15.1/15.1 t/s on (alternating arms); gemv_streamed:m1:256x8192 57.2 -> 35.8 us per dispatch (2560 dispatches); output bit-identical to the plain build (native_gemv_outs4_matches_plain_bit_identical, incl. the in_f=4096 multi-add case) and 0 VM faults. Discrete GCN under RADV only, the sole class measured; gemv_outs.max_in stays at its 256 default (in_f=512 measured neutral)"
+
+[[row]]
 id = "amd-proprietary-rdna3-flash-row-own"
 match = { vendor = "amd", arch = "AmdRdna3", driver = "AMD_PROPRIETARY", integrated = false }
 verified = "maintainer"

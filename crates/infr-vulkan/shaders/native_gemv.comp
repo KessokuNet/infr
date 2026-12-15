@@ -1,4 +1,7 @@
 #version 460
+#ifdef OUTS4
+#extension GL_EXT_control_flow_attributes : require
+#endif
 // Native-block dequant GEMV y = x·Wᵀ (raw GGUF blocks read through a resident-BDA arena pointer,
 // padded to u32). Cooperative-over-K: one workgroup per output, 64 threads each own whole 32-elem
 // sub-blocks (decode scale ONCE via dqblk, amortized over the sub-block), shared tree-reduce.
@@ -42,6 +45,71 @@ float dqsub(uint gstart, uint xoff) {
     return a;
 }
 
+#ifdef OUTS4
+// Multi-output decode GEMV (`-DOUTS4`, `gemv_outs.*` in tuning): one workgroup computes OUTS=4
+// CONSECUTIVE outputs of one input row (m=1), so the grid is rows*out_f/4 workgroups. Small-in
+// shapes (in_f=256: nsub=8, one 64-thread workgroup per output) are latency-bound — most lanes of
+// every wave have no sub-block (8 of 64 at in_f=256) — so packing four outputs per wave and
+// SPREADING the 4*nsub (output, sub-block) pairs across all 64 lanes puts a weight stream under
+// every lane's first iterations instead of serializing four sub-blocks per active lane. The four
+// lanes that take one sub-block's four outputs read the same activation run (an L1-resident
+// 32-float block at the gated shapes) through the cache.
+//
+// Bit-identity: pair index p = oo*nsub + s (output-major) is dealt to thread p % 64, and each
+// pair's dot (dqsub, sequential in w — the plain kernel's own helper) is accumulated into the
+// LOGICAL slot (oo, s % 64) of red4. Pairs that share a slot differ by a multiple of 64 in s,
+// hence in p,
+// so one thread owns each slot and visits its pairs in increasing s — the exact ((0+a0)+a1)+...
+// order of the plain kernel's per-thread accumulator. The per-output shared tree-reduce over
+// each 64-lane segment is then the plain kernel's, stride for stride: same operands, same order,
+// BIT-IDENTICAL output. The host gates this build to rows==1, out_f % 4 == 0 and in_f at/below
+// `gemv_outs.max_in`, and never on the chunked-BDA path; the per-output `o < pc.out_f` guards
+// only cover a direct call with a ragged tail.
+shared float red4[4 * 64];
+
+void main() {
+    GRID_INIT; // barrier inside — must precede the (workgroup-uniform) early return below
+    uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint groups = (pc.out_f + 3u) / 4u;
+    if (unit >= pc.rows * groups) { return; }
+    uint o0 = (unit % groups) * 4u;
+    uint r = unit / groups;
+    uint t = gl_LocalInvocationID.x;
+    w_addr = arena_base(pc.arena_lo, pc.arena_hi); // resident slot base byte address; NO slot multiply
+    uint xbase = r * pc.in_f;
+    uint nsub = pc.in_f / 32u;
+    [[unroll]] for (uint rr = 0u; rr < 4u; rr++) { red4[rr * 64u + t] = 0.0; }
+    barrier(); // a slot's owner thread is not always the thread that zeroes it
+    uint npair = 4u * nsub;
+    for (uint p = t; p < npair; p += 64u) {
+        uint oo = p / nsub;
+        uint s = p - oo * nsub;
+        uint o = o0 + oo;
+        if (o < pc.out_f) {
+            float a = dqsub(pc.w_base + o * pc.in_f + s * 32u, xbase + s * 32u);
+            red4[oo * 64u + (s & 63u)] += a;
+        }
+    }
+    barrier();
+    // One shared tree-reduce per output segment (identical order to the plain kernel).
+    [[unroll]] for (uint rr = 0u; rr < 4u; rr++) {
+        uint seg = rr * 64u;
+        for (uint stride = 32u; stride > 0u; stride /= 2u) {
+            if (t < stride) { red4[seg + t] += red4[seg + t + stride]; }
+            barrier();
+        }
+        uint o = o0 + rr;
+        if (t == 0u && o < pc.out_f) {
+#ifdef USE_RES
+            y_buf[r * pc.out_f + o] = r_buf[r * pc.out_f + o] + red4[seg];
+#else
+            y_buf[r * pc.out_f + o] = red4[seg];
+#endif
+        }
+        barrier();
+    }
+}
+#else
 void main() {
     GRID_INIT; // barrier inside — must precede the (workgroup-uniform) early return below
     // Flat-index recovery for a possibly-2-D dispatch grid — see linear_f16.comp's main() for why.
@@ -70,3 +138,4 @@ void main() {
     if (t == 0u) { y_buf[unit] = red[0]; }
 #endif
 }
+#endif // OUTS4

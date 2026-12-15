@@ -489,6 +489,11 @@ pub(crate) struct Tuning {
     pub gemv_sg_max_out: usize,
     /// `gemv_sg.wave64_native`: on a wave64-only device, the dense subgroup GEMV's `-DSG=64` builds.
     pub gemv_sg_wave64_native: bool,
+    /// `gemv_outs.*`: the multi-output (`OUTS=4`) streamed native GEMV for small-input decode
+    /// shapes (`native_*_outs4` builds of `native_gemv.comp -DOUTS4`); bit-identical per output
+    /// to the plain streamed GEMV. Routed only from `Recorder::linear_native_at`.
+    pub gemv_outs_enabled: bool,
+    pub gemv_outs_max_in: usize,
     /// `gemv_id_sg.{rows, min_out, max_out}`: the subgroup expert (id-indexed) decode GEMV's own
     /// rows per workgroup and output band.
     pub gemv_id_sg_rows: u32,

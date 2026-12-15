@@ -50,11 +50,34 @@ dated entries below are the record.
   measured.
 - Paged MoE (2026-12-15): a 32.72 GiB model runs within 7141 MB of VRAM.
   Decode at depth is ahead of 6-thread CPU llama.cpp (13.3 vs 8.22 t/s at
-  `b070d3b3`; 14.6 t/s after the IQ1 staging fix below); prefill is behind
+  `b070d3b3`; 14.6 t/s after the IQ1 staging fix, 15.1 t/s with the OUTS4
+  streamed GEMV enabled by tuning row — see the dated entries below);
+  prefill is behind
   it (25.8 vs 62.4 t/s). Full residency is impossible on 8 GB, so the CPU
   oracle is the denominator.
 
 ## Dated sweeps and A/Bs
+
+### 2026-12-16: OUTS4 streamed GEMV for small-input shapes (`gemv_outs.*`)
+
+The streamed native GEMV dispatched one wg64 workgroup per output; at
+`in_f=256` only 8 of 64 lanes had a sub-block, so small-input shapes ran
+latency-bound (`gemv_streamed:m1:256x8192` at ~39 GB/s effective). New
+tuning family `gemv_outs` (`enabled` default false, `max_in` default 256):
+`native_*_outs4` builds pack 4 consecutive outputs per workgroup with the
+(output, sub-block) pairs spread across the lanes, bit-identical per output
+(parity suite `native_gemv_outs4_parity`, including an `in_f=4096`
+multi-add case). Enabled on this card class by tuning row
+`radv-gcn-gemv-outs4` (discrete GCN under RADV, the only class measured); the
+SG/RM routes still preempt it for the Q4_K/Q6_K shapes they claim.
+
+Alternating arms, load <1.3 at start, 0 VM faults
+(`INFR_DEV=Vulkan0 infr bench <shard 1> -p 0 -n 128 -d 2048 -r 1 --ctx 8192`,
+`INFR_TUNE=gemv_outs.enabled=false|true`): tg128@d2048 off 14.5/14.6 t/s, on
+15.1/15.1 t/s. Under `INFR_SEAM_NO_REPLAY=1 INFR_PROF_OPS=1
+INFR_PROF_OP_SHAPES=1` (tg32), `gemv_streamed:m1:256x8192` averaged
+57.2 → 35.8 µs per dispatch (2560 dispatches); `in_f=512` measured
+neutral, which is why `max_in` stops at 256.
 
 ### 2026-12-15: IQ1 grid staging fix (`ee8578a3`) and generalization
 

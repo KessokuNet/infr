@@ -89,6 +89,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Multi-output (OUTS=4) streamed native decode GEMV for small-input shapes
+  (`gemv_outs.enabled`, default off; `gemv_outs.max_in`, default 256).** New
+  `native_*_outs4` builds of `native_gemv.comp -DOUTS4` for every dtype in
+  `native_streamed_build_spv` except BF16 (its dedicated shader has no twin): one
+  workgroup computes 4 consecutive outputs of the single decode row (grid `out_f/4`),
+  the `(output, sub-block)` pairs spread across the workgroup's 64 lanes, each dot
+  accumulated into its logical `(output, lane)` slot in the plain kernel's order and
+  tree-reduced per output exactly as the plain kernel does — bit-identical output
+  (parity-tested against the plain build on Q8_0/Q4_K/IQ4_XS/IQ2_S, including a ragged
+  `out_f % 4` tail through the direct entry and a non-zero BDA arena offset; host
+  reference within the existing bound). Only `Recorder::linear_native_at` routes to
+  it, gated to rows==1, `out_f % 4 == 0`, `in_f` at/below `gemv_outs.max_in`, and never
+  the chunked-BDA path; plain builds only — no `_outs4_res` twins, so
+  `linear_add_native_at` keeps the plain `_res` kernels. Measured on the RX 580 (RADV
+  POLARIS10, Vulkan0) with Qwen4-35B-A3B IQ2_S shard 1 (alternating arms,
+  `--ctx 8192`, depth 2048, `-r 1`, 1-min load <1 at every run start, 0 VM faults in
+  `journalctl -k` bracketed round every run): tg128 clean (no profiler) 14.3-14.4 t/s
+  off against 14.7-14.8 t/s on; under `INFR_SEAM_NO_REPLAY=1 INFR_PROF_OPS=1
+INFR_PROF_OP_SHAPES=1` (tg32), `gemv_streamed:m1:256x8192` averaged 57.1-57.8 µs
+  off (2560 dispatches) against 36.9-37.9 µs on, while `512x2048` measured
+  20.6-21.3 µs off against 21.8-22.4 µs on — neutral-to-slightly-worse, which is why
+  `gemv_outs.max_in` defaults to 256 (raise it to include in_f=512 shapes). An earlier
+  same thread variant sharing the activation sub-block in registers measured worse
+  on this card (60.8 µs at 256x8192, 28.6 µs at 512x2048) and was discarded for the
+  lane-spread design. Tuning row `radv-gcn-gemv-outs4` enables it by default on
+  discrete GCN under RADV (the measured class: tg128 alternating arms
+  14.5/14.6 → 15.1/15.1 t/s); it stays opt-in everywhere else.
+
 - **Batched dp4a MMQ expert GEMMs for IQ2_XS and IQ2_XXS expert banks.** New
   `native_gemm_mmq_iq2_xs` / `native_gemm_mmq_iq2_xxs` shaders in the plain, `_xp`,
   `_xp32`, `_xpg` and `_xpg32` builds, mirroring the IQ2_S family (shared-memory grid/
