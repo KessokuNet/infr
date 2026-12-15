@@ -89,6 +89,63 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Chunked-prefill multi-row groups for streamed native GEMVs
+  (`mmv_mrow.chunked_prefill`, default off, no device row).** A streamed native GEMV
+  of more than 8 rows that reaches `Recorder::linear_native_at` — a prefill chunk the
+  adapter's multi-row bands (which end at 16 rows) and tiled tiers declined, the
+  `gemv_streamed:m64:...` shapes of the RX 580 pp512 profile — now dispatches, when
+  the parameter is on, as groups of at most 8 rows through the existing float
+  multi-row GEMV (`native_gemv_mrow` streamed builds, no new shaders): full groups
+  of 8 and a 2..=8 tail via the mrow build at their x/y buffer offsets, a 1-row tail
+  via the plain build. Each group reads the weight once instead of the plain
+  dispatch's once per row (one workgroup per (row, output)). Gated at the recorder
+  entry (the OUTS=4 precedent — the only entry that routes here): an mrow build for
+  the dtype, `in_f % 32 == 0`, `out_f % 8 == 0` (the group-binding alignment term
+  mrow_arm does not need, binding whole buffers), the `kernels.vulkan.mrow` switch,
+  ordinary (non-BdaSub) activation buffers, never the chunked-BDA path, and the
+  shape terms `in_f <= mmv_mrow.chunked_prefill_max_in` (default 512) or
+  `out_f <= mmv_mrow.chunked_prefill_max_out` (default 256) with
+  `in_f * out_f >= 1048576` — a documented constant, not `mmv_mrow.min_elems`
+  (its 8M default would exclude the winning 1-2M-element shapes; at 2048x32 the
+  grouped dispatches are launch-bound and lose). Rows==1 and rows<=8 are
+  byte-for-byte unchanged. The groups' subgroup+shared reduction
+  reassociates each row's dot against the plain kernel's tree reduce, so the output
+  is not bit-identical: a direct GPU parity test (`native_gemv_mrow_chunked_parity`,
+  Q8_0 and IQ4_XS at 256x8192 and 2048x8192 plus ragged rows=65/63) holds both legs
+  within the existing `1e-3 + 1e-3|want|` host bound (worst chunked leg 0.765 of
+  bound, worst chunked-vs-plain 0.316 of the derived bound `2e-3 + 2e-3|want|`, the
+  triangle sum of the two host bounds), and a recorder routing test pins the
+  dispatched kernels/grids on and off. The GPU tolerance gate (`gpu_seam_tolerance_qwen3`,
+  RX 580 Vulkan0, `INFR_TOL_REFCACHE=on`) passes with the blanket gate on — a superset of
+  the shaped gate's admitted set below, so the run covers the shipped defaults — and no
+  table row bound moved; measured metric movement is confined to the kv-tier prefill
+  phases the route reaches (worst: turbo3v-ref prefill kl_max 1.67e-1 off against
+  2.19e-1 on; float-tier pairs identical). The shape terms exist because the
+  blanket gate (no shape terms) measured per-chunk losses that cancelled its
+  wins — 2048x8192 6674 µs plain against ~10930 µs grouped (+64%, the mrow kernel
+  turns ALU-bound at 8 rows on the largest shapes), 2048x4096 +48% — leaving
+  pp512 flat (32.3/32.4 t/s alternating, tg128@d2048 15.2 off / 15.1 on). With
+  the shape terms, measured on the RX 580 (RADV POLARIS10, Vulkan0) with
+  Qwen4-35B-A3B IQ2_S shard 1, `--ctx 8192`, `-r 1`, alternating arms minutes
+  apart, 0 VM faults in `journalctl -k` bracketed round every run: pp512 off
+  31.1/30.9 t/s against on 33.5/34.1 t/s; pp2048 off 31.1 t/s against on
+  33.6 t/s; tg128@d2048 on 14.8 t/s (spot-check; decode rows never route here —
+  a desktop session on the same machine was active for this measurement block,
+  1-min load 0.70-1.23 at the prefill starts and 2.33 at the tg128 start, which
+  depresses the absolute figures against the idle-machine blanket run above;
+  the alternating pairs are internally consistent). Under
+  `INFR_PROF_OP_SHAPES=1` (pp512, on) admitted shapes collapse to m8 groups
+  (per chunk: 256x8192 ~2280 µs against 3445 µs plain, 8192x256 ~880 µs against
+  1522 µs, 512x2048 ~810 µs against 1053 µs) while refused shapes stay on the
+  plain m64 dispatch at their blanket-run times (2048x8192 6731 µs,
+  4096x2048 3896 µs — a measured grouped win the terms refuse, an open thread
+  in `docs/backlog.md`). Tuning row `radv-gcn-mrow-chunked-prefill` enables it by
+  default on discrete GCN under RADV (orchestrator-verified alternating arms:
+  pp512 off 31.1/31.6 t/s against on 34.1/34.1 t/s, pp2048 31.0 against 33.5 t/s);
+  opt-in elsewhere. The gate sits at the single `linear_native_at` entry, so resident
+  rows>8 callers that reach it (e.g. a quantised MoE router at a floor-clearing shape)
+  take the same reassociated grouped dot when the parameter is on.
+
 - **Multi-output (OUTS=4) streamed native decode GEMV for small-input shapes
   (`gemv_outs.enabled`, default off; `gemv_outs.max_in`, default 256).** New
   `native_*_outs4` builds of `native_gemv.comp -DOUTS4` for every dtype in

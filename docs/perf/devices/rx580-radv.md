@@ -53,10 +53,32 @@ dated entries below are the record.
   `b070d3b3`; 14.6 t/s after the IQ1 staging fix, 15.1 t/s with the OUTS4
   streamed GEMV enabled by tuning row — see the dated entries below);
   prefill is behind
-  it (25.8 vs 62.4 t/s). Full residency is impossible on 8 GB, so the CPU
+  it (25.8 vs 62.4 t/s at `b070d3b3`; pp512 31.1 → 34.1 t/s in the
+  chunked-prefill A/B below). Full residency is impossible on 8 GB, so the CPU
   oracle is the denominator.
 
 ## Dated sweeps and A/Bs
+
+### 2026-12-16: chunked-prefill mrow groups (`mmv_mrow.chunked_prefill`)
+
+Prefill chunks (rows=64) that every adapter tier declined dispatched as
+per-row GEMVs — each output's weight row re-read per token row
+(`gemv_streamed:m64:256x8192` at ~42 GB/s effective). New parameter
+`mmv_mrow.chunked_prefill` (default off; shape terms `max_in=512`,
+`max_out=256`, 1M-element floor) dispatches rows>8 streamed GEMVs as
+at-most-8-row groups through the existing float mrow builds. The grouped
+reduction reassociates (not bit-identical); parity holds the existing host
+bound and `gpu_seam_tolerance_qwen3` passes with no row bound moved (run
+under the blanket gate, a superset of the shipped shape gate; this model
+has no tolerance rows yet). Enabled on this card class by tuning row
+`radv-gcn-mrow-chunked-prefill`. The shape terms exist because the blanket
+gate netted flat: `in_f=2048` shapes lose up to +64% grouped (mrow is
+ALU-bound there at 8 rows).
+
+Alternating arms (`INFR_DEV=Vulkan0 infr bench <shard 1> -p <512|2048> -n 0
+-r 1 --ctx 8192`, `INFR_TUNE=mmv_mrow.chunked_prefill=false|true`, 0 VM
+faults): pp512 off 31.1/31.6 t/s, on 34.1/34.1 t/s; pp2048 off 31.0 t/s, on
+33.5 t/s. tg128 unchanged (decode rows==1 never routes here).
 
 ### 2026-12-16: OUTS4 streamed GEMV for small-input shapes (`gemv_outs.*`)
 

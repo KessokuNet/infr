@@ -533,6 +533,19 @@ pub(crate) struct Tuning {
     pub mmv_o4_all_widths: bool,
     /// `mmv_mrow.q4k_packed_meta`: the Q4_K four-outputs builds take their packed-metadata twin.
     pub mmv_q4k_packed_meta: bool,
+    /// `mmv_mrow.chunked_prefill`: a streamed native GEMV of more than 8 rows (a prefill chunk
+    /// the adapter's multi-row bands and tiled tiers declined) is dispatched as groups of at
+    /// most 8 rows through the float multi-row GEMV (`Recorder::linear_native_mrow_at_off`)
+    /// instead of one plain dispatch that re-streams the weight per row. Off (the default)
+    /// keeps the plain dispatch byte-for-byte.
+    pub mmv_mrow_chunked_prefill: bool,
+    /// `mmv_mrow.chunked_prefill_max_in`: a shape admits to the chunked-prefill route on this
+    /// term alone when `in_f` is at or below it (`or` the `max_out` term; see the gate in
+    /// `recorder::native_mrow_chunked_ok`).
+    pub mmv_mrow_chunked_prefill_max_in: usize,
+    /// `mmv_mrow.chunked_prefill_max_out`: a shape admits to the chunked-prefill route on this
+    /// term alone when `out_f` is at or below it (`or` the `max_in` term).
+    pub mmv_mrow_chunked_prefill_max_out: usize,
     /// `attn_flash.*`: the coopmat flash-attention prefill.
     pub flash: AttnSplit,
     pub flash_min_rows: usize,

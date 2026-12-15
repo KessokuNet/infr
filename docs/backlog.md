@@ -18169,3 +18169,46 @@ plain kernel's 6-barrier shape, kept for bit-identity — a reassociating
 variant would need its own gate); (c) measuring on a wave32 RDNA part and an
 integrated part before any further device row.
 `docs/perf/devices/rx580-radv.md` carries the dated entry.
+
+#### Chunked-prefill mrow groups (2026-12-16, RX 580)
+
+The pp512 profile's other
+`gemv_streamed:m64:...` shapes (this entry's decode shapes at prefill chunk rows)
+now have a gated route: `mmv_mrow.chunked_prefill` (default off; tuning row
+`radv-gcn-mrow-chunked-prefill` enables it on discrete GCN under RADV)
+dispatches a streamed native GEMV of more than 8 rows from `linear_native_at` as
+at-most-8-row groups through the existing float mrow builds (1-row tail on the
+plain build), gated on an mrow build, `in_f % 32 == 0`, `out_f % 8 == 0`,
+`kernels.vulkan.mrow`, never the chunked-BDA path, and the shape terms
+`in_f <= mmv_mrow.chunked_prefill_max_in` (512) OR
+`out_f <= mmv_mrow.chunked_prefill_max_out` (256) with `in_f*out_f >= 1048576`.
+The shape terms exist because the blanket gate (no shape terms) measured
+per-chunk losses cancelling its wins — 2048x8192 6674→~10930 µs (+64%, mrow
+ALU-bound at 8 rows) and 2048x4096 +48% against 256x8192 3445→~2270 µs,
+8192x256 1522→~880 µs, 4096x2048 ~4200→~3460 µs, 512x2048 1053→~800 µs grouped —
+leaving pp512 flat at 32.3/32.4 t/s alternating (idle machine) while pp2048
+still netted 32.2→33.9 t/s. With the terms (RX 580 RADV POLARIS10, Vulkan0,
+Qwen4-35B-A3B IQ2_S shard 1, `--ctx 8192`, `-r 1`, alternating arms minutes
+apart, 0 VM faults bracketed round every run; a desktop session was active on
+the machine for this block, 1-min load 0.70-1.23 at prefill starts — absolute
+figures depressed against the idle blanket run, pairs internally consistent):
+pp512 off 31.1/30.9 against on 33.5/34.1 t/s; pp2048 off 31.1 against on
+33.6 t/s; tg128@d2048 on 14.8 t/s spot-check (decode never routes here).
+Orchestrator verification on an idle machine (alternating arms, 0 VM faults):
+pp512 off 31.1/31.6 against on 34.1/34.1 t/s, pp2048 off 31.0 against on 33.5 t/s
+— the device row was added on that evidence.
+Shaped profile (pp512, on): admitted shapes collapse to 8x m8 groups
+(256x8192 ~2280 µs/chunk, 8192x256 ~880 µs, 512x2048 ~810 µs); refused shapes
+stay plain m64 at blanket times (2048x8192 6731 µs, 4096x2048 3896 µs). Open
+threads: (a) 4096x2048 measured a grouped win (~4200→~3460 µs) but both shape
+terms refuse it — a term of its own (or a raised max_in with its own measured
+boundary); (b) whether the wins repeat on a wave32
+part and on the qwen4exp tolerance rows once that model joins the gate (it has
+no rows there yet — the slice verified against `gpu_seam_tolerance_qwen3`
+instead, under the blanket gate whose admitted set is a superset of the
+shaped gate's: passes, no row bound moved, worst metric movement turbo3v-ref
+prefill kl_max 1.67e-1→2.19e-1). Parity: `native_gemv_mrow_chunked_parity`
+(Q8_0/IQ4_XS, 256x8192 + 2048x8192 at rows=64 — the latter under a widened
+`chunked_prefill_max_in` pin, admission itself being pinned by the recorder
+tests — ragged 65/63 at 256x8192) within the host bound; routing pinned by
+`linear_native_at_dispatches_mrow_chunks_only_when_gated`.

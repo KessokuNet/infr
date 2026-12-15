@@ -175,6 +175,90 @@ fn native_outs4_ok(
         && crate::gemm::native_streamed_outs4_build_spv(dtype).is_some()
 }
 
+/// Fewest weight elements (`in_f * out_f`) that take the chunked-prefill multi-row route: at
+/// 2048x32 (65,536 elements) the grouped dispatches are launch-overhead-bound and lose to the
+/// plain dispatch outright, however small `out_f` is. A documented constant, not
+/// `mmv_mrow.min_elems`: that floor (8M by default) gates the *int8* multi-row GEMV's
+/// quantize-and-dot tradeoff and would exclude the winning 1-2M-element shapes here
+/// (256x8192, 512x2048).
+const CHUNKED_PREFILL_MIN_ELEMS: usize = 1_048_576;
+
+/// Whether a streamed native GEMV of `rows > 8` may be dispatched as groups of at most 8 rows
+/// through the float multi-row GEMV (`mmv_mrow.chunked_prefill`, default off): the float arm's
+/// terms of `adapter::mrow_arm` that this layer can read — an mrow build for `dtype`
+/// ([`crate::gemm::native_mrow_kernel_name`]), `in_f` a multiple of 32, and the `vk.mrow`
+/// switch — plus `out_f` a multiple of 8, which the group bindings need: a group's byte offset
+/// is a multiple of 8 rows, so `out_f % 8 == 0` keeps every `vkb_off` binding 256-byte aligned
+/// (the Vulkan maximum), where `mrow_arm` binds whole buffers and needs no such term. The
+/// chunked-BDA exclusion is the caller's (`linear_native_at` checks `bda_gemv_needs_chunk`
+/// before routing here), since it needs the backend's caps. Terms `mrow_arm` carries that this
+/// layer cannot mirror: its row bands and output-width ceilings (the at-most-8-row group is
+/// the band's shape, and the ceilings that send a wide group to the tiled GEMM are
+/// adapter-tier choices this fallback entry never re-litigates — it is reached only where every
+/// tiled tier already declined), and its int8-arm gates (`i8_dot`, `min_m`/`min_elems`/
+/// `max_out_f`, the `prefill_int8` format set, the MTP-verify symmetry), which pick the int8
+/// arm in the adapter before a Linear can reach this entry at all. `mmv_mrow.chunked_prefill =
+/// false` (the default) admits nothing, so rows==1 and rows<=8 keep their dispatches
+/// byte-for-byte.
+///
+/// Shape terms (measured on RX 580 RADV Polaris10, the device class this route was built for):
+/// grouped dispatch wins on small-input shapes (256x8192, 512x2048) and on narrow-output
+/// shapes (8192x256) but loses at `in_f=2048` at every output width tried — the mrow kernel's
+/// per-thread 8-row inner loop turns ALU-bound there — so a shape admits only when
+/// `in_f <= mmv_mrow.chunked_prefill_max_in` (default 512) OR `out_f <=
+/// mmv_mrow.chunked_prefill_max_out` (default 256), and clears
+/// [`CHUNKED_PREFILL_MIN_ELEMS`]. 4096x2048 measured a win grouped but is refused by both
+/// terms; a term of its own is an open thread (see `docs/backlog.md`,
+/// B-GEMV-OUTS4-SMALL-IN).
+fn native_mrow_chunked_ok(
+    dtype: infr_core::DType,
+    rows: usize,
+    in_f: usize,
+    out_f: usize,
+    vk_mrow: bool,
+    t: &crate::tuning::Tuning,
+) -> bool {
+    t.mmv_mrow_chunked_prefill
+        && rows > 8
+        && in_f > 0
+        && in_f.is_multiple_of(32)
+        && out_f > 0
+        && out_f.is_multiple_of(8)
+        && vk_mrow
+        && crate::gemm::native_mrow_kernel_name(dtype).is_some()
+        && (in_f <= t.mmv_mrow_chunked_prefill_max_in
+            || out_f <= t.mmv_mrow_chunked_prefill_max_out)
+        && in_f
+            .checked_mul(out_f)
+            .is_some_and(|elems| elems >= CHUNKED_PREFILL_MIN_ELEMS)
+}
+
+/// The plain streamed native GEMV build (`native_gemv.comp -DSTREAMED`, or BF16's dedicated
+/// shader's variant) for `dtype`, with the precision operand it computes in: the build
+/// selection `linear_native_at`'s plain dispatch makes, factored out for the chunked-prefill
+/// route's one-row tail ([`Recorder::linear_native_plain_row_at`]), which dispatches the same
+/// build at a buffer offset.
+fn native_streamed_plain_build(
+    dtype: infr_core::DType,
+    caps: &infr_core::backend::Capabilities,
+    t: &crate::tuning::Tuning,
+) -> (&'static str, &'static [u32], Precision) {
+    if dtype == infr_core::DType::Bf16 {
+        let v = crate::gemm::bf16_gemv_variant(caps, t);
+        let (name, spv) = crate::gemm::native_bf16_build_spv(v, false);
+        let math = if v == crate::gemm::Bf16GemvVariant::Bf16Dot {
+            om::bf16_operand(infr_core::DType::Bf16)
+        } else {
+            om::F32_LINEAR
+        };
+        (name, spv, math)
+    } else {
+        let (name, spv) =
+            crate::gemm::native_streamed_build_spv(dtype, false).expect("native streamed GEMV spv");
+        (name, spv, om::F32_LINEAR)
+    }
+}
+
 /// NUM_ROWS for the reassociation-tolerant subgroup decode GEMV (`native_gemv_sg.comp`), or `None`
 /// to keep the bit-identical tree/RM path. The subgroup form (wave32 + subgroupAdd, NR output rows)
 /// keeps 32×NR weight-load requests in flight per wave — the extra MLP that the shallow low-out_f
@@ -2419,6 +2503,27 @@ impl<'a> Recorder<'a> {
             buffer: vb.buffer,
             offset: (elem_off as u64) * 4,
             range: vk::WHOLE_SIZE,
+        }
+    }
+
+    /// Whether `b` is a resident-BDA weight sub-tensor (`Backing::BdaSub`): its logical byte 0
+    /// lives at `sub_offset` in the shared block, so a `vkb_off` binding (which starts at
+    /// `elem_off` from the handle's byte 0) would name the wrong bytes. The chunked-prefill
+    /// route's tail groups bind at a row offset, so it declines such buffers and keeps the
+    /// plain whole-buffer dispatch (which binds through `vkb`'s sub-range).
+    fn is_bda_sub(b: &dyn Buffer) -> bool {
+        matches!(Self::vk_of(b).backing, Backing::BdaSub(_))
+    }
+
+    /// `b` bound whole (`vkb`) at element offset 0, or at `elem_off` (`vkb_off`) past it: how
+    /// the chunked-prefill groups bind their row slices, so a group starting at row 0 — and
+    /// every pre-existing whole-buffer caller routed through here — binds exactly as `vkb`
+    /// does, sub-tensor range checks included.
+    fn vkb_row(b: &dyn Buffer, elem_off: usize) -> vk::DescriptorBufferInfo {
+        if elem_off == 0 {
+            Self::vkb(b)
+        } else {
+            Self::vkb_off(b, elem_off)
         }
     }
 
@@ -5167,6 +5272,26 @@ impl<'a> Recorder<'a> {
         out_f: usize,
     ) {
         assert_native_k("linear_native_at", in_f);
+        // Chunked-prefill multi-row route (`mmv_mrow.chunked_prefill`, default off): a prefill
+        // chunk of more than 8 rows that every adapter tier declined (the multi-row bands end
+        // at 16 rows and the tiled GEMMs need a shape/build this one lacks, on this device)
+        // runs as groups of at most 8 rows through the float multi-row GEMV — each group reads
+        // the weight once instead of the plain dispatch's once per row — with a 1-row tail on
+        // the plain build (see `linear_native_mrow_chunked_at`). The chunked-BDA path keeps
+        // the plain build, as here for OUTS4 below, and the group bindings need ordinary
+        // (non-BdaSub) activation buffers. This is the ONLY entry that routes here, like
+        // OUTS4 below: every caller that lands on the plain streamed GEMV (the adapter's
+        // final else, the streamed breaching-weight route, the resident `linear_native`)
+        // takes the same gate. Checked before the shape label so each group labels itself
+        // (`mrow_streamed:m8:...`); off, the label and dispatch below are unchanged.
+        if native_mrow_chunked_ok(dtype, rows, in_f, out_f, self.vk().mrow, self.tuning())
+            && !bda_gemv_needs_chunk(dtype, in_f, out_f, w_base, self.chunk_caps())
+            && !Self::is_bda_sub(x)
+            && !Self::is_bda_sub(y)
+        {
+            self.linear_native_mrow_chunked_at(dtype, arena_addr, w_base, x, y, rows, in_f, out_f);
+            return;
+        }
         self.label_gemv("gemv_streamed", rows, in_f, out_f);
         // Multi-output route (`gemv_outs.*`, default off): small-input decode shapes take the
         // OUTS=4 build (4 outputs per workgroup, grid out_f/4). The chunked-BDA path keeps the
@@ -5179,20 +5304,7 @@ impl<'a> Recorder<'a> {
             self.linear_native_outs4_at(dtype, arena_addr, w_base, x, y, in_f, out_f);
             return;
         }
-        let (name, spv, math) = if dtype == infr_core::DType::Bf16 {
-            let v = crate::gemm::bf16_gemv_variant(self.be.caps(), self.tuning());
-            let (name, spv) = crate::gemm::native_bf16_build_spv(v, false);
-            let math = if v == crate::gemm::Bf16GemvVariant::Bf16Dot {
-                om::bf16_operand(infr_core::DType::Bf16)
-            } else {
-                om::F32_LINEAR
-            };
-            (name, spv, math)
-        } else {
-            let (name, spv) = crate::gemm::native_streamed_build_spv(dtype, false)
-                .expect("native streamed GEMV spv");
-            (name, spv, om::F32_LINEAR)
-        };
+        let (name, spv, math) = native_streamed_plain_build(dtype, self.be.caps(), self.tuning());
         let k = self.be.kernel(name, spv, 3, 24);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
@@ -5318,7 +5430,8 @@ impl<'a> Recorder<'a> {
     /// `crate::gemm::native_mrow_spv`). Same arena-by-address convention as
     /// [`Self::linear_native_at`] — binding 0 (the resident build's weight SSBO) takes a
     /// small FILLER (`x`) since the arena is never bound as a descriptor. The adapter's
-    /// `quant_linear` dispatches it for resident and streamed weights alike.
+    /// `quant_linear` dispatches it for resident and streamed weights alike. Whole buffers:
+    /// row offset 0 of [`Self::linear_native_mrow_at_off`].
     #[allow(clippy::too_many_arguments)]
     pub fn linear_native_mrow_at(
         &self,
@@ -5330,6 +5443,30 @@ impl<'a> Recorder<'a> {
         rows: usize,
         in_f: usize,
         out_f: usize,
+    ) {
+        self.linear_native_mrow_at_off(dtype, arena_addr, w_base, x, y, rows, in_f, out_f, 0);
+    }
+
+    /// [`Self::linear_native_mrow_at`] over the `row_off..row_off + rows` slice of `x`
+    /// (`[_, in_f]` rows starting at `row_off`) and `y` (`[_, out_f]` from `row_off`): the
+    /// group entry the chunked-prefill route (`mmv_mrow.chunked_prefill`, see
+    /// `linear_native_mrow_chunked_at`) dispatches its at-most-8-row groups through.
+    /// Binding 0 keeps the whole-`x` filler; bindings 1/2 take the row offset (`vkb_row`), so
+    /// `row_off == 0` binds exactly as [`Self::linear_native_mrow_at`] always has. Only an
+    /// ordinary activation buffer may be bound past row 0 (`vkb_off` starts at the handle's
+    /// byte 0, not a BdaSub sub-tensor's `sub_offset`); the chunked route declines those.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_native_mrow_at_off(
+        &self,
+        dtype: infr_core::DType,
+        arena_addr: u64,
+        w_base: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+        row_off: usize,
     ) {
         debug_assert!((2..=8).contains(&rows));
         assert_native_k("linear_native_mrow_at", in_f);
@@ -5361,7 +5498,102 @@ impl<'a> Recorder<'a> {
         self.math(math);
         self.dispatch_wide(
             k,
-            &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
+            &[
+                Self::vkb(x),
+                Self::vkb_row(x, row_off * in_f),
+                Self::vkb_row(y, row_off * out_f),
+            ],
+            1,
+            &push,
+            out_f as u32,
+        );
+    }
+
+    /// `linear_native_at`'s chunked-prefill route (`mmv_mrow.chunked_prefill`): `rows > 8`
+    /// rows as groups of at most 8 through [`Self::linear_native_mrow_at_off`] — full groups
+    /// of 8, a 2..=8 tail likewise, a 1-row tail through the plain build at its offset
+    /// ([`Self::linear_native_plain_row_at`]) — each group reading the weight once instead of
+    /// the plain dispatch's once per row. The caller (`linear_native_at`) has already gated
+    /// on [`native_mrow_chunked_ok`] and the chunked-BDA exclusion; the group's
+    /// subgroup+shared reduction reassociates each row's dot against the plain kernel's tree
+    /// reduce, so the output is not bit-identical to the plain dispatch. Work is tagged once
+    /// with the whole GEMV's flops (in the plain path's `work_next` position, so the tag is
+    /// consumed by the first group dispatch; the splitter's conserved estimate is the same
+    /// either way, only its placement differs).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_native_mrow_chunked_at(
+        &self,
+        dtype: infr_core::DType,
+        arena_addr: u64,
+        w_base: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        debug_assert!(rows > 8);
+        self.work_next(
+            crate::work::Family::Gemv,
+            crate::work::gemm_flops(rows, in_f, out_f),
+            crate::work::Split::WideGrid,
+        );
+        let mut start = 0;
+        while start < rows {
+            let remaining = rows - start;
+            if remaining == 1 {
+                self.linear_native_plain_row_at(
+                    dtype, arena_addr, w_base, x, y, in_f, out_f, start,
+                );
+                start += 1;
+            } else {
+                let group = remaining.min(8);
+                self.linear_native_mrow_at_off(
+                    dtype, arena_addr, w_base, x, y, group, in_f, out_f, start,
+                );
+                start += group;
+            }
+        }
+    }
+
+    /// One row of the plain streamed GEMV at `row_off`: the chunked-prefill route's 1-row
+    /// tail, dispatched on the plain build `linear_native_at` would take for the shape
+    /// ([`native_streamed_plain_build`]) with `x`/`y` bound at that row's offset. Same
+    /// arena-by-address convention and push layout as [`Self::linear_native_at`]; `rows`
+    /// rides as 1.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_native_plain_row_at(
+        &self,
+        dtype: infr_core::DType,
+        arena_addr: u64,
+        w_base: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+        row_off: usize,
+    ) {
+        assert_native_k("linear_native_plain_row_at", in_f);
+        self.label_gemv("gemv_streamed", 1, in_f, out_f);
+        let (name, spv, math) = native_streamed_plain_build(dtype, self.be.caps(), self.tuning());
+        let k = self.be.kernel(name, spv, 3, 24);
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&1u32.to_ne_bytes()); // rows: one tail row
+        push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        // Binding 0 = `x` (small filler, unread by the STREAMED shader); 1 = the tail row of
+        // `x`; 2 = the tail row of `y` — the plain dispatch's layout at its row offset.
+        self.math(math);
+        self.dispatch_wide(
+            k,
+            &[
+                Self::vkb(x),
+                Self::vkb_row(x, row_off * in_f),
+                Self::vkb_row(y, row_off * out_f),
+            ],
             1,
             &push,
             out_f as u32,
@@ -21586,6 +21818,254 @@ mod tests {
             let grids = with_bda_chunk_caps((64 * in_f + 1) as u64, u64::MAX, || {
                 record_counting_grids(&be_on, None, |r| {
                     r.linear_native_at(DType::Q8_0, addr, 0, x.as_ref(), y.as_ref(), 1, in_f, out_f)
+                })
+                .1
+            });
+            assert!(grids.len() >= 2, "forced cap must chunk: {grids:?}");
+            assert!(
+                grids.iter().all(|(name, _)| *name == "native_q8_0"),
+                "chunked-BDA path must keep the plain kernel: {grids:?}"
+            );
+        }
+    }
+
+    /// The chunked-prefill gate (`mmv_mrow.chunked_prefill`): on only when enabled, for more
+    /// than 8 rows, `in_f` a multiple of 32, `out_f` a multiple of 8 (the group-binding
+    /// alignment term), the `vk.mrow` switch on, a dtype with an mrow build, the shape terms
+    /// (`in_f <= chunked_prefill_max_in` OR `out_f <= chunked_prefill_max_out`) and the
+    /// element floor. The shipped default (off) admits nothing — every other case here flips
+    /// exactly one term.
+    #[test]
+    fn native_mrow_chunked_gate_admits_only_enabled_prefill_shapes() {
+        use infr_core::DType;
+        let base = crate::tuning::tests::fixture_tuning("unknown");
+        assert!(
+            !base.mmv_mrow_chunked_prefill,
+            "mmv_mrow.chunked_prefill defaults off"
+        );
+        assert_eq!(
+            (
+                base.mmv_mrow_chunked_prefill_max_in,
+                base.mmv_mrow_chunked_prefill_max_out
+            ),
+            (512, 256),
+            "the shape terms' defaults (the measured RX 580 winning boundary)"
+        );
+        let on = crate::tuning::Tuning {
+            mmv_mrow_chunked_prefill: true,
+            ..base.clone()
+        };
+        assert!(
+            native_mrow_chunked_ok(DType::Q8_0, 64, 256, 8192, true, &on),
+            "prefill chunk at the measured winning shape (in_f term)"
+        );
+        assert!(
+            native_mrow_chunked_ok(DType::Q8_0, 9, 256, 8192, true, &on),
+            "the first chunked row count"
+        );
+        assert!(
+            native_mrow_chunked_ok(DType::Q8_0, 64, 512, 2048, true, &on),
+            "in_f at max_in and elements exactly at the floor admit (in_f term)"
+        );
+        assert!(
+            native_mrow_chunked_ok(DType::Q8_0, 64, 8192, 256, true, &on),
+            "out_f at max_out admits however wide in_f is (out_f term)"
+        );
+        assert!(
+            native_mrow_chunked_ok(DType::Iq4Xs, 64, 512, 2048, true, &on),
+            "IQ4_XS has an mrow build"
+        );
+        assert!(
+            native_mrow_chunked_ok(DType::Bf16, 64, 4096, 256, true, &on),
+            "BF16 has an mrow build"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 2048, 8192, true, &on),
+            "in_f=2048 loses grouped at out_f=8192: both shape terms refuse it"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 4096, 2048, true, &on),
+            "4096x2048 measured a grouped win but no term admits it yet (open thread)"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 2048, 32, true, &on),
+            "2048x32 passes the out_f term but is below the element floor (launch-bound)"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 256, 256, true, &on),
+            "65,536 elements is below the floor however small the shape"
+        );
+        let wide_in = crate::tuning::Tuning {
+            mmv_mrow_chunked_prefill_max_in: 8192,
+            ..on.clone()
+        };
+        assert!(
+            native_mrow_chunked_ok(DType::Q8_0, 64, 2048, 8192, true, &wide_in),
+            "a raised max_in admits the shape the default refuses"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 256, 8192, true, &base),
+            "default off"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 8, 256, 8192, true, &on),
+            "rows <= 8 keeps its dispatch"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 1, 256, 8192, true, &on),
+            "decode keeps its dispatch"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 248, 8192, true, &on),
+            "in_f % 32 != 0"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 256, 8190, true, &on),
+            "out_f % 8 != 0: a group binding would misalign"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 256, 0, true, &on),
+            "empty output"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Q8_0, 64, 256, 8192, false, &on),
+            "vk.mrow off"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::Iq2S, 64, 256, 8192, true, &on),
+            "IQ2_S has no mrow build"
+        );
+        assert!(
+            !native_mrow_chunked_ok(DType::F16, 64, 256, 8192, true, &on),
+            "F16 has no native streamed build"
+        );
+    }
+
+    /// `linear_native_at` dispatches at-most-8-row mrow groups (grid `out_f` each, a 1-row
+    /// tail on the plain build at grid `out_f`) only when `mmv_mrow.chunked_prefill` admits
+    /// the shape; off, rows<=8, an mrow-less dtype, `vk.mrow` off, a shape both shape terms
+    /// refuse, and the chunked-BDA path all stay on the plain kernel/grid. Asserts the
+    /// DISPATCHED pipeline and grid (the
+    /// recorder capture), never an output difference.
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn linear_native_at_dispatches_mrow_chunks_only_when_gated() {
+        use infr_core::backend::BufferUsage;
+        use infr_core::DType;
+        // `gemv_outs.enabled` pinned off on every backend: a device row may default it on
+        // (discrete GCN under RADV does), and the rows==1 case below must read the plain
+        // dispatch this gate leaves alone, not OUTS4's.
+        let be_on = be_with(|v| {
+            v.tune.pin("mmv_mrow.chunked_prefill", "true");
+            v.tune.pin("gemv_outs.enabled", "false");
+        });
+        let be_off = be_with(|v| v.tune.pin("gemv_outs.enabled", "false"));
+        let be_no_mrow = be_with(|v| {
+            v.tune.pin("mmv_mrow.chunked_prefill", "true");
+            v.tune.pin("gemv_outs.enabled", "false");
+            v.mrow = false;
+        });
+        // One recorded `linear_native_at` of `rows x in_f x out_f` against a real arena weight
+        // (the recorded dispatch executes on finish, so the arena must hold real bytes).
+        let grids_for =
+            |be: &VulkanBackend, dtype: DType, rows: usize, in_f: usize, out_f: usize| {
+                let (blk_elems, blk_bytes) = infr_gguf::block_layout(dtype);
+                let w = synth_w_bytes(in_f * out_f / blk_elems * blk_bytes, in_f * 31 + out_f);
+                let (arena, addr) = be.alloc_arena_bda(w.len()).unwrap();
+                be.upload(arena.as_ref(), &w).unwrap();
+                let x = be.alloc(rows * in_f * 4, BufferUsage::Activations).unwrap();
+                let y = be
+                    .alloc(rows * out_f * 4, BufferUsage::Activations)
+                    .unwrap();
+                let (_, grids) = record_counting_grids(be, None, |r| {
+                    r.linear_native_at(dtype, addr, 0, x.as_ref(), y.as_ref(), rows, in_f, out_f)
+                });
+                grids
+            };
+        // The shape below admits on the out_f term (out_f=256 <= chunked_prefill_max_out,
+        // elements exactly at the 1M floor); 2048x8192 refuses on both shape terms.
+        let mrow = ("native_mrow_q8_0", [256, 1, 1]);
+        assert_eq!(
+            grids_for(&be_on, DType::Q8_0, 64, 4096, 256),
+            [mrow; 8],
+            "enabled + eligible: eight mrow groups of 8 rows at out_f workgroups each"
+        );
+        assert_eq!(
+            grids_for(&be_off, DType::Q8_0, 64, 4096, 256),
+            [("native_q8_0", [16384, 1, 1])],
+            "default off: one plain dispatch at rows*out_f workgroups"
+        );
+        assert_eq!(
+            grids_for(&be_on, DType::Q8_0, 65, 4096, 256),
+            [
+                mrow,
+                mrow,
+                mrow,
+                mrow,
+                mrow,
+                mrow,
+                mrow,
+                mrow,
+                ("native_q8_0", [256, 1, 1])
+            ],
+            "a 1-row tail takes the plain build"
+        );
+        assert_eq!(
+            grids_for(&be_on, DType::Q8_0, 63, 4096, 256),
+            [mrow; 8],
+            "a 7-row tail takes an mrow group (7 full groups of 8 plus one of 7)"
+        );
+        assert_eq!(
+            grids_for(&be_on, DType::Q8_0, 8, 4096, 256),
+            [("native_q8_0", [2048, 1, 1])],
+            "rows == 8 keeps the plain dispatch at this entry"
+        );
+        assert_eq!(
+            grids_for(&be_on, DType::Q8_0, 1, 4096, 256),
+            [("native_q8_0", [256, 1, 1])],
+            "rows == 1 (decode) is unchanged"
+        );
+        assert_eq!(
+            grids_for(&be_on, DType::Iq2S, 64, 4096, 256),
+            [("native_iq2s", [16384, 1, 1])],
+            "a dtype without an mrow build keeps the plain dispatch even when enabled"
+        );
+        assert_eq!(
+            grids_for(&be_no_mrow, DType::Q8_0, 64, 4096, 256),
+            [("native_q8_0", [16384, 1, 1])],
+            "vk.mrow off keeps the plain dispatch even when enabled"
+        );
+        assert_eq!(
+            grids_for(&be_on, DType::Q8_0, 64, 2048, 8192),
+            [("native_q8_0", [65535, 9, 1])],
+            "2048x8192 refuses on both shape terms: one plain dispatch (wide-split grid)"
+        );
+        // Chunked-BDA keeps the plain build: force the element cap below one 64-row chunk so
+        // the dispatch decomposes, and every recorded grid must name the plain kernel.
+        {
+            let (in_f, out_f) = (4096usize, 256usize);
+            let (blk_elems, blk_bytes) = infr_gguf::block_layout(DType::Q8_0);
+            let w = synth_w_bytes(in_f * out_f / blk_elems * blk_bytes, 7);
+            let (arena, addr) = be_on.alloc_arena_bda(w.len()).unwrap();
+            be_on.upload(arena.as_ref(), &w).unwrap();
+            let x = be_on
+                .alloc(64 * in_f * 4, BufferUsage::Activations)
+                .unwrap();
+            let y = be_on
+                .alloc(64 * out_f * 4, BufferUsage::Activations)
+                .unwrap();
+            let grids = with_bda_chunk_caps((64 * in_f + 1) as u64, u64::MAX, || {
+                record_counting_grids(&be_on, None, |r| {
+                    r.linear_native_at(
+                        DType::Q8_0,
+                        addr,
+                        0,
+                        x.as_ref(),
+                        y.as_ref(),
+                        64,
+                        in_f,
+                        out_f,
+                    )
                 })
                 .1
             });

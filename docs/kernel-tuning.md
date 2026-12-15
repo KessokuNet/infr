@@ -387,6 +387,23 @@ proving bit-identical wins across AMD RDNA2 iGPUs under AMD Windows and RADV,
 integrated Intel Xe1 under Mesa ANV, and NVIDIA MX550, while flat on discrete RX
 7900 XTX; [`perf/vulkan-q4k-packed-meta.md`](perf/vulkan-q4k-packed-meta.md)).
 
+`mmv_mrow.chunked_prefill` (default `false`; no built-in row sets it) lets a streamed
+native GEMV of more than 8 rows — a prefill chunk the multi-row bands above and the
+tiled tiers declined — dispatch as groups of at most 8 rows through the float
+multi-row GEMV (`native_gemv_mrow`), each group reading the weight once instead of
+the plain dispatch's once per row; a 1-row tail keeps the plain build. It is gated
+to a dtype with an mrow build, `in_f % 32 == 0`, `out_f % 8 == 0` (the group-binding
+alignment term), the `kernels.vulkan.mrow` switch on, never the chunked-BDA
+path, and the shape terms `in_f <= mmv_mrow.chunked_prefill_max_in` (default
+`512`) or `out_f <= mmv_mrow.chunked_prefill_max_out` (default `256`) with
+`in_f * out_f >= 1048576`; rows==1 and rows<=8 keep their dispatches unchanged. The groups' subgroup
+reduction reassociates each row's dot, so the output is not bit-identical to the
+plain dispatch (parity-tested within the usual host bound; see the changelog).
+Measured on the RX 580 (RADV Polaris10, the shape terms' defaults coming from
+there) the blanket gate was flat at pp512 — its large-shape losses cancelled
+its small-shape wins — while the shaped gate is faster at pp512 and pp2048 on
+Qwen4-35B-A3B IQ2_S (see `CHANGELOG.md`); opt-in until a device row is verified.
+
 `attn_nc_fa.pv_unroll8` picks the P·V loop of the non-coopmat flash prefill
 attention (`attn_nc_fa_hd128`, `_hd256`, `_hd512`, the path a device without a
 usable f16 cooperative matrix takes). On, it unrolls `PV_UNROLL` keys at a time

@@ -474,7 +474,12 @@ names every parameter and `infr tune show` prints the values in force on your
 device. The multi-output streamed GEMV is `gemv_outs.enabled` (default `false`)
 with its `gemv_outs.max_in` input-width threshold (default `256`), settable as
 `INFR_TUNE=gemv_outs.enabled=true` or
-`--set kernels.vulkan.tune.gemv_outs.enabled=true`.
+`--set kernels.vulkan.tune.gemv_outs.enabled=true`. Chunking a streamed GEMV of more
+than 8 rows into at-most-8-row float multi-row groups is `mmv_mrow.chunked_prefill`
+(default `false`, no built-in row sets it; shape terms
+`mmv_mrow.chunked_prefill_max_in` default `512` and
+`mmv_mrow.chunked_prefill_max_out` default `256`), settable as
+`INFR_TUNE=mmv_mrow.chunked_prefill=true`.
 
 **`[spec]`** — MTP / speculative decode: `mtp`, `k`, `decode_chain`, `draft` (a
 draft-model path), the GPU-side sampling steps (`gpu_argmax`, `gpu_sample`,

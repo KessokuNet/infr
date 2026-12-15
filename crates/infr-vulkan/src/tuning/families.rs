@@ -923,6 +923,54 @@ pub(crate) static PARAMS: &[Param] = &[
         get: |t, _| Value::Bool(t.mmv_q4k_packed_meta),
         set: |t, _, v| t.mmv_q4k_packed_meta = v.flag(),
     },
+    Param {
+        family: "mmv_mrow",
+        name: "chunked_prefill",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "a streamed native GEMV of more than 8 rows (a prefill chunk the multi-row bands \
+              and tiled tiers declined) runs as groups of at most 8 rows through the float \
+              multi-row GEMV, each group reading the weight once, instead of one plain \
+              dispatch that re-streams it per row (the groups' subgroup reduction reassociates \
+              the dot, so the output is not bit-identical to the plain dispatch)",
+        rule: "false (opt-in until a device row is measured; no built-in row sets it)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.mmv_mrow_chunked_prefill),
+        set: |t, _, v| t.mmv_mrow_chunked_prefill = v.flag(),
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "chunked_prefill_max_in",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "widest input width in_f that admits a >8-row streamed GEMV to the chunked-prefill \
+              multi-row route (mmv_mrow.chunked_prefill) on the input term alone: a shape \
+              admits when in_f <= this or out_f <= mmv_mrow.chunked_prefill_max_out (and its \
+              element floor clears)",
+        rule: "512 (measured on RX 580 RADV Polaris10: in_f=512 shapes win grouped, in_f=2048 \
+               shapes lose at every out_f tried; no built-in row sets it)",
+        default: |_, _| Value::Uint(512),
+        get: |t, _| Value::Uint(t.mmv_mrow_chunked_prefill_max_in as u64),
+        set: |t, _, v| t.mmv_mrow_chunked_prefill_max_in = v.usize(),
+    },
+    Param {
+        family: "mmv_mrow",
+        name: "chunked_prefill_max_out",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "narrowest output width out_f that admits a >8-row streamed GEMV to the \
+              chunked-prefill multi-row route (mmv_mrow.chunked_prefill) on the output term \
+              alone: a shape admits when out_f <= this or in_f <= \
+              mmv_mrow.chunked_prefill_max_in (and its element floor clears)",
+        rule: "256 (measured on RX 580 RADV Polaris10: out_f=256 won grouped at in_f=8192, \
+               out_f=512 lost at in_f=2048; no built-in row sets it)",
+        default: |_, _| Value::Uint(256),
+        get: |t, _| Value::Uint(t.mmv_mrow_chunked_prefill_max_out as u64),
+        set: |t, _, v| t.mmv_mrow_chunked_prefill_max_out = v.usize(),
+    },
     // ── attention ────────────────────────────────────────────────────────────
     Param {
         family: "attn_flash",

@@ -412,6 +412,14 @@ act_recycle_mb = 64
 # multi-row GEMV. Unqualified ("mmv_mrow.prefill_int8") sets every format.
 # Default: true for all 14 formats.
 # "mmv_mrow.prefill_int8@q4_k" = true
+# Chunk a streamed native GEMV of more than 8 rows (a prefill chunk the multi-row
+# bands and tiled tiers declined) into at-most-8-row float multi-row groups, each
+# reading the weight once, instead of one plain per-row dispatch. Default: false.
+# "mmv_mrow.chunked_prefill" = false
+# Its shape terms: a shape admits when in_f <= chunked_prefill_max_in (default 512)
+# or out_f <= chunked_prefill_max_out (default 256), and in_f*out_f >= 1048576.
+# "mmv_mrow.chunked_prefill_max_in" = 512
+# "mmv_mrow.chunked_prefill_max_out" = 256
 # Non-coopmat dp4a K-quant prefill GEMM row floor (`m > dp4a_kq_min_rows`, 1..=4096).
 # "gemm.dp4a_kq_min_rows" = 64
 # fp32 K-quant prefill GEMM (gemm.kq_fma) grid fill, in workgroups per compute
