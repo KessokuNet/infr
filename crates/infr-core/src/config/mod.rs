@@ -240,6 +240,17 @@ cfg_struct! {
         /// swept once per segment. `None` = automatic: on DeepSeek V4, as many rows as one GiB of
         /// carried activations holds; every other family carries the whole prompt.
         layer_major_rows: Option<usize> = None,
+        /// `INFR_NO_MOE_CHUNK_PREFILL` (presence): let a PAGED MoE model (placement put its experts in the
+        /// pager) prefill in chunk graphs even when its expert dtypes have no batched-mmq
+        /// build (`moe_batched_ok` false solely on dtype coverage), capped at
+        /// `MOE_SMALL_M_CHUNK_CAP` rows so the chunk still takes `execute_paged_moe`'s paged
+        /// arms (small-m, or batched for a layer whose banks the batched arm covers).
+        /// Resident models, DeepSeek V4, and models whose banks
+        /// do have an mmq build are untouched; single-row decode never enters the gate.
+        /// Default ON (measured: plan 33 Stage C — pp512 more than doubled on the RX 580
+        /// shape this exists for, tg unchanged-or-better); `false` /
+        /// `INFR_NO_MOE_CHUNK_PREFILL` keeps the per-token prefill loop.
+        moe_chunk_prefill: bool = true,
         /// Early-submit cadence for PAGED Vulkan forwards, in dispatches (`0` = off). Config
         /// only, no `INFR_*` key.
         ///

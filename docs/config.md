@@ -319,7 +319,14 @@ one file for the whole run, in the format `infr_core::pager::trace` documents. A
 trace replays to exactly the counts `stats` prints; `infr-core`'s `pager_bench`
 test replays it, times it and compares today's eviction policy with Belady's (a
 lower bound for that request sequence when the trace has no probes). Unset,
-tracing costs nothing measurable.
+tracing costs nothing measurable. `moe_chunk_prefill`
+(`INFR_NO_MOE_CHUNK_PREFILL` presence turns it off; on by default) lets a paged MoE model whose expert dtypes have no batched-mmq
+build prefill in chunk graphs capped at 64 rows (into `execute_paged_moe`'s paged arms)
+instead of the per-token loop; resident models and mmq-covered models are
+unaffected, and decode is single-row either way. Set it false (or set
+`INFR_NO_MOE_CHUNK_PREFILL`) for the per-token loop. Measured on the RX 580 shape
+it exists for in plan 33 Stage C: pp512 more than doubled, tg128 at depth 2048
+did not regress.
 
 **`[kernels]`** — two backend-independent graph-shape gates (`qkv_fuse`,
 `gated_rmsnorm`) plus one sub-section per backend. Everything under them is a

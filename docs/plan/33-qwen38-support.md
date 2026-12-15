@@ -218,6 +218,55 @@ in its own shard, the per-layer `ple_*` and `indexer.*` tensors) as resident wei
 all-tensors footprint did, refusing the load on any card under ~26 GB. Metal kernels
 for the two ops are the remaining GPU slice before Metal loads.
 
+**Perf note (2026-12-14, kikuri, RX 580/Polaris RADV, Vulkan0): paged chunk-graph prefill for mmq-uncovered expert dtypes.**
+The ISTA `Qwen4-35B-A3B-GSQ-RCO-IQ2_S` file's expert banks mix IQ1_M/IQ1_S/IQ2_XXS/IQ2_XS
+(plus some IQ2_S/IQ3_S/Q4_K layers), so `moe_batched_ok` is false and prefill ran
+token-by-token even though placement pages all 40 expert layers (13 GB file, 8 GB card).
+`paging.moe_chunk_prefill` (`INFR_NO_MOE_CHUNK_PREFILL` presence turns it off; on by default since this measurement)
+admits exactly that shape — paged, MoE, `moe_batched_ok` false on dtype coverage only —
+into chunk graphs capped at `MOE_SMALL_M_CHUNK_CAP` (64) rows, reaching
+`execute_paged_moe`'s small-m id-GEMV arm with the union-staged residency policy. Resident
+models, mmq-covered paged models (Scout keeps uncapped chunks and its batched arm), DeepSeek
+V4, and single-row decode are untouched. This reverses, on this silicon/shape, the older
+runner note that chunk-graph paged id-GEMV measured slower than per-token (14.7 vs 27.6 t/s
+pp512 at uncapped chunk heights, pre-union-staging, Scout/RDNA3): capped at 64 rows and
+union-staged, it wins decisively here. `infr bench` arms alternated off/on/off/on
+(off arm: knob disabled — the measured build spelled its twin `INFR_MOE_CHUNK_PREFILL=0`;
+the shipped presence-inverted `INFR_NO_MOE_CHUNK_PREFILL` drives the same field), `-r 2` per invocation, `--ctx 8192`, ubatch 64 pinned,
+kv q8_0, experts paged 40/40, pager budget 2.68–2.78 GB in every cell. The box was shared
+with another session's cargo builds throughout (1-minute load 6–42 across cells, recorded
+per cell in the run logs); alternation is the drift control, and the on-arm spreads
+(1.2–2.5% pp512) stayed tight even through load spikes.
+
+| cell                                       | off: per-token `infr` t/s (2 invocations) | on: chunked `infr` t/s (2 invocations) | mean off → on       |
+| ------------------------------------------ | ----------------------------------------- | -------------------------------------- | ------------------- |
+| pp512 (`-p 512 -n 0 -r 2`)                 | 9.7, 12.2                                 | 21.9, 23.9                             | 11.0 → 22.9 (×2.09) |
+| tg128 @ d2048 (`-p 0 -n 128 -d 2048 -r 2`) | 10.3, 9.8                                 | 12.2, 11.3                             | 10.1 → 11.8 (×1.17) |
+
+Context, not re-measured here: the same file's per-token baselines on a quiet box were
+pp512/tg128 13.3 t/s, and CPU llama.cpp pp512 is 62.4 t/s on record. No deep (16k/32k)
+cells were run for this A/B; the cells above are the landing gate. Correctness before any
+timing claim: `gpu_synthetic_deepseek2_q8_experts_paged_matches_cpu` and
+`qwen4exp_synthetic_vulkan_logits_match_cpu` pass on Vulkan0; real-file determinism
+(`infr run <ISTA file> "Hi" --max-new 4 --temp 0 --seed 1`, release) is byte-identical
+per-token vs chunked vs chunked with `INFR_LAYER_MAJOR=1` forced — all four tokens
+`<think>The user just said`, and the chunked arms' embedded prefill line drops 23 tokens
+from 7178 ms to 2060 ms. Layer-major interplay: auto layer-major keys off `dense_paged`,
+which a paged-MoE placement does not set, so the default order here stays chunk-major;
+forced layer-major over the same chunk graphs (one 64-row chunk for that prompt) produces
+identical output, and no per-token forcing for recurrent layers was observed (the
+DeltaNet layers ride the chunk graph as they do for qwen35). Pager stats
+(`INFR_PAGER_STATS=1`, `-r 1` cells, device pools summed): pp512 touches collapse
+1,428,272/1,431,503 hits (off) to 119,050/115,784 (on) with misses 72,208/68,977 →
+76,961/80,227 and evictions 51,192/47,603 → 55,253/58,997, while host-tier block reads are
+unchanged (32,532 vs 32,460) — the win is one readback per layer per chunk and union
+staging, not less I/O; tg@d2048 shows the same shape (hits 12.0M → 1.4M summed over printed
+pool lines, host reads 69,885 vs 69,828). Peak VRAM sampled at 0.2 s
+(`mem_info_vram_used`): pp512 7.42–7.50 GB off vs 7.61–7.77 GB on; tg 7.49–7.67 vs
+7.69–7.70 GB. Kernel faults (`journalctl -k` per-run windows): 0 new in every cell.
+Landing: default ON for the paged-small-m shape, knob kept as the revert
+(`INFR_NO_MOE_CHUNK_PREFILL`).
+
 ### Shape
 
 48 layers, hidden 2560, 24 heads / 2 KV, head_dim 256, vocab 248320, ctx 262144.

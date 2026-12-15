@@ -1806,6 +1806,7 @@ fn migrated_keys_are_exactly_the_landed_slices() {
         "INFR_DRAM_BYPASS",
         "INFR_GPU_WAIT_TIMEOUT_MS",
         "INFR_LAYER_MAJOR",
+        "INFR_NO_MOE_CHUNK_PREFILL",
         "INFR_PULL_JOBS",
         "INFR_ROPE_SCALING",
         "INFR_ROPE_SCALE",

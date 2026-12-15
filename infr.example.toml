@@ -163,6 +163,12 @@ overflow = false
 # Print per-pool hit/miss/eviction counts at exit.
 stats = false
 
+# Let a PAGED MoE model whose expert dtypes have no batched-mmq build prefill in
+# chunk graphs (capped at 64 rows, the paged small-m id-GEMV arm) instead of the
+# per-token loop. Resident and mmq-covered models are unaffected.
+# Default: true (measured win on Polaris; see plan 33 Stage C). INFR_NO_MOE_CHUNK_PREFILL (presence) forces the loop.
+moe_chunk_prefill = true
+
 # ── kernels ──────────────────────────────────────────────────────────────────
 #
 # Backend-independent graph-shape gates. Everything under [kernels.*] is a

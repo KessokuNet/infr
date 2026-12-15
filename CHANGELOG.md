@@ -81,8 +81,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   bare elementwise activation qwen4exp's hyper-connection mixer composes from. Code matching
   `Op` exhaustively needs the two new arms (the CPU and Vulkan backends implement both;
   Metal refuses them by name).
+- **`infr_core::config::PagingCfg` gains `pub moe_chunk_prefill: bool`** (default `true`).
+  Code building `PagingCfg` field by field needs the new field.
 
 ### Added
+
+- **Paged MoE models without a batched-mmq expert build now prefill in chunk graphs
+  (`paging.moe_chunk_prefill`, `INFR_NO_MOE_CHUNK_PREFILL`, default on).** Placement-paged
+  models whose `moe_batched_ok` fails solely on expert-dtype coverage (e.g. the ISTA
+  Qwen4-35B-A3B file's IQ1_M/IQ2_XS banks on Polaris) take chunked prefill capped at
+  `MOE_SMALL_M_CHUNK_CAP` (64) rows into `execute_paged_moe`'s paged arms instead
+  of the per-token loop; resident models, mmq-covered paged models, DeepSeek V4 and
+  single-row decode are unchanged. Measured on RX 580 (RADV, Vulkan0) with alternating
+  arms, `-r 2` per invocation (plan 33 Stage C has the full table, pager stats, VRAM and
+  load conditions): pp512 22.9 vs 11.0 t/s chunked vs per-token, tg128 at depth 2048
+  11.8 vs 10.1 t/s — no decode regression. `INFR_NO_MOE_CHUNK_PREFILL` (presence) restores the
+  per-token loop.
 
 - **Qwen4Exp runs on the Vulkan backend (plan 33 Stage C, S2b).**
   `Op::GroupedRmsNorm` gets its Vulkan kernel as `rmsnorm.comp`'s `-DGROUPED` build

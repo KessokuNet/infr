@@ -453,6 +453,27 @@ fn mla_q_rope_gain_rows(c: &Config, gain: f32) -> Vec<Vec<f32>> {
     rows
 }
 
+/// Whether a paged MoE model whose expert dtypes lack a batched-mmq build (`moe_batched_ok`
+/// false) may still prefill in chunk graphs, through `execute_paged_moe`'s paged arms
+/// (small-m, or the batched arm for a layer whose banks it covers) — the
+/// `paging.moe_chunk_prefill` knob's gate. Every conjunct scopes it to exactly that shape:
+/// the knob on, placement paging the experts (`Backend::moe_paged` — a pager session
+/// installed), an MoE model, `moe_batched_ok` false (so an mmq-covered paged model keeps its
+/// uncapped chunks and its batched arm), and not DeepSeek V4 (its prefill takes
+/// `dsv4_emit::batched_prefill_ok` and its own chunk sizing). Resident models never enter:
+/// their chunk eligibility stays the dtype scan's alone. Evaluated per generate, not cached
+/// in `SessionStable`, because paged-ness is placement state, not a pure derivation of the
+/// file — a promotion that empties the paged set returns the model to per-token prefill.
+fn paged_small_m_chunk_prefill_ok(
+    knob: bool,
+    moe_paged: bool,
+    is_moe: bool,
+    moe_batched_ok: bool,
+    deepseek4: bool,
+) -> bool {
+    knob && moe_paged && is_moe && !moe_batched_ok && !deepseek4
+}
+
 /// Handles into one freshly-built decode graph that the driver re-binds each step.
 pub(super) struct DecodeHandles {
     hidden: TensorId,
@@ -6832,10 +6853,31 @@ pub(crate) fn generate_dense_backend_bound(
     // `moe_batched_ok` (this `MOE_MMQ_DTYPES` eligibility scan) is a session-stable derivation —
     // computed once in `session_stable` and read here off `stable`.
     // DeepSeek V4 takes its own gate (`dsv4_emit::batched_prefill_ok`).
+    //
+    // One scoped exception, behind `paging.moe_chunk_prefill`
+    // (`INFR_NO_MOE_CHUNK_PREFILL` presence turns it off; default on): a model placement PAGED (the pager session installed) whose
+    // `moe_batched_ok` is false solely on mmq dtype coverage may still take chunk graphs,
+    // capped at `MOE_SMALL_M_CHUNK_CAP` rows below, so its paged `Op::MoeFfn`s reach
+    // `execute_paged_moe` with rows>1 and take that function's paged arms (small-m for the
+    // uncovered banks, batched where a layer's banks are covered) — the
+    // Scout note above measured that arm at uncapped chunk heights, pre-union-staging, on
+    // different silicon). Resident models and mmq-covered paged models never enter this
+    // arm. Measured on the shape it exists for — ISTA Qwen4-35B-A3B (IQ1_M/IQ2_XS expert
+    // banks), RX 580 (Polaris, RADV), 2026-12-14, alternating arms (plan 33 Stage C):
+    // pp512 22.9 vs 11.0 t/s chunked vs per-token (means of two `-r 2` invocations per
+    // arm), tg128 at depth 2048 11.8 vs 10.1 t/s — the capped, union-staged shape reverses
+    // the Scout result here. `INFR_NO_MOE_CHUNK_PREFILL` restores the per-token loop.
+    let paged_small_m_chunk = paged_small_m_chunk_prefill_ok(
+        ec.paging.moe_chunk_prefill,
+        be.moe_paged(),
+        c.moe.is_some(),
+        moe_batched_ok,
+        c.deepseek4,
+    );
     let batched_prefill_ok = if c.deepseek4 {
         super::dsv4_emit::batched_prefill_ok(be.name())
     } else {
-        c.moe.is_none() || moe_batched_ok
+        c.moe.is_none() || moe_batched_ok || paged_small_m_chunk
     };
     let decode_start = if prompt.len() - start > 2 && batched_prefill_ok {
         be.op_phase(infr_core::precision::Phase::Prefill);
@@ -6860,6 +6902,15 @@ pub(crate) fn generate_dense_backend_bound(
             crate::seam::ubatch_rows(ec).min(crate::seam::ubatch_rows_parallel(ec))
         } else {
             crate::seam::ubatch_rows(ec)
+        };
+        // The paged chunk arm above runs only inside the row range it was measured at
+        // (`MOE_SMALL_M_CHUNK_CAP`); `ubatch_rows` already pins that cap for the no-dp4a /
+        // failing-width shapes, and this clamp keeps the promise on a backend where neither
+        // pin fires. An mmq-covered model (the Scout shape) keeps its full chunk height.
+        let ubatch = if paged_small_m_chunk {
+            ubatch.min(infr_core::tensor::MOE_SMALL_M_CHUNK_CAP)
+        } else {
+            ubatch
         };
         // A sliding-window layer's ring holds `window + ring_ubatch` rows (`kv_rows_at`), so a
         // chunk taller than the height the session was sized with would overwrite rows its own
@@ -7457,8 +7508,9 @@ pub(crate) fn generate_dense_backend_bound(
     let mut last_written: Option<usize> = decode_start.checked_sub(1);
     while pos < end {
         // `max_new == 0` (prefill-only: bench pp, session cache warming) must still FEED the
-        // prompt: models without a batched-prefill path (MoE with non-Q4_K expert banks, E2B
-        // short suffixes) do their entire prefill in this loop — breaking before the prompt is
+        // prompt: models without a batched-prefill path (resident MoE with non-Q4_K expert
+        // banks, E2B short suffixes; paged MoE failing the mmq scan prefills in capped chunks
+        // instead) do their entire prefill in this loop — breaking before the prompt is
         // consumed skips their KV fill and reports a zero prompt time (bench pp printed 512e9
         // t/s for qwen35moe UD quants). Only break once every prompt position but the frontier
         // has been processed (the frontier token stays un-fed at max_new == 0, matching the
@@ -8706,6 +8758,24 @@ mod tests {
                 "{name:?} must be refused"
             );
         }
+    }
+
+    /// The paged small-m chunk gate admits exactly its shape and nothing adjacent: the knob
+    /// on, experts paged by placement, an MoE model failing only the mmq-dtype scan — and
+    /// refuses a resident model (its eligibility stays the scan's alone), an mmq-covered
+    /// paged model (it keeps its uncapped chunks and batched arm), a dense model, and
+    /// DeepSeek V4 (its own emit gate).
+    #[test]
+    fn paged_small_m_chunk_gate_admits_only_the_paged_dtype_gap_shape() {
+        let ok = |knob: bool, paged: bool, moe: bool, batched: bool, v4: bool| {
+            super::paged_small_m_chunk_prefill_ok(knob, paged, moe, batched, v4)
+        };
+        assert!(ok(true, true, true, false, false));
+        assert!(!ok(false, true, true, false, false), "knob off");
+        assert!(!ok(true, false, true, false, false), "resident");
+        assert!(!ok(true, true, false, false, false), "dense");
+        assert!(!ok(true, true, true, true, false), "mmq-covered");
+        assert!(!ok(true, true, true, false, true), "deepseek4");
     }
 
     /// A `prism.hadamard` file gives the logits of the model it was folded from, on both the

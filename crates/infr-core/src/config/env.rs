@@ -246,6 +246,7 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     // Tri-state: "0" ⇒ force chunk-major, any other value ⇒ force layer-major, unset ⇒ decide
     // from the placement (see `PagingCfg::layer_major`).
     p.paging.layer_major = get("INFR_LAYER_MAJOR").map(|s| Some(s != "0"));
+    p.paging.moe_chunk_prefill = presence_inv(get, "INFR_NO_MOE_CHUNK_PREFILL");
 
     // ── kernels.vulkan ───────────────────────────────────────────────────────
     let v = &mut p.kernels.vulkan;
