@@ -3243,6 +3243,8 @@ fn slice1_kernel_shape_defaults_and_overrides() {
         assert_eq!(t.moe_mmq_bm32_max_avg_rows, 24, "{id}");
         assert_eq!(t.moe_mmq_wide_bn_max_k, 1024, "{id}");
         assert!(t.moe_mmq_wide_bn_small_tile, "{id}");
+        // Row `radv-gcn-moe-mmq-emulated` enables it on discrete GCN under RADV only.
+        assert_eq!(t.moe_mmq_emulated_prefill, id == "rx580-gcn-radv", "{id}");
         assert_eq!(t.split_k_min_k, 1024, "{id}");
         assert_eq!(t.split_k_max_splits, 8, "{id}");
     }
@@ -3255,7 +3257,7 @@ fn slice1_kernel_shape_defaults_and_overrides() {
              gemm_warp.wide_tile=true,gemm_warp.direct_a=true,gemm.dp4a_kq_min_rows=32,\
              mmv_mrow.narrow_max_m=6,mmv_mrow.max_m=8,moe_mmq.bm32_max_avg_rows=16,\
              moe_mmq.wide_bn_max_k=2048,moe_mmq.wide_bn_small_tile=false,\
-             split_k.min_k=2048,split_k.max_splits=16",
+             moe_mmq.emulated_prefill=true,split_k.min_k=2048,split_k.max_splits=16",
         )],
     );
     assert_eq!(t.gemm_warp_bm32_max_m, 32);
@@ -3269,6 +3271,7 @@ fn slice1_kernel_shape_defaults_and_overrides() {
     assert_eq!(t.moe_mmq_bm32_max_avg_rows, 16);
     assert_eq!(t.moe_mmq_wide_bn_max_k, 2048);
     assert!(!t.moe_mmq_wide_bn_small_tile);
+    assert!(t.moe_mmq_emulated_prefill);
     assert_eq!(t.split_k_min_k, 2048);
     assert_eq!(t.split_k_max_splits, 16);
 }

@@ -1662,6 +1662,24 @@ pub(crate) static PARAMS: &[Param] = &[
         get: |t, _| Value::Bool(t.moe_mmq_wide_bn_small_tile),
         set: |t, _, v| t.moe_mmq_wide_bn_small_tile = v.flag(),
     },
+    Param {
+        family: "moe_mmq",
+        name: "emulated_prefill",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "run the batched MoE expert MMQ GEMMs at large prefill rows (past moe.small_m) on a \
+              device without hardware-accelerated packed int8 dot, via the driver's emulated \
+              dp4a: waives caps.i8_dot for the resident and paged batched expert arms only \
+              (decode, the small-row path, and dense Linears are unchanged, and caps.i8_dot \
+              stays hardware-only). The integer-dot device feature is enabled for the kernels; \
+              output quantizes activations to int8, so it is not bit-identical to the float \
+              paged path",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.moe_mmq_emulated_prefill),
+        set: |t, _, v| t.moe_mmq_emulated_prefill = v.flag(),
+    },
     // ── queue ────────────────────────────────────────────────────────────────
     Param {
         family: "queue",

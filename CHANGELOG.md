@@ -89,6 +89,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Emulated-dp4a batched expert MMQ at large prefill rows
+  (`moe_mmq.emulated_prefill`, default off; enabled on discrete GCN under
+  RADV by tuning row `radv-gcn-moe-mmq-emulated`).** On a device whose
+  driver exposes the packed int8 dot only in software (`caps.i8_dot` false, e.g.
+  RADV Polaris), the resident and paged batched MoE expert GEMM arms now run past
+  `moe.small_m` when the parameter is on, via the driver's emulated dp4a: the
+  hardware-dot term of both batched gates and of `moe_prefill_runs_int8` is waived
+  (decode rows and the small-row path never reach those gates), and the
+  `shaderIntegerDotProduct` device feature is enabled so the kernels' DotProduct
+  SPIR-V is spec-legal (it was previously enabled only with hardware dot).
+  `caps.i8_dot` stays hardware-only, dense Linears are untouched (the dense nc-tier
+  MMQ arm keeps its hardware gate), and no table row sets the parameter. Output
+  quantizes activations to int8, so it is not bit-identical to the float paged path;
+  the batched-MMQ parity suites (`grid_mmq_parity`, `pager_mmq_parity`,
+  `moe_mmq_fp4_parity`, `moe_mmq_q2_0_parity`) pass on the RX 580 with the parameter
+  on, `gpu_seam_tolerance_qwen3` passes with no metric movement (dense model: the
+  parameter is inert there), and a recorder-capture routing test pins the dispatch
+  (batched MMQ past the threshold with the parameter on, paged/resident id-GEMVs
+  with it off, decode unchanged). Measured on the RX 580 (RADV POLARIS10, Vulkan0,
+  Qwen4-35B-A3B IQ2_S, `--ctx 8192`, alternating arms, 1-min load 0.21-0.60, 0 VM
+  faults): pp512 35.4/35.4 t/s off against 44.7/44.6 t/s on (+26%), pp2048 35.2 t/s
+  off against 45.6 t/s on (+30%), tg128@d2048 15.0 t/s on both arms — a win on
+  emulated dot, though still well behind llama.cpp Vulkan's float GEMM on the same
+  file (pp512 108.5, pp2048 70.3, tg128 10.1 t/s). The seam's 64-row chunk cap for
+  no-dot MoE models still applies.
+
 - **Chunked-prefill multi-row groups for streamed native GEMVs
   (`mmv_mrow.chunked_prefill`, default off, no device row).** A streamed native GEMV
   of more than 8 rows that reaches `Recorder::linear_native_at` — a prefill chunk the

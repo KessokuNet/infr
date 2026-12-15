@@ -18210,5 +18210,47 @@ shaped gate's: passes, no row bound moved, worst metric movement turbo3v-ref
 prefill kl_max 1.67e-1→2.19e-1). Parity: `native_gemv_mrow_chunked_parity`
 (Q8_0/IQ4_XS, 256x8192 + 2048x8192 at rows=64 — the latter under a widened
 `chunked_prefill_max_in` pin, admission itself being pinned by the recorder
-tests — ragged 65/63 at 256x8192) within the host bound; routing pinned by
+test — ragged 65/63 at 256x8192) within the host bound; routing pinned by
 `linear_native_at_dispatches_mrow_chunks_only_when_gated`.
+
+#### Emulated-dp4a batched expert MMQ at prefill (2026-12-16, RX 580)
+
+`moe_mmq.emulated_prefill` (default off, no device row) waives the hardware-dot
+term of the resident/paged batched expert arms and of `moe_prefill_runs_int8`
+past `moe.small_m` (8 on this device), and enables the
+`shaderIntegerDotProduct` device feature the kernels' DotProduct SPIR-V
+requires. `caps.i8_dot` stays hardware-only; decode, the small-row path and
+dense Linears are untouched. Verdict on the RX 580 (RADV POLARIS10, Vulkan0,
+Qwen4-35B-A3B IQ2_S, `--ctx 8192`, alternating arms, 1-min load 0.21-0.60, 0 VM
+faults; profile-confirmed `expert_gateup`/`expert_down` dispatch, 512+256
+dispatches at pp512 against the paged id-GEMV's `native_idm_iq2s_paged` at
+12.3 ms/dispatch): **win** — pp512 35.4/35.4 t/s off against 44.7/44.6 t/s on
+(+26%), pp2048 35.2 against 45.6 t/s (+30%), tg128@d2048 15.0 t/s on both arms.
+Parity: `grid_mmq_parity` + `pager_mmq_parity` + `moe_mmq_fp4_parity` +
+`moe_mmq_q2_0_parity` pass with the parameter on; `gpu_seam_tolerance_qwen3`
+passes with bit-identical metrics (dense model); routing pinned by
+`emulated_prefill_dispatches_batched_mmq_experts_only_past_the_small_batch_threshold`.
+One full-gate failure is pre-existing on this device with the parameter off
+(`gpu_seam_tolerance_paged_experts_are_the_resident_bits`). Still open:
+
+- **The 64-row seam chunk cap still applies** (`moe_small_m_chunk_cap` reads
+  `caps.i8_dot` only; the seam cannot see the tuning parameter without new
+  plumbing). At ubatch 64 the batched tiles amortize over 64 rows; lifting the
+  cap under the parameter (full 1024-row chunks, as llama.cpp's float GEMM
+  uses) is the next lever and needs a seam-side signal, not a caps change.
+- **llama.cpp's float GEMM is still 2.4x/1.5x ahead** at pp512/pp2048
+  (108.5/70.3 t/s on the same file, tg128 10.1 t/s). If the chunk-cap lift does
+  not close most of that, the remaining candidate is a batched float-FMA expert
+  GEMM (weights amortized over the chunk, f32 activations) for no-dot devices —
+  the honest fallback this experiment was set up to compare against; emulated
+  dp4a winning here does not settle it.
+- **Device row added by the orchestrator** (`radv-gcn-moe-mmq-emulated`):
+  discrete GCN under RADV enables it by default (orchestrator-verified
+  alternating arms: pp512 off 35.1/35.1 against on 44.2/44.2 t/s, pp2048 off
+  34.9 against on 45.1 t/s, 0 VM faults). Other GCN parts/drivers and wave32
+  parts remain unmeasured.
+- **Pre-existing tolerance failure (not this slice):**
+  `gpu_seam_tolerance_paged_experts_are_the_resident_bits` fails on the RX 580
+  with the parameter off as well (found during this slice's full-suite run).
+  Owed: diagnose whether the paged path drifts from the resident bits or the
+  bound is stale.

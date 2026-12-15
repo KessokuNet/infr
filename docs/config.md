@@ -479,7 +479,10 @@ than 8 rows into at-most-8-row float multi-row groups is `mmv_mrow.chunked_prefi
 (default `false`, no built-in row sets it; shape terms
 `mmv_mrow.chunked_prefill_max_in` default `512` and
 `mmv_mrow.chunked_prefill_max_out` default `256`), settable as
-`INFR_TUNE=mmv_mrow.chunked_prefill=true`.
+`INFR_TUNE=mmv_mrow.chunked_prefill=true`. Running the batched MoE expert MMQ GEMMs at
+large prefill rows on a device without hardware int8 dot (emulated dp4a) is
+`moe_mmq.emulated_prefill` (default `false`), settable as
+`INFR_TUNE=moe_mmq.emulated_prefill=true`.
 
 **`[spec]`** — MTP / speculative decode: `mtp`, `k`, `decode_chain`, `draft` (a
 draft-model path), the GPU-side sampling steps (`gpu_argmax`, `gpu_sample`,

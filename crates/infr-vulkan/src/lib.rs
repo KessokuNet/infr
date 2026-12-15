@@ -4560,6 +4560,35 @@ impl VulkanBackend {
             device_probe.dot4x8_signed_accelerated,
         );
         let has_i8_dot = i8_dot_detected && vkcfg.i8_dot;
+        // The emulated-prefill opt-in (`moe_mmq.emulated_prefill`) runs the batched expert MMQ
+        // kernels' dp4a on a device whose driver exposes integer dot without accelerating it.
+        // The kernels' SPIR-V carries the DotProduct capability, which the spec ties to the
+        // `shaderIntegerDotProduct` feature being enabled on the device — so the feature (and
+        // the extension, below 1.3) is enabled for it exactly as for hardware dot. This does
+        // NOT make `caps.i8_dot` true: that stays hardware-only (below), and every other
+        // dp4a arm still gates on it.
+        let emulated_i8_dot = tuned.moe_mmq_emulated_prefill
+            && crate::caps::integer_dot_exposed(dev_props.api_version, has_i8_dot_ext)
+            && intdot_feat.shader_integer_dot_product != 0;
+        // Settle the opt-in like `gemm.cm8` above: on a driver that cannot make the kernels'
+        // DotProduct SPIR-V legal (no exposed packed integer dot, or a zero feature bit), the
+        // adapter gates would waive `caps.i8_dot` for kernels that must never dispatch there —
+        // so clear the parameter (with a note) and let every arm fall back to its float path.
+        if tuned.moe_mmq_emulated_prefill && !emulated_i8_dot {
+            let why = if crate::caps::integer_dot_exposed(dev_props.api_version, has_i8_dot_ext) {
+                "the shaderIntegerDotProduct feature bit is 0, so the emulated dp4a kernels' \
+                 DotProduct SPIR-V could not be made legal"
+            } else {
+                "the driver exposes no packed integer dot product (extension absent and API \
+                 < 1.3), so the emulated dp4a kernels' DotProduct SPIR-V could not be made legal"
+            };
+            tuned.moe_mmq_emulated_prefill = false;
+            tracing::warn!(
+                "[infr] moe_mmq.emulated_prefill has no effect: {why} — batched expert MMQ stays off"
+            );
+            tuning_report.note("moe_mmq.emulated_prefill", why);
+        }
+        let enable_i8_dot_feature = has_i8_dot || emulated_i8_dot;
         // Extend the `debug.coopmat` dump with the CHOSEN shape per component type (the raw
         // enumeration is printed above, before selection).
         if cfg.debug.coopmat {
@@ -4617,9 +4646,10 @@ impl VulkanBackend {
         // The int8 dp4a decode GEMVs (native_mmv.comp, native_mmv_mrow.comp, native_mmv_id_q4_k.comp,
         // mul_mat_vec_q.comp's dotPacked builtins) compile to SPIR-V with the DotProduct /
         // DotProductInput4x8BitPacked capabilities, which VUID-VkShaderModuleCreateInfo-pCode-08740
-        // requires `shaderIntegerDotProduct` to be enabled on the DEVICE when `has_i8_dot` is true.
+        // requires `shaderIntegerDotProduct` to be enabled on the DEVICE whenever such a kernel
+        // can dispatch: hardware dot (`has_i8_dot`) or the emulated-prefill opt-in (above).
         // On 1.3 the feature is core, so the extension is enabled only where the driver lists it.
-        if has_i8_dot && has_i8_dot_ext {
+        if enable_i8_dot_feature && has_i8_dot_ext {
             ext_ptrs.push(c"VK_KHR_shader_integer_dot_product".as_ptr());
         }
         // bf16/fp8: enabled whenever ANY scalar, dot, or coopmat feature bit for the extension is
@@ -4766,7 +4796,7 @@ impl VulkanBackend {
         let mut sgsize_ci = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
             .subgroup_size_control(has_sgsize)
             .compute_full_subgroups(has_full_sg);
-        // Chained below only when `has_i8_dot` — see the ext_ptrs comment above.
+        // Chained below only when `enable_i8_dot_feature` — see the ext_ptrs comment above.
         let mut intdot_ci = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
             .shader_integer_dot_product(true);
         // Buffer-device-address — hard-required above, so always enabled (the paged-MoE arena is
@@ -4809,7 +4839,7 @@ impl VulkanBackend {
         if has_bda {
             device_ci = device_ci.push_next(&mut bda_ci);
         }
-        if has_i8_dot {
+        if enable_i8_dot_feature {
             device_ci = device_ci.push_next(&mut intdot_ci);
         }
         if has_coop_matrix {

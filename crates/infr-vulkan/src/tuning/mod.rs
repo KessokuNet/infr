@@ -625,6 +625,10 @@ pub(crate) struct Tuning {
     pub moe_mmq_bm32_max_avg_rows: usize,
     pub moe_mmq_wide_bn_max_k: usize,
     pub moe_mmq_wide_bn_small_tile: bool,
+    /// `moe_mmq.emulated_prefill`: let the large-row batched expert MMQ arms run on a device
+    /// without hardware-accelerated packed int8 dot (the driver's emulated dp4a), waiving
+    /// `caps.i8_dot` for those arms only. `caps.i8_dot` itself stays hardware-only.
+    pub moe_mmq_emulated_prefill: bool,
     /// `split_k.*`: the coopmat prefill GEMM's narrow-grid split-K window and caps.
     pub split_k_fixed_grid: usize,
     pub split_k_fill_per_cu: usize,

@@ -54,10 +54,30 @@ dated entries below are the record.
   streamed GEMV enabled by tuning row — see the dated entries below);
   prefill is behind
   it (25.8 vs 62.4 t/s at `b070d3b3`; pp512 31.1 → 34.1 t/s in the
-  chunked-prefill A/B below). Full residency is impossible on 8 GB, so the CPU
+  chunked-prefill A/B below; 44.2 t/s with emulated batched MMQ). Full
+  residency is impossible on 8 GB, so the CPU
   oracle is the denominator.
 
 ## Dated sweeps and A/Bs
+
+### 2026-12-16: emulated-dp4a batched MMQ experts (`moe_mmq.emulated_prefill`)
+
+Upstream llama.cpp Vulkan on this card (same file, `ngl=99`, build
+`785322d`) measures pp512 108.5 / pp2048 70.3 t/s with no hardware int dot —
+a float GEMM amortizing weights over the whole chunk. First step toward
+that here: the existing batched MMQ expert kernels now run past
+`moe.small_m` on emulated-dot devices behind `moe_mmq.emulated_prefill`
+(row `radv-gcn-moe-mmq-emulated`; `caps.i8_dot` stays hardware-only and the
+parameter self-clears on drivers exposing no packed integer dot). Output
+quantizes activations (not bit-identical to the float path); batched-MMQ
+parity suites and `gpu_seam_tolerance_qwen3` pass on this card.
+
+Alternating arms (`INFR_DEV=Vulkan0 infr bench <shard 1> -p <512|2048> -n 0
+-r 1 --ctx 8192`, `INFR_TUNE=moe_mmq.emulated_prefill=false|true`, 0 VM
+faults): pp512 off 35.1/35.1 t/s, on 44.2/44.2 t/s; pp2048 off 34.9 t/s, on
+45.1 t/s; tg128@d2048 unchanged at 15.0 t/s (decode ahead of llama.cpp's
+10.1). Still behind upstream prefill — next levers are the 64-row seam
+chunk cap and a float-FMA GEMM (`docs/backlog.md`, B-GEMV-OUTS4-SMALL-IN).
 
 ### 2026-12-16: chunked-prefill mrow groups (`mmv_mrow.chunked_prefill`)
 

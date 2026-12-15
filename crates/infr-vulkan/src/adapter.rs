@@ -4699,7 +4699,10 @@ fn lower_op(
             //
             // Gated on `rows > moe_small_m_threshold()` (not `rows > 1`): tiny prefill chunks (e.g.
             // `pp4`) take the small-m fast path below instead — see its doc for why.
-            // ALSO gated on `caps.i8_dot`: the batched path's expert GEMM (`matmul_mmq_experts`,
+            // ALSO gated on `caps.i8_dot` — or on the `moe_mmq.emulated_prefill` opt-in, which
+            // waives the hardware-dot term for this arm alone on a device whose driver only
+            // emulates dp4a (decode and rows <= `moe.small_m` never reach here either way):
+            // the batched path's expert GEMM (`matmul_mmq_experts`,
             // below) is dp4a int8 ONLY — no coopmat, no scalar sibling. A device lacking packed
             // integer dot product falls through to the small-m path unconditionally instead (its
             // `linear_native_id_multi` id-indexed GEMVs are plain dequant-in-shader, no dp4a) —
@@ -4713,8 +4716,24 @@ fn lower_op(
             // `moe_small_m_threshold`), so the seam caps such a model's prefill chunk at that
             // height; this arm does not bound `rows` itself.
             let gu_width = if *fused_gate_up { 2 * nff } else { nff };
+            // Dtype/activation coverage is a term of this outer gate (as on the paged twin),
+            // so an uncovered shape falls through to the small-m path below instead of
+            // erroring inside the arm.
+            let mmq_ok = infr_core::tensor::moe_mmq_ok;
+            let down_ok = mmq_ok(ddt);
+            let act_ok = if *fused_gate_up {
+                matches!(act, Activation::Silu | Activation::Gelu)
+            } else {
+                // qwen3moe/llama4 (the split-gate_up batched callers) ship SiLU only; a non-
+                // fused GELU batched kernel doesn't exist (no caller needs it today).
+                matches!(act, Activation::Silu)
+            };
             if rows > moe_small_m_threshold(be_)
-                && be_.caps().i8_dot
+                && (be_.caps().i8_dot || be_.tuning().moe_mmq_emulated_prefill)
+                && mmq_ok(gdt)
+                && mmq_ok(udt)
+                && down_ok
+                && act_ok
                 && infr_core::tensor::moe_expert_gemm_widths_ok(gu_width, ne)
             {
                 // `matmul_mmq_experts` is dtype-generic (dp4a mmq kernels exist for every dtype in
@@ -4730,24 +4749,8 @@ fn lower_op(
                 // either silently falls back to per-token prefill (this gate stricter) or compiles
                 // a batched graph this adapter then rejects (that gate stricter), and
                 // `moe_mmq_drift_test` (this crate's test suite) for the guard that catches drift.
-                let mmq_ok = infr_core::tensor::moe_mmq_ok;
-                let down_ok = mmq_ok(ddt);
-                let act_ok = if *fused_gate_up {
-                    matches!(act, Activation::Silu | Activation::Gelu)
-                } else {
-                    // qwen3moe/llama4 (the split-gate_up batched callers) ship SiLU only; a non-
-                    // fused GELU batched kernel doesn't exist (no caller needs it today).
-                    matches!(act, Activation::Silu)
-                };
-                if !(mmq_ok(gdt) && mmq_ok(udt) && down_ok && act_ok) {
-                    return Err(be(format!(
-                        "vulkan adapter: batched MoeFfn needs a dtype in \
-                         infr_core::tensor::MOE_MMQ_DTYPES for gate/up/down \
-                         (+ SiLU, or GELU when fused_gate_up) \
-                         (got gate={gdt:?} up={udt:?} \
-                         down={ddt:?} act={act:?} fused={fused_gate_up})"
-                    )));
-                }
+                // (The dtype/activation terms that used to error here are outer-gate terms
+                // now — see above.)
                 let alu = |n: usize| be_.alloc_uninit(n.max(4), BufferUsage::Activations);
                 let n_pairs = rows * n_used;
                 let xb = r(*x)?;
@@ -7145,13 +7148,15 @@ fn deltanet_route(
 }
 
 /// Whether a routed-expert FFN of `rows` rows can run its expert GEMMs on int8 activations: past
-/// the small-batch threshold (`moe.small_m`), on a device with the packed int8 dot, the resident
-/// and paged batched arms dot int8-quantized activations against the raw weight blocks. At or below
-/// the threshold the small-batch path runs the dequantising f32 GEMVs. Conservative: the batched
-/// arms' own shape and activation gates only narrow where this says yes, so a graph they would
-/// decline keeps the fp32 tile off too — the safe side.
+/// the small-batch threshold (`moe.small_m`), on a device with the packed int8 dot — or with
+/// `moe_mmq.emulated_prefill` on, which waives the hardware-dot term for the batched arms — the
+/// resident and paged batched arms dot int8-quantized activations against the raw weight blocks.
+/// At or below the threshold the small-batch path runs the dequantising f32 GEMVs, so decode
+/// (`rows == 1`) is never int8 here either way. Conservative: the batched arms' own shape and
+/// activation gates only narrow where this says yes, so a graph they would decline keeps the
+/// fp32 tile off too — the safe side.
 fn moe_prefill_runs_int8(t: NcTier<'_>, rows: usize) -> bool {
-    rows > t.tuning.moe_small_m && t.caps.i8_dot
+    rows > t.tuning.moe_small_m && (t.caps.i8_dot || t.tuning.moe_mmq_emulated_prefill)
 }
 
 /// The multi-row GEMV arm a `Linear` takes, or `None` when the tiled GEMMs take it.
@@ -8920,7 +8925,8 @@ fn execute_paged_moe<'a>(
     //
     // Whether the batched arm below will take this op — the SAME predicate it gates on,
     // computed here because it also decides the readback staging policy: a multi-row chunk
-    // the batched arm will NOT take (no i8 dot, or no paged mmq build for an expert dtype —
+    // the batched arm will NOT take (no i8 dot and no `moe_mmq.emulated_prefill` opt-in, or
+    // no paged mmq build for an expert dtype —
     // the Polaris IQ1_M/IQ1_S prefill shape) stages its readback union once per layer with
     // cold insertion (`union_stage`); a chunk the batched arm WILL take keeps today's
     // routed-pairs staging untouched, and single-row decode never enters either branch.
@@ -8933,7 +8939,7 @@ fn execute_paged_moe<'a>(
         matches!(act, Activation::Silu)
     };
     let batched_arm = rows > moe_small_m_threshold(be_)
-        && be_.caps().i8_dot
+        && (be_.caps().i8_dot || be_.tuning().moe_mmq_emulated_prefill)
         && act_ok
         && paged_mmq_ok(gdt)
         && paged_mmq_ok(udt)
@@ -11372,7 +11378,10 @@ mod tests {
     /// A routed-expert prefill past `moe.small_m` can run its batched expert GEMMs on int8
     /// activations, so it is not an f32-only prefill; at or below the threshold the small-batch
     /// path's dequantising GEMVs are f32, and on a device without the packed int8 dot no expert
-    /// arm is int8. Decode rows (`rows == 1`) are not a prefill phase.
+    /// arm is int8. Decode rows (`rows == 1`) are not a prefill phase. The
+    /// `moe_mmq.emulated_prefill` opt-in waives the hardware-dot term past the threshold only:
+    /// a no-dot device with it on classifies exactly like a hardware-dot device, and decode
+    /// rows stay f32 under every combination.
     #[test]
     fn a_routed_expert_prefill_past_the_small_batch_threshold_is_not_f32_only() {
         let (caps, vk, tuning) = (
@@ -11389,6 +11398,16 @@ mod tests {
         let no_dot = nc_caps(false);
         let t = nc_tier(&no_dot, &vk, &tuning);
         assert!(!moe_prefill_runs_int8(t, 512));
+        // `moe_mmq.emulated_prefill` on a no-dot device: past the threshold only.
+        let emulated = crate::tuning::Tuning {
+            moe_mmq_emulated_prefill: true,
+            ..kq_tuning()
+        };
+        let t = nc_tier(&no_dot, &vk, &emulated);
+        assert!(!moe_prefill_runs_int8(t, 8));
+        assert!(!moe_prefill_runs_int8(t, 1));
+        assert!(moe_prefill_runs_int8(t, 9));
+        assert!(moe_prefill_runs_int8(t, 512));
     }
 
     /// A prefill graph holding one `Op::MoeFfn` over `rows` tokens of width `ne`, with `x` the
@@ -14702,6 +14721,139 @@ mod tests {
             );
         }
         moe_precision(&be_, infr_core::precision::Phase::Decode);
+    }
+
+    /// The `moe_mmq.emulated_prefill` opt-in waives the hardware-dot term of the resident
+    /// batched arm, and only there: on a device without `caps.i8_dot`, a 64-row `MoeFfn`
+    /// (past `moe.small_m` = 8, at widths the expert GEMM tiles divide) dispatches the batched
+    /// dp4a kernels (`native_gemm_mmq_*`) with the parameter on and the small-m id-GEMVs
+    /// (`native_idm_*`) with it off, while a 1-row decode dispatches the id-GEMVs under both.
+    /// Asserts the DISPATCHED kernels (the recorder capture), never an output difference.
+    /// Skips on a hardware-dot device, where the batched arm runs either way and the adjacent
+    /// batched-path tests already pin it.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn emulated_prefill_dispatches_batched_mmq_experts_only_past_the_small_batch_threshold() {
+        let backend_with = |emulated: bool| {
+            let mut cfg = crate::test_config();
+            if emulated {
+                cfg.kernels
+                    .vulkan
+                    .tune
+                    .pin("moe_mmq.emulated_prefill", "true");
+            }
+            infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+        };
+        let (Some(be_on), Some(be_off)) = (backend_with(true), backend_with(false)) else {
+            return; // no GPU — self-skip
+        };
+        if be_on.caps().i8_dot {
+            eprintln!(
+                "skip: {} has hardware int8 dot, so the batched arm runs with the parameter off too",
+                be_on.caps().name
+            );
+            return;
+        }
+        assert!(be_on.tuning().moe_mmq_emulated_prefill);
+        assert!(!be_off.tuning().moe_mmq_emulated_prefill);
+        assert!(!be_on.caps().i8_dot && !be_off.caps().i8_dot);
+        let (ne, n_expert, n_used, nff) = (256usize, 4usize, 2usize, 256usize);
+        let f = |i: usize, s: f32| (i as f32 * s).sin() * 0.5;
+        let router: Vec<f32> = (0..n_expert * ne)
+            .map(|i| f(i, 0.037) + (i / ne) as f32 * 0.15)
+            .collect();
+        let gate: Vec<f32> = (0..n_expert * nff * ne).map(|i| f(i, 0.017)).collect();
+        let up: Vec<f32> = (0..n_expert * nff * ne).map(|i| f(i, 0.023)).collect();
+        let down: Vec<f32> = (0..n_expert * ne * nff).map(|i| f(i, 0.029)).collect();
+        let (rq, gq, uq, dq) = (q8_0(&router), q8_0(&gate), q8_0(&up), q8_0(&down));
+        // The kernel names dispatched for one `MoeFfn` execution of `rows` rows on `be_`.
+        let grids_for = |be_: &VulkanBackend, rows: usize| {
+            let x: Vec<f32> = (0..rows * ne).map(|i| f(i, 0.11) + 0.05).collect();
+            let mut g = Graph::new();
+            let xi = g.input(TensorDesc::new(vec![rows, ne], DType::F32));
+            let ri = g.weight(TensorDesc::new(vec![n_expert, ne], DType::Q8_0));
+            let gi = g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q8_0));
+            let ui = g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q8_0));
+            let di = g.weight(TensorDesc::new(vec![n_expert, ne, nff], DType::Q8_0));
+            let yi = g.output(TensorDesc::new(vec![rows, ne], DType::F32));
+            g.push(Op::MoeFfn {
+                x: xi,
+                router_x: xi,
+                router: ri,
+                gate_exps: gi,
+                up_exps: ui,
+                down_exps: di,
+                down_scale: None,
+                fused_gate_up: false,
+                dst: yi,
+                ne: ne as u32,
+                n_expert: n_expert as u32,
+                n_used: n_used as u32,
+                n_ff_exp: nff as u32,
+                scale: 1.0,
+                act: Activation::Silu,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                swiglu_clamp: None,
+                expert_ids: None,
+            });
+            let mk = |bytes: &[u8], usage| {
+                let b = be_.alloc(bytes.len(), usage).unwrap();
+                be_.upload(b.as_ref(), bytes).unwrap();
+                b
+            };
+            let xb = mk(bytemuck::cast_slice(&x), BufferUsage::Activations);
+            let rb = mk(&rq, BufferUsage::Weights);
+            let gb = mk(&gq, BufferUsage::Weights);
+            let ub = mk(&uq, BufferUsage::Weights);
+            let db = mk(&dq, BufferUsage::Weights);
+            let yb = be_.alloc(rows * ne * 4, BufferUsage::Activations).unwrap();
+            let plan = be_.compile(&g).unwrap();
+            let mut bind = Bindings::new();
+            bind.bind(xi, xb.as_ref());
+            bind.bind(ri, rb.as_ref());
+            bind.bind(gi, gb.as_ref());
+            bind.bind(ui, ub.as_ref());
+            bind.bind(di, db.as_ref());
+            bind.bind(yi, yb.as_ref());
+            let (_, grids) = crate::recorder::capture_test_grids(|| {
+                be_.execute(plan.as_ref(), &bind).unwrap();
+            });
+            grids
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let has_mmq = |names: &[String]| names.iter().any(|n| n.starts_with("native_gemm_mmq_"));
+        let has_idm = |names: &[String]| names.iter().any(|n| n == "native_idm_q8_0");
+        let on64 = grids_for(&be_on, 64);
+        assert!(
+            has_mmq(&on64),
+            "emulated_prefill on + rows=64 must dispatch the batched MMQ expert GEMMs, got {on64:?}"
+        );
+        assert!(
+            !has_idm(&on64),
+            "emulated_prefill on + rows=64 must not dispatch the small-m id-GEMVs, got {on64:?}"
+        );
+        let off64 = grids_for(&be_off, 64);
+        assert!(
+            !has_mmq(&off64),
+            "emulated_prefill off + rows=64 must not dispatch the batched MMQ expert GEMMs, got {off64:?}"
+        );
+        assert!(
+            has_idm(&off64),
+            "emulated_prefill off + rows=64 must keep the small-m id-GEMVs, got {off64:?}"
+        );
+        let on1 = grids_for(&be_on, 1);
+        assert!(
+            !has_mmq(&on1) && has_idm(&on1),
+            "decode (rows=1) must stay on the small-m id-GEMVs with the parameter on, got {on1:?}"
+        );
     }
 
     /// Plan 14, slice D: once EVERY paged expert layer has been promoted the pager session has

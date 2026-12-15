@@ -469,6 +469,10 @@ act_recycle_mb = 64
 # "moe_mmq.bm32_max_avg_rows" = 24
 # "moe_mmq.wide_bn_max_k" = 1024
 # "moe_mmq.wide_bn_small_tile" = true
+# Batched expert MMQ at large prefill rows via emulated dp4a on a device without
+# hardware int8 dot (default false; waives caps.i8_dot for the batched expert arms
+# only — see docs/kernel-tuning.md).
+# "moe_mmq.emulated_prefill" = false
 # The GPU's last-level cache in bytes (0 = not known, and no measurement).
 # Default: the card's published figure from a table row, else a bandwidth sweep
 # run the first time the figure is read (`infr tune show` reads it, and so does

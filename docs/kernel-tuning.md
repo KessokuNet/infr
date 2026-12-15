@@ -872,6 +872,23 @@ GEMMs (`native_gemm_mmq_*_xp*`):
 - `moe_mmq.wide_bn_small_tile` (default `true`) controls whether the `BM=32`
   expert tile is eligible for the wide `BN=128` kernel (`_xp32w`) on
   `Q4_K`/`Q6_K`.
+- `moe_mmq.emulated_prefill` (default `false`) lets the batched MoE expert MMQ
+  GEMMs run at large prefill rows (past `moe.small_m`) on a device whose driver
+  exposes the packed int8 dot only in software (`caps.i8_dot` false, e.g.
+  RADV Polaris): it waives the hardware-dot term of the resident and paged
+  batched expert arms (and of `moe_prefill_runs_int8`'s classification), enables
+  the `shaderIntegerDotProduct` device feature for the kernels, and leaves
+  decode, the small-row path, dense Linears and `caps.i8_dot` itself
+  (hardware-only) unchanged. Output quantizes activations to int8, so it is
+  not bit-identical to the float paged path. Measured on the RX 580 (RADV
+  POLARIS10, Vulkan0, Qwen4-35B-A3B IQ2_S, `--ctx 8192`, alternating arms,
+  1-min load 0.21-0.60, 0 VM faults): pp512 35.4/35.4 t/s off against
+  44.7/44.6 t/s on (+26%), pp2048 35.2 t/s off against 45.6 t/s on (+30%),
+  tg128@d2048 15.0 t/s on both arms (decode never routes here). Built-in row
+  `radv-gcn-moe-mmq-emulated` enables it on discrete GCN under RADV; the
+  parameter self-clears on drivers that expose no packed integer dot. The
+  seam's 64-row chunk cap for no-dot MoE models still applies, so prefill
+  runs in 64-row batched chunks.
 
 `gemm.mmq_wide` and `gemm.mmq_wide_min_m` select the wide, register-cached,
 bank-conflict-free non-coopmat dp4a prefill MMQ GEMM (`native_gemm_mmq_wide`:
