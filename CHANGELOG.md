@@ -368,6 +368,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   unreadable include is a miss, never a stale `.spv`. After a touch with no
   content change, the next build compiles none (`SPV_HOARD_STATS=1` prints the
   counts). See `docs/spv-hoard.md`.
+- **IQ1_S/IQ1_M decode GEMVs stage their codebook four words per round.**
+  The 4096-word `G_IQ1S` table (the only grid that large) was staged one word
+  per thread round by `gen_grids`' shared copy loop — 64 rounds per thread at
+  wg64 — and that loop, not the IQ1 `dqblk` math, was the paged kernels'
+  whole cost: ablating `dqblk`/`dqsub`/grid reads one at a time never moved
+  the time, while skipping the loop dropped gate/up dispatches from ~675 µs
+  to ~50 µs. The loop now copies `uvec4` per round (16 rounds), for the
+  `G_IQ1S` table only; the staged words and every reader are unchanged, so
+  output is bit-identical. The branch covers every IQ1 build (dense GEMV/GEMM
+  and resident/paged id-GEMV); the speedup below is measured on the paged
+  idm gate/up shape. On the RX 580 (RADV Polaris10, Vulkan0; ISTA
+  IQ2_S shard 1, `INFR_SEAM_NO_REPLAY=1 INFR_PROF_OPS=1 infr bench <file>
+-p 0 -n 32 -d 2048 -r 1 --ctx 8192`; every IQ1 dispatch there is the
+  gate/up shape in=2048, out=512, n_used=8): `native_idm_iq1s_paged`
+  130.7 ms/192 (681 µs ea) → 27.5 ms/192 (143 µs ea) and
+  `native_idm_iq1m_paged` 130.8 ms/192 (681 µs ea) → 28.0 ms/192
+  (146 µs ea), with tg32@d2048 under the profiler at 4.4 → 6.2 t/s.
+  Same-shape (gate/up) context in the same run: IQ2_S ~94 µs, IQ2_XS ~66 µs
+  (the ~115 µs IQ2_XS figure recorded earlier was the mixed-shape average).
 
 ### Fixed
 

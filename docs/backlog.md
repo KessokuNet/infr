@@ -18095,17 +18095,36 @@ larger device-side target.
 their `dqblk` lives in `native_decode.glsl` (IQ1S ~L1080, IQ1M ~L1124) and the
 `G_IQ1S` grid table IS shared-staged (`gen_grids` `lohi(&IQ1S_GRID)`,
 `build.rs` ~L5035, `GRID_INIT` in every includer) — so the ~680 µs/dispatch
-vs IQ2_XS's ~115 µs is not an unstaged-table catastrophe. IQ1M's `dqblk`
+vs IQ2_XS's ~115 µs mixed-shape average (~66 µs gate/up in the shape-normalized
+run below) is not an unstaged-table catastrophe. IQ1M's `dqblk`
 additionally does branchy per-l `dl`/`delta`/`grididx` selection and packed
 scale unpacking per 32-block (IQ1S is the leaner of the two yet costs the
 same), and every element pays `float(sgn8(bv)) + delta` times `dl` before
-the FMA. Next device slice candidate: hoist IQ1M's per-l selections out of
+the FMA. Next device slice candidate (superseded by the resolution note below): hoist
+IQ1M's per-l selections out of
 the element loop / precompute signed grid floats in shared at `GRID_INIT`,
 measured by `INFR_PROF_OPS=1` avg µs on `native_idm_iq1m_paged` /
 `native_idm_iq1s_paged` before/after (tg32 @ d2048, `INFR_SEAM_NO_REPLAY=1`).
 Sequencing: the LRU-K2 eviction slice goes first (its A/B reuses the same
 decode cells); the IQ1 GEMV re-profile runs only after it lands, so GPU runs
 stay serial.
+
+**IQ1 staging-loop resolution (same day, RX 580).** The scout's `dqblk`
+hypothesis is refuted by ablation: neutering weight loads, grid reads
+(divergent/shared/const), the `v[32]` materialization and the activation-sum
+identity one at a time never moved the ~675 µs; only skipping `gen_grids`'
+`G_IQ1S` staging loop did (→ ~50 µs, garbage values). The 4096-word scalar
+copy loop (64 rounds/thread at wg64) is the cost, in every loop form tried
+(`for`/`while`/opaque shared-bound all ~675 µs on RADV — the compiler
+schedules/loads it the same). Staging four words per round (`uvec4`) for
+`G_IQ1S` only landed instead: gate/up IQ1_S 681 → 143 µs, IQ1_M 681 →
+146 µs per dispatch (tg32@d2048 under profiler 4.4 → 6.2 t/s), output
+bit-identical. Residual: ~93–96 µs over the no-staging floor is still staging
+latency at 16 KB LDS occupancy; closing it needs a non-staged grid path.
+Direct const-array reads in `dqblk` are NOT that path on this driver: they
+hang the GPU (ring `comp_1.1.0` timeout, device lost, 2026-12-15) — the
+per-invocation scratch materialization `gen_grids`' doc warns about. An
+SSBO-resident grid (new binding) is the remaining structural option.
 
 **Next measurement:** LRU-K2 is implemented behind `paging.moe_lru_k2`
 (`INFR_MOE_LRU_K2`), default off and scoped to the MoE VRAM pools. The

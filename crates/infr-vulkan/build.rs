@@ -5040,9 +5040,23 @@ fn gen_grids(out: &str) {
     s += "    uint gstep = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;\n";
     for (name, guard, n) in &tables {
         s += &format!("#if {guard}\n");
-        s += &format!(
-            "    for (uint gi = gl_LocalInvocationIndex; gi < {n}u; gi += gstep) {{ {name}[gi] = C_{name}[gi]; }}\n"
-        );
+        if name == "G_IQ1S" {
+            assert!(
+                n % 4 == 0,
+                "G_IQ1S vec4 staging assumes a word count divisible by 4, got {n}"
+            );
+            // The IQ1 grid is 4096 words: the one-word-per-round copy above is
+            // 64 rounds per thread at wg64 and dominates the IQ1 kernels, so
+            // stage four words per round instead. The staged words (and every
+            // reader) are unchanged; other tables keep the scalar loop.
+            s += &format!(
+                "    for (uint gi = gl_LocalInvocationIndex * 4u; gi < {n}u; gi += gstep * 4u) {{ uvec4 v = uvec4(C_G_IQ1S[gi], C_G_IQ1S[gi + 1u], C_G_IQ1S[gi + 2u], C_G_IQ1S[gi + 3u]); G_IQ1S[gi] = v.x; G_IQ1S[gi + 1u] = v.y; G_IQ1S[gi + 2u] = v.z; G_IQ1S[gi + 3u] = v.w; }}\n"
+            );
+        } else {
+            s += &format!(
+                "    for (uint gi = gl_LocalInvocationIndex; gi < {n}u; gi += gstep) {{ {name}[gi] = C_{name}[gi]; }}\n"
+            );
+        }
         s += "#endif\n";
     }
     s += "    barrier();\n}\n";
