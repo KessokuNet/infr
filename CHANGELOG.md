@@ -375,7 +375,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whole cost: ablating `dqblk`/`dqsub`/grid reads one at a time never moved
   the time, while skipping the loop dropped gate/up dispatches from ~675 µs
   to ~50 µs. The loop now copies `uvec4` per round (16 rounds), for the
-  `G_IQ1S` table only; the staged words and every reader are unchanged, so
+  `G_IQ1S` table only at first (generalized by the next entry); the staged
+  words and every reader are unchanged, so
   output is bit-identical. The branch covers every IQ1 build (dense GEMV/GEMM
   and resident/paged id-GEMV); the speedup below is measured on the paged
   idm gate/up shape. On the RX 580 (RADV Polaris10, Vulkan0; ISTA
@@ -387,6 +388,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (146 µs ea), with tg32@d2048 under the profiler at 4.4 → 6.2 t/s.
   Same-shape (gate/up) context in the same run: IQ2_S ~94 µs, IQ2_XS ~66 µs
   (the ~115 µs IQ2_XS figure recorded earlier was the mixed-shape average).
+- **Every IQ-grid table now stages four words per round.** The vec4 copy
+  loop above was `G_IQ1S`-only; `gen_grids` now applies it to all tables
+  (every word count divisible by 4, asserted at build time). The staged
+  words and every reader are unchanged, so output is bit-identical. On the
+  RX 580 the only measurable effect is `native_idm_iq2s_paged` (the
+  2048-word grid): 212.9 → 200.8 µs per dispatch in the tg32@d2048 profile
+  above; IQ3_S/IQ2_XS/IQ2_XXS/IQ3_XXS dispatches are unchanged, and
+  tg128@d2048 is unchanged at 14.6 t/s (the IQ1 entry above took it
+  13.3 → 14.6 t/s). Parity on the RX 580: `new_dtype_id_gemv_matches_host`
+  and `new_dtype_id_gemv_paged_matches_host_under_eviction_churn` pass for
+  both changes, 0 VM faults.
 
 ### Fixed
 

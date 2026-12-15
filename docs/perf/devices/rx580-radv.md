@@ -49,11 +49,39 @@ dated entries below are the record.
   is the four-token turn at depth, `pp4@d4096` at about 0.6x on every model
   measured.
 - Paged MoE (2026-12-15): a 32.72 GiB model runs within 7141 MB of VRAM.
-  Decode at depth is ahead of 6-thread CPU llama.cpp (13.3 vs 8.22 t/s);
-  prefill is behind it (25.8 vs 62.4 t/s). Full residency is impossible on
-  8 GB, so the CPU oracle is the denominator.
+  Decode at depth is ahead of 6-thread CPU llama.cpp (13.3 vs 8.22 t/s at
+  `b070d3b3`; 14.6 t/s after the IQ1 staging fix below); prefill is behind
+  it (25.8 vs 62.4 t/s). Full residency is impossible on 8 GB, so the CPU
+  oracle is the denominator.
 
 ## Dated sweeps and A/Bs
+
+### 2026-12-15: IQ1 grid staging fix (`ee8578a3`) and generalization
+
+Ablation on this card showed the IQ1 paged GEMVs' ~681 µs/dispatch was
+`gen_grids`' scalar staging loop for the 4096-word codebook (64 rounds per
+thread at wg64), not the dequant math: neutering weight loads, grid reads,
+the activation materialization and the accumulation identity one at a time
+never moved the time; skipping the loop dropped gate/up dispatches to
+~50 µs. `G_IQ1S` now stages `uvec4` per round (16 rounds); the staged words
+and every reader are unchanged, so output is bit-identical. The fix was then
+generalized to every grid table (all word counts divisible by 4, asserted at
+build time).
+
+Same setup as the paged campaign below unless noted (`INFR_DEV=Vulkan0`,
+`INFR_SEAM_NO_REPLAY=1 INFR_PROF_OPS=1 infr bench <shard 1> -p 0 -n 32 -d 2048
+-r 1 --ctx 8192`): `native_idm_iq1s_paged` 681 → 143 µs ea and
+`native_idm_iq1m_paged` 681 → 146 µs ea (192 dispatches each); unprofiled
+`tg128@d2048` (`-p 0 -n 128 -d 2048 -r 1 --ctx 8192`) 13.3 → 14.6 t/s. The
+generalization moves only `native_idm_iq2s_paged` (2048-word grid):
+212.9 → 200.8 µs ea mixed-shape average; IQ3_S/IQ2_XS/IQ2_XXS/IQ3_XXS
+dispatches unchanged, tg128 unchanged at 14.6 t/s. Parity on this card:
+`new_dtype_id_gemv_matches_host` and
+`new_dtype_id_gemv_paged_matches_host_under_eviction_churn` pass for both
+changes; zero VM faults across all runs. Residual staging latency remains
+(~95 µs/dispatch on IQ1); direct const-array reads hang this driver, so an
+SSBO-resident grid is the remaining structural option (`docs/backlog.md`,
+IQ1 staging-loop resolution).
 
 ### 2026-12-15: paged experts, Qwen4-35B-A3B IQ2_S, at `b070d3b3`
 

@@ -18126,6 +18126,17 @@ hang the GPU (ring `comp_1.1.0` timeout, device lost, 2026-12-15) — the
 per-invocation scratch materialization `gen_grids`' doc warns about. An
 SSBO-resident grid (new binding) is the remaining structural option.
 
+**Grid-staging generalization (same day, RX 580).** The vec4 staging loop is
+now applied to every `gen_grids` table (all word counts divisible by 4,
+asserted at build time), not only `G_IQ1S`. Measured effect is small:
+`native_idm_iq2s_paged` (2048-word grid) 212.9 → 200.8 µs/dispatch; IQ3_S,
+IQ2_XS, IQ2_XXS and IQ3_XXS dispatches unchanged; tg128@d2048 unchanged at
+14.6 t/s (the IQ1-only fix took it 13.3 → 14.6). Staging is not IQ2_S's
+remaining cost. Next device-side targets by profile share (tg32@d2048,
+`INFR_PROF_OP_SHAPES=1`): `gemv_streamed` across its shapes ~500 ms of 1.77 s
+device time (dense trunk weights streamed from the DRAM tier every token),
+`deltanet` 216 ms at ~225 µs/dispatch, `lin_vocab_out` ~4.3 ms/token.
+
 **Next measurement:** LRU-K2 is implemented behind `paging.moe_lru_k2`
 (`INFR_MOE_LRU_K2`), default off and scoped to the MoE VRAM pools. The
 alternating-arms A/B on the RX 580 measured text tg128 12.6 t/s on vs 12.5 off
