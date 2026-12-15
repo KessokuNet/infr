@@ -23,5 +23,8 @@ target-prof/
 # Agents
 .claude/
 
-# direnv's per-directory cache (.envrc + flake.nix/flake.lock are committed)
+# direnv's per-directory cache; .envrc itself is machine-local (the
+# distrobox/flake activation differs per machine) and stays untracked.
+.envrc
 .direnv/
+.distrobox/
