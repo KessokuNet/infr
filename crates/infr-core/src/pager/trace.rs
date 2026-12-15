@@ -11,13 +11,20 @@
 //!
 //! ```text
 //! # infr pager trace v1
-//! pool <p> <tier> <n_slots> <n_blocks> <label...>
+//! pool <p> <tier> <n_slots> <n_blocks> <policy> <label...>
 //! <p> <op> [<args>]
 //! ```
 //!
-//! `<p>` is a pool number unique within the process; `<tier>` is `vram` or `dram`; `<label>` is
-//! the rest of the line. A pool's header precedes its events, and its events are in the order its
-//! pager served them. Pools buffer separately, so different pools' events interleave in chunks:
+//! `<p>` is a pool number unique within the process; `<tier>` is `vram` or `dram`; `<policy>` is
+//! `policy=lru` or `policy=lruk2`, the victim policy the pool runs (see
+//! [`EvictionPolicy`]); `<label>` is the rest of the line. A header with
+//! no policy token is read as `policy=lru` with the label starting where the token would — every
+//! trace written before the token existed parses that way. An older reader meeting a new header
+//! likewise only parses it (the token rides into its label); but it has no policy to replay under,
+//! so replaying a `policy=lruk2` pool with it silently replays as LRU and diverges from
+//! the recording on any sequence where the policies evict differently. A pool's header
+//! precedes its events, and its events are in the order
+//! its pager served them. Pools buffer separately, so different pools' events interleave in chunks:
 //! the cross-pool order is NOT recorded. The ops, each followed by its block id where it has one:
 //!
 //! | op | call | outcome |
@@ -41,9 +48,9 @@
 //! how a generated trace ([`PoolTrace::write`] of a pool with no outcomes) is written. A pool's
 //! events are either all recorded or all `?`.
 //!
-//! A pager's behaviour is a function of its slot count and this call sequence alone, so
-//! [`replay`] into a fresh pager of the header's `n_slots` reproduces every outcome, and with
-//! them the hit, miss and eviction counts `paging.stats` printed for the pool.
+//! A pager's behaviour is a function of its slot count, its victim policy and this call sequence
+//! alone, so [`replay`] into a fresh pager of the header's `n_slots` and policy reproduces every
+//! outcome, and with them the hit, miss and eviction counts `paging.stats` printed for the pool.
 //!
 //! Every line the recorder writes ends in a newline, and after one failed write the file takes no
 //! more, so a write cut short (a full disk) can damage only the last line. [`parse`] drops a final
@@ -58,7 +65,7 @@
 //! `reads` does not. The MoE host tier (`HostPager::pin`) and the CPU backend's pools are pager
 //! calls throughout.
 
-use super::{BlockId, Insert, Pager, PagerStats, Resolution};
+use super::{BlockId, EvictionPolicy, Insert, Pager, PagerStats, Resolution};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Write};
@@ -233,7 +240,44 @@ fn write_event(out: &mut Vec<u8>, pool: u32, call: Call, outcome: Option<Outcome
     w.push(b'\n');
 }
 
-fn write_header(out: &mut Vec<u8>, pool: u32, info: &PoolInfo, n_slots: usize) {
+/// The header token naming a pool's victim policy. The `policy=` prefix keeps the token out of
+/// the free-text label's way: a pre-token header's label cannot start with it by accident in any
+/// pool this tree names, and an old reader meeting a new header merely carries the token into the
+/// label it prints.
+fn policy_token(policy: EvictionPolicy) -> &'static str {
+    match policy {
+        EvictionPolicy::Lru => "policy=lru",
+        EvictionPolicy::LruK2 => "policy=lruk2",
+    }
+}
+
+/// Split a header's post-`n_blocks` remainder into its policy and label. A remainder with no
+/// policy token is a pre-token header: the default policy, and the whole remainder is the label.
+fn policy_and_label(rest: &str) -> Result<(EvictionPolicy, String), String> {
+    for (token, policy) in [
+        ("policy=lruk2", EvictionPolicy::LruK2),
+        ("policy=lru", EvictionPolicy::Lru),
+    ] {
+        if let Some(label) = rest.strip_prefix(token).and_then(|r| r.strip_prefix(' ')) {
+            return Ok((policy, label.to_string()));
+        }
+        if rest == token {
+            return Ok((policy, String::new()));
+        }
+    }
+    if rest.starts_with("policy=") {
+        return Err(format!("unknown policy token in `{rest}`"));
+    }
+    Ok((EvictionPolicy::Lru, rest.to_string()))
+}
+
+fn write_header(
+    out: &mut Vec<u8>,
+    pool: u32,
+    info: &PoolInfo,
+    n_slots: usize,
+    policy: EvictionPolicy,
+) {
     let label: String = info
         .label
         .chars()
@@ -241,9 +285,10 @@ fn write_header(out: &mut Vec<u8>, pool: u32, info: &PoolInfo, n_slots: usize) {
         .collect();
     let _ = writeln!(
         out,
-        "pool {pool} {} {n_slots} {} {label}",
+        "pool {pool} {} {n_slots} {} {} {label}",
         info.tier.name(),
-        info.n_blocks
+        info.n_blocks,
+        policy_token(policy)
     );
 }
 
@@ -353,10 +398,15 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     /// A recorder for a new pool of `n_slots` slots, its header already written to `file`.
-    pub(crate) fn new(file: &Arc<TraceFile>, info: &PoolInfo, n_slots: usize) -> io::Result<Self> {
+    pub(crate) fn new(
+        file: &Arc<TraceFile>,
+        info: &PoolInfo,
+        n_slots: usize,
+        policy: EvictionPolicy,
+    ) -> io::Result<Self> {
         let pool = NEXT_POOL.fetch_add(1, Ordering::Relaxed);
         let mut header = Vec::new();
-        write_header(&mut header, pool, info, n_slots);
+        write_header(&mut header, pool, info, n_slots, policy);
         file.write(&header)?;
         Ok(Self {
             file: Arc::clone(file),
@@ -418,6 +468,11 @@ impl Drop for Recorder {
 pub struct PoolTrace {
     pub pool: u32,
     pub tier: Tier,
+    /// The victim policy the recorded pager ran, from the header's token (the default
+    /// [`EvictionPolicy::Lru`] for a header written before the token existed). [`replay`] builds
+    /// its pager with this policy, or its outcomes would diverge from the recording on any
+    /// sequence where the policies choose different victims.
+    pub policy: EvictionPolicy,
     pub label: String,
     pub n_slots: usize,
     pub n_blocks: usize,
@@ -433,6 +488,7 @@ impl PoolTrace {
         Self {
             pool: 0,
             tier: Tier::Vram,
+            policy: EvictionPolicy::Lru,
             label: label.into(),
             n_slots,
             n_blocks,
@@ -449,7 +505,7 @@ impl PoolTrace {
             label: self.label.clone(),
             n_blocks: self.n_blocks,
         };
-        write_header(out, self.pool, &info, self.n_slots);
+        write_header(out, self.pool, &info, self.n_slots, self.policy);
         for (i, &call) in self.calls.iter().enumerate() {
             write_event(out, self.pool, call, self.outcomes.get(i).copied());
         }
@@ -535,13 +591,15 @@ pub fn parse(mut input: impl BufRead) -> Result<Parsed, ParseError> {
                 )));
             }
             let n_blocks = num(next("n_blocks")?).map_err(err)?;
-            let label = next("label").unwrap_or_default().to_string();
+            let rest = next("label").unwrap_or_default();
+            let (policy, label) = policy_and_label(rest).map_err(err)?;
             if pools.iter().any(|(p, _)| p.pool == pool) {
                 return Err(err(format!("pool {pool} declared twice")));
             }
             let trace = PoolTrace {
                 pool,
                 tier,
+                policy,
                 label,
                 n_slots,
                 n_blocks,
@@ -694,10 +752,11 @@ impl fmt::Display for Divergence {
     }
 }
 
-/// Replay `trace` into a fresh [`Pager`] of its slot count, checking every outcome against the
-/// recorded one (when there are recorded outcomes), and return the pager's final counters.
+/// Replay `trace` into a fresh [`Pager`] of its slot count and victim policy, checking every
+/// outcome against the recorded one (when there are recorded outcomes), and return the pager's
+/// final counters.
 pub fn replay(trace: &PoolTrace) -> Result<PagerStats, Divergence> {
-    let mut p = Pager::new(trace.n_slots);
+    let mut p = Pager::with_policy(trace.n_slots, trace.policy);
     for (at, &call) in trace.calls.iter().enumerate() {
         let replayed = call.apply(&mut p);
         if let Some(&recorded) = trace.outcomes.get(at) {
@@ -831,6 +890,48 @@ mod tests {
             (stats.hits, stats.misses, stats.evictions),
             (want.hits, want.misses, want.evictions)
         );
+    }
+
+    /// A pool running LRU-K2 records its policy in its header, and replay builds its pager with
+    /// that policy: on a sequence where the policies evict different blocks (block 3 under
+    /// LRU-K2, block 1 under plain LRU), the recording replays exactly — under the default
+    /// policy it would diverge at the differing miss. A header with no policy token (written
+    /// before the token existed) parses as the default policy with the label intact.
+    #[test]
+    fn an_lru_k2_trace_replays_under_the_policy_its_header_names() {
+        let (_dir, path) = temp_trace();
+        let file = TraceFile::open(&path).expect("open");
+        let mut traced = Pager::with_policy(3, EvictionPolicy::LruK2);
+        traced
+            .trace_to(
+                &file,
+                PoolInfo {
+                    tier: Tier::Vram,
+                    label: "k2 pool".into(),
+                    n_blocks: 13,
+                },
+            )
+            .expect("trace");
+        for id in [1u32, 2, 1, 2, 3, 4] {
+            traced.touch(id);
+        }
+        traced.flush_trace().expect("flush");
+
+        let parsed = parse(io::BufReader::new(File::open(&path).expect("reopen"))).expect("parse");
+        let pool = &parsed.pools[0];
+        assert_eq!(pool.policy, EvictionPolicy::LruK2);
+        assert_eq!(pool.label, "k2 pool");
+        let stats = replay(pool).expect("the recording replays under its header policy");
+        let want = traced.stats();
+        assert_eq!(
+            (stats.hits, stats.misses, stats.evictions),
+            (want.hits, want.misses, want.evictions)
+        );
+
+        let old = format!("{MAGIC}\npool 0 vram 3 13 moe gate\n0 t 1 m 0 -\n");
+        let parsed = parse(old.as_bytes()).expect("a pre-token header still parses");
+        assert_eq!(parsed.pools[0].policy, EvictionPolicy::Lru);
+        assert_eq!(parsed.pools[0].label, "moe gate");
     }
 
     /// The comparison has teeth: a recording whose outcome was altered is reported at the call

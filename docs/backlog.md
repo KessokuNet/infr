@@ -18044,3 +18044,74 @@ AGENTS.md. If 138ae757 is not the fix, widen the bisect to `80f5306d`.
 after the fix (HEAD verified clean on this hardware); 0.4.0 stays as the
 faulting reference. Reopen if a fault recurs at HEAD — the audit says
 the class is closed, the bisect is what proves which leg closed it.
+
+### B-DECODE-PAGER-EVICTION-HEADROOM — decode misses on RX 580: prev-token prefetch ceiling zero; Belady ceiling 54% but simple online policies tie current LRU (2026-12-15)
+
+**Tag:** vulkan · **Needs:** an offline policy sim (LFU / LRU-K / TinyLFU admission)
+that beats actual on trace replay before any eviction-policy slice; in parallel,
+the decode stage split (GPU kernel time vs host staging wait) decides whether
+sync/staging serialization is the bigger lever
+
+**Setup (kikuri, RX 580 / RADV Polaris10, Vulkan0).** ISTA Qwen4-35B-A3B IQ2_S
+shards, `--ctx 8192`, binary at `73dc444d`. Traces via `INFR_PAGER_TRACE=<file>`
+on `infr bench -p 0 -n 128 -d 2048 -r 1` (random-id: tg128 13.3 t/s;
+`--workload text`: tg128 12.5 t/s — timings incidental, the traces are the
+evidence; 0 VM faults in both). Segment analysed: last 128 decode steps per
+pool-layer (258 t-batches/layer including the bench warmup), 122880 touches.
+
+**Prev-token prefetch is dead.** Same-layer routing overlap token t-1 → t is
+52.2% (random) / 36.6% (text) of touches, but misses avoidable by prefetching
+the previous token's per-layer set: 0/3292 (random), 0/25832 (text, all
+t-touches). Repeats are already resident; every miss is an expert absent from
+the previous token's set for that layer.
+
+**Eviction headroom (text segment, snapshot-initialised replay).** Actual:
+11838 misses (9.6%, 4152 MB page-ins). Pure LRU sim from the same snapshot: 12080. Belady optimal: 5424 (4.4%, 2581 MB on the earlier flawed-cold-start
+accounting; -54% vs actual) — an oracle bound, not an online policy. Online
+sims from the same snapshot: SLRU20 11758 (+0.7% vs actual), SLRU50 17953,
+2Q25 12499, CLOCK 13344, MRU-eviction 32311 — all tie or lose to the current
+MRU/Cold insert mix. Frequency policies do better: LFU 10670 (+9.9%), LFU with
+8192-touch aging halving 10549 (+10.9%), TinyLFU admission 11146 (+5.8%), and
+LRU-K2 (evict by backward 2-distance, blocks touched <2 times first) 9476
+(+20.0% vs actual; still 75% above Belady's 5424). LRU-K2 is the candidate
+policy; it needs a Rust implementation whose unit test replays the sim's
+victim choices, then an alternating-arms decode A/B (text workload primary,
+random as regression check) before it can default on.
+
+**Stage split (same setup, `INFR_SEAM_NO_REPLAY=1 INFR_PROF_OPS=1`, tg32 @
+d2048, profiling-inflated wall not quoted):** device total 2.04 s over the
+run (~64 ms/token device-busy against a ~80 ms/token unprofiled text wall),
+so decode is mostly device-bound with a host-staging/idle gap on the order
+of 15-20%. Top device ops: `native_q8_0` 288.8 ms, `deltanet` 220.1 ms,
+`native_iq4xs` 156.8 ms, `lin_vocab_out` 148.9 ms, then the paged id-GEMVs
+`native_idm_iq1s_paged` 131.3 ms / 192 dispatches (~684 µs ea) and
+`native_idm_iq1m_paged` 130.2 ms / 192 (~678 µs ea). Even a perfect eviction
+policy only attacks the staging-gap share; IQ1_M/S decode GEMV cost is the
+larger device-side target.
+
+**IQ1 decode GEMV scout (read-only, same day).** `native_idm_iq1m_paged` /
+`native_idm_iq1s_paged` are `native_gemv_id_multi.comp` builds
+(`-DFMT_IQ1M`/`-DFMT_IQ1S -DUSE_GRID -DPAGED`, `crates/infr-vulkan/build.rs`);
+their `dqblk` lives in `native_decode.glsl` (IQ1S ~L1080, IQ1M ~L1124) and the
+`G_IQ1S` grid table IS shared-staged (`gen_grids` `lohi(&IQ1S_GRID)`,
+`build.rs` ~L5035, `GRID_INIT` in every includer) — so the ~680 µs/dispatch
+vs IQ2_XS's ~115 µs is not an unstaged-table catastrophe. IQ1M's `dqblk`
+additionally does branchy per-l `dl`/`delta`/`grididx` selection and packed
+scale unpacking per 32-block (IQ1S is the leaner of the two yet costs the
+same), and every element pays `float(sgn8(bv)) + delta` times `dl` before
+the FMA. Next device slice candidate: hoist IQ1M's per-l selections out of
+the element loop / precompute signed grid floats in shared at `GRID_INIT`,
+measured by `INFR_PROF_OPS=1` avg µs on `native_idm_iq1m_paged` /
+`native_idm_iq1s_paged` before/after (tg32 @ d2048, `INFR_SEAM_NO_REPLAY=1`).
+Sequencing: the LRU-K2 eviction slice goes first (its A/B reuses the same
+decode cells); the IQ1 GEMV re-profile runs only after it lands, so GPU runs
+stay serial.
+
+**Next measurement:** LRU-K2 is implemented behind `paging.moe_lru_k2`
+(`INFR_MOE_LRU_K2`), default off and scoped to the MoE VRAM pools. The
+alternating-arms A/B on the RX 580 measured text tg128 12.6 t/s on vs 12.5 off
+(~+0.8%, consistent across two runs per arm), random tg128 13.3 t/s both,
+pp512 26.0 vs 25.8 t/s, peak VRAM unchanged, 0 VM faults — a small win, so the
+default remains off. In parallel, split the ~80 ms/token text decode into GPU
+kernel time vs host staging wait (`INFR_SEAM_NO_REPLAY=1 INFR_PROF_OPS=1`,
+tg32 @ d2048).

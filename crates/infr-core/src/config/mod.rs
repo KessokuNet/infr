@@ -251,6 +251,15 @@ cfg_struct! {
         /// shape this exists for, tg unchanged-or-better); `false` /
         /// `INFR_NO_MOE_CHUNK_PREFILL` keeps the per-token prefill loop.
         moe_chunk_prefill: bool = true,
+        /// `INFR_MOE_LRU_K2` (presence): evict by backward 2-distance (LRU-K2) in the paged MoE
+        /// VRAM pools instead of plain LRU — blocks touched fewer than twice in their whole
+        /// history go first (least recently touched among them), otherwise the block whose
+        /// second-most-recent touch is oldest (`infr_core::pager`'s module doc). Only the MoE
+        /// VRAM pools read it: dense streaming pools and every host/CPU tier keep today's
+        /// policy regardless. Residency only — no computed result changes. Default OFF, pending
+        /// an on-device A/B against plain LRU before it can turn on by default;
+        /// `INFR_MOE_LRU_K2` presence turns it on.
+        moe_lru_k2: bool = false,
         /// Early-submit cadence for PAGED Vulkan forwards, in dispatches (`0` = off). Config
         /// only, no `INFR_*` key.
         ///

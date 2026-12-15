@@ -247,6 +247,7 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     // from the placement (see `PagingCfg::layer_major`).
     p.paging.layer_major = get("INFR_LAYER_MAJOR").map(|s| Some(s != "0"));
     p.paging.moe_chunk_prefill = presence_inv(get, "INFR_NO_MOE_CHUNK_PREFILL");
+    p.paging.moe_lru_k2 = presence(get, "INFR_MOE_LRU_K2");
 
     // ── kernels.vulkan ───────────────────────────────────────────────────────
     let v = &mut p.kernels.vulkan;

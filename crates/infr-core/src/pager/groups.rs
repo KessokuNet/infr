@@ -26,7 +26,7 @@
 
 use super::lru::Lru;
 use super::trace::{Call, Outcome};
-use super::{eligible, BlockId, Pager};
+use super::{eligible, BlockId, EvictionPolicy, Pager};
 
 /// The per-group state. Indexed by group, `id / len`; grown as blocks of higher groups arrive.
 #[derive(Debug)]
@@ -188,6 +188,26 @@ impl Pager {
         if !self.group_is_resident(first) {
             return false;
         }
+        let len = self.groups.as_ref().expect("checked above").len;
+        if self.policy == EvictionPolicy::LruK2 {
+            // A group touch is a touch of every member (see the module doc), so under LRU-K2 each
+            // member takes a touch stamp in id order — and its slot takes the current epoch, the
+            // per-member form of the group's epoch below. The slot epoch matters only here: the
+            // LRU-K2 victim scan judges eligibility per slot, where the group's own epoch is
+            // consulted solely by `coldest`'s walk of the group node, a walk this policy never
+            // takes. Off-policy this loop does not run and the touch stays O(1).
+            for k in 0..len {
+                let id = first + k;
+                debug_assert!(
+                    self.resident.contains_key(&id),
+                    "pager: group member {id} not resident"
+                );
+                if let Some(&s) = self.resident.get(&id) {
+                    self.slots[s as usize].epoch = self.cur_epoch;
+                }
+                self.stamp_touch(id);
+            }
+        }
         let g = self.groups.as_mut().expect("checked above");
         let i = g.group_of_first(first);
         let node = self.lru.group(i);
@@ -199,7 +219,7 @@ impl Pager {
         g.generation[i] += 1;
         g.epoch[i] = self.cur_epoch;
         g.cursor[i] = 0;
-        self.stats.hits += u64::from(g.len);
+        self.stats.hits += u64::from(len);
         true
     }
 
@@ -284,7 +304,7 @@ impl Pager {
 #[cfg(test)]
 mod tests {
     use super::super::shapes::XorShift64;
-    use super::super::{Insert, Resolution};
+    use super::super::{EvictionPolicy, Insert, Resolution};
     use super::*;
 
     const LEN: u32 = 4;
@@ -394,6 +414,36 @@ mod tests {
             "a block of the batch's touched group was given up"
         );
         // Next batch: the guard is gone, and the group's first member is the coldest block.
+        p.begin_batch();
+        assert_eq!(
+            p.touch(9),
+            Resolution::Miss {
+                slot: 0,
+                evicted: Some(0)
+            }
+        );
+    }
+
+    /// The same batch protection under LRU-K2, where eligibility is judged per SLOT: the group
+    /// touch stamps each member and sets its slot's epoch (the loop in `touch_group_untraced`),
+    /// so with every other block touched or pinned in the batch the resolve is still refused
+    /// rather than taking a group member whose own slot epoch the group node alone would have
+    /// covered under LRU. Next batch the guard is gone and block 0 — oldest second touch of the
+    /// five — is the victim, as under LRU it is the coldest.
+    #[test]
+    fn a_group_touch_protects_its_members_for_the_batch_under_lru_k2() {
+        let mut p = Pager::with_policy(5, EvictionPolicy::LruK2);
+        p.group_by(LEN);
+        fill_group(&mut p, 0);
+        p.touch(4);
+        p.begin_batch();
+        assert!(p.touch_group(0));
+        p.touch(4);
+        assert_eq!(
+            p.resolve_and_pin(8, Insert::Mru),
+            None,
+            "a block of the batch's touched group was given up"
+        );
         p.begin_batch();
         assert_eq!(
             p.touch(9),

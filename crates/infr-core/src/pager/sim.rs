@@ -4,9 +4,11 @@
 //! [`simulate`] owns everything a policy must not change — residency, the slot count, the batch
 //! epoch guard, pins, and the hit/miss/eviction counting — exactly as `Pager` defines them. A
 //! [`Policy`] only orders the resident blocks and names a victim among those the driver says are
-//! evictable. Today's pager is [`Recency`] here, which exists to prove the driver right: on every
-//! trace it must reproduce the real pager's counts (the tests check it, and so does the replay
-//! benchmark on recorded traces).
+//! evictable. The default (LRU) pager's policy is [`Recency`] here, which exists to prove the
+//! driver right: on every trace recorded from an `Lru`-policy pager it must reproduce that
+//! pager's counts (the tests check it, and so does the replay benchmark on recorded LRU traces).
+//! A trace recorded from an `LruK2` pager is not covered — there is no simulator model of that
+//! policy — and replays only under the real [`Pager`](super::Pager) with its header policy.
 //!
 //! [`Belady`] is the fewest misses this exact request sequence allows under the same batch guard
 //! and pins — but only for traces made of `begin_batch`, the `touch` family, `resolve_and_pin`
@@ -26,7 +28,7 @@
 //! one it refuses (a member absent) changes nothing in the pager but would admit the missing
 //! members here. The MoE session only makes a group touch after checking the group is resident, so
 //! a recorded trace holds none it refused, and the replay benchmark checks [`Recency`]'s counts
-//! against the pager's on every trace, which would catch one.
+//! against the pager's on every LRU-policy trace, which would catch one.
 //!
 //! A candidate policy (S3-FIFO, ARC, a TinyLFU admission filter, ...) is one more [`Policy`] impl.
 //! Admission (declining to cache a block at all) is not expressible yet: the driver admits every

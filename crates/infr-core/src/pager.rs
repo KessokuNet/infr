@@ -31,6 +31,20 @@
 //! past rather than a scan of the whole cache. A group touch puts one node for the whole group in
 //! the same list (`groups`' module doc says how it ranks the members).
 //!
+//! ## Optional LRU-K2 victim choice
+//! A pager built with [`EvictionPolicy::LruK2`] keeps the recency list above (hits still promote
+//! exactly as today) but chooses victims by backward 2-distance instead: blocks touched fewer
+//! than twice in their whole history go first (the least recently touched among them), and among
+//! blocks touched at least twice the victim is the one whose second-most-recent touch is oldest.
+//! The history is per BLOCK, not per slot, and survives eviction — a re-admitted block keeps its
+//! earlier touches, which is what makes a twice-touched block that was briefly displaced still
+//! count as twice-touched. Every touch the pool serves counts (hits and misses, through every
+//! touch entry point and every member of a group touch). [`Pager::pin_if_resident`] counts a hit
+//! and takes the batch epoch but no touch stamp and no promotion, and [`Pager::repin`] counts
+//! nothing at all, so neither stamps. The batch guard and pins still protect a
+//! block from being chosen at all. Choosing a victim scans the resident blocks, so the policy is
+//! opt-in per pool; a pager on the default [`EvictionPolicy::Lru`] pays one `Option` test per
+//! touch for the history and nothing more.
 //! ## Instruments
 //! [`trace`] records a pool's calls (`paging.trace`) and replays them; [`sim`] replays a trace
 //! under other eviction policies (Belady's optimum among them) without a model; [`shapes`]
@@ -160,8 +174,11 @@ fn eligible(s: &Slot, guard: bool, pins: bool, cur_epoch: u64) -> bool {
     !(guard && s.epoch == cur_epoch) && !(pins && s.pins > 0)
 }
 
-/// Fixed-`n_slots` LRU residency map. `n_slots` slots are handed out first-come (no eviction)
-/// until exhausted, then every further miss evicts the least-recently-touched resident block.
+/// Fixed-`n_slots` residency map. `n_slots` slots are handed out first-come (no eviction)
+/// until exhausted, then every further miss evicts a victim chosen by the pager's
+/// [`EvictionPolicy`] — the least-recently-touched resident block by default, or the LRU-K2
+/// backward-2-distance victim on a pager built with [`EvictionPolicy::LruK2`] (see the module
+/// doc).
 ///
 /// # Within-batch safety
 /// A caller MUST resolve every block a single dispatch batch needs (e.g. all `n_used` experts a
@@ -193,6 +210,39 @@ pub struct Pager {
     /// `paging.trace`: where this pool's calls are recorded, or `None` (the default), in which
     /// case each entry point pays one test of this field and nothing more.
     trace: Option<Box<trace::Recorder>>,
+    /// The victim policy from construction. On [`EvictionPolicy::Lru`] (the default) the only
+    /// per-touch cost it adds anywhere is the `hist` test in [`Self::stamp_touch`].
+    policy: EvictionPolicy,
+    /// The monotonic touch clock [`Self::stamp_touch`] hands stamps out from. Only advances
+    /// while `hist` is live.
+    clock: u64,
+    /// Per-block LRU-K2 touch history, or `None` on the default policy — the `None` is the one
+    /// test a touch on an [`EvictionPolicy::Lru`] pager pays. Entries are never removed (a
+    /// re-admitted block keeps its history), so the map holds at most one entry per distinct
+    /// block ever touched.
+    hist: Option<TouchHistory>,
+}
+
+/// Per-block touch history for [`EvictionPolicy::LruK2`]: `[second_last_touch, last_touch]` on
+/// the pager's monotonic touch clock (`0` = never; the clock hands out 1 first). Only the last
+/// two touches matter to backward 2-distance, so two stamps per block are the whole history. The
+/// map is keyed by block and entries are never removed: a block that leaves and is re-admitted
+/// keeps its history (see the module doc's LRU-K2 section).
+type TouchHistory = HashMap<BlockId, [u64; 2], BuildHasherDefault<FxHasher>>;
+
+/// How a full pager chooses the victim a miss displaces. Set once at construction
+/// ([`Pager::with_policy`]); every other entry point behaves as it does today under either
+/// policy. Only residency changes — a victim's slot is handed to the incoming block either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EvictionPolicy {
+    /// Least-recently-used: the coldest unprotected slot in the recency order. The default, and
+    /// every pool that does not opt in.
+    #[default]
+    Lru,
+    /// LRU-K2: evict by backward 2-distance over each block's whole touch history — blocks
+    /// touched fewer than twice first (least recently touched among them), otherwise the block
+    /// whose second-most-recent touch is oldest. See the module doc.
+    LruK2,
 }
 
 /// Where a miss inserts into the LRU order — the two policies this pager already had, named so a
@@ -229,6 +279,17 @@ impl Pager {
     /// — never on a shipping path. `new` also runs once per pool at model load, so a check here
     /// costs nothing measurable.
     pub fn new(n_slots: usize) -> Self {
+        Self::with_policy(n_slots, EvictionPolicy::Lru)
+    }
+
+    /// A pager with `n_slots` uniform slots and the given victim policy (see [`EvictionPolicy`]).
+    /// [`Self::new`] is this with [`EvictionPolicy::Lru`]. The policy is fixed here, at
+    /// construction, because a pool's history is only meaningful from its first touch: switching
+    /// mid-run would leave blocks whose histories the new policy reads as shorter than they are.
+    ///
+    /// # Panics
+    /// As [`Self::new`].
+    pub fn with_policy(n_slots: usize, policy: EvictionPolicy) -> Self {
         assert!(
             n_slots >= 1,
             "pager: n_slots must be at least 1 (a zero-slot pager can never satisfy a touch) — \
@@ -246,7 +307,64 @@ impl Pager {
             groups: None,
             stats: PagerStats::default(),
             trace: None,
+            policy,
+            clock: 0,
+            hist: (policy == EvictionPolicy::LruK2)
+                .then(|| TouchHistory::with_capacity_and_hasher(n_slots, Default::default())),
         }
+    }
+
+    /// The victim policy this pager was built with.
+    pub fn eviction_policy(&self) -> EvictionPolicy {
+        self.policy
+    }
+
+    /// Record one touch of `id` in the LRU-K2 history: every touch the pool serves counts, hit or
+    /// miss, through `touch`/`touch_cold`/`schedule`/`resolve_and_pin` and each member of a group
+    /// touch. On the default policy (no history) this is the single `Option` test a touch pays.
+    fn stamp_touch(&mut self, id: BlockId) {
+        let Some(hist) = self.hist.as_mut() else {
+            return;
+        };
+        self.clock += 1;
+        let stamps = hist.entry(id).or_insert([0, 0]);
+        stamps[0] = stamps[1];
+        stamps[1] = self.clock;
+    }
+
+    /// The LRU-K2 victim: among resident blocks [`eligible`] allows, the blocks touched fewer
+    /// than twice in their whole history go first (least recently touched among them); among the
+    /// rest, the block whose second-most-recent touch is oldest (largest backward 2-distance),
+    /// with the newest touch breaking the tie the stamp clock makes impossible (every stamp is
+    /// handed to exactly one block, so `last` is unique across blocks and the comparison is a
+    /// total order whatever order the resident map iterates in).
+    fn lru_k2_victim(&self, guard: bool, pins: bool) -> Option<u32> {
+        let hist = self.hist.as_ref()?;
+        let mut best_key: Option<(u8, u64, u64)> = None;
+        let mut best: Option<u32> = None;
+        for (&id, &s) in &self.resident {
+            let slot = &self.slots[s as usize];
+            if !eligible(slot, guard, pins, self.cur_epoch) {
+                continue;
+            }
+            // A resident block was admitted by a touch, and every admission path stamps it, so
+            // its history is present; the default only keeps this scan total if that ever breaks.
+            debug_assert!(
+                hist.contains_key(&id),
+                "pager: resident block {id} has no LRU-K2 history"
+            );
+            let [prev, last] = hist.get(&id).copied().unwrap_or([0, 0]);
+            let key = if prev == 0 {
+                (0, last, last)
+            } else {
+                (1, prev, last)
+            };
+            if best_key.is_none_or(|k| key < k) {
+                best_key = Some(key);
+                best = Some(s);
+            }
+        }
+        best
     }
 
     /// Record every call this pager serves from now on into `file` (see [`trace`]), under a new
@@ -269,7 +387,12 @@ impl Pager {
             fresh,
             "pager: a trace must start before the first call to replay"
         );
-        self.trace = Some(Box::new(trace::Recorder::new(file, &info, self.n_slots)?));
+        self.trace = Some(Box::new(trace::Recorder::new(
+            file,
+            &info,
+            self.n_slots,
+            self.policy,
+        )?));
         Ok(())
     }
 
@@ -404,12 +527,14 @@ impl Pager {
         if let Some(&slot) = self.resident.get(&id) {
             self.slots[slot as usize].epoch = self.cur_epoch;
             self.stats.hits += 1;
+            self.stamp_touch(id);
             self.mark_mru(slot);
             return Resolution::Hit { slot };
         }
         self.stats.misses += 1;
         let (slot, evicted) = self.take_slot();
         self.admit(id, slot);
+        self.stamp_touch(id);
         self.mark_mru(slot);
         Resolution::Miss { slot, evicted }
     }
@@ -442,6 +567,7 @@ impl Pager {
         if let Some(&slot) = self.resident.get(&id) {
             self.slots[slot as usize].epoch = self.cur_epoch;
             self.stats.hits += 1;
+            self.stamp_touch(id);
             if insert == Insert::Mru {
                 self.mark_mru(slot);
             }
@@ -451,6 +577,7 @@ impl Pager {
         let (slot, evicted) = self.take_slot_opt()?;
         self.stats.misses += 1;
         self.admit(id, slot);
+        self.stamp_touch(id);
         match insert {
             Insert::Mru => self.mark_mru(slot),
             Insert::Cold => self.lru.push_cold(Lru::slot(slot)),
@@ -624,11 +751,13 @@ impl Pager {
         if let Some(&slot) = self.resident.get(&id) {
             self.slots[slot as usize].epoch = self.cur_epoch;
             self.stats.hits += 1;
+            self.stamp_touch(id);
             return Resolution::Hit { slot };
         }
         self.stats.misses += 1;
         let (slot, evicted) = self.take_slot();
         self.admit(id, slot);
+        self.stamp_touch(id);
         self.lru.push_cold(Lru::slot(slot));
         Resolution::Miss { slot, evicted }
     }
@@ -644,7 +773,10 @@ impl Pager {
         // use: a caller that never opens one leaves `cur_epoch` at 0, which every block's epoch
         // also is, so an unconditional epoch test would mark the whole cache as in-batch and find
         // no victim at all. (The infallible `take_slot` expresses the same exemption.)
-        let victim = self.coldest(self.cur_epoch != 0, true)?;
+        let victim = match self.policy {
+            EvictionPolicy::Lru => self.coldest(self.cur_epoch != 0, true),
+            EvictionPolicy::LruK2 => self.lru_k2_victim(self.cur_epoch != 0, true),
+        }?;
         let evicted = self.remove(victim);
         self.stats.evictions += 1;
         Some((victim, Some(evicted)))
@@ -664,7 +796,11 @@ impl Pager {
         // Without batches every block's epoch is the current one, 0, so the guard would protect
         // the whole cache: the legacy caller gets plain LRU.
         let batches = self.cur_epoch != 0;
-        let victim = self.coldest(batches, false).unwrap_or_else(|| {
+        let victim = match self.policy {
+            EvictionPolicy::Lru => self.coldest(batches, false),
+            EvictionPolicy::LruK2 => self.lru_k2_victim(batches, false),
+        }
+        .unwrap_or_else(|| {
             // Every resident block touched by the CURRENT batch means the batch exceeded
             // n_slots — the sizing floor (`Pager::new`'s doc) was violated upstream. Falling
             // back to plain LRU would silently evict a batch sibling mid-flight (the
@@ -1315,6 +1451,309 @@ mod tests {
             "64 ids differing above bit 16 fell into {} of 64 buckets",
             low_bits.len()
         );
+    }
+
+    /// LRU-K2 chooses by backward 2-distance, not by the recency order the list keeps: here
+    /// every block was touched twice, and the block whose SECOND touch is oldest (10, touched at
+    /// clock 1 and 6) goes even though its last touch is the newest of the three — plain LRU
+    /// takes 11, whose touches at 2 and 3 make it the coldest by last touch.
+    #[test]
+    fn lru_k2_evicts_the_block_with_the_oldest_second_touch_not_the_least_recently_used_one() {
+        let prefix = [10u32, 11, 11, 12, 12, 10];
+        let mut lru = Pager::new(3);
+        let mut k2 = Pager::with_policy(3, EvictionPolicy::LruK2);
+        assert_eq!(lru.eviction_policy(), EvictionPolicy::Lru);
+        assert_eq!(k2.eviction_policy(), EvictionPolicy::LruK2);
+        for &id in &prefix {
+            lru.touch(id);
+            k2.touch(id);
+        }
+        let Resolution::Miss {
+            evicted: by_lru, ..
+        } = lru.touch(13)
+        else {
+            panic!("expected a miss");
+        };
+        let Resolution::Miss { evicted: by_k2, .. } = k2.touch(13) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(by_lru, Some(11), "plain LRU takes the coldest last touch");
+        assert_eq!(
+            by_k2,
+            Some(10),
+            "LRU-K2 takes the oldest second touch, however recent the last one was"
+        );
+    }
+
+    /// The <2-touch class goes before ANY twice-touched block, even the least-recently-used one:
+    /// 1 and 2 are twice-touched by the time 3 (touched once, most recently) is resident, so the
+    /// next miss takes 3 under LRU-K2 where plain LRU takes the coldest block, 1.
+    #[test]
+    fn a_block_touched_fewer_than_twice_goes_before_the_twice_touched_lru_block() {
+        let prefix = [1u32, 2, 1, 2, 3];
+        let mut lru = Pager::new(3);
+        let mut k2 = Pager::with_policy(3, EvictionPolicy::LruK2);
+        for &id in &prefix {
+            lru.touch(id);
+            k2.touch(id);
+        }
+        let Resolution::Miss {
+            evicted: by_lru, ..
+        } = lru.touch(4)
+        else {
+            panic!("expected a miss");
+        };
+        let Resolution::Miss { evicted: by_k2, .. } = k2.touch(4) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(by_lru, Some(1));
+        assert_eq!(by_k2, Some(3));
+    }
+
+    /// The stamp a hit takes is what protects the block: touched twice (once on admission, once
+    /// on a hit) before a long scan of once-touched blocks, block 1 survives the whole scan under
+    /// LRU-K2 — every miss in the scan has a once-touched victim to take instead — while plain
+    /// LRU gives it up as soon as the scan makes it the coldest block. Both pagers miss the same
+    /// number of times; only residency differs.
+    #[test]
+    fn a_second_touch_from_a_hit_protects_a_block_through_a_scan_of_once_touched_blocks() {
+        let mut lru = Pager::new(4);
+        let mut k2 = Pager::with_policy(4, EvictionPolicy::LruK2);
+        for p in [&mut lru, &mut k2] {
+            p.touch(1);
+            p.touch(1); // the hit that gives block 1 its second touch
+            for id in 10..30u32 {
+                p.touch(id);
+            }
+        }
+        assert!(
+            k2.slot_of(1).is_some(),
+            "twice-touched block flushed by the scan"
+        );
+        assert_eq!(
+            lru.slot_of(1),
+            None,
+            "plain LRU kept the twice-touched block"
+        );
+        assert_eq!(k2.stats().misses, lru.stats().misses);
+    }
+
+    /// The sim's core scenario in miniature: a hot set touched twice each, then passes over
+    /// decoy sets whose blocks are each touched exactly once. The decoys churn among themselves
+    /// under LRU-K2 and the hot set is still resident after every pass; plain LRU flushes the
+    /// whole hot set in the first pass, as each decoy miss takes the coldest block.
+    #[test]
+    fn a_looping_set_of_once_touched_decoys_does_not_flush_a_twice_touched_hot_set() {
+        let mut lru = Pager::new(5);
+        let mut k2 = Pager::with_policy(5, EvictionPolicy::LruK2);
+        for p in [&mut lru, &mut k2] {
+            for id in [1u32, 2, 3, 1, 2, 3] {
+                p.touch(id);
+            }
+            for pass in 0..3u32 {
+                for id in 10 + pass * 10..15 + pass * 10 {
+                    p.touch(id);
+                }
+            }
+        }
+        for id in [1u32, 2, 3] {
+            assert!(k2.slot_of(id).is_some(), "hot block {id} flushed by decoys");
+            assert_eq!(lru.slot_of(id), None, "plain LRU kept hot block {id}");
+        }
+    }
+
+    /// A group touch is a touch of every member, stamps included: members admitted once and then
+    /// group-touched hold a second touch, so a decoy scan takes the once-touched blocks around
+    /// them under LRU-K2 — where plain LRU evicts both members once the scan passes the group's
+    /// recency position.
+    #[test]
+    fn a_group_touch_counts_as_a_touch_of_every_member_under_lru_k2() {
+        let mut lru = Pager::new(4);
+        let mut k2 = Pager::with_policy(4, EvictionPolicy::LruK2);
+        for p in [&mut lru, &mut k2] {
+            p.group_by(2);
+            p.touch(0);
+            p.touch(1);
+            p.touch(4);
+            p.touch(5);
+            assert!(p.touch_group(0));
+            for id in 10..14u32 {
+                p.touch(id);
+            }
+        }
+        for id in [0u32, 1] {
+            assert!(
+                k2.slot_of(id).is_some(),
+                "group member {id} flushed by decoys"
+            );
+            assert_eq!(lru.slot_of(id), None, "plain LRU kept group member {id}");
+        }
+    }
+
+    /// LRU-K2 changes WHICH unprotected block goes, never WHICH blocks are protected: block 1
+    /// holds the oldest second touch of the two residents, so an unguarded LRU-K2 miss would take
+    /// it — but it was touched in the current batch, so the miss takes block 2 instead.
+    #[test]
+    fn the_batch_guard_still_protects_the_block_lru_k2_would_evict() {
+        let mut p = Pager::with_policy(2, EvictionPolicy::LruK2);
+        p.touch(1);
+        p.touch(1);
+        p.touch(2);
+        p.touch(2);
+        p.begin_batch();
+        p.touch(1);
+        let Resolution::Miss { evicted, .. } = p.touch(3) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(evicted, Some(2), "the batch-protected block was the victim");
+        assert!(p.slot_of(1).is_some());
+    }
+
+    /// The fallible path's protections hold under LRU-K2 too: every block pinned means no victim
+    /// exists, the resolve is refused, and no counter moves.
+    #[test]
+    fn lru_k2_refuses_a_resolve_when_every_block_is_pinned() {
+        let mut p = Pager::with_policy(2, EvictionPolicy::LruK2);
+        assert!(p.resolve_and_pin(1, Insert::Mru).is_some());
+        assert!(p.resolve_and_pin(2, Insert::Mru).is_some());
+        let before = p.stats();
+        assert!(p.resolve_and_pin(3, Insert::Mru).is_none());
+        assert_eq!(p.resident_count(), 2);
+        let after = p.stats();
+        assert_eq!(
+            (after.hits, after.misses, after.evictions),
+            (before.hits, before.misses, before.evictions)
+        );
+    }
+
+    /// History is per block and survives eviction: block 3 is displaced, readmitted on its second
+    /// ever touch, and that readmission is its SECOND touch in history — so when block 4's
+    /// readmission forces a choice among three twice-touched blocks, the victim is block 1
+    /// (oldest second touch), not block 3. A history reset on eviction would read block 3 as
+    /// once-touched since readmission and evict it first.
+    #[test]
+    fn an_evicted_block_keeps_its_touch_history_when_it_is_readmitted() {
+        let mut p = Pager::with_policy(3, EvictionPolicy::LruK2);
+        p.touch(1);
+        p.touch(2);
+        p.touch(3);
+        p.touch(1);
+        p.touch(2);
+        let Resolution::Miss { evicted, .. } = p.touch(4) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(evicted, Some(3), "the once-touched block goes first");
+        let Resolution::Miss { evicted, .. } = p.touch(5) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(evicted, Some(4));
+        let Resolution::Miss { evicted, .. } = p.touch(3) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(evicted, Some(5));
+        let Resolution::Miss { evicted, .. } = p.touch(4) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(evicted, Some(1), "block 3's history was reset on eviction");
+        assert!(p.slot_of(3).is_some());
+    }
+
+    /// Replay-style counts on a hot pair with fresh decoys each round (the shape the trace sim
+    /// measured): four rounds of `1, 2, 1, 2` then three never-reused decoys, through 4 slots.
+    /// Plain LRU loses the pair to the decoys every round and re-misses them; LRU-K2 keeps them
+    /// after round one and misses only the decoys. The counts are the Python sim's on this exact
+    /// sequence (14 vs 20).
+    #[test]
+    fn lru_k2_misses_fewer_than_lru_when_fresh_decoys_follow_a_hot_pair_each_round() {
+        let mut seq = Vec::new();
+        for round in 0..4u32 {
+            seq.extend([
+                1,
+                2,
+                1,
+                2,
+                10 + round * 10,
+                11 + round * 10,
+                12 + round * 10,
+            ]);
+        }
+        let mut lru = Pager::new(4);
+        let mut k2 = Pager::with_policy(4, EvictionPolicy::LruK2);
+        for &id in &seq {
+            lru.touch(id);
+            k2.touch(id);
+        }
+        assert_eq!(
+            (k2.stats().misses, k2.stats().hits),
+            (14, 14),
+            "LRU-K2 miss count on the replay sequence"
+        );
+        assert_eq!(
+            (lru.stats().misses, lru.stats().hits),
+            (20, 8),
+            "plain LRU miss count on the same sequence"
+        );
+    }
+
+    /// Every touch entry point feeds the history: a `touch_cold` HIT gives block 1 its second
+    /// touch (so the next miss takes the once-touched block 2, not 1); a `schedule` miss then
+    /// takes the once-touched block 3; and a `resolve_and_pin` HIT re-stamps block 1, after
+    /// which a further resolve takes block 2 (oldest remaining second touch) rather than the
+    /// pinned block 1. Each step asserts its victim, so a stamp missing from any entry point
+    /// changes a victim and fails here.
+    #[test]
+    fn touch_cold_schedule_and_resolve_and_pin_touches_count_toward_lru_k2_victims() {
+        let mut p = Pager::with_policy(2, EvictionPolicy::LruK2);
+        p.touch(1);
+        p.touch_cold(1); // hit: block 1's second touch, from the cold entry point
+        p.touch(2);
+        let Resolution::Miss { evicted, .. } = p.touch(3) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(evicted, Some(2), "the touch_cold hit did not stamp block 1");
+        let Resolution::Miss { evicted, .. } = p.schedule(2) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(
+            evicted,
+            Some(3),
+            "a schedule miss did not take the LRU-K2 victim"
+        );
+        assert!(p.resolve_and_pin(1, Insert::Mru).is_some());
+        let Some(Resolution::Miss { evicted, .. }) = p.resolve_and_pin(3, Insert::Mru) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(
+            evicted,
+            Some(2),
+            "the pinned block was taken, or the resolve hit did not stamp block 1"
+        );
+    }
+
+    /// The probes take no stamp: `pin_if_resident` counts its hit (and pins), `repin` counts
+    /// nothing, and neither gives block 1 a second touch — so with both residents once-touched,
+    /// the next miss takes the older one, block 1. Had either probe stamped, block 2 would be
+    /// the once-touched victim instead.
+    #[test]
+    fn pin_if_resident_and_repin_take_no_lru_k2_touch_stamp() {
+        let mut p = Pager::with_policy(2, EvictionPolicy::LruK2);
+        let Resolution::Miss { slot: s1, .. } = p.touch(1) else {
+            panic!("expected a miss");
+        };
+        p.touch(2);
+        assert_eq!(p.pin_if_resident(1), Some(s1));
+        assert_eq!(p.repin(1), Some(s1));
+        let hits = p.stats().hits;
+        assert_eq!(
+            hits, 1,
+            "only the probe counts a hit; the repin counts nothing"
+        );
+        p.unpin(1);
+        p.unpin(1);
+        let Resolution::Miss { evicted, .. } = p.touch(3) else {
+            panic!("expected a miss");
+        };
+        assert_eq!(evicted, Some(1), "a probe or repin stamped block 1");
     }
 
     #[test]

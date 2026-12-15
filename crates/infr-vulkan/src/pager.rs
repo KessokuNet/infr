@@ -35,7 +35,9 @@
 //! # Eviction policy
 //! Classic LRU for recency-driven touches (decode's routed-only path) plus the scan-resistant
 //! cold-end insertion (`infr_core::pager::Pager::touch_cold`) for the batched prefill's
-//! full-set sweeps — see that method's doc for why plain LRU is pathological there. A decode layer
+//! full-set sweeps — see that method's doc for why plain LRU is pathological there. The MoE
+//! pools can instead run LRU-K2 (backward 2-distance victim choice) when `paging.moe_lru_k2`
+//! asks for it — opt-in and off by default; see [`MoePagerSession::new`]. A decode layer
 //! whose experts are all resident is touched as one block group
 //! ([`MoePagerSession::touch_all_hits`]): the recency every expert's MRU touch would give it, at
 //! one call per layer and role. llama.cpp
@@ -52,7 +54,9 @@ use infr_core::backend::{Buffer, BufferUsage};
 use infr_core::error::Result;
 use infr_core::hostpager::HostPager;
 use infr_core::pager::trace::{PoolInfo, Tier, TraceFile};
-use infr_core::pager::{BlockId, Insert, Pager, PagerStats, Resolution, NOT_RESIDENT};
+use infr_core::pager::{
+    BlockId, EvictionPolicy, Insert, Pager, PagerStats, Resolution, NOT_RESIDENT,
+};
 use infr_core::Backend;
 
 use super::{as_vk_buf, be, VulkanBackend};
@@ -155,6 +159,20 @@ impl GpuPager {
         n_slots: usize,
         slot_bytes: usize,
     ) -> Result<Self> {
+        Self::new_with_policy(vk, n_blocks, n_slots, slot_bytes, EvictionPolicy::Lru)
+    }
+
+    /// [`Self::new`] with the arena pager's victim policy chosen by the caller. The MoE session
+    /// passes [`EvictionPolicy::LruK2`] when `paging.moe_lru_k2` is set; every other pool (dense
+    /// streaming above all, whose cyclic order is schedule-driven) stays on the default through
+    /// [`Self::new`]. The policy changes only which block a miss displaces.
+    pub fn new_with_policy(
+        vk: &VulkanBackend,
+        n_blocks: usize,
+        n_slots: usize,
+        slot_bytes: usize,
+        policy: EvictionPolicy,
+    ) -> Result<Self> {
         // Both are reachable from a too-small seam VRAM budget (0 slots) or a sizing bug, i.e.
         // recoverable input — return `Err` rather than aborting the process.
         let arena_bytes = validate_pager_dims(n_slots, slot_bytes)?;
@@ -166,7 +184,7 @@ impl GpuPager {
         // Seed the device LUT with the same all-absent state (arena/LUT start coherent).
         vk.upload(lut_dev.as_ref(), bytemuck::cast_slice(&lut_host))?;
         Ok(Self {
-            pager: Pager::new(n_slots),
+            pager: Pager::with_policy(n_slots, policy),
             slot_bytes,
             arena,
             arena_addr,
@@ -1407,9 +1425,23 @@ impl MoePagerSession {
         let mut pools = Vec::with_capacity(layout.pools.len());
         let mut max_slot = 4usize;
         let trace = TraceFile::for_config(vk.cfg().paging.trace.as_deref())?;
+        // The MoE VRAM pools are the one place LRU-K2 can be switched on (`paging.moe_lru_k2`,
+        // off by default): a pool-level policy from the backend's config, as `paging.trace` and
+        // `paging.stats` above already are — dense pools and the host tier never read it.
+        let eviction = if vk.cfg().paging.moe_lru_k2 {
+            EvictionPolicy::LruK2
+        } else {
+            EvictionPolicy::Lru
+        };
         for spec in &layout.pools {
             // MoE pools are pointer-addressed (`bufferDeviceAddress`) — no per-arena SSBO cap.
-            let mut pager = GpuPager::new(vk, layout.n_blocks, spec.n_slots, spec.slot_bytes)?;
+            let mut pager = GpuPager::new_with_policy(
+                vk,
+                layout.n_blocks,
+                spec.n_slots,
+                spec.slot_bytes,
+                eviction,
+            )?;
             if let Some(t) = &trace {
                 let label = format!("moe {}/{}B", spec.role.name(), spec.slot_bytes);
                 if let Some(h) = &spec.host {

@@ -83,6 +83,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Metal refuses them by name).
 - **`infr_core::config::PagingCfg` gains `pub moe_chunk_prefill: bool`** (default `true`).
   Code building `PagingCfg` field by field needs the new field.
+- **`infr_core::config::PagingCfg` gains `pub moe_lru_k2: bool`** (default `false`), and
+  **`infr_core::pager::trace::PoolTrace` gains `pub policy: EvictionPolicy`**. Code building
+  either struct field by field needs the new field.
 
 ### Added
 
@@ -119,6 +122,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   load conditions): pp512 22.9 vs 11.0 t/s chunked vs per-token, tg128 at depth 2048
   11.8 vs 10.1 t/s — no decode regression. `INFR_NO_MOE_CHUNK_PREFILL` (presence) restores the
   per-token loop.
+
+- **Optional LRU-K2 eviction for the paged MoE VRAM pools (`paging.moe_lru_k2`,
+  `INFR_MOE_LRU_K2`, default off).** Victims are chosen by backward 2-distance over each block's
+  whole touch history: blocks touched fewer than twice go first (least recently touched among
+  them), otherwise the block whose second-most-recent touch is oldest. Only the MoE VRAM pools
+  read the knob; dense streaming pools and the host/CPU tiers keep their current policies, and
+  only residency changes — no computed result changes. Offline snapshot-initialised replay on
+  the RX 580 (RADV Polaris10, Vulkan0) text-workload decode segment (122880 touches) measured
+  9476 misses for LRU-K2 vs actual 11838 and a plain-LRU sim's 12080 (+20.0% vs actual; Belady's
+  bound is 5424). Alternating-arms A/B on the RX 580 (RADV Polaris10, Vulkan0, two runs per
+  arm, consistent): text tg128 12.6 t/s on vs 12.5 off (~+0.8%), random tg128 13.3 t/s both,
+  pp512 26.0 vs 25.8 t/s, peak VRAM unchanged, 0 VM faults — a small text-decode win, neutral
+  elsewhere, so the default stays off.
 
 - **Qwen4Exp runs on the Vulkan backend (plan 33 Stage C, S2b).**
   `Op::GroupedRmsNorm` gets its Vulkan kernel as `rmsnorm.comp`'s `-DGROUPED` build

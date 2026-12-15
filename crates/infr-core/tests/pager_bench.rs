@@ -13,10 +13,12 @@
 //! by a run with `paging.trace` set.
 //!
 //! Before a trace's row is printed, its replay is checked against its recording (when it has
-//! one), the simulator's model of today's policy against the real pager, and Belady against both.
-//! Per trace, one row: the pool's blocks (the id space its header names), the distinct ids the
-//! trace touched, its slots, the calls replayed, the hit rate, nanoseconds per call / hit / miss
-//! under today's [`Pager`], misses under today's policy and under Belady's optimum (the gap is the
+//! one) — under the policy its header names — and, for an `Lru`-policy trace, the simulator's
+//! `Recency` model of that policy against the real pager, and Belady against both. (A `LruK2`
+//! trace has no simulator model here, so `Recency` is not asserted against it.) Per trace, one
+//! row: the pool's blocks (the id space its header names), the distinct ids the trace touched,
+//! its slots, the calls replayed, the hit rate, nanoseconds per call / hit / miss
+//! under the recorded policy's [`Pager`], misses under the recorded policy and under Belady's optimum (the gap is the
 //! most any eviction policy could save), and the share of pager time a miss costs beyond a hit —
 //! the victim scan, which the data-structure refactor would remove.
 
@@ -25,7 +27,7 @@ use infr_core::pager::sim::{
     belady_is_a_bound, expand_groups, simulate, simulate_split, Belady, Recency,
 };
 use infr_core::pager::trace::{self, Call, Outcome, PoolTrace};
-use infr_core::pager::Resolution;
+use infr_core::pager::{EvictionPolicy, Resolution};
 use infr_core::Pager;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -52,7 +54,7 @@ fn class(o: Outcome, call: Call) -> Class {
 }
 
 fn replay_once(t: &PoolTrace) -> Duration {
-    let mut p = Pager::new(t.n_slots);
+    let mut p = Pager::with_policy(t.n_slots, t.policy);
     let start = Instant::now();
     for &c in &t.calls {
         black_box(c.apply(black_box(&mut p)));
@@ -66,7 +68,7 @@ fn time_after(t: &PoolTrace, from: usize) -> f64 {
     let mut runs = Vec::new();
     let begun = Instant::now();
     while runs.len() < MIN_REPS || begun.elapsed() < MIN_TIME {
-        let mut p = Pager::new(t.n_slots);
+        let mut p = Pager::with_policy(t.n_slots, t.policy);
         for &c in &t.calls[..from] {
             c.apply(&mut p);
         }
@@ -125,7 +127,7 @@ fn time_trace(t: &PoolTrace, classes: &[Class], overhead: f64) -> Timing {
     ends.push(classes.len());
     let mut acc = [0f64; 3];
     for _ in 0..reps {
-        let mut p = Pager::new(t.n_slots);
+        let mut p = Pager::with_policy(t.n_slots, t.policy);
         let mut from = 0;
         let mut last = Instant::now();
         for &end in &ends {
@@ -158,31 +160,38 @@ fn time_trace(t: &PoolTrace, classes: &[Class], overhead: f64) -> Timing {
 
 fn header() {
     println!(
-        "| trace | blocks | ids seen | slots | calls | hit rate | ns/call | ns/hit | ns/miss | misses: current \
-         | misses: Belady | gap | miss-excess share |"
+        "| trace | blocks | ids seen | slots | calls | hit rate | ns/call | ns/hit | ns/miss | misses: recorded \
+         policy | misses: Belady | gap | miss-excess share |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 }
 
-/// One table row for `t`. A recorded trace is first checked against its recording, and the
-/// simulator's model of today's policy against the real pager, before anything is reported.
+/// One table row for `t`. A recorded trace is first checked against its recording, and
+/// — for an `Lru`-policy trace — the simulator's `Recency` model of that policy against the real
+/// pager, before anything is reported. The `Recency` run is only a model of the LRU policy, so it
+/// is asserted only there; a `LruK2` trace's current-policy figure is its own replay's.
 fn report(t: &PoolTrace, overhead: f64) {
     let stats = trace::replay(t).unwrap_or_else(|d| panic!("{}: replay diverged: {d}", t.label));
     let cur = simulate(t.n_slots, &t.calls, &mut Recency::default());
-    assert_eq!(
-        (cur.hits, cur.misses, cur.evictions),
-        (stats.hits, stats.misses, stats.evictions),
-        "{}: the simulator's model of today's policy disagrees with the pager",
-        t.label
-    );
-    assert_eq!(
-        cur.refused, 0,
-        "{}: today's policy refused an admission",
-        t.label
-    );
+    let current_misses = if t.policy == EvictionPolicy::Lru {
+        assert_eq!(
+            (cur.hits, cur.misses, cur.evictions),
+            (stats.hits, stats.misses, stats.evictions),
+            "{}: the simulator's model of the LRU policy disagrees with the pager",
+            t.label
+        );
+        assert_eq!(
+            cur.refused, 0,
+            "{}: the LRU policy refused an admission",
+            t.label
+        );
+        cur.misses
+    } else {
+        stats.misses
+    };
     let opt = belady(t);
 
-    let mut p = Pager::new(t.n_slots);
+    let mut p = Pager::with_policy(t.n_slots, t.policy);
     let classes: Vec<Class> = t.calls.iter().map(|&c| class(c.apply(&mut p), c)).collect();
     let tm = time_trace(t, &classes, overhead);
     // With no hits there is no hit cost to measure a miss's excess against.
@@ -199,7 +208,10 @@ fn report(t: &PoolTrace, overhead: f64) {
         }
     };
     let (opt_misses, gap) = match opt {
-        Some(o) => (o.to_string(), format!("{:.1}%", gap(cur.misses, o) * 100.0)),
+        Some(o) => (
+            o.to_string(),
+            format!("{:.1}%", gap(current_misses, o) * 100.0),
+        ),
         None => ("—".to_string(), "—".to_string()),
     };
     let ids: std::collections::HashSet<_> = t.calls.iter().filter_map(|c| c.block()).collect();
@@ -214,7 +226,7 @@ fn report(t: &PoolTrace, overhead: f64) {
         tm.ns_call,
         ns(tm.ns_hit, 1),
         ns(tm.ns_miss, 0),
-        cur.misses,
+        current_misses,
         opt_misses,
         gap,
         excess.map_or("—".to_string(), |e| format!("{:.1}%", e * 100.0)),
@@ -373,8 +385,8 @@ fn recorded_trace_counters() {
     }
 }
 
-/// For each recorded pool with a batched prefill (`touch_cold` calls): today's and Belady's misses
-/// before and after the last prefill call, from one run each, and how the decode-phase batches
+/// For each recorded pool with a batched prefill (`touch_cold` calls): the recorded policy's and
+/// Belady's misses before and after the last prefill call, from one run each, and how the decode-phase batches
 /// split between touch-all ones (every expert of a layer MRU-touched: `touch_all_hits`) and
 /// routed ones. Counts only; no timing.
 #[test]
@@ -383,7 +395,7 @@ fn recorded_phase_split() {
     // Group touches are counted as the touches of every member they stand for, so a touch-all
     // batch reads the same whether it was recorded before or after group touches landed.
     println!(
-        "| pool | prefill misses: current / Belady (gap) | decode misses: current / Belady (gap)          | decode batches: touch-all / routed |"
+        "| pool | prefill misses: recorded / Belady (gap) | decode misses: recorded / Belady (gap)          | decode batches: touch-all / routed |"
     );
     println!("|---|---|---|---|");
     for mut t in recorded() {
@@ -397,7 +409,24 @@ fn recorded_phase_split() {
             continue;
         };
         let split = last_cold + 1;
-        let [cp, cd] = simulate_split(t.n_slots, &t.calls, &mut Recency::default(), split);
+        // The recorded policy's split: for LRU that is the simulator's `Recency` model; for any
+        // other header policy there is no simulator model, so the split comes from replaying the
+        // expanded calls under the header policy itself (outcomes were cleared above, so only
+        // the miss counters are read).
+        let (cp, cd) = if t.policy == EvictionPolicy::Lru {
+            let [pre, post] = simulate_split(t.n_slots, &t.calls, &mut Recency::default(), split);
+            (pre.misses, post.misses)
+        } else {
+            let mut p = Pager::with_policy(t.n_slots, t.policy);
+            for &c in &t.calls[..split] {
+                c.apply(&mut p);
+            }
+            let pre = p.stats().misses;
+            for &c in &t.calls[split..] {
+                c.apply(&mut p);
+            }
+            (pre, p.stats().misses - pre)
+        };
         // Signed: Belady can spend more misses in one phase to save them in the other.
         let phase = |c: u64, o: Option<u64>| match o {
             Some(o) if c > 0 => format!(
@@ -440,8 +469,8 @@ fn recorded_phase_split() {
         println!(
             "| {} | {} | {} | {all} (of {n_expert}) / {} |",
             t.label,
-            phase(cp.misses, bp),
-            phase(cd.misses, bd),
+            phase(cp, bp),
+            phase(cd, bd),
             decode.len() - all,
         );
     }

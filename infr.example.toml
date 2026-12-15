@@ -169,6 +169,12 @@ stats = false
 # Default: true (measured win on Polaris; see plan 33 Stage C). INFR_NO_MOE_CHUNK_PREFILL (presence) forces the loop.
 moe_chunk_prefill = true
 
+# Evict by backward 2-distance (LRU-K2) in the paged MoE VRAM pools instead of
+# plain LRU. Dense streaming pools and the host/CPU tiers are unaffected, and
+# only residency changes.
+# Default: false (pending an on-device A/B). INFR_MOE_LRU_K2 (presence) turns it on.
+moe_lru_k2 = false
+
 # ── kernels ──────────────────────────────────────────────────────────────────
 #
 # Backend-independent graph-shape gates. Everything under [kernels.*] is a

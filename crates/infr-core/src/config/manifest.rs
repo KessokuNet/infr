@@ -164,6 +164,7 @@ knobs! {
     "INFR_DRAM_BYPASS"          => "paging.dram_bypass",               Flag,     Ignored, "1",   migrated;
     "INFR_LAYER_MAJOR"          => "paging.layer_major",               TriState, Ignored, "1",   migrated;
     "INFR_NO_MOE_CHUNK_PREFILL" => "paging.moe_chunk_prefill",         PresenceInv, Ignored, "1", migrated;
+    "INFR_MOE_LRU_K2"           => "paging.moe_lru_k2",                Presence,    Ignored, "1", migrated;
 
     // ── kernels.vulkan — coopmat / capability masking ────────────────────────
     "INFR_NO_COOPMAT"   => "kernels.vulkan.coopmat",      PresenceInv, Ignored, "1", migrated;

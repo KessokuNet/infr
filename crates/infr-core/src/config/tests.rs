@@ -76,6 +76,8 @@ fn default_config_matches_documented_defaults() {
     // kv.
     assert_eq!(d.kv.slots, 4);
     assert!(d.kv.ring);
+    // paging: LRU-K2 eviction for the MoE VRAM pools is OFF until an on-device A/B wins.
+    assert!(!d.paging.moe_lru_k2);
 
     // The mmv tier is ON by default — `INFR_NO_MMV` is presence-INV.
     assert!(d.kernels.vulkan.mmv);
@@ -502,6 +504,36 @@ fn flag_knobs_have_the_right_polarity() {
         checked += 1;
     }
     assert!(checked > 0, "the sweep must have visited some keys");
+}
+
+/// `paging.moe_lru_k2` is a default-off PRESENCE knob: unset leaves it false, and set to
+/// anything — including `"0"` and `""` — turns it on, from the environment, a config file and
+/// `--set` alike. (The generic sweeps above pin the inverted and flag grammars for every key;
+/// this is the positive-presence spelling, pinned for the one knob whose default must not
+/// silently flip.)
+#[test]
+fn moe_lru_k2_defaults_off_and_turns_on_by_presence_from_every_layer() {
+    assert!(!Config::default().paging.moe_lru_k2);
+    for value in ["", "0", "1"] {
+        let cfg = Config::load_from_layers(&[env_layer(&[("INFR_MOE_LRU_K2", value)])]);
+        assert!(
+            cfg.paging.moe_lru_k2,
+            "INFR_MOE_LRU_K2={value:?} must turn LRU-K2 on — presence, not value"
+        );
+    }
+    let cfg = Config::load_from_layers(&[file_layer("[paging]\nmoe_lru_k2 = true\n")]);
+    assert!(cfg.paging.moe_lru_k2, "the config file turns it on");
+    let cfg = Config::load_from_layers(&[file_layer("[paging]\nmoe_lru_k2 = false\n")]);
+    assert!(!cfg.paging.moe_lru_k2, "the config file can hold it off");
+    let cfg = Config::load_from_layers(&[cli_layer(&["paging.moe_lru_k2=true"])]);
+    assert!(cfg.paging.moe_lru_k2, "--set turns it on");
+    // A higher layer that does not mention it never clobbers a lower layer that did.
+    let cfg = Config::load_from_layers(&[
+        env_layer(&[("INFR_MOE_LRU_K2", "1")]),
+        file_layer("[kv]\nslots = 9\n"),
+    ]);
+    assert!(cfg.paging.moe_lru_k2);
+    assert_eq!(cfg.kv.slots, 9);
 }
 
 /// The three grammars that are NOT plain presence, spelled out because getting any of them wrong
@@ -1806,6 +1838,7 @@ fn migrated_keys_are_exactly_the_landed_slices() {
         "INFR_DRAM_BYPASS",
         "INFR_GPU_WAIT_TIMEOUT_MS",
         "INFR_LAYER_MAJOR",
+        "INFR_MOE_LRU_K2",
         "INFR_NO_MOE_CHUNK_PREFILL",
         "INFR_PULL_JOBS",
         "INFR_ROPE_SCALING",
