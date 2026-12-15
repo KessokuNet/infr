@@ -1,0 +1,152 @@
+# AMD Radeon RX 580 (Polaris 10, GCN4, 8 GB) — Mesa RADV
+
+| Row                  | Value                                                                                                                                                                            |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GPU and architecture | AMD Radeon RX 580, Polaris 10 (GCN4, gfx803); wave64-only subgroups; no hardware-accelerated int8 dot product                                                                    |
+| Device memory        | 8 GB GDDR5                                                                                                                                                                       |
+| Host                 | AMD Ryzen 5 5600 (6-core); 23 GiB total memory; memory type, configured speed and channel count not recorded                                                                     |
+| Driver               | Mesa RADV 26.3.1 (`vulkaninfo` driverInfo `Mesa 26.3.1`, device `AMD Radeon RX 580 Series (RADV POLARIS10)`; `INFR_DEV=Vulkan0`)                                                 |
+| OS                   | Ultramarine Linux 44, kernel 7.3.6-200.fc44.x86_64                                                                                                                               |
+| Owner                | `kikuri`                                                                                                                                                                         |
+| Last full sweep      | none on current `main` yet; the dense-model sweeps below are from 2026-11 on the pre-rebase fork main, and the newest entry is the paged-MoE campaign at `b070d3b3` (2026-12-15) |
+
+Performance figures recorded on this device. Each entry names its metric, the
+model or shape, the driver version and the date, and keeps the raw number beside
+any ratio (AGENTS.md, "Performance claims").
+
+The index — what a column means, how to rebuild the oracle and rerun a sweep,
+and one summary per device — is [`../results.md`](../results.md).
+
+This is the fork's baseline hardware: the cheap used Polaris card the
+low-capability Vulkan work targets (see
+[plan 12](../../plan/12-low-capability-vulkan.md)). The page re-lands the
+pre-rebase fork's `docs/legacy-gpus.md`, updated for current `main`: the
+`kq_fma` tier — the fp32 FMA prefill GEMM and decode/verify GEMVs standing in
+for the dp4a kernels GCN emulates in ALU, wave64 support, and the
+first-forward submit split for slow discrete GPUs — is upstream now and
+switches on automatically when the device does not report int8 dot as
+hardware-accelerated. `weights_as_ssbo` was measured a loss on this card and
+dropped; see [`../../kernel-tuning.md`](../../kernel-tuning.md) and
+[`../../config.md`](../../config.md) for the current knobs.
+
+Serving on 8 GB:
+
+- Pass `--ctx` (e.g. `--ctx 8192`). At the default 131k context, placement
+  falls back to a 256-row prefill chunk, which slows prefill and breaks
+  KV-prefix reuse between chat turns on Gemma's sliding-window layers.
+- A larger `--ubatch` (e.g. `1024`) gives more room for prefix reuse after
+  long replies, if it fits.
+
+## Summary table
+
+No full sweep has been run on current `main` yet, so there is no table. The
+dated entries below are the record.
+
+## What the table says
+
+- Dense models (2026-11, pre-rebase fork main): parity or better against
+  llama.cpp's Vulkan backend on `pp512` and `tg128`; the one standing deficit
+  is the four-token turn at depth, `pp4@d4096` at about 0.6x on every model
+  measured.
+- Paged MoE (2026-12-15): a 32.72 GiB model runs within 7141 MB of VRAM.
+  Decode at depth is ahead of 6-thread CPU llama.cpp (13.3 vs 8.22 t/s);
+  prefill is behind it (25.8 vs 62.4 t/s). Full residency is impossible on
+  8 GB, so the CPU oracle is the denominator.
+
+## Dated sweeps and A/Bs
+
+### 2026-12-15: paged experts, Qwen4-35B-A3B IQ2_S, at `b070d3b3`
+
+The paged-experts campaign: Qwen4-35B-A3B `IQ2_S` split GGUF (32.72 GiB
+total, `qwen4exp`) with router-selected experts paged on demand from the
+file-backed weights into a bounded VRAM expert cache. `infr` release build at
+`b070d3b3` (the `pp512` figure dates from the chunk-graph prefill at
+`e6c380cb` and was unchanged by `73dc444d` and `b070d3b3`), `INFR_DEV=Vulkan0`,
+Mesa RADV 26.3.1. The oracle is llama.cpp's CPU backend on the same files, 6
+threads: the model cannot reside on 8 GB, so CPU is the honest denominator,
+not a same-device GPU run. Peak VRAM 7141 MB; zero VM faults across the runs.
+
+| Shape              | infr | llama.cpp (CPU, 6 threads) | ratio |
+| ------------------ | ---: | -------------------------: | ----: |
+| pp512              | 25.8 |                       62.4 | 0.41x |
+| tg128 @ depth 2048 | 13.3 |                       8.22 | 1.62x |
+
+Decode at depth runs 1.62x the CPU oracle; prefill is 0.41x of it — streaming
+512 tokens of expert traffic through the pager costs more than the CPU
+prefill it replaces. That is the design's bargain: the 35B model serves at
+CPU-plus speed at all instead of not fitting.
+
+### 2026-11-24: dense sweeps against llama.cpp Vulkan `785322d`
+
+`infr compare --sweep` against llama.cpp `785322d` (its Vulkan backend), same
+GGUF, same card, both re-run back to back, tokens/s, `-r 3`. The sweep ran
+three times with no `infr serve` resident; the table is the median of the
+three. Every `infr` cell moved by under 3% between runs (the 3B's `tg128`,
+77-79 t/s, was the widest) except llama.cpp's four-token prefill on LFM3
+(214-251 t/s), so the ratios are not sampling noise. Measured on the
+pre-rebase fork main (preserved at `origin/legacy/main-20261211`); the ratio
+column is the legacy page's, verbatim.
+
+| Model                      | metric       | infr | llama.cpp | ratio     |
+| -------------------------- | ------------ | ---- | --------- | --------- |
+| Qwen2.5-Coder-3B Q4_K_M    | pp512        | 635  | 540       | 1.18x     |
+|                            | tg128        | 79   | 78        | 1.01x     |
+|                            | tg64 @ d4096 | 59   | 68        | **0.87x** |
+|                            | pp4 @ d4096  | 82   | 136       | **0.60x** |
+| Gemma 4 E4B QAT UD-Q4_K_XL | pp512        | 454  | 415       | 1.09x     |
+|                            | tg128        | 50   | 53        | 0.94x     |
+|                            | tg64 @ d4096 | 46   | 46        | 1.00x     |
+|                            | pp4 @ d4096  | 68   | 114       | **0.60x** |
+| LFM3-1.7B Q6_K             | pp512        | 1068 | 937       | 1.14x     |
+|                            | tg128        | 114  | 105       | 1.08x     |
+|                            | tg64 @ d4096 | 105  | 101       | 1.04x     |
+|                            | pp4 @ d4096  | 147  | 248       | **0.59x** |
+
+Prefill is up 19% on both models that appear in the 2026-11-05 table as well
+(535 → 635 and 382 → 454), and decode holds parity or better. What has not moved is
+the four-token turn at depth: `pp4@d4096` is still about 0.6x of llama.cpp on every
+model measured, and it is now the only measured deficit against the reference. That
+is the follow-up message shape — a long transcript plus a short new instruction — so
+it is also the one that matters most to chat clients. `tg64@d4096` on the 3B lost
+5 t/s against the November run while llama.cpp gained 6; the two tools cache and
+batch the incremental prefill differently there and the direction flipped.
+
+LFM3 is new here: it is the model the live `infr serve` install answers with, and the
+114 t/s decode matches the server's own journal (109-114 t/s on the same card).
+
+### 2026-11-05: the earlier sweep, same setup
+
+| Model                      | metric       | infr | llama.cpp | ratio     |
+| -------------------------- | ------------ | ---- | --------- | --------- |
+| Qwen2.5-Coder-3B Q4_K_M    | pp512        | 535  | 476       | 1.13x     |
+|                            | tg128        | 80   | 71        | 1.14x     |
+|                            | tg64 @ d4096 | 64   | 62        | 1.02x     |
+|                            | pp4 @ d4096  | 75   | 136       | **0.55x** |
+| Gemma 4 E4B QAT UD-Q4_K_XL | pp512        | 382  | 367       | 1.04x     |
+|                            | tg128        | 49   | 49        | 1.00x     |
+|                            | tg64 @ d4096 | 45   | 44        | 1.02x     |
+|                            | pp4 @ d4096  | 69   | 113       | **0.61x** |
+
+The E4B row does not load on the 2026-11-24 build without the seam fix in
+`5057fa31`: that file declares `gemma4.attention.shared_kv_layers`, and the loader
+asked for an `attn_k` the shared layers do not have.
+
+## Earlier point measurements
+
+From the pre-rebase fork main, before the `kq_fma` tier and the seam work; no
+date was recorded at the time, so read the llama.cpp columns as historical:
+
+| Model            | pp512 before | pp512 after | llama.cpp pp512 | tg128 after | llama.cpp tg128 |
+| ---------------- | ------------ | ----------- | --------------- | ----------- | --------------- |
+| Qwen2.5-Coder-3B | 206          | 499         | 421             | 63.6        | 63.8            |
+| Gemma 4 E2B      | 285          | 616         | 602             | —           | 65.7            |
+
+Gemma 4 E4B decode at 4k context went 29.6 → 44.4 t/s across both campaigns.
+
+MTP-verify shapes (RX 580, effective weight-stream GB/s, m = drafts+1): the verify
+kernel ties the int8 `mrow` it replaces on big weights (down-proj Q4_K m=7: 39 vs 49)
+and beats it on small ones (lm_head m=2: 89 vs 77), while crushing the f32-dequant
+`mrow` that serves small weights (2–3.5×). The property that matters is exactness:
+verify-flagged graphs score rel ~2e-7 vs the host oracle (pure f32 reassociation
+noise), where the int8 path scores ~4e-3 — the noise that flipped greedy tokens
+and collapsed draft acceptance.

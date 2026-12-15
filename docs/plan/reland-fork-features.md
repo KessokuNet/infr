@@ -138,8 +138,10 @@ Not carried, with the reason:
 - **Qwen4-Exp reference path** — the CPU reference implementation, its fixtures
   and `docs/qwen4-exp.md`. Upstream carries `qwen4` only as a tokenizer
   pre-type mapping, so this is still fork-only work.
-- **`infr perplexity`**, `docs/legacy-gpus.md`, the fork's README section and the
-  `justfile` — CLI and doc conveniences, not yet re-landed.
+- **`infr perplexity`**, the fork's README section and the `justfile` — CLI and
+  doc conveniences, not yet re-landed. (`docs/legacy-gpus.md` was re-landed as
+  [devices/rx580-radv.md](../perf/devices/rx580-radv.md), updated for the
+  upstreamed `kq_fma` tier.)
 - **Forward paging and the KV paged reads** (`kv.paged`, `KvPool`/`PagedSlot`,
   `seam/pool.rs`, `infr-vulkan/src/paged.rs`, `kv.store_mb`): see "Not carried,
   with the reason" in the KV section above.

@@ -80,6 +80,7 @@ updates the pages it owns in the same commit as the change that moved a number
 | `rx9060xt-radv.md`                    | `linux-9060xt-infr`                  |
 | `rx9060xt-amdwin.md`, `rdna4-amdwin/` | `windows-9060xt-infr`                |
 | `mx550.md`, `xe1-anv.md`              | `office-infr`                        |
+| `rx580-radv.md`                       | `kikuri`                             |
 
 **File name.** `<gpu>-<driver>.md` (`rx7900xtx-radv.md`, `xe1-anv.md`) for a
 discrete card or an integrated GPU that exists on one machine. The Raphael iGPU
