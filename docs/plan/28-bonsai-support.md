@@ -118,7 +118,11 @@ blocks.
 4. **S2c — the rest of `prism.hadamard`.** The arches beyond `qwen35` the fork
    allows, and folded expert and MTP weights; each refused today. What decode
    still loses to the floor above, and the DeltaNet q/k normalization decision,
-   are in `B-BONSAI-FULL-SUPPORT`.
+   are in `B-BONSAI-FULL-SUPPORT`. **`explicit-post` sign mode landed with
+   Loyal 6GB** (Qwen3.8-27B `qwen35`, `TQ1_0`): folded weights `W_f = W·H·D`
+   apply the signs after the Hadamard instead of before it; the latent
+   embedding inverse is unchanged. The folded-vs-unfolded CPU and Vulkan tests
+   cover both orders (`docs/models/qwen35.md`).
 5. **S3 — `PQ2_0`. Done.** `DType::Pq2_0` (ggml type id 142) runs on `Q2_0`'s
    code with the block size as a parameter: `dequant_block`, the CPU int8 kernel
    `vec_dot_q2_0_batch::<CAP, QK>` (VNNI and AVX2 bit-identical to the scalar

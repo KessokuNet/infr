@@ -94,6 +94,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`prism.hadamard.sign_mode = explicit-post`, and Loyal 6GB
+  (`LoyalAI/loyal-6gb`).** The folded-weight contract now accepts the
+  `explicit-post` mode (`W_f = W·H·D`, signs multiplied after the Hadamard
+  instead of before it) through the same `PrismHadamard` parser and
+  `Op::Hadamard` sign-order flag. The 27B `qwen35`-trunk file `loyal-6gb.gguf`
+  (ternary `TQ1_0`, `gdn_v_grouped`, 262K context) loads and runs on CPU and
+  Vulkan; the synthetic folded-vs-unfolded CPU and Vulkan tests cover both sign
+  orders. See `docs/models/qwen35.md`.
 - **Emulated-dp4a batched expert MMQ at large prefill rows
   (`moe_mmq.emulated_prefill`, default off; enabled on discrete GCN under
   RADV by tuning row `radv-gcn-moe-mmq-emulated`).** On a device whose
@@ -636,6 +644,11 @@ INFR_PROF_OP_SHAPES=1` (tg32), `gemv_streamed:m1:256x8192` averaged 57.1-57.8 µ
 
 ### Fixed
 
+- **CPU `Op::Hadamard` no longer shrinks a shared scratch tensor.** The op
+  replaced its destination with a vector sized for its own row width, so a
+  later wider transform writing the same scratch (Loyal 6GB's 6144-wide
+  `ssm_out` copy after a 5120-wide mixer transform) wrote past the end. It now
+  keeps the destination's declared width.
 - **A lone GGUF that proves itself complete may load alone despite `split.count > 1`.**
   Two files were refused for what one rule now covers: a merged or repacked single file
   carrying stale `split.count` under a non-shard name (refused with "rename the shards",

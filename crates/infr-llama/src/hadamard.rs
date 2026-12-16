@@ -3,10 +3,11 @@
 //! A folded weight is stored as `W_f = W·D·H`: the original weight `W` with a ±1 sign diagonal `D`
 //! and a block-diagonal normalized Sylvester-Walsh-Hadamard matrix `H` folded into its input
 //! side. `H·H = I` and `D·D = I`, so `W·x = W_f·(H·(D·x))`: the graph applies the signs, then the
-//! transform, to the input of every folded weight. A version-2 file also stores `token_embd` in
-//! that latent basis (`z = H·D·e`), restores each looked-up row with the inverse `e = D·(H·z)`,
-//! and ties the output head to the latent table, whose input is then transformed like any other
-//! folded weight's.
+//! transform, to the input of every folded weight. The `explicit-post` sign mode folds the other
+//! way, `W_f = W·H·D` (`W·x = W_f·(D·(H·x))`): the transform runs first and the signs multiply its
+//! output. A version-2 file also stores `token_embd` in that latent basis (`z = H·D·e`), restores
+//! each looked-up row with the inverse `e = D·(H·z)`, and ties the output head to the latent
+//! table, whose input is then transformed like any other folded weight's.
 //!
 //! The reference is the Prism fork of llama.cpp: `llama_model_base::load_hparams_hadamard` and
 //! `load_tensors_hadamard` (`src/llama-model.cpp`) parse and check the metadata and build the
@@ -89,6 +90,10 @@ pub struct PrismHadamard {
     pub(crate) latent_embd: bool,
     /// The sign vector per input width; `None` for `sign_mode = identity`.
     signs: Option<BTreeMap<usize, Vec<f32>>>,
+    /// `sign_mode = explicit-post`: the forward transform multiplies by the signs after the
+    /// Hadamard instead of before it. Latent embedding inverse transforms keep the reference's
+    /// fixed `D·H` order (see [`Self::scaled_signs`]).
+    pub(crate) signs_after: bool,
     /// Every input width the graph transforms, ascending: the scaled sign vectors are uploaded,
     /// and declared, in this order.
     widths: Vec<usize>,
@@ -201,15 +206,15 @@ impl PrismHadamard {
             "prism.hadamard.weight_names is empty"
         );
         let scale = 1.0 / (block as f32).sqrt();
-        let signs = match sign_mode {
-            "identity" => None,
-            "explicit" => {
+        let (signs, signs_after) = match sign_mode {
+            "identity" => (None, false),
+            "explicit" | "explicit-post" => {
                 let widths = ints("sign_widths")?;
                 let values = ints("sign_values")?;
                 // Explicit mode with no widths would act as identity and change the model.
                 ensure!(
                     !widths.is_empty(),
-                    "prism.hadamard.sign_mode is explicit but sign_widths is empty"
+                    "prism.hadamard.sign_mode is {sign_mode} but sign_widths is empty"
                 );
                 let mut table = BTreeMap::new();
                 let mut off = 0usize;
@@ -237,7 +242,7 @@ impl PrismHadamard {
                     off == values.len(),
                     "prism.hadamard.sign_values length mismatch"
                 );
-                Some(table)
+                (Some(table), sign_mode == "explicit-post")
             }
             other => bail!("unsupported prism.hadamard.sign_mode: {other}"),
         };
@@ -375,6 +380,7 @@ impl PrismHadamard {
             head,
             latent_embd,
             signs,
+            signs_after,
             widths: widths.into_iter().collect(),
             gdn_perm,
         }))
@@ -391,8 +397,9 @@ impl PrismHadamard {
         &self.widths
     }
 
-    /// The vector the graph multiplies a `width`-wide input by before the ±1 transform: the signs
-    /// times `1/√block` (all `1/√block` in identity sign mode).
+    /// The vector the graph multiplies a `width`-wide input by, before or after the ±1 transform
+    /// according to `sign_mode`: the signs times `1/√block` (all `1/√block` in identity sign
+    /// mode).
     pub(crate) fn scaled_signs(&self, width: usize) -> Vec<f32> {
         let scale = 1.0 / (self.block as f32).sqrt();
         match &self.signs {
@@ -407,6 +414,9 @@ impl PrismHadamard {
 #[derive(Clone, Debug)]
 pub(crate) struct HadamardOps {
     pub block: usize,
+    /// [`PrismHadamard::signs_after`]: a forward transform multiplies by the signs after the
+    /// Hadamard rather than before it.
+    pub signs_after: bool,
     /// The scaled sign vector per input width, in [`PrismHadamard::widths`] order.
     pub signs: Vec<(usize, TensorId)>,
     /// [`PrismHadamard::latent_embd`]: the prologue inverts the looked-up rows.
@@ -447,8 +457,8 @@ impl HadamardOps {
         });
     }
 
-    /// The transformed input `H·(D·x)` of a folded weight reading `rows` rows of `width`, in
-    /// [`Self::out`], which it returns.
+    /// The transformed input of a folded weight reading `rows` rows of `width`, in [`Self::out`],
+    /// which it returns: `H·(D·x)` normally, or `D·(H·x)` for `explicit-post`.
     pub(crate) fn forward(
         &self,
         g: &mut Graph,
@@ -456,7 +466,9 @@ impl HadamardOps {
         rows: usize,
         width: usize,
     ) -> TensorId {
-        self.push(g, x, self.out, rows, width, false);
+        // Op::Hadamard's `inverse` flag names the sign order: false before the butterfly, true
+        // after it. explicit-post folds use the after-Hadamard order.
+        self.push(g, x, self.out, rows, width, self.signs_after);
         self.out
     }
 

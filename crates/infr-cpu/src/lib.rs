@@ -3385,18 +3385,22 @@ impl CpuBackend {
                     let (rows, n, block) = (rows as usize, n as usize, block as usize);
                     let xs = &vals[x.0 as usize];
                     let sv = weight(signs);
-                    let mut out = rc.zeroed(rows * n);
-                    self.pool().for_chunks_mut(&mut out, n, 1, &|r, orow| {
-                        orow.copy_from_slice(&xs[r * n..(r + 1) * n]);
-                        if !inverse {
-                            orow.iter_mut().zip(&sv[..n]).for_each(|(o, s)| *o *= s);
-                        }
-                        orow.chunks_exact_mut(block)
-                            .for_each(infr_core::graph::hadamard_block);
-                        if inverse {
-                            orow.iter_mut().zip(&sv[..n]).for_each(|(o, s)| *o *= s);
-                        }
-                    });
+                    // The shared Hadamard scratch is declared as wide as the model's widest input;
+                    // keep that size when a narrower transform writes it, or the next wider
+                    // transform's CopyStrided writes past the end.
+                    let mut out = rc.zeroed(g.desc(dst).numel().max(rows * n));
+                    self.pool()
+                        .for_chunks_mut(&mut out[..rows * n], n, 1, &|r, orow| {
+                            orow.copy_from_slice(&xs[r * n..(r + 1) * n]);
+                            if !inverse {
+                                orow.iter_mut().zip(&sv[..n]).for_each(|(o, s)| *o *= s);
+                            }
+                            orow.chunks_exact_mut(block)
+                                .for_each(infr_core::graph::hadamard_block);
+                            if inverse {
+                                orow.iter_mut().zip(&sv[..n]).for_each(|(o, s)| *o *= s);
+                            }
+                        });
                     rc.set(&mut vals, dst.0 as usize, out);
                 }
                 // Position-dependent attention temperature — see the `Op::AttnTemp` doc.

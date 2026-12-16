@@ -101,6 +101,31 @@ attn_output.
   HEAD — `[h0 q | h0 gate | h1 q | h1 gate | …]` — not as two contiguous blocks.
   Splitting it as two blocks was the one real bug of the CPU reference bring-up.
 
+## Qwen3.8-27B / Loyal 6GB
+
+`LoyalAI/loyal-6gb` (`loyal-6gb.gguf`, 6.16 GB) is a 27B dense `qwen35` trunk
+built on Qwen3.8-27B. Its geometry is the larger end of the same arch:
+64 trunk blocks (`block_count=65` with `nextn_predict_layers=1`, the NextN block
+not shipped in this file), hidden 5120, 24 query heads over 4 KV heads with
+`key_length=value_length=256`, `full_attention_interval=4`, and DeltaNet with
+`ssm.group_count=16`, `ssm.time_step_rank=48` (3 value heads per key head, the
+same broadcast infr already applies), `ssm.inner_size=6144`,
+`ssm.conv_kernel=4`, `ssm.state_size=128`, `feed_forward_length=17408`.
+
+The ternary decoder linears (`TQ1_0`) are folded under `prism.hadamard`:
+`block_size=1024`, `sign_widths=[5120, 6144, 17408]`,
+`gdn_v_grouped=true`, and **`sign_mode = explicit-post`**. In this mode
+`W_f = W·H·D`, so `W·x = W_f·(D·(H·x))`: the Hadamard transform runs first and
+the ±1 signs multiply its output. Existing folded weights use `explicit`
+(`W_f = W·D·H`, signs before the transform). `Op::Hadamard` already carries
+both sign orders; `PrismHadamard` parses the mode and selects the order for
+forward transforms, while the latent-embedding inverse keeps the reference's
+fixed `D·H` order. The folded weights are covered by the synthetic
+folded-vs-unfolded tests in both sign orders on CPU and Vulkan
+(`qwen35_hadamard_folded_matches_unfolded_on_cpu`,
+`qwen35_hadamard_folded_vulkan_matches_cpu`), and the file runs on the CPU and
+Vulkan backends.
+
 ## References (read for math, reimplement — both MIT)
 
 - HF transformers `modeling_qwen3_next` (recurrence: fused_recurrent +

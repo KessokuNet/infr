@@ -97,6 +97,10 @@ runs from its group-64 `Q2_0` files
 files (Prism's type id 142, `:PQ2_0`) and its group-128 `PTQ1_0` files (type id
 143, `:PTQ1_0`). Prism ML's 1-bit `Q1_0` format (type id 41) is supported,
 including its **Bonsai-1.7B** file (`qwen3`, YaRN rope scaling applied).
+**Loyal 6GB** (`LoyalAI/loyal-6gb`, a 27B `qwen35`-trunk model on Qwen3.8-27B)
+ships ternary `TQ1_0` weights folded with Prism's `prism.hadamard` contract in
+the `explicit-post` sign mode (`W·H·D`, signs after the Hadamard transform);
+`infr run /path/to/loyal-6gb.gguf "..."` runs it on CPU and Vulkan.
 
 ```bash
 # Qwen3 dense

@@ -3360,6 +3360,7 @@ pub(crate) fn generate_dense_backend_bound(
             let widest = h.widths().last().copied().unwrap_or(0);
             crate::hadamard::HadamardOps {
                 block: h.block,
+                signs_after: h.signs_after,
                 signs,
                 latent_embd: h.latent_embd,
                 head: h.head,
@@ -8505,6 +8506,9 @@ mod tests {
     struct Fold {
         /// Explicit signs (`false`: `sign_mode = identity`).
         explicit: bool,
+        /// `sign_mode = explicit-post`: fold a weight `W_f = W·H·D`, so the graph multiplies its
+        /// input by the signs after the Hadamard (`D·(H·x)`) rather than before it.
+        post: bool,
         /// `gdn_v_grouped`: `ssm_out`'s rows regrouped before the fold.
         grouped: bool,
         /// The base model's DeltaNet value heads (over [`Q35_N_GROUP`] key heads).
@@ -8519,6 +8523,7 @@ mod tests {
     /// The fold every case starts from: version 2, explicit signs, no regrouping.
     const V2: Fold = Fold {
         explicit: true,
+        post: false,
         grouped: false,
         dt_rank: Q35_DT_RANK,
         tied: true,
@@ -8542,7 +8547,7 @@ mod tests {
             Q35_N_GROUP,
             f.dt_rank / Q35_N_GROUP,
         );
-        let fold_row = |row: &[f32], perm: bool| {
+        let fold_row = |row: &[f32], perm: bool, post: bool| {
             let mut r = row.to_vec();
             if perm {
                 for k in 0..nk {
@@ -8552,10 +8557,17 @@ mod tests {
                     }
                 }
             }
-            for (i, v) in r.iter_mut().enumerate() {
-                *v *= sign(row.len(), i);
+            if post {
+                crate::hadamard::fwht_blocks(&mut r, block);
+                for (i, v) in r.iter_mut().enumerate() {
+                    *v *= sign(row.len(), i);
+                }
+            } else {
+                for (i, v) in r.iter_mut().enumerate() {
+                    *v *= sign(row.len(), i);
+                }
+                crate::hadamard::fwht_blocks(&mut r, block);
             }
-            crate::hadamard::fwht_blocks(&mut r, block);
             r
         };
         let mut names = Vec::new();
@@ -8579,10 +8591,13 @@ mod tests {
                 }
                 widths.insert(t.shape[0]);
                 let perm = f.grouped && kind == Some("ssm_out");
+                // The reference's inverse-after-lookup keeps the fixed H·D latent layout even
+                // under explicit-post; only fold-before-matmul weights change sign order.
+                let post = f.post && !(embd && f.latent);
                 let v: Vec<f32> = t
                     .values()
                     .chunks(t.shape[0])
-                    .flat_map(|row| fold_row(row, perm))
+                    .flat_map(|row| fold_row(row, perm, post))
                     .collect();
                 TensorSpec::new(t.name.clone(), t.shape.clone(), Fill::Exact(v))
             })
@@ -8600,7 +8615,16 @@ mod tests {
             (key("axis"), Meta::Str("input-last-dimension".into())),
             (
                 key("sign_mode"),
-                Meta::Str(if f.explicit { "explicit" } else { "identity" }.into()),
+                Meta::Str(
+                    if !f.explicit {
+                        "identity"
+                    } else if f.post {
+                        "explicit-post"
+                    } else {
+                        "explicit"
+                    }
+                    .into(),
+                ),
             ),
             (key("weight_names"), Meta::StrArr(names)),
         ]);
@@ -9299,6 +9323,20 @@ mod tests {
                 latent: false,
                 ..V2
             },
+            Fold {
+                post: true,
+                tied: false,
+                latent: false,
+                ..V2
+            },
+            Fold {
+                post: true,
+                grouped: true,
+                dt_rank: g,
+                tied: false,
+                latent: false,
+                ..V2
+            },
         ] {
             let base = q35_unfolded(f.dt_rank, f.tied);
             let (_, want) = q35_cpu_logits("q35-hd-base", &base);
@@ -9336,37 +9374,54 @@ mod tests {
         let Some(vk) = infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new()) else {
             return;
         };
-        let f = Fold {
-            grouped: true,
-            dt_rank: HADAMARD_GROUPED_DT_RANK,
-            ..V2
-        };
-        let folded = hadamard_fold(&q35_unfolded(f.dt_rank, true), HADAMARD_TEST_BLOCK, f);
-        let (g, cfg) = open_synthetic("q35-hd-vk", &folded);
         let ec = EngineConfig::default();
         let cpu = infr_cpu::CpuBackend::new();
         let _scope = crate::seam::enter_backend_scope(&vk);
-        let bind = crate::seam::vulkan_moe_binder(&vk, &g, &cfg, &ec, true, 64)
-            .expect("vulkan weight binder");
-        for prompt in [&[3u32][..], &[3, 1, 4, 1, 5, 9, 2, 6]] {
-            let want = fresh_logits(
-                &cpu,
-                &crate::seam::cpu_upload_bind(&cpu),
-                &g,
-                &cfg,
-                &ec,
-                prompt,
-            );
-            let got = fresh_logits(&vk, &*bind, &g, &cfg, &ec, prompt);
-            let err = max_abs_diff(&got, &want);
-            println!(
-                "prism.hadamard vulkan-vs-cpu ({} tokens) max err {err:e}",
-                prompt.len()
-            );
-            assert!(
-                err < 2e-2,
-                "the folded model on Vulkan misses the CPU by {err}"
-            );
+        for (tag, f) in [
+            (
+                "explicit",
+                Fold {
+                    grouped: true,
+                    dt_rank: HADAMARD_GROUPED_DT_RANK,
+                    ..V2
+                },
+            ),
+            (
+                "explicit-post",
+                Fold {
+                    post: true,
+                    grouped: true,
+                    dt_rank: HADAMARD_GROUPED_DT_RANK,
+                    tied: false,
+                    latent: false,
+                    ..V2
+                },
+            ),
+        ] {
+            let folded = hadamard_fold(&q35_unfolded(f.dt_rank, f.tied), HADAMARD_TEST_BLOCK, f);
+            let (g, cfg) = open_synthetic(&format!("q35-hd-vk-{tag}"), &folded);
+            let bind = crate::seam::vulkan_moe_binder(&vk, &g, &cfg, &ec, true, 64)
+                .expect("vulkan weight binder");
+            for prompt in [&[3u32][..], &[3, 1, 4, 1, 5, 9, 2, 6]] {
+                let want = fresh_logits(
+                    &cpu,
+                    &crate::seam::cpu_upload_bind(&cpu),
+                    &g,
+                    &cfg,
+                    &ec,
+                    prompt,
+                );
+                let got = fresh_logits(&vk, &*bind, &g, &cfg, &ec, prompt);
+                let err = max_abs_diff(&got, &want);
+                println!(
+                    "prism.hadamard {tag} vulkan-vs-cpu ({} tokens) max err {err:e}",
+                    prompt.len()
+                );
+                assert!(
+                    err < 2e-2,
+                    "{tag}: the folded model on Vulkan misses the CPU by {err}"
+                );
+            }
         }
     }
 
