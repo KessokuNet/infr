@@ -152,7 +152,7 @@ evidence = "pp512 warm pairs off 66.1/63.4 -> on 87.2/87.3, pp2048 off 66.9/67.0
 id = "radv-gcn-mrow-chunked-prefill"
 match = { vendor = "amd", arch = "AmdGcn", driver = "MESA_RADV", integrated = false }
 verified = "maintainer"
-params = { "mmv_mrow.chunked_prefill" = true }
+params = { "mmv_mrow.chunked_prefill" = true, "mmv_mrow.chunked_prefill_max_in" = 32768 }
 
 [row.source]
 by = "infr maintainers"
@@ -160,7 +160,7 @@ device = "AMD Radeon RX 580 Series (RADV POLARIS10, 36 CUs)"
 driver = "Mesa 26.3.1 RADV (MESA_RADV)"
 date = "2026-12-16"
 command = "INFR_DEV=Vulkan0 infr bench <Qwen4-35B-A3B IQ2_S shard 1> -p 512 -n 0 -r 1 --ctx 8192 and -p 2048 -n 0 -r 1 --ctx 8192, INFR_TUNE=mmv_mrow.chunked_prefill=false|true alternating arms; INFR_PROF_OP_SHAPES=1 pp512 profile"
-evidence = "pp512 off 31.1/31.6 -> on 34.1/34.1 t/s and pp2048 off 31.0 -> on 33.5 t/s alternating (0 VM faults); admitted shapes collapse from m64 per-row dispatches to 8-row mrow groups (256x8192 ~3445 -> ~2280 us/chunk). The shape gate (max_in=512 / max_out=256 / 1M-elem floor) refuses the measured losers (in_f=2048 shapes). Discrete GCN under RADV only, the sole class measured; gpu_seam_tolerance_qwen3 passes with blanket admission (a superset of the shipped gate) and no row bound moved"
+evidence = "pp512 off 31.1/31.6 -> on 34.1/34.1 t/s and pp2048 off 31.0 -> on 33.5 t/s alternating (0 VM faults); admitted shapes collapse from m64 per-row dispatches to 8-row mrow groups (256x8192 ~3445 -> ~2280 us/chunk). The shape gate (max_in=512 / max_out=256 / 1M-elem floor) refuses the measured losers (in_f=2048 shapes). Discrete GCN under RADV only, the sole class measured; gpu_seam_tolerance_qwen3 passes with blanket admission (a superset of the shipped gate) and no row bound moved. 2026-12-17 widening: max_in 512 -> 32768 after measuring the shapes the old gate refused winning grouped — LoyalAI/loyal-6gb (TQ1_0) pp512@u128 1.61 -> 3.10 t/s at 8192 and -> 4.05 t/s at 32768 (ffn_down in_f=17408 joins), Qwen3.5-4B-Q4_K_M pp512 107.5 -> 129.1 t/s (pre-Q5K-tile binary), all alternating arms; tg128 unchanged (36.75 -> 36.45, 43.50 -> 43.35 t/s). With the Q5K fp32 tile landed the remaining grouped shapes are TQ1_0-class, where decode-once-per-group wins at every in_f tried."
 
 [[row]]
 id = "radv-gcn-gemv-outs4"
