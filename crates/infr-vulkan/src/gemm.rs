@@ -1639,7 +1639,10 @@ pub(crate) fn native_gemm_kq_fma_spv(
 pub(crate) fn native_gemm_kq_fma_supported(dtype: infr_core::DType) -> bool {
     matches!(
         dtype,
-        infr_core::DType::Q4_0 | infr_core::DType::Q4K | infr_core::DType::Q5K | infr_core::DType::Q6K
+        infr_core::DType::Q4_0
+            | infr_core::DType::Q4K
+            | infr_core::DType::Q5K
+            | infr_core::DType::Q6K
     )
 }
 /// SPIR-V for the non-coopmat float-weight prefill GEMM (the "fma-warp" tier, see

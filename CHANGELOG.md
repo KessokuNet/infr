@@ -94,6 +94,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Q5_K joins the fp32 K-quant prefill tile, TQ1_0 gets multi-row GEMV builds,
+  and the RADV GCN chunked-prefill gate widens to `in_f` 32768.** Q5_K weights
+  now take `native_gemm_kq_fma` (BN=64/128) in prefill routing behind
+  `gemm.kq_fma`; TQ1_0/PTQ1_0 get `native_mrow_*` builds and an amortized
+  `dqblk`; the `radv-gcn-mrow-chunked-prefill` row sets
+  `mmv_mrow.chunked_prefill_max_in = 32768`. Measured on the RX 580 (RADV):
+  Qwen3.5-4B-Q4_K_M pp512 109.5 -> 314.9 t/s, Gemma4-E4B-Q4_K_S 206.6 -> 303.4,
+  UD-Q4_K_XL 137.3 -> 295.1, Loyal 6GB pp512 1.61 -> 4.05; tg128 unchanged.
+  See `docs/perf/devices/rx580-radv.md` (2026-12-17 entry).
 - **`prism.hadamard.sign_mode = explicit-post`, and Loyal 6GB
   (`LoyalAI/loyal-6gb`).** The folded-weight contract now accepts the
   `explicit-post` mode (`W_f = W·H·D`, signs multiplied after the Hadamard

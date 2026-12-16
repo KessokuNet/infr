@@ -61,6 +61,40 @@ dated entries below are the record.
 
 ## Dated sweeps and A/Bs
 
+### 2026-12-17: Q5_K fp32 tile, TQ1_0 mrow builds, widened chunked-prefill gate
+
+Loyal 6GB (`LoyalAI/loyal-6gb`, TQ1_0 ternary, `qwen35` trunk) and the Q4_K_M
+reference set were profiled at pp512 (`INFR_PROF_OPS=1 INFR_PROF_OP_SHAPES=1`).
+The dominant prefill line on every model was the plain streamed GEMV re-reading
+the weight once per row at m=512: Qwen3.5-4B's Q5_K gate+up/down
+(`gemv_streamed:m512:2560x8192` ~99 ms ×24, `4096x2560` in Q5_K too), Gemma4-E4B's
+Q5_K `ffn_down` (`10240x2560` ~170 ms ×5), and all of Loyal's TQ1_0 linears. The
+fp32 K-quant tile admitted only Q4_0/Q4_K/Q6_K, TQ1_0 had no multi-row build at
+all, and the chunked-prefill mrow shape gate refused `in_f > 512`.
+
+Three slices (`602da677`, `0f1221df`), each alternating-armed, `INFR_DEV=Vulkan0`,
+`-r 1`, 0 VM faults, load <1 at run starts:
+
+- **Q5_K tile** (`native_gemm_kq_fma_q5k_t{64,128}`, admitted in
+  `native_gemm_kq_fma_supported`): Qwen3.5-4B-Q4_K_M pp512 109.5 -> 314.9 t/s,
+  Gemma4-E4B-Q4_K_S 206.6 -> 303.4 t/s, UD-Q4_K_XL 137.3 -> 295.1 t/s; tg128
+  unchanged (36.8, 43.5 t/s). Parity: `nc_gemm_parity` kq_fma direct/split-K
+  pass for Q5K at 0.18–0.37 f32 eps vs the f64 reference, better than the GEMV.
+- **TQ1_0 mrow + dqblk**: `native_mrow_tq1_0/ptq1_0` builds; `dqblk` decodes the
+  scale once (per-element run/digit resolution unchanged). Parity: mrow
+  offset-invariance and a one-hot host-dequant probe pass bit-for-bit.
+- **Gate widening** (`radv-gcn-mrow-chunked-prefill` row,
+  `chunked_prefill_max_in` 512 -> 32768): Loyal pp512@u128 1.61 -> 3.10 t/s at
+  8192 and -> 4.05 t/s at 32768 (ffn_down `in_f=17408` joins); tg128 unchanged
+  (36.75 -> 36.45 t/s Qwen3.5-4B, 43.50 -> 43.35 Gemma4-E4B).
+
+Baselines on this commit before the slices (same commands, `u1024` default
+except Loyal): LFM3-1.7B pp512 815.4 / tg128 120.7 t/s; Qwen3.5-4B 109.5 / 37.0;
+Qwen3.5-4B-Uncensored 139.4 / 38.5; Gemma4-E4B-Q4_K_S 206.6 / 43.7;
+UD-Q4_K_XL 137.3 / 34.5; Loyal streamed 1.30 / 1.14. Loyal remains
+compute-bound at ~4 t/s pp512 — the mrow groups of 8 still re-read the weight
+64× per 512-token chunk; a TQ1_0 tiled prefill GEMM is the open lever.
+
 ### 2026-12-16: slice-0 pp512 decomposition and slice-A1 Q8_0 kq_fma probe
 
 Post-lift shaped pp512 profile (Qwen4-35B-A3B IQ2_S paged, device total
