@@ -290,7 +290,8 @@ fn mrow_offset_invariant() {
         return;
     };
     let (in_f, out_f) = (256usize, 8usize);
-    for dtype in [DType::Q8_0, DType::Q4K, DType::Q6K] {
+    for dtype in [DType::Q8_0, DType::Q4K, DType::Q6K, DType::Tq1_0, DType::Ptq1_0] {
+        // PTQ1_0's block is 128 elements; in_f=256 is still a whole number of blocks.
         for rows in [2usize, 4, 8] {
             let c = run_case_offset_invariant(
                 &be,

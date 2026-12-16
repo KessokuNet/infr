@@ -905,6 +905,16 @@ fn main() {
         ),
         (
             "native_gemm_kq_fma",
+            "native_gemm_kq_fma_q5k_t64",
+            &["-DFMT_Q5K", "-DBN=64"],
+        ),
+        (
+            "native_gemm_kq_fma",
+            "native_gemm_kq_fma_q5k_t128",
+            &["-DFMT_Q5K", "-DBN=128"],
+        ),
+        (
+            "native_gemm_kq_fma",
             "native_gemm_kq_fma_q6k_t64",
             &["-DFMT_Q6K", "-DBN=64"],
         ),
@@ -1604,6 +1614,15 @@ fn main() {
             "native_gemv_mrow",
             "native_mrow_pq2_0",
             &["-DFMT_Q2_0", "-DQ2_0_QK=128u"],
+        ),
+        // TQ1_0 surface (Loyal 6GB's ternary linears; PTQ1_0 is the same codec at QK=128):
+        // mrow builds, so a chunked-prefill group reads the weight once instead of the plain
+        // streamed GEMV's once-per-row re-stream.
+        ("native_gemv_mrow", "native_mrow_tq1_0", &["-DFMT_TQ1_0"]),
+        (
+            "native_gemv_mrow",
+            "native_mrow_ptq1_0",
+            &["-DFMT_TQ1_0", "-DTQ1_0_QK=128u"],
         ),
         (
             "native_gemv",

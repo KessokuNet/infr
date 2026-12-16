@@ -766,6 +766,32 @@ float dq(uint g) {
     uint xi = (q * 3u) >> 8u;
     return float(int(xi) - 1) * d;
 }
+#define HAVE_DQBLK
+// One 32-element sub-block of a TQ1_0 block, bit-identical to 32 calls of dq(). Only the scale
+// decode is hoisted: the block's three runs (5*C1, 5*C2, 5*QH elements; QK=256: 160/80/20,
+// QK=128: 80/40/10) mean a 32-aligned sub-block can straddle a run boundary, and within a run
+// the pow-3 digit changes every C1/C2/QH elements — so the (run, digit, byte) resolution is
+// per element exactly as dq() does it. What dq() re-derived 32 times is the block base from
+// the division and the f16 scale load; decoding those once is the whole win available here,
+// and every element computes the identical float(int(xi)-1)*d product.
+void dqblk(uint gstart, out float v[32]) {
+    uint bd = (gstart / TQ1_0_QK) * (TQ1_0_DOFF + 2u);
+    float d = f16tof32(ru16(bd + TQ1_0_DOFF));
+    for (uint w = 0u; w < 32u; w++) {
+        uint p = (gstart + w) % TQ1_0_QK;
+        uint src; uint n;
+        if (p < 5u * TQ1_0_C1) { n = p / TQ1_0_C1; src = rb(bd + (p % TQ1_0_C1)); }
+        else if (p < 5u * (TQ1_0_C1 + TQ1_0_C2)) {
+            uint pp = p - 5u * TQ1_0_C1; n = pp / TQ1_0_C2; src = rb(bd + TQ1_0_C1 + (pp % TQ1_0_C2));
+        } else {
+            uint pp = p - 5u * (TQ1_0_C1 + TQ1_0_C2); n = pp / TQ1_0_QH;
+            src = rb(bd + TQ1_0_C1 + TQ1_0_C2 + (pp % TQ1_0_QH));
+        }
+        uint q = (src * POW3[n]) & 0xFFu;
+        uint xi = (q * 3u) >> 8u;
+        v[w] = float(int(xi) - 1) * d;
+    }
+}
 #endif
 
 #if defined(FMT_TQ2_0)

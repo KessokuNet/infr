@@ -1,7 +1,7 @@
 #version 460
 // fp32 K-quant prefill GEMM (C = A·Wᵀ, BMxBN tile) for GPUs without fast int8 dot or coopmat,
 // where the dp4a mmq tile would emulate the int8 dot in ALU.
-// -DFMT_Q4K|-DFMT_Q6K|-DFMT_Q4_0|-DFMT_Q8_0|-DFMT_IQ4XS, -DBN (build.rs); requires n%BN, k%256, w_base%256; no subgroup
+// -DFMT_Q4K|-DFMT_Q5K|-DFMT_Q6K|-DFMT_Q4_0|-DFMT_Q8_0|-DFMT_IQ4XS, -DBN (build.rs); requires n%BN, k%256, w_base%256; no subgroup
 // ops. The shared arrays below are what the host's shared-memory gate counts
 // (gemm.rs native_gemm_kq_fma_shared_bytes).
 // The same build serves the direct tile and split-K: the k range is cut into pc.splits slices, and
@@ -79,6 +79,20 @@ uvec4 wq;
 #else
 uvec2 wq;
 #endif
+#elif defined(FMT_Q5K)
+// Q5_K: 176-byte superblocks ([f16 d][f16 dmin][u8 scales[12]][u8 qh[32]][u8 qs[128]]),
+// 8 sub-blocks of 32. A thread's EPT codes sit in ONE sub-block (part*EPT in
+// {0,8,16,24} at BN=64), so one header quad + EPT/2 qs bytes + the matching qh
+// bytes per thread, staged like Q4K below. Block offsets are 4-aligned
+// (176%4==0, qh at +16, qs at +48, sub-row stride 32), so no funnel word.
+uvec4 wh;
+#if BN == 128
+uvec4 wq;
+uvec4 whq;
+#else
+uvec2 wq;
+uvec2 whq;
+#endif
 #elif defined(FMT_Q6K)
 uint wl[EPT / 4u + 1u];
 uint wqh[EPT / 4u + 1u];
@@ -135,6 +149,20 @@ void loadRaw(uint k0) {
     wq = NW4(qw);
 #else
     wq = NW2(qw);
+#endif
+#elif defined(FMT_Q5K)
+    uint bd = (elem >> 8u) * 176u;
+    uint sub = (elem >> 5u) & 7u;
+    wh = NW4(bd >> 2u);
+    uint j = sub >> 1u;
+    uint qw = ((bd + 48u + j * 32u) >> 2u) + part * (EPT / 4u);
+    uint hw = ((bd + 16u) >> 2u) + part * (EPT / 4u);
+#if BN == 128
+    wq = NW4(qw);
+    whq = NW4(hw);
+#else
+    wq = NW2(qw);
+    whq = NW2(hw);
 #endif
 #elif defined(FMT_Q6K)
     uint bd = (elem >> 8u) * 210u;
@@ -225,6 +253,23 @@ void storeTile(uint k0) {
         uint q = (wq[w] >> nsh) & 0x0F0F0F0Fu;
         [[unroll]] for (uint b = 0u; b < 4u; b++) {
             Ws[part * EPT + w * 4u + b][col >> 2u][col & 3u] = dl * float((q >> (8u * b)) & 0xFFu) - mm;
+        }
+    }
+#elif defined(FMT_Q5K)
+    uint sub = (elem >> 5u) & 7u;
+    vec2 dm = unpackHalf2x16(wh.x);
+    uvec2 sm = k4w(sub, wh);
+    float dl = dm.x * float(sm.x);
+    float mm = dm.y * float(sm.y);
+    uint nsh = (sub & 1u) * 4u;
+    uint hsh = 2u * (sub >> 1u) + (sub & 1u);
+    [[unroll]] for (uint w = 0u; w < EPT / 4u; w++) {
+        uint q = (wq[w] >> nsh) & 0x0F0F0F0Fu;
+        uint h = ((whq[w] >> hsh) & 0x01010101u) << 4u;
+        uint packed = q | h;
+        [[unroll]] for (uint b = 0u; b < 4u; b++) {
+            Ws[part * EPT + w * 4u + b][col >> 2u][col & 3u] =
+                dl * float(bitfieldExtract(packed, int(8u * b), 5)) - mm;
         }
     }
 #elif defined(FMT_Q6K)

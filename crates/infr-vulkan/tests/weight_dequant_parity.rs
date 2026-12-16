@@ -221,6 +221,45 @@ fn q4k_weight_dequant_matches_host_on_deepseek_v2_lite() {
     diff.assert_bit_identical("real Q4_K");
 }
 
+/// TQ1_0 `dqblk` against the host dequant on a synthetic block, driven through the plain
+/// streamed GEMV with one-hot activations (see [`gpu_weight_columns`]). Synthetic rather than
+/// a model file: any byte pattern is a legal TQ1_0 block (every digit is 0..=2 by
+/// construction), so pseudo-random bytes exercise all three pow-3 runs and every digit —
+/// including the run-2/run-3 sub-blocks where the digit changes inside one 32-element
+/// sub-block. The scale word is pinned to a finite normal value (2^-8) so the products do
+/// not overflow into the reassociation noise a garbage f16 scale would invite; the digit
+/// decode itself is compared bit-for-bit, which needs no tolerance at all.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn tq1_0_weight_dequant_matches_host() {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    for dtype in [DType::Tq1_0, DType::Ptq1_0] {
+        let (in_f, out_f) = (512usize, 64usize);
+        let (blk_elems, blk_bytes) = infr_gguf::block_layout(dtype);
+        let nbytes = in_f / blk_elems * blk_bytes * out_f;
+        let mut bytes: Vec<u8> = (0..nbytes)
+            .map(|i| ((i.wrapping_mul(2654435761) ^ 0x5eed) >> 13) as u8)
+            .collect();
+        // Pin every block's f16 scale to 2^-8 (bits 0x1C00, little-endian): the scale sits at
+        // the block tail for both TQ1_0 (54 B) and PTQ1_0 (28 B).
+        let doff = blk_bytes - 2;
+        for blk in bytes.chunks_exact_mut(blk_bytes) {
+            blk[doff..doff + 2].copy_from_slice(&[0x00, 0x1C]);
+        }
+        let host = infr_gguf::dequant::dequant_block(dtype, &bytes).expect("host dequant");
+        assert_eq!(host.len(), in_f * out_f);
+        let mut diff = Diff::default();
+        for chunk in (0..in_f).collect::<Vec<_>>().chunks(COLS_PER_DISPATCH) {
+            let gpu = gpu_weight_columns(&be, dtype, &bytes, in_f, out_f, chunk);
+            diff.accumulate("synthetic TQ1_0/PTQ1_0", &gpu, &host, in_f, out_f, chunk);
+        }
+        diff.assert_bit_identical(&format!("synthetic {dtype:?}"));
+    }
+}
+
 /// Token ids probed, spread across the vocabulary so different super-blocks and different row
 /// alignments inside the embedding table are hit, not one corner of it.
 fn probe_ids(vocab: usize, n: usize) -> Vec<i32> {

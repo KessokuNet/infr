@@ -395,6 +395,8 @@ pub(crate) fn native_mrow_spv(dtype: infr_core::DType) -> Option<(&'static str, 
         Iq4Xs => v!("native_mrow_iq4xs"),
         Q2_0 => v!("native_mrow_q2_0"),
         Pq2_0 => v!("native_mrow_pq2_0"),
+        Tq1_0 => v!("native_mrow_tq1_0"),
+        Ptq1_0 => v!("native_mrow_ptq1_0"),
         _ => None,
     }
 }
@@ -1617,6 +1619,8 @@ pub(crate) fn native_gemm_kq_fma_spv(
         (Q4_0, 128) => spv!("native_gemm_kq_fma_q4_0_t128"),
         (Q4K, 64) => spv!("native_gemm_kq_fma_q4k_t64"),
         (Q4K, 128) => spv!("native_gemm_kq_fma_q4k_t128"),
+        (Q5K, 64) => spv!("native_gemm_kq_fma_q5k_t64"),
+        (Q5K, 128) => spv!("native_gemm_kq_fma_q5k_t128"),
         (Q6K, 64) => spv!("native_gemm_kq_fma_q6k_t64"),
         (Q6K, 128) => spv!("native_gemm_kq_fma_q6k_t128"),
         (Q8_0, 64) => spv!("native_gemm_kq_fma_q8_0_t64"),
@@ -1635,7 +1639,7 @@ pub(crate) fn native_gemm_kq_fma_spv(
 pub(crate) fn native_gemm_kq_fma_supported(dtype: infr_core::DType) -> bool {
     matches!(
         dtype,
-        infr_core::DType::Q4_0 | infr_core::DType::Q4K | infr_core::DType::Q6K
+        infr_core::DType::Q4_0 | infr_core::DType::Q4K | infr_core::DType::Q5K | infr_core::DType::Q6K
     )
 }
 /// SPIR-V for the non-coopmat float-weight prefill GEMM (the "fma-warp" tier, see
