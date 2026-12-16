@@ -5106,7 +5106,8 @@ impl<'a> Recorder<'a> {
 
     /// fp32 K-quant prefill GEMM for GPUs without fast int8 dot (`native_gemm_kq_fma.comp`):
     /// `c = a·W[w_base]ᵀ`, Q4_K/Q6_K/Q4_0 weights dequantized in-shader, `c` padded to
-    /// `ceil(m/64)*64` rows. Requires `n % bn == 0` and `k % 256 == 0`.
+    /// `ceil(m/64)*64` rows. Requires `n % bn == 0` and `k % 256 == 0`. Q8_0 has probe builds
+    /// dispatchable here, but adapter routing does not admit Q8_0 to this kernel yet.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_kq_fma(
         &self,

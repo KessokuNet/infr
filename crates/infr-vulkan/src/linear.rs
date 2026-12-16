@@ -516,13 +516,26 @@ mod tests {
                 "nc_mmq gate vs native_gemm_mmq_dense_spv availability disagree for {d:?}"
             );
             // The non-coopmat tier gates the fp32 K-quant GEMM on the dtype alone, then loads a
-            // build at whichever tile width it planned.
+            // build at whichever tile width it planned. Q8_0 is the one deliberate exception:
+            // its builds exist for the direct-dispatch probe (slice A1) while the routing gate
+            // stays false, so gate and spv availability disagree there by design.
             for bn in gemm::KQ_FMA_BN {
-                assert_eq!(
-                    gemm::native_gemm_kq_fma_supported(d),
-                    gemm::native_gemm_kq_fma_spv(d, bn).is_some(),
-                    "native_gemm_kq_fma gate vs spv availability disagree for {d:?} bn={bn}"
-                );
+                if d == infr_core::DType::Q8_0 {
+                    assert!(
+                        !gemm::native_gemm_kq_fma_supported(d),
+                        "Q8_0 kq_fma build must stay out of routing until the mixed-phase gate is re-measured"
+                    );
+                    assert!(
+                        gemm::native_gemm_kq_fma_spv(d, bn).is_some(),
+                        "Q8_0 kq_fma probe build missing for bn={bn}"
+                    );
+                } else {
+                    assert_eq!(
+                        gemm::native_gemm_kq_fma_supported(d),
+                        gemm::native_gemm_kq_fma_spv(d, bn).is_some(),
+                        "native_gemm_kq_fma gate vs spv availability disagree for {d:?} bn={bn}"
+                    );
+                }
             }
             for &warps in &[1u32, 2, 4, 8, 16] {
                 for res in [false, true] {

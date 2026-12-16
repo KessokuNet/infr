@@ -1,7 +1,7 @@
 #version 460
 // fp32 K-quant prefill GEMM (C = A·Wᵀ, BMxBN tile) for GPUs without fast int8 dot or coopmat,
 // where the dp4a mmq tile would emulate the int8 dot in ALU.
-// -DFMT_Q4K|-DFMT_Q6K|-DFMT_Q4_0, -DBN (build.rs); requires n%BN, k%256, w_base%256; no subgroup
+// -DFMT_Q4K|-DFMT_Q6K|-DFMT_Q4_0|-DFMT_Q8_0, -DBN (build.rs); requires n%BN, k%256, w_base%256; no subgroup
 // ops. The shared arrays below are what the host's shared-memory gate counts
 // (gemm.rs native_gemm_kq_fma_shared_bytes).
 // The same build serves the direct tile and split-K: the k range is cut into pc.splits slices, and
@@ -58,6 +58,12 @@ uint wd;
 // k0, part*EPT in {0,8,16,24}/{0,16}), so one d + EPT/2 qs bytes per thread.
 uint wq[EPT / 4u + 1u];
 uint wd;
+#elif defined(FMT_Q8_0)
+// Q8_0: 34-byte blocks, d at bd, 32 int8 qs bytes at bd+2. A thread's EPT codes
+// always sit in one 32-elem block (part*EPT in {0,8,16,24}/{0,16} of the block),
+// so one d + EPT qs bytes per thread, staged like Q4_0 below.
+uint wq[EPT / 4u + 1u];
+uint wd;
 #endif
 
 // Unaligned-safe word funnel: sh in {0,8,16,24}; (hi<<1)<<(31-sh) is 0 when sh==0.
@@ -111,6 +117,17 @@ void loadRaw(uint k0) {
     uint eblk = part * EPT;
     uint qoff = bd + 2u + (eblk & 15u);
     uint qw = qoff >> 2u;
+#if BN == 128
+    uvec4 x = NW4(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = x.z; wq[3] = x.w; wq[4] = NW(qw + 4u);
+#else
+    uvec2 x = NW2(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = NW(qw + 2u);
+#endif
+    wd = NW(bd >> 2u);
+#elif defined(FMT_Q8_0)
+    // Block index is exact (see Q4_0): one 34-byte block covers the thread's run.
+    uint bd = (elem >> 5u) * 34u;
+    uint eblk = part * EPT;
+    uint qw = (bd + 2u + eblk) >> 2u;
 #if BN == 128
     uvec4 x = NW4(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = x.z; wq[3] = x.w; wq[4] = NW(qw + 4u);
 #else
@@ -178,6 +195,22 @@ void storeTile(uint k0) {
         [[unroll]] for (uint b = 0u; b < 4u; b++) {
             Ws[part * EPT + w * 4u + b][col >> 2u][col & 3u] =
                 d * (float((q >> (8u * b)) & 0xFFu) - 8.0);
+        }
+    }
+#elif defined(FMT_Q8_0)
+    // One block for the whole run (see loadRaw): one d, and the qs funnel shift is
+    // 0 or 16 by block parity (bd % 4 is 0 or 2; eblk is a multiple of 8) — the
+    // same funnel `dqblk` in native_decode.glsl uses for Q8_0, here sliced to the
+    // thread's EPT codes instead of the whole 32.
+    uint bd = (elem >> 5u) * 34u;
+    uint eblk = part * EPT;
+    uint sh = ((bd + 2u + eblk) & 3u) << 3u;
+    float d = unpackHalf2x16((wd >> (((bd) & 3u) * 8u)) & 0xFFFFu).x;
+    [[unroll]] for (uint w = 0u; w < EPT / 4u; w++) {
+        uint q = fun(wq[w], wq[w + 1u], sh);
+        [[unroll]] for (uint b = 0u; b < 4u; b++) {
+            Ws[part * EPT + w * 4u + b][col >> 2u][col & 3u] =
+                d * float(sgn8((q >> (8u * b)) & 0xFFu));
         }
     }
 #endif

@@ -1594,7 +1594,9 @@ pub(crate) const fn native_gemm_kq_fma_shared_bytes(bn: usize) -> u32 {
 
 /// SPIR-V (kernel-cache name + words) for the fp32 K-quant prefill GEMM
 /// (`native_gemm_kq_fma.comp`), tiled [`KQ_FMA_BM`]` x bn`, weights dequantized in-shader; `None`
-/// for dtypes or tile widths without a build.
+/// for dtypes or tile widths without a build. The Q8_0 builds are probe-only in slice A1:
+/// [`native_gemm_kq_fma_supported`] does not admit Q8_0, so production routing never selects
+/// them; the parity/timing tests dispatch them through the recorder directly.
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub(crate) fn native_gemm_kq_fma_spv(
     dtype: infr_core::DType,
@@ -1615,11 +1617,16 @@ pub(crate) fn native_gemm_kq_fma_spv(
         (Q4K, 128) => spv!("native_gemm_kq_fma_q4k_t128"),
         (Q6K, 64) => spv!("native_gemm_kq_fma_q6k_t64"),
         (Q6K, 128) => spv!("native_gemm_kq_fma_q6k_t128"),
+        (Q8_0, 64) => spv!("native_gemm_kq_fma_q8_0_t64"),
+        (Q8_0, 128) => spv!("native_gemm_kq_fma_q8_0_t128"),
         _ => return None,
     })
 }
-/// Whether `native_gemm_kq_fma` has a build for `dtype` at every tile width; linear.rs's
-/// `kernel_name_gate_matches_spv_source` holds it to [`native_gemm_kq_fma_spv`].
+/// The dtypes production routing admits to `native_gemm_kq_fma` (through `kq_fma_covers` in
+/// adapter.rs, behind `gemm.kq_fma` and the f32-only prefill gate). Q8_0 has probe builds in
+/// [`native_gemm_kq_fma_spv`] but is deliberately absent here in slice A1, so the new builds
+/// are unreachable from routing and every existing path is bit-identical; linear.rs's
+/// `kernel_name_gate_matches_spv_source` holds that one exception apart from the rest.
 pub(crate) fn native_gemm_kq_fma_supported(dtype: infr_core::DType) -> bool {
     matches!(
         dtype,
@@ -5755,6 +5762,7 @@ mod tests {
             infr_core::DType::Q4_0,
             infr_core::DType::Q4K,
             infr_core::DType::Q6K,
+            infr_core::DType::Q8_0,
         ] {
             for bn in KQ_FMA_BN {
                 let (name, _) = native_gemm_kq_fma_spv(dtype, bn).expect("kq_fma build");

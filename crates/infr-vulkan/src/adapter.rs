@@ -11342,6 +11342,37 @@ mod tests {
         ));
     }
 
+    /// Slice A1 adds Q8_0 builds to the fp32 K-quant tile for direct-dispatch probing only:
+    /// `kq_fma_covers` stays false for Q8_0 (so `nc_gemm_choice` never returns the tile for
+    /// it, with `gemm.kq_fma` on and the prefill f32-only or not), while a Q4_K Linear at the
+    /// same shape is covered. The tile's other refusals are unchanged: an `in_f` that is not
+    /// a whole 256-element block and a weight base that is not 256-aligned stay refused.
+    #[test]
+    fn a_q8_0_linear_never_takes_the_kq_tile_while_its_build_is_probe_only() {
+        let vk = infr_core::config::VulkanCfg::default();
+        let tuning = kq_tuning();
+        let no_dot = nc_caps(false);
+        let t = nc_tier(&no_dot, &vk, &tuning);
+        assert!(kq_fma_covers(t, DType::Q4K, 512, 2048, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Q8_0, 512, 2048, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Q4K, 512, 1152, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Q4K, 512, 2048, 512, 32));
+        let f32_only = prefill_graph(&[(DType::Q8_0, 512, 2048, 512)]);
+        assert!(prefill_is_f32_only(t, &f32_only));
+        // No int8 arm on this tier and no fma build for Q8_0: the choice stays `None` (the
+        // per-row GEMV below the tier), never the probe-only tile.
+        assert_eq!(
+            nc_gemm_choice(t, &f32_only, DType::Q8_0, true, 512, 2048, 512, 0),
+            None
+        );
+        let dot = nc_caps(true);
+        let t = nc_tier(&dot, &vk, &tuning);
+        assert_eq!(
+            nc_gemm_choice(t, &f32_only, DType::Q8_0, true, 512, 2048, 512, 0),
+            Some(NcGemm::Mmq)
+        );
+    }
+
     /// An int8-activation multi-row GEMV in the graph keeps the fp32 tile out of the prefill, even
     /// though the tile covers the weight: Q4_K at 4 rows, 4096x4096 (16.7M elements — past the int8
     /// kernel's 8M floor) takes `native_mmv_mrow` on int8 activations, so every Linear in that

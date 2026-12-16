@@ -120,6 +120,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   file (pp512 108.5, pp2048 70.3, tg128 10.1 t/s). The seam's 64-row chunk cap for
   no-dot MoE models is lifted to 512 rows under the parameter in the next entry.
 
+- **Q8_0 builds added to the fp32 K-quant prefill GEMM (`native_gemm_kq_fma`,
+  probe only).** BN=64 and BN=128 builds dequantize Q8_0 blocks in-shader
+  alongside the existing Q4_0/Q4_K/Q6_K builds, dispatchable through the
+  recorder entries the parity tests call, but `native_gemm_kq_fma_supported`
+  does not admit Q8_0, so the builds are unreachable from routing: no default,
+  tuning parameter or dispatch changed, and every existing path is
+  bit-identical. Parity on the RX 580 (RADV POLARIS10, Vulkan0): bit-identical
+  across repeated dispatches; against an f64 host reference at m=512 the
+  tile's RMS error is below the per-row GEMV's at (512, 2048, 512) and (512, 256, 512)
+  (worst element ~6e-7 of the outputs' RMS, inside the existing bounds).
+  Direct-dispatch wall timing at the dense prefill shapes (median of 5 reps
+  against the in-situ plain/mrow baseline): 60.314 ms → 5.797 ms at
+  2048x8192, 30.212 ms → 3.076 ms at 2048x4096, 18.525 ms → 1.053 ms at
+  256x8192 and 6.862 ms → 0.526 ms at 512x2048 (BN=64 build; BN=128 is
+  9.07x/8.86x/15.98x/12.24x on the same shapes). Wiring the builds into
+  routing waits on the mixed-phase accuracy gate investigation recorded in
+  `docs/backlog.md` ("Q8_0 build for the fp32 K-quant tile"), which relaxes
+  nothing.
+
 - **Prefill chunk cap lifted to 512 rows under `moe_mmq.emulated_prefill`
   (`MOE_EMULATED_MMQ_CHUNK_CAP`).** The settled opt-in is now copied onto
   `Capabilities::moe_mmq_emulated_prefill` (a settled-tuning hint beside

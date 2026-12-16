@@ -12591,6 +12591,18 @@ prefill chunk at `MOE_SMALL_M_CHUNK_CAP` through the placement pins
   a borderline model that kept experts resident only at a 64-row reserve
   would now page them (correct placement, possible narrow perf loss).
   Restore a 64 rung for lifted models if that is ever observed.
+- **Post-lift pp512 decomposition (2026-12-16, slice 0).** With the chunk cap
+  lifted (RX 580, Qwen4-35B-A3B IQ2_S paged, shaped profile, device total
+  9.80 s), the dense trunk is ~65% of device time: `gemv_streamed:m512:2048x8192`
+  plain per-row GEMV 2.07 s (40 dispatches × 51.7 ms), `gemv_streamed:m512:4096x2048`
+  1.22 s (40 × 30.4 ms; likely IQ4_XS dense, out of slice A1's scope),
+  `gemv_streamed:m512:2048x4096` 0.78 s (30 × 26.0 ms), `mrow_streamed:m8:256x8192`
+  1.46 s (5120 × 284.6 µs), `mrow_streamed:m8:8192x256` 0.57 s and
+  `mrow_streamed:m8:512x2048` 0.27 s. Paged small-m experts (uncovered/mixed
+  layers) total ~1.82 s, batched emulated-MMQ experts gateup 0.43 s + down
+  0.22 s, copy_buffer staging 0.17 s. The 2048-wide plain GEMVs — each weight
+  matrix re-streamed per row of the 512-row chunk — are the first target for a
+  tiled GEMM that reads each matrix once per chunk (slice A1, below).
 - **The capped path was run at toy sizes only.** `moe_batched_ffn_widths.rs` and
   the synthetic deepseek2 tests (prompts to 198 tokens, three capped chunks and
   a partial one, and the paged arm) cover it; no real-sized model with such a
@@ -18284,3 +18296,58 @@ One full-gate failure is pre-existing on this device with the parameter off
   with the parameter off as well (found during this slice's full-suite run).
   Owed: diagnose whether the paged path drifts from the resident bits or the
   bound is stale.
+
+#### Q8_0 build for the fp32 K-quant tile, direct-dispatch probe (2026-12-16, slice A1, RX 580)
+
+`native_gemm_kq_fma` gained `FMT_Q8_0` BN=64 and BN=128 builds (34-byte blocks:
+one f16 scale, 32 int8 codes staged per thread like Q4_0, same qs funnel as
+`dqblk`). The builds are compiled and dispatch through the recorder entries
+the parity tests call, but `native_gemm_kq_fma_supported` does not admit Q8_0,
+so `kq_fma_covers` stays false for it and no routing path selects it: every
+existing path is bit-identical, `gemm.kq_fma` and every default are unchanged,
+and `prefill_is_f32_only` was not touched. Parity (RX 580, Vulkan0):
+`nc_kq_fma_gemm_parity_and_determinism` now includes Q8_0 (three dispatches
+bit-identical, per-element `1e-3 + 1e-3|want|` against the host dequant dot,
+including an m=512 shape and a w_base=256 case), as does the split-K parity
+test. Against an f64 host reference at m=512
+(`nc_kq_fma_q8_0_gemm_matches_the_f64_reference_at_prefill_shapes`), the tile's
+RMS error is below the per-row GEMV's on the same input at both shapes —
+(512, 2048, 512): tile 1.393e-6 (0.914 f32 eps) vs GEMV 1.591e-6, worst element
+6.971e-6 = 5.5e-7 of the outputs' RMS (12.78); (512, 256, 512): tile 4.989e-7
+(0.939 eps) vs GEMV 5.249e-7, worst element 6.4e-7 of RMS — inside the tile's
+existing `KQ_FMA_REL_BOUND_EPS` (1.2 eps of RMS) and GEMV-comparison bounds by
+inheritance, and the adapter's 1e-4-of-RMS worst-element bound by ~150x. (Neighboring
+pre-existing failures on this card, reproduced on the clean tree without this slice:
+`nc_kq_fma_gemm_is_as_accurate_as_the_gemv` and its split-K twin fail for Q6_K against
+the relative-to-GEMV bound only — tile 0.93–0.99 eps vs GEMV 0.87–0.91 eps, inside
+the 1.2-eps absolute bound.)
+Direct-dispatch wall timing (one recorder per rep, record + submit + device
+wait, 1 warm-up + 5 interleaved reps, median; in-situ device figures from the
+slice-0 profile in parentheses): in=2048 out=8192 baseline plain 60.314 ms
+(51.7 ms device) vs t64 5.797 ms (10.40x), t128 6.650 ms (9.07x), t128
+split-K4 7.454 ms (8.09x); in=2048 out=4096 baseline 30.212 ms (26.0 ms) vs
+t64 3.076 ms (9.82x), t128 3.409 ms (8.86x), split-K4 3.722 ms (8.12x);
+in=256 out=8192 baseline mrow8 groups 18.525 ms (~18.2 ms) vs t64 1.053 ms
+(17.59x), t128 1.159 ms (15.98x); in=512 out=2048 baseline mrow8 6.862 ms
+(~6.6 ms) vs t64 0.526 ms (13.04x), t128 0.560 ms (12.24x). BN=64 beats BN=128
+at every shape here and split-K4 loses to the direct tile (the grid already
+fills the card); load at timing start 0.98 (1-min), 0 new VM faults.
+
+Gate verdict (read-only; nothing relaxed): `prefill_is_f32_only` (commit
+`f08e9cdb`, 2026-12-03) rests on one measurement — gemma-3-1b Q4_K_M prompt 1
+on the RX 7900 XTX with coopmat masked (2026-11-26,
+`docs/testing/gpu-tolerance.md`, "Mixing f32 and int8 prefill Linears"): its
+256-aligned Q4_K/Q6_K Linears on the f32 tile beside Q5_0/Q8_0 Linears on the
+int8 mmq tile scored prefill worst KL 0.7447 at position 13 (Int8 row bound
+0.52; all-int8 0.31, the f32 GEMV on the same Linears 1.12), cause not
+established beyond that model and prompt, and measured the day before the
+tile's Kahan fix. Two different relaxations need two different evidences:
+(a) dense-Q8_0 f32 beside emulated-int8 experts (the Qwen4 shape here, whose
+dense arm is already f32 per-row GEMV today, so GEMV-to-tile changes no mix
+composition) needs an end-to-end tolerance/KL measurement on that model and
+device with the tile forced — the harness has no qwen4exp row yet — plus a
+re-measurement of the gemma mixed table with the current Kahan tile;
+(b) a future float expert GEMM needs no relaxation at all: prefill f32
+throughout satisfies the gate as-is, and what remains is that GEMM's parity,
+float tolerance rows, a prefill speed A/B and a measured row per device
+class before `gemm.kq_fma` defaults on anywhere. Slice A2 decides which.

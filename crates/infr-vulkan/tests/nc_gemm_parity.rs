@@ -576,6 +576,8 @@ fn run_kq_fma(
 struct KqFmaError {
     /// The tile's root-mean-square error against the f64 reference.
     tile: f64,
+    /// The tile's largest single-element error against the f64 reference.
+    tile_max: f64,
     /// The per-row GEMV's, on the same weights and activations.
     gemv: f64,
     /// The root mean square of the f64 reference's outputs: the scale both errors are read
@@ -622,9 +624,11 @@ impl std::fmt::Display for KqFmaError {
         let eps = f32::EPSILON as f64 * self.scale;
         write!(
             f,
-            "tile {:.3e} ({:.3} eps), gemv {:.3e} ({:.3} eps), outputs' RMS {:.3e}",
+            "tile {:.3e} ({:.3} eps, max {:.3e} = {:.3e} of RMS), gemv {:.3e} ({:.3} eps), outputs' RMS {:.3e}",
             self.tile,
             self.tile / eps,
+            self.tile_max,
+            self.tile_max / self.scale,
             self.gemv,
             self.gemv / eps,
             self.scale
@@ -701,6 +705,7 @@ fn kq_fma_and_gemv_rms_error(
         let mut v = vec![0f32; rows * n];
         be.download(b, bytemuck::cast_slice_mut(&mut v)).unwrap();
         let mut se = 0f64;
+        let mut max = 0f64;
         for (i, want) in want.iter().enumerate() {
             let g = v[i];
             assert!(
@@ -709,13 +714,18 @@ fn kq_fma_and_gemv_rms_error(
                 i / n,
                 i % n
             );
-            se += (g as f64 - want).powi(2);
+            let err = (g as f64 - want).abs();
+            max = max.max(err);
+            se += err.powi(2);
         }
-        (se / (m * n) as f64).sqrt()
+        ((se / (m * n) as f64).sqrt(), max)
     };
+    let (tile, tile_max) = rms(tile.as_ref(), mpad);
+    let (gemv, _) = rms(gemv.as_ref(), m);
     KqFmaError {
-        tile: rms(tile.as_ref(), mpad),
-        gemv: rms(gemv.as_ref(), m),
+        tile,
+        tile_max,
+        gemv,
         scale: (want.iter().map(|w| w * w).sum::<f64>() / (m * n) as f64).sqrt(),
     }
 }
@@ -788,7 +798,7 @@ fn nc_kq_fma_gemm_parity_and_determinism() {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    for dt in [DType::Q4_0, DType::Q4K, DType::Q6K] {
+    for dt in [DType::Q4_0, DType::Q4K, DType::Q6K, DType::Q8_0] {
         for bn in [64, 128] {
             // k=768 gives 3 blocks per row, so Q6_K columns alternate 2-byte block alignment.
             for (m, k, n) in [
@@ -816,11 +826,224 @@ fn nc_kq_fma_splitk_matches_the_direct_tile() {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    for dt in [DType::Q4_0, DType::Q4K, DType::Q6K] {
+    for dt in [DType::Q4_0, DType::Q4K, DType::Q6K, DType::Q8_0] {
         for bn in [64, 128] {
             for (m, k, n, splits) in [(2, 1024, 128, 4), (130, 1024, 256, 4), (512, 1024, 256, 2)] {
                 run_kq_fma(&be, dt, bn, m, k, n, 0, Some(splits));
             }
         }
+    }
+}
+
+/// The Q8_0 tile at the prefill shapes slice A1 times, held to the same two bounds as
+/// [`nc_kq_fma_gemm_is_as_accurate_as_the_gemv`] — RMS against the f64 reference no larger
+/// than the per-row GEMV's on the same input, and within [`KQ_FMA_REL_BOUND_EPS`] f32 epsilons
+/// of the reference's output RMS — plus the adapter's worst-element bound for this tile
+/// (`KQ_FMA_BOUND`, 1e-4 of the output RMS in adapter.rs): the largest single-element error
+/// must stay under 1e-4 of the RMS. The eps bound is far tighter than 1e-4, so a pass here is
+/// the 1e-4-class bound with three orders to spare; both figures are printed per shape.
+/// Determinism and the per-element host bound at these rows are `run_kq_fma`'s, exercised by
+/// `nc_kq_fma_gemm_parity_and_determinism` (Q8_0 joined its dtype list).
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn nc_kq_fma_q8_0_gemm_matches_the_f64_reference_at_prefill_shapes() {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    let mut worse = Vec::new();
+    for bn in [64, 128] {
+        for (m, k, n) in [(512, 2048, 512), (512, 256, 512)] {
+            let e = kq_fma_and_gemv_rms_error(&be, DType::Q8_0, bn, m, k, n, None);
+            let line = format!("Q8_0 t{bn} m{m} k{k} n{n}: {e}");
+            println!("{line}");
+            if let Some(why) = e.failure() {
+                worse.push(format!("{line}: {why}"));
+            }
+            if e.tile_max > 1e-4 * e.scale {
+                worse.push(format!(
+                    "{line}: worst element {:.3e} of RMS, past the 1e-4 bound",
+                    e.tile_max / e.scale
+                ));
+            }
+        }
+    }
+    assert!(
+        worse.is_empty(),
+        "the Q8_0 tile is not as accurate as required:\n  {}",
+        worse.join("\n  ")
+    );
+}
+
+/// One leg of the Q8_0 direct-dispatch timing probe below.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Q8TimingLeg {
+    /// `linear_native_at` on a backend pinned to the in-situ route for the shape: the plain
+    /// per-row streamed GEMV at `in_f = 2048`, the at-most-8-row mrow groups at the small
+    /// inputs (the chunked-prefill route the RX 580 profile shows there).
+    Baseline,
+    Kq64,
+    Kq128,
+    /// BN=128 with 4 k slices (`matmul_kq_fma_splitk_at`); timed only at `in_f = 2048`,
+    /// where `in_f % (256 * 4) == 0`.
+    Kq128SplitK4,
+}
+
+impl Q8TimingLeg {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Kq64 => "kq_fma_q8_0_t64",
+            Self::Kq128 => "kq_fma_q8_0_t128",
+            Self::Kq128SplitK4 => "kq_fma_q8_0_t128_splitk4",
+        }
+    }
+}
+
+/// Direct-dispatch wall timing of the Q8_0 kq_fma builds against the path they would
+/// replace, at the dense prefill shapes of the RX 580 pp512 profile (m = 512). One timed
+/// rep is one recorder: record the leg, `finish()` (submit + device wait; any work-cut
+/// rollover submits during recording are inside the window), and the wall time from recorder
+/// creation to `finish()` returning. Each leg gets one untimed warm-up (pipeline build,
+/// first touch), its newly built kernels are printed, then 5 timed reps interleaved across
+/// legs per shape; the median and range are printed. Nothing here asserts a speed: the
+/// figures are the probe, and the parity tests above hold correctness.
+///
+/// The baseline leg is `linear_native_at` on a backend pinned
+/// `mmv_mrow.chunked_prefill=true` with `chunked_prefill_max_in=512`, so at `in_f = 2048` the
+/// shape terms refuse the mrow route and the plain per-row dispatch runs, while at
+/// `in_f = 256`/`512` it dispatches the 64 at-most-8-row groups an in-situ layer-instance
+/// pays. Run serially on the named device (`INFR_DEV=Vulkan0`):
+/// `cargo test -p infr-vulkan --release --test nc_gemm_parity -- --ignored --nocapture nc_kq_fma_q8_0`.
+#[test]
+#[ignore = "requires a Vulkan GPU (perf micro-bench)"]
+fn nc_kq_fma_q8_0_direct_dispatch_timing_at_prefill_shapes() {
+    use std::time::Instant;
+    let cfg = infr_testkit::gpu_env::env_config_with_tune(&[
+        ("mmv_mrow.chunked_prefill", "true"),
+        ("mmv_mrow.chunked_prefill_max_in", "512"),
+    ]);
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+    else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    println!("device: {}", be.capabilities().name);
+    const M: usize = 512;
+    const REPS: usize = 5;
+    for (k, n) in [
+        (2048usize, 8192usize),
+        (2048, 4096),
+        (256, 8192),
+        (512, 2048),
+    ] {
+        let bank = synth_bank(DType::Q8_0, n * k, 0x71a + (k * n) as u64);
+        let padded = pad_to_u32_align(&bank);
+        let w = be.alloc(padded.len(), BufferUsage::Weights).unwrap();
+        be.upload(w.as_ref(), &padded).unwrap();
+        let addr = w.device_addr().expect("resident-BDA weight");
+        let x: Vec<f32> = (0..M * k)
+            .map(|i| infr_core::math::sin(i as f32 * 0.13) * 0.2 - 0.01)
+            .collect();
+        let xbuf = be.alloc(M * k * 4, BufferUsage::Activations).unwrap();
+        be.upload(xbuf.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+        let mpad = M.div_ceil(64) * 64;
+        let y = be.alloc(mpad * n * 4, BufferUsage::Activations).unwrap();
+        let splits = 4usize;
+        let parts = be
+            .alloc(splits * mpad * n * 4, BufferUsage::Activations)
+            .unwrap();
+        let mut legs = vec![Q8TimingLeg::Baseline, Q8TimingLeg::Kq64, Q8TimingLeg::Kq128];
+        if k == 2048 {
+            legs.push(Q8TimingLeg::Kq128SplitK4);
+        }
+        let record_leg = |rec: &infr_vulkan::Recorder<'_>, leg: Q8TimingLeg| match leg {
+            Q8TimingLeg::Baseline => {
+                rec.linear_native_at(DType::Q8_0, addr, 0, xbuf.as_ref(), y.as_ref(), M, k, n)
+            }
+            Q8TimingLeg::Kq64 => {
+                rec.matmul_kq_fma_at(DType::Q8_0, 64, xbuf.as_ref(), addr, 0, y.as_ref(), M, k, n)
+            }
+            Q8TimingLeg::Kq128 => rec.matmul_kq_fma_at(
+                DType::Q8_0,
+                128,
+                xbuf.as_ref(),
+                addr,
+                0,
+                y.as_ref(),
+                M,
+                k,
+                n,
+            ),
+            Q8TimingLeg::Kq128SplitK4 => rec.matmul_kq_fma_splitk_at(
+                DType::Q8_0,
+                128,
+                xbuf.as_ref(),
+                addr,
+                0,
+                parts.as_ref(),
+                y.as_ref(),
+                M,
+                k,
+                n,
+                splits,
+            ),
+        };
+        // Warm-up per leg (untimed), naming the kernels each leg actually built.
+        for leg in &legs {
+            let before = be.built_kernel_names();
+            let rec = be.recorder().unwrap();
+            record_leg(&rec, *leg);
+            rec.finish().unwrap();
+            let built: Vec<&str> = be
+                .built_kernel_names()
+                .into_iter()
+                .filter(|name| !before.contains(name))
+                .collect();
+            println!("m{M} in{k} out{n} {}: built {built:?}", leg.label());
+        }
+        let mut times: Vec<(Q8TimingLeg, Vec<std::time::Duration>)> =
+            legs.iter().map(|&leg| (leg, Vec::new())).collect();
+        for _ in 0..REPS {
+            for (leg, ts) in &mut times {
+                let started = Instant::now();
+                let rec = be.recorder().unwrap();
+                record_leg(&rec, *leg);
+                rec.finish().unwrap();
+                ts.push(started.elapsed());
+            }
+        }
+        let median = |ts: &[std::time::Duration]| {
+            let mut v: Vec<f64> = ts.iter().map(|t| t.as_secs_f64() * 1e3).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            (v[v.len() / 2], v[0], v[v.len() - 1])
+        };
+        let (base_med, _, _) = median(&times[0].1);
+        for (leg, ts) in &times {
+            let (med, lo, hi) = median(ts);
+            println!(
+                "m{M} in{k} out{n} {}: median {med:.3} ms, range {lo:.3}..{hi:.3} ms ({} reps, baseline {}, speed-up {:.2}x)",
+                leg.label(),
+                ts.len(),
+                if *leg == Q8TimingLeg::Baseline {
+                    "self".to_string()
+                } else {
+                    format!("{base_med:.3} ms")
+                },
+                base_med / med,
+            );
+        }
+        // The timed output buffer was last written by the final leg; one direct BN=128 run
+        // and a finite/non-zero check keep a silent no-op dispatch from timing as a win.
+        let rec = be.recorder().unwrap();
+        record_leg(&rec, Q8TimingLeg::Kq128);
+        rec.finish().unwrap();
+        let mut got = vec![0f32; M * n];
+        be.download(y.as_ref(), bytemuck::cast_slice_mut(&mut got))
+            .unwrap();
+        assert!(
+            got.iter().all(|v| v.is_finite()) && got.iter().any(|v| *v != 0.0),
+            "m{M} in{k} out{n}: Q8_0 t128 output is not finite/non-zero"
+        );
     }
 }

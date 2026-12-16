@@ -61,6 +61,30 @@ dated entries below are the record.
 
 ## Dated sweeps and A/Bs
 
+### 2026-12-16: slice-0 pp512 decomposition and slice-A1 Q8_0 kq_fma probe
+
+Post-lift shaped pp512 profile (Qwen4-35B-A3B IQ2_S paged, device total
+9.80 s): the dense trunk is ~65% — `gemv_streamed:m512:2048x8192` plain per-row
+GEMV 2.07 s (40 × 51.7 ms), `gemv_streamed:m512:4096x2048` 1.22 s (40 ×
+30.4 ms), `gemv_streamed:m512:2048x4096` 0.78 s (30 × 26.0 ms),
+`mrow_streamed:m8:256x8192` 1.46 s (5120 × 284.6 µs), `mrow_streamed:m8:8192x256`
+0.57 s, `mrow_streamed:m8:512x2048` 0.27 s; paged small-m experts ~1.82 s total,
+batched emulated-MMQ experts gateup 0.43 s + down 0.22 s, staging 0.17 s.
+Slice A1 added probe-only Q8_0 builds (BN=64/128) to the fp32 K-quant tile
+(`native_gemm_kq_fma`), unreachable from routing. Parity on this card
+(Vulkan0): bit-identical across three dispatches, tile RMS below the per-row
+GEMV's against an f64 reference at (512, 2048, 512) and (512, 256, 512),
+worst element ~6e-7 of the outputs' RMS. Direct-dispatch wall timing (record submit + device wait per rep, 1 warm-up + 5 interleaved reps, median; load
+0.98 at start, 0 new VM faults): in=2048 out=8192 baseline 60.314 ms vs t64
+5.797 ms (10.40x) and t128 6.650 ms (9.07x); in=2048 out=4096 baseline
+30.212 ms vs t64 3.076 ms (9.82x), t128 3.409 ms (8.86x); in=256 out=8192
+baseline mrow8 18.525 ms vs t64 1.053 ms (17.59x), t128 1.159 ms (15.98x);
+in=512 out=2048 baseline mrow8 6.862 ms vs t64 0.526 ms (13.04x), t128
+0.560 ms (12.24x); split-K4 at in=2048 loses to the direct tile (7.454 ms and
+3.722 ms). Full figures and the accuracy-gate investigation:
+`docs/backlog.md`, "Q8_0 build for the fp32 K-quant tile" under the
+emulated-MMQ prefill notes.
+
 ### 2026-12-16: chunk-cap lift under `moe_mmq.emulated_prefill` (64 → 512 rows)
 
 With the emulated-dp4a batched experts settled on, the seam's 64-row prefill
