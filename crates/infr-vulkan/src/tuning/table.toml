@@ -135,6 +135,20 @@ command = "INFR_DEV=Vulkan0 infr bench <Qwen4-35B-A3B IQ2_S shard 1> -p 512/-p 2
 evidence = "pp512 off 52.30/52.37 -> on 66.87/67.06, pp2048 off 52.34/52.37 -> on 66.92/66.94 (+28% both), tg128@d2048 unchanged ~14.8; orchestrator repeat off 49.9-51.7 -> on 64.4-65.2; per-Linear parity vs f64 host reference at m=512 including a w_base>0 sliced case (tile RMS <= per-row GEMV; pre-fix shader stash-proven to fail that case), shaped profile shows native_gemm_kq_fma_q8_0_t64 at every Q8_0 dense shape, 0 VM faults. Discrete GCN under RADV only; the allowance fires only in experts-int8 compositions this device class already runs in production"
 
 [[row]]
+id = "radv-gcn-iq4xs-fma"
+match = { vendor = "amd", arch = "AmdGcn", driver = "MESA_RADV", integrated = false }
+verified = "maintainer"
+params = { "gemm.iq4xs_fma" = true }
+
+[row.source]
+by = "infr maintainers"
+device = "AMD Radeon RX 580 Series (RADV POLARIS10, 36 CUs)"
+driver = "Mesa 26.3.1 RADV (MESA_RADV)"
+date = "2026-12-16"
+command = "INFR_DEV=Vulkan0 infr bench <Qwen4-35B-A3B IQ2_S shard 1> -p 512/-p 2048 -n 0 -r 1 --ctx 8192, gemm.iq4xs_fma=false|true alternating arms"
+evidence = "pp512 warm pairs off 66.1/63.4 -> on 87.2/87.3, pp2048 off 66.9/67.0 -> on 87.9/87.8 (+31-35%), tg128@d2048 unchanged ~14.1-14.5; orchestrator repeat off 66.3/66.7 -> on 83.6/85.9 under load; per-Linear parity vs f64 host reference at m=512 incl. w_base=2048 sliced case (tile RMS 0.914 vs GEMV 1.041 f32 eps), direct timing 2048x8192 51.0 -> 5.5 ms, shaped profile collapses the plain 2048x8192 lines to the tile, 0 VM faults. Discrete GCN under RADV only; same narrow allowance as gemm.q8_fma"
+
+[[row]]
 id = "radv-gcn-mrow-chunked-prefill"
 match = { vendor = "amd", arch = "AmdGcn", driver = "MESA_RADV", integrated = false }
 verified = "maintainer"

@@ -1597,7 +1597,8 @@ pub(crate) const fn native_gemm_kq_fma_shared_bytes(bn: usize) -> u32 {
 /// for dtypes or tile widths without a build. The Q8_0 builds are admitted to routing only
 /// conditionally: [`native_gemm_kq_fma_supported`] does not list Q8_0, so the adapter's
 /// `kq_fma_covers` admits it solely behind the `gemm.q8_fma` tuning parameter (BN=64 direct
-/// only); the parity/timing tests also dispatch them through the recorder directly.
+/// only); the parity/timing tests also dispatch them through the recorder directly. The
+/// IQ4_XS build (BN=64 only) is admitted the same way, behind `gemm.iq4xs_fma`.
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub(crate) fn native_gemm_kq_fma_spv(
     dtype: infr_core::DType,
@@ -1620,15 +1621,17 @@ pub(crate) fn native_gemm_kq_fma_spv(
         (Q6K, 128) => spv!("native_gemm_kq_fma_q6k_t128"),
         (Q8_0, 64) => spv!("native_gemm_kq_fma_q8_0_t64"),
         (Q8_0, 128) => spv!("native_gemm_kq_fma_q8_0_t128"),
+        (Iq4Xs, 64) => spv!("native_gemm_kq_fma_iq4xs_t64"),
         _ => return None,
     })
 }
 /// The dtypes production routing admits to `native_gemm_kq_fma` unconditionally (through
 /// `kq_fma_covers` in adapter.rs, behind `gemm.kq_fma` and the strict f32-only prefill gate).
-/// Q8_0 has builds in [`native_gemm_kq_fma_spv`] but is deliberately absent here: the adapter
-/// admits it only behind the separate `gemm.q8_fma` parameter and its narrower dense-f32-only
-/// gate, so with that parameter off every existing path is bit-identical; linear.rs's
-/// `kernel_name_gate_matches_spv_source` holds that one exception apart from the rest.
+/// Q8_0 and IQ4_XS have builds in [`native_gemm_kq_fma_spv`] but are deliberately absent here:
+/// the adapter admits each only behind its own parameter (`gemm.q8_fma`, `gemm.iq4xs_fma`)
+/// and the narrower dense-f32-only allowance gate, so with those parameters off every existing
+/// path is bit-identical; linear.rs's `kernel_name_gate_matches_spv_source` holds those
+/// exceptions apart from the rest.
 pub(crate) fn native_gemm_kq_fma_supported(dtype: infr_core::DType) -> bool {
     matches!(
         dtype,
@@ -5760,37 +5763,49 @@ mod tests {
             "native_gemm_kq_fma.comp declares other shared memory"
         );
         let build = include_str!("../build.rs");
-        for (dtype, fmt) in [
+        // Every build the SPV table names, at the tile widths it names: IQ4_XS has the
+        // BN=64 build only (its allowance plan never takes BN=128), so it is listed once
+        // and the table's `None` at BN=128 is pinned below.
+        let builds: Vec<(infr_core::DType, &str, usize)> = [
             (infr_core::DType::Q4_0, "Q4_0"),
             (infr_core::DType::Q4K, "Q4K"),
             (infr_core::DType::Q6K, "Q6K"),
             (infr_core::DType::Q8_0, "Q8_0"),
-        ] {
-            for bn in KQ_FMA_BN {
-                let (name, _) = native_gemm_kq_fma_spv(dtype, bn).expect("kq_fma build");
-                let at = build
-                    .find(&format!("\"{name}\""))
-                    .unwrap_or_else(|| panic!("{name} not in build.rs"));
-                let entry = &build[at..at + build[at..].find(')').expect("entry end")];
-                let want = format!("\"-DBN={bn}\"");
-                assert!(entry.contains(&want), "{name}: {entry} lacks {want}");
-                // The entry's FMT define must be this dtype's and no other build's: a swapped
-                // define would compile a kernel that dequantizes the wrong block layout.
-                for other in ["Q4_0", "Q4K", "Q6K", "Q8_0"] {
-                    let def = format!("\"-DFMT_{other}\"");
-                    assert_eq!(
-                        entry.contains(&def),
-                        other == fmt,
-                        "{name}: entry {entry} {} for {def}",
-                        if other == fmt {
-                            "lacks"
-                        } else {
-                            "wrongly carries"
-                        }
-                    );
-                }
+        ]
+        .into_iter()
+        .flat_map(|(dt, fmt)| KQ_FMA_BN.into_iter().map(move |bn| (dt, fmt, bn)))
+        .chain([(infr_core::DType::Iq4Xs, "IQ4XS", KQ_FMA_BN[0])])
+        .collect();
+        for (dtype, fmt, bn) in builds {
+            let (name, _) = native_gemm_kq_fma_spv(dtype, bn).expect("kq_fma build");
+            let at = build
+                .find(&format!("\"{name}\""))
+                .unwrap_or_else(|| panic!("{name} not in build.rs"));
+            let entry = &build[at..at + build[at..].find(')').expect("entry end")];
+            let want = format!("\"-DBN={bn}\"");
+            assert!(entry.contains(&want), "{name}: {entry} lacks {want}");
+            // The entry's FMT define must be this dtype's and no other build's: a swapped
+            // define would compile a kernel that dequantizes the wrong block layout.
+            for other in ["Q4_0", "Q4K", "Q6K", "Q8_0", "IQ4XS"] {
+                let def = format!("\"-DFMT_{other}\"");
+                assert_eq!(
+                    entry.contains(&def),
+                    other == fmt,
+                    "{name}: entry {entry} {} for {def}",
+                    if other == fmt {
+                        "lacks"
+                    } else {
+                        "wrongly carries"
+                    }
+                );
             }
         }
+        // IQ4_XS has no wide build: the allowance plan is BN=64 direct only, and a BN=128
+        // entry here would let the generic plan name a missing kernel.
+        assert!(
+            native_gemm_kq_fma_spv(infr_core::DType::Iq4Xs, KQ_FMA_BN[1]).is_none(),
+            "IQ4_XS must stay BN=64-only in native_gemm_kq_fma_spv"
+        );
     }
 
     /// B7 slice 3a — the decode specialization's reduction must be a PLAIN subgroup reduce, never

@@ -926,6 +926,18 @@ fn main() {
             "native_gemm_kq_fma_q8_0_t128",
             &["-DFMT_Q8_0", "-DBN=128"],
         ),
+        // IQ4_XS build: BN=64 direct only (the allowance plan in adapter.rs never takes
+        // BN=128 or split-K for it; the allowance plan takes the direct BN=64 tile
+        // only, as for Q8_0). Reachable through the recorder
+        // entries the parity/timing tests call, and through routing only behind
+        // `gemm.iq4xs_fma` (`native_gemm_kq_fma_supported` does not list it). IQ4_XS is
+        // a codebook format, not a grid one: no shared grid staging, so its shared
+        // footprint is the same As/Ws tiles as the other builds at BN=64.
+        (
+            "native_gemm_kq_fma",
+            "native_gemm_kq_fma_iq4xs_t64",
+            &["-DFMT_IQ4XS", "-DBN=64"],
+        ),
         (
             "native_gemv_kq_fma",
             "native_gemv_kq_fma_q6k_res_nr4",

@@ -61,6 +61,14 @@ const ALLOWED: &[Allowed] = &[
                  per-rep wall window is the probe's stated method",
     },
     Allowed {
+        file: "tests/nc_gemm_parity.rs",
+        item: "nc_kq_fma_iq4xs_direct_dispatch_timing_at_prefill_shapes",
+        reason: "each leg timed alone as one bounded recorder (a handful of \
+                 dispatches at most, the plain GEMV baseline included): the submit is \
+                 as short as the kernel work, so there is nothing to cut, and the \
+                 per-rep wall window is the probe's stated method",
+    },
+    Allowed {
         file: "tests/wave64_sg64_parity.rs",
         item: "wave64_sg64_bw",
         reason: "a cold-weight bandwidth micro-bench: one timed submit holds at most ~96 \

@@ -488,7 +488,10 @@ large prefill rows on a device without hardware int8 dot (emulated dp4a) is
 The fp32 K-quant prefill tile for Q8_0 dense weights is `gemm.q8_fma`
 (default `false`, no built-in row sets it), settable as
 `INFR_TUNE=gemm.q8_fma=true`; it is admitted only into a prefill whose dense
-Linears all run float arms (see `docs/kernel-tuning.md`).
+Linears all run float arms (see `docs/kernel-tuning.md`). The same tile for
+IQ4_XS dense weights is `gemm.iq4xs_fma` (default `false`, no built-in row
+sets it), settable as `INFR_TUNE=gemm.iq4xs_fma=true` under the same
+allowance (see `docs/kernel-tuning.md`).
 
 **`[spec]`** — MTP / speculative decode: `mtp`, `k`, `decode_chain`, `draft` (a
 draft-model path), the GPU-side sampling steps (`gpu_argmax`, `gpu_sample`,

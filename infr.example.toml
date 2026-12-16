@@ -430,6 +430,10 @@ act_recycle_mb = 64
 # (native_gemm_kq_fma), admitted only into a prefill whose dense Linears all run
 # float arms. Default: false.
 # "gemm.q8_fma" = false
+# fp32 K-quant prefill tile (BN=64 direct) for IQ4_XS dense weights
+# (native_gemm_kq_fma), admitted only into a prefill whose dense Linears all run
+# float arms. Default: false.
+# "gemm.iq4xs_fma" = false
 # Fewest rows that take the 8-warp f16 projection GEMM (gemm_proj_warp).
 # Default: 768.
 # "gemm_proj.warp_min_m" = 768

@@ -190,6 +190,22 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   Measured evidence and the RX 580 A/B are in
   [`perf/devices/rx580-radv.md`](perf/devices/rx580-radv.md) and the Q8_0 entry
   in [`backlog.md`](backlog.md).
+- `gemm.iq4xs_fma` turns on the fp32 K-quant prefill tile for IQ4_XS dense
+  weights (`native_gemm_kq_fma`, BN=64 direct build only: no wide t128, no
+  split-K), on a device without cooperative matrices. Default: off on every
+  device, and no device row sets it. Its gate is the same allowance as
+  `gemm.q8_fma`'s, in the same class: routed-expert FFNs running their
+  batched int8 GEMMs beside it do not refuse it (the Qwen4 composition,
+  whose dense Linears already run float GEMVs beside those experts today),
+  but any dense Linear running an int8 arm still refuses it — including a
+  covered K-quant Linear beside int8 experts, whose dense-scan credit still
+  requires the strict all-float verdict (`gemm.kq_fma`'s gate above is
+  unchanged). Shape terms: `in_f` and the weight base 256-aligned,
+  `out_f` a multiple of 64, rows past every multi-row band (decode and
+  small rows never take it); anything else keeps its existing route.
+  Measured evidence and the RX 580 A/B are in
+  [`perf/devices/rx580-radv.md`](perf/devices/rx580-radv.md) and the slice-A3
+  entry in [`backlog.md`](backlog.md).
 - `gemm_kq_fma.wide_fill_per_cu` (`0..=64`, default `1`) is the workgroups per
   compute unit the wide (`BN=128`) tile's grid must reach before that GEMM takes
   it over the narrow one; it is taken only where its shared memory fits and

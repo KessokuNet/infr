@@ -1516,6 +1516,17 @@ native_gemm_i8cm_q8_0_m_gfx12
   2 coopmat int8_t
   2 type float16_t
 
+native_gemm_kq_fma_iq4xs_t64
+native_gemm_kq_fma_q4k_t128
+native_gemm_kq_fma_q4k_t64
+native_gemm_kq_fma_q6k_t128
+native_gemm_kq_fma_q6k_t64
+  2 call unpackHalf2x16
+  1 const BK=32u
+  1 const BM=128u
+  1 const THREADS=256u
+  2 qual precise
+
 native_gemm_kq_fma_q4_0_t128
 native_gemm_kq_fma_q4_0_t64
 native_gemm_kq_fma_q8_0_t128
@@ -1526,16 +1537,6 @@ native_gemm_kq_fma_q8_0_t64
   1 const THREADS=256u
   2 qual precise
   1 type uint8_t
-
-native_gemm_kq_fma_q4k_t128
-native_gemm_kq_fma_q4k_t64
-native_gemm_kq_fma_q6k_t128
-native_gemm_kq_fma_q6k_t64
-  2 call unpackHalf2x16
-  1 const BK=32u
-  1 const BM=128u
-  1 const THREADS=256u
-  2 qual precise
 
 native_gemm_mmq_iq2_s
 native_gemm_mmq_iq2_s_xp

@@ -170,6 +170,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the fault-free A/B and the shaped profile (`docs/backlog.md`,
   "Q8_0 build for the fp32 K-quant tile, slice A2").
 
+- **IQ4_XS dense weights take the fp32 K-quant tile behind `gemm.iq4xs_fma`
+  (default off; enabled on discrete GCN under RADV by tuning row
+  `radv-gcn-iq4xs-fma`).** Slice A3 adds a BN=64 direct build of
+  `native_gemm_kq_fma` for IQ4_XS (136-byte superblocks staged per thread like
+  Q8_0: one sub-block header and EPT/2 qs bytes; IQ4_XS is a codebook format,
+  not a grid one, so no shared grid staging and the same 24 KiB shared tiles
+  as the other BN=64 builds) and wires dense IQ4_XS Linears into prefill
+  routing behind the new parameter, in the same allowance class as Q8_0:
+  BN=64 direct only (no wide t128, no split-K), rows past every multi-row
+  band only, admitted only into a prefill whose dense Linears all run float
+  arms — int8-running routed experts beside it do not refuse it, but a
+  covered K-quant Linear beside those experts still does (the B1 leak graph:
+  the dense scan fails there, so the allowance never fires beside that
+  K-quant's int8 mmq fallback). `gemm.kq_fma`'s strict all-float gate and
+  `native_gemm_kq_fma_supported` are unchanged; with the parameter off
+  (the default everywhere) routing is bit-identical. Parity on the RX 580
+  (RADV POLARIS10, Vulkan0): host-dequant dot at (512, 2048, 512) including
+  a w_base=2048 sliced case, and against an f64 reference the tile's RMS
+  error is below the per-row GEMV's (0.914 against 1.041 f32 eps; worst
+  element 6.1e-7 of the outputs' RMS). Direct-dispatch timing (median of 5
+  against the plain streamed GEMV): 50.995 ms to 5.452 ms at 2048x8192
+  (9.35x) and 25.580 ms to 3.217 ms at 4096x2048 (7.95x). Real-file A/B
+  (Qwen4-35B-A3B IQ2_S, `--ctx 8192`, alternating arms, 0 VM faults): pp2048
+  off 66.9/67.0 t/s against on 87.9/87.8 (+31%), pp512 warm pair off
+  66.1/63.4 against on 87.2/87.3 (+35% on warm-pair means; two earlier pairs during clock
+  ramp read lower on both arms), tg128@d2048 off 14.1/14.3 against on
+  14.1/14.5 (decode untouched). Shaped profile with it on collapses the
+  `gemv_streamed:m512:2048x8192` lines (~52 ms every segment) to
+  `native_gemm_kq_fma_iq4xs_t64` (~5.5 ms); plain 4096x2048 lines remain
+  only in the segments whose tensor is not IQ4_XS. Tolerance: the
+  `gpu_seam_tolerance` rows that execute on this card pass with the
+  parameter forced on (`INFR_TOL_REFCACHE=off`; the pre-existing
+  paged-experts failure on this card reproduces with it off too), and
+  `qwen4exp_synthetic_vulkan_logits_match_cpu` passes (max err 1.09e-4 at
+  8 tokens); no row exercises the tile yet (no harness row has an IQ4_XS
+  dense Linear at a tile shape), so the evidence is the per-Linear f64
+  parity, the fault-free A/B and the shaped profile (`docs/backlog.md`,
+  "slice A3" under the fp32 K-quant tile notes).
+
 - **Prefill chunk cap lifted to 512 rows under `moe_mmq.emulated_prefill`
   (`MOE_EMULATED_MMQ_CHUNK_CAP`).** The settled opt-in is now copied onto
   `Capabilities::moe_mmq_emulated_prefill` (a settled-tuning hint beside

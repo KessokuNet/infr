@@ -516,19 +516,22 @@ mod tests {
                 "nc_mmq gate vs native_gemm_mmq_dense_spv availability disagree for {d:?}"
             );
             // The non-coopmat tier gates the fp32 K-quant GEMM on the dtype alone, then loads a
-            // build at whichever tile width it planned. Q8_0 is the one deliberate exception:
-            // `native_gemm_kq_fma_supported` stays false for it (the unconditional set), while
-            // the adapter admits it conditionally behind `gemm.q8_fma`, so gate and spv
-            // availability disagree there by design.
+            // build at whichever tile width it planned. Q8_0 and IQ4_XS are the deliberate
+            // exceptions: `native_gemm_kq_fma_supported` stays false for them (the unconditional
+            // set), while the adapter admits each conditionally behind its own parameter
+            // (`gemm.q8_fma`, `gemm.iq4xs_fma`), so gate and spv availability disagree there by
+            // design. IQ4_XS has the BN=64 build only.
             for bn in gemm::KQ_FMA_BN {
-                if d == infr_core::DType::Q8_0 {
+                if d == infr_core::DType::Q8_0 || d == infr_core::DType::Iq4Xs {
                     assert!(
                         !gemm::native_gemm_kq_fma_supported(d),
-                        "Q8_0 must stay out of the unconditional kq_fma set; admission is behind gemm.q8_fma in the adapter"
+                        "{d:?} must stay out of the unconditional kq_fma set; admission is behind its own parameter in the adapter"
                     );
-                    assert!(
+                    let want = d == infr_core::DType::Q8_0 || bn == gemm::KQ_FMA_BN[0];
+                    assert_eq!(
                         gemm::native_gemm_kq_fma_spv(d, bn).is_some(),
-                        "Q8_0 kq_fma probe build missing for bn={bn}"
+                        want,
+                        "{d:?} kq_fma build availability wrong for bn={bn}"
                     );
                 } else {
                     assert_eq!(

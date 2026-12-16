@@ -1,6 +1,6 @@
 device = "AMD Radeon RX 9060 XT (AmdRdna4, AMD_PROPRIETARY)"
 match = "vendor=amd arch=AmdRdna4 driver=AMD_PROPRIETARY integrated=false device_id=0x7590 cu=32 subgroup=32-64 driver_version=0x8001a0"
-hash = "86ed2f35"
+hash = "9b996a27"
 rows = [
   "amd-proprietary-split-k [class row, maintainer] sets split_k.scale_by_cu",
   "amd-proprietary-i8cm-kq [class row, maintainer] sets gemm_i8cm_kq.enabled",
@@ -154,6 +154,7 @@ rows = [
 "gemm.kq_fma" = { value = "false", source = "default" }
 "gemm.kq_fma_split_k" = { value = "true", source = "default" }
 "gemm.q8_fma" = { value = "false", source = "default" }
+"gemm.iq4xs_fma" = { value = "false", source = "default" }
 "gemm.dp4a_kq" = { value = "true", source = "default" }
 "gemm.dp4a_kq_min_rows" = { value = "64", source = "default" }
 "gemm_kq_fma.wide_fill_per_cu" = { value = "1", source = "default" }

@@ -1,7 +1,7 @@
 #version 460
 // fp32 K-quant prefill GEMM (C = A·Wᵀ, BMxBN tile) for GPUs without fast int8 dot or coopmat,
 // where the dp4a mmq tile would emulate the int8 dot in ALU.
-// -DFMT_Q4K|-DFMT_Q6K|-DFMT_Q4_0|-DFMT_Q8_0, -DBN (build.rs); requires n%BN, k%256, w_base%256; no subgroup
+// -DFMT_Q4K|-DFMT_Q6K|-DFMT_Q4_0|-DFMT_Q8_0|-DFMT_IQ4XS, -DBN (build.rs); requires n%BN, k%256, w_base%256; no subgroup
 // ops. The shared arrays below are what the host's shared-memory gate counts
 // (gemm.rs native_gemm_kq_fma_shared_bytes).
 // The same build serves the direct tile and split-K: the k range is cut into pc.splits slices, and
@@ -96,6 +96,17 @@ uint wd;
 // so one d + EPT qs bytes per thread, staged like Q4_0 below.
 uint wq[EPT / 4u + 1u];
 uint wd;
+#elif defined(FMT_IQ4XS)
+// IQ4_XS: 136-byte superblocks of 256 elems ([f16 d][u16 scales_h][u8 scales_l[4]]
+// [u8 qs[128]]), 8 sub-blocks of 32. A thread's EPT codes sit in ONE sub-block
+// (part*EPT in {0,8,16,24} at BN=64), so one header pair + EPT/2 qs bytes per
+// thread. The qs run is word-aligned (136%4==0, qs at +8, 16-byte sub-block
+// stride), so no funnel word is needed. There is no grid table to stage: the
+// 16-entry codebook is kv_iq4nl's 4-word const in native_decode.glsl, so this
+// build declares no shared memory beyond As/Ws.
+uint wq[EPT / 4u];
+uint whdr;
+uint wsc;
 #endif
 
 // Unaligned-safe word funnel: sh in {0,8,16,24}; (hi<<1)<<(31-sh) is 0 when sh==0.
@@ -170,6 +181,24 @@ void loadRaw(uint k0) {
     uvec2 x = NW2(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = funnel_hi(qw + 2u, fsh, tend);
 #endif
     wd = NW(bd >> 2u);
+#elif defined(FMT_IQ4XS)
+    // Block/sub-block indices are exact (see Q4_0): w_base/k0/col*k are all
+    // 32-aligned, so elem%32==0 and one sub-block covers the thread's whole run.
+    // bd is a multiple of 4 (136%4==0) and the qs run at bd+8+16*ib is
+    // word-aligned, so the thread's bytes are whole words inside the block —
+    // the run's last word ends at byte 136 of its block at the latest, so no
+    // read can straddle the weight's end and no funnel tail word exists here.
+    uint bd = (elem >> 8u) * 136u;
+    uint ib = (elem >> 5u) & 7u;
+    uint eblk = part * EPT;
+    uint qw = (bd + 8u + 16u * ib + (eblk & 15u)) >> 2u;
+#if BN == 128
+    uvec4 x = NW4(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = x.z; wq[3] = x.w;
+#else
+    uvec2 x = NW2(qw); wq[0] = x.x; wq[1] = x.y;
+#endif
+    whdr = NW(bd >> 2u);
+    wsc = NW((bd + 4u) >> 2u);
 #endif
 }
 
@@ -247,6 +276,27 @@ void storeTile(uint k0) {
         [[unroll]] for (uint b = 0u; b < 4u; b++) {
             Ws[part * EPT + w * 4u + b][col >> 2u][col & 3u] =
                 d * float(sgn8((q >> (8u * b)) & 0xFFu));
+        }
+    }
+#elif defined(FMT_IQ4XS)
+    // One sub-block for the whole run (see loadRaw): decode d and the 6-bit
+    // sub-block scale once — dqblk's arithmetic in native_decode.glsl
+    // (dl = d * (ls - 32), ls = scales_l nibble | scales_h's 2 bits). Within a
+    // sub-block the low nibbles are elements 0..16 and the high nibbles
+    // 16..32, so a run at eblk>=16 reads the high nibbles of the same bytes.
+    uint ib = (elem >> 5u) & 7u;
+    uint eblk = part * EPT;
+    uint nsh = (eblk >= 16u) ? 4u : 0u;
+    float d = unpackHalf2x16(whdr & 0xFFFFu).x;
+    uint scales_h = whdr >> 16u;
+    uint lo = (wsc >> (((ib >> 1u) << 3u) | ((ib & 1u) << 2u))) & 0xFu;
+    uint hi = (scales_h >> (2u * ib)) & 3u;
+    float dl = d * float(int(lo | (hi << 4u)) - 32);
+    [[unroll]] for (uint w = 0u; w < EPT / 4u; w++) {
+        uint q = (wq[w] >> nsh) & 0x0F0F0F0Fu;
+        [[unroll]] for (uint b = 0u; b < 4u; b++) {
+            Ws[part * EPT + w * 4u + b][col >> 2u][col & 3u] =
+                dl * float(kv_iq4nl((q >> (8u * b)) & 0xFFu));
         }
     }
 #endif

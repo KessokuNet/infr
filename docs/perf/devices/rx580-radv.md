@@ -108,6 +108,32 @@ the forced bind uploads resident and trips the 8 GiB guard) — full
 record in `docs/backlog.md`, "slice A2". Default stays off, no device
 row in this slice.
 
+### 2026-12-16: slice-A3 IQ4_XS fp32 tile behind `gemm.iq4xs_fma` (default off, no row)
+
+Slice A3 adds the BN=64 direct IQ4_XS build of `native_gemm_kq_fma` and
+wires dense IQ4_XS Linears into prefill routing behind the new tuning
+parameter `gemm.iq4xs_fma`, in the same allowance class as slice A2's
+Q8_0 (BN=64 direct only, rows past the multi-row bands only, dense-f32-only
+gate with the B1 leak graph still refusing). IQ4_XS needs no grid staging
+(it is a codebook format), so the build keeps the 24 KiB shared tiles.
+Direct-dispatch timing at the profile shapes (median of 5, baseline=
+plain streamed GEMV): 2048x8192 50.995 ms to 5.452 ms (9.35x), 4096x2048
+25.580 ms to 3.217 ms (7.95x). Alternating real-file arms (`INFR_DEV=Vulkan0
+infr bench <Qwen4-35B-A3B IQ2_S shard 1> --ctx 8192 -r 1 --set
+kernels.vulkan.tune.gemm.iq4xs_fma=false|true`, 0 VM faults): pp2048 off
+66.9/67.0 t/s, on 87.9/87.8 (+31%); pp512 warm pair off 66.1/63.4, on
+87.2/87.3 (+32%; the first two pp512 pairs ran during clock ramp and read
+lower on both arms); tg128@d2048 off 14.1/14.3, on 14.1/14.5 (decode
+untouched). Shaped profile (pp512, on): the `gemv_streamed:m512:2048x8192`
+lines (~52 ms in every segment with it off) collapse to
+`native_gemm_kq_fma_iq4xs_t64` (~5.5 ms); plain 4096x2048 lines (~32 ms)
+remain only in segments whose tensor is not IQ4_XS. Parity vs the f64 host
+reference at (512, 2048, 512): tile RMS 0.914 eps against the GEMV's 1.041,
+worst element 6.1e-7 of RMS. Tolerance rows that execute here pass with
+the parameter forced on; no row exercises the tile yet (same harness gap
+as A2) — full record in `docs/backlog.md`, "slice A3". Default stays off,
+no device row in this slice.
+
 ### 2026-12-16: chunk-cap lift under `moe_mmq.emulated_prefill` (64 → 512 rows)
 
 With the emulated-dp4a batched experts settled on, the seam's 64-row prefill

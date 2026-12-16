@@ -7031,8 +7031,8 @@ enum NcGemm {
     /// The fp32 K-quant tile (`native_gemm_kq_fma.comp`): Q4_0/Q4_K/Q6_K weights dequantized
     /// in-shader, for parts without fast int8 dot (GCN) where the dp4a mmq emulation is slow. It
     /// carries the plan [`kq_fma_plan`] checked against the device: tile width and k slices.
-    /// Q8_0 reaches it only as BN=64 direct, behind `gemm.q8_fma` and the dense-f32-only
-    /// allowance (see `nc_gemm_choice`).
+    /// Q8_0 and IQ4_XS reach it only as BN=64 direct, behind `gemm.q8_fma` resp.
+    /// `gemm.iq4xs_fma` and the dense-f32-only allowance (see `nc_gemm_choice`).
     KqFma {
         bn: usize,
         splits: usize,
@@ -7065,8 +7065,9 @@ impl<'a> NcTier<'a> {
 /// Whether the fp32 K-quant prefill tile can serve a `Linear` of `dt` at
 /// `[m, in_f] x [out_f, in_f]ᵀ` on `t`'s device: a dtype it dequantizes, whole 256-element k blocks
 /// from an aligned weight base, a weight the tiled kernels can address, and a plan whose tile and
-/// grid the device can build and dispatch. Q8_0 is admitted here only behind `gemm.q8_fma` and
-/// only at its BN=64 direct plan ([`kq_fma_q8_plan_for`]); the K-quants keep the generic plan.
+/// grid the device can build and dispatch. Q8_0 is admitted here only behind `gemm.q8_fma`
+/// and IQ4_XS only behind `gemm.iq4xs_fma`, each only at its BN=64 direct plan
+/// ([`kq_fma_allowance_plan_for`]); the K-quants keep the generic plan.
 fn kq_fma_covers(
     t: NcTier<'_>,
     dt: infr_core::DType,
@@ -7076,9 +7077,10 @@ fn kq_fma_covers(
     w_off: usize,
 ) -> bool {
     let admitted = crate::gemm::native_gemm_kq_fma_supported(dt)
-        || (dt == infr_core::DType::Q8_0 && t.tuning.gemm_q8_fma);
-    let plan_ok = if dt == infr_core::DType::Q8_0 {
-        kq_fma_q8_plan_for(t, m, out_f).is_some()
+        || (dt == infr_core::DType::Q8_0 && t.tuning.gemm_q8_fma)
+        || (dt == infr_core::DType::Iq4Xs && t.tuning.gemm_iq4xs_fma);
+    let plan_ok = if kq_tile_allowance_dtype(dt) {
+        kq_fma_allowance_plan_for(t, m, out_f).is_some()
     } else {
         kq_fma_plan_for(t, m, in_f, out_f).is_some()
     };
@@ -7089,14 +7091,23 @@ fn kq_fma_covers(
         && plan_ok
 }
 
-/// The Q8_0 fp32 tile's plan: always the BN=64 build, always direct (one k slice). BN=64
-/// measured fastest at every dense prefill shape this slice sized (the wide BN=128 fill plan
-/// would otherwise select t128 where its grid floor is met), and split-K measured slower than
-/// the direct tile at in=2048 (the direct grid already fills the card), so neither the wide
-/// fill nor `gemm.kq_fma_split_k` applies to Q8_0 here. `None` when the t64 build's shared
-/// memory or the direct grid does not fit the device, or `out_f` is not a whole number of
-/// BN=64 tiles.
-fn kq_fma_q8_plan_for(t: NcTier<'_>, m: usize, out_f: usize) -> Option<(usize, usize)> {
+/// The dtypes admitted to the fp32 K-quant tile only through the allowance gate
+/// ([`nc_gemm_choice`]): Q8_0 behind `gemm.q8_fma` and IQ4_XS behind `gemm.iq4xs_fma`,
+/// each with its own parameter carried in [`kq_fma_covers`]. Both are BN=64 direct only
+/// ([`kq_fma_allowance_plan_for`]) and credit in the dense scan past the row floor without
+/// the strict gate's verdict ([`kq_tile_credit`]).
+fn kq_tile_allowance_dtype(dt: infr_core::DType) -> bool {
+    matches!(dt, infr_core::DType::Q8_0 | infr_core::DType::Iq4Xs)
+}
+
+/// The allowance dtypes' fp32 tile plan (Q8_0 and IQ4_XS): always the BN=64 build, always
+/// direct (one k slice). The allowance plan is always the direct BN=64 tile:
+/// the wide BN=128 fill plan would otherwise select t128 where its grid floor is
+/// met, and the direct grid
+/// already fills the card, so neither the wide fill nor `gemm.kq_fma_split_k` applies to
+/// these dtypes here. `None` when the t64 build's shared memory or the direct grid does
+/// not fit the device, or `out_f` is not a whole number of BN=64 tiles.
+fn kq_fma_allowance_plan_for(t: NcTier<'_>, m: usize, out_f: usize) -> Option<(usize, usize)> {
     let bn = crate::gemm::KQ_FMA_BN[0];
     if crate::gemm::native_gemm_kq_fma_shared_bytes(bn) > t.caps.max_shared_memory_bytes
         || !out_f.is_multiple_of(bn)
@@ -7107,11 +7118,11 @@ fn kq_fma_q8_plan_for(t: NcTier<'_>, m: usize, out_f: usize) -> Option<(usize, u
     Some((bn, 1))
 }
 
-/// Fewest rows that may take the Q8_0 fp32 tile: past every multi-row band's row count, built
-/// from the same tuning bands [`mrow_arm`] reads. Decode (m=1) and the small multi-row shapes
-/// (m <= 16 at shipped defaults) keep their GEMV routes even where every band is declined, so
-/// the tile is a prefill-range-only dispatch.
-fn q8_tile_min_m(t: NcTier<'_>) -> usize {
+/// Fewest rows that may take an allowance dtype's fp32 tile: past every multi-row band's row
+/// count, built from the same tuning bands [`mrow_arm`] reads. Decode (m=1) and the small
+/// multi-row shapes (m <= 16 at shipped defaults) keep their GEMV routes even where every band
+/// is declined, so the tile is a prefill-range-only dispatch.
+fn allowance_tile_min_m(t: NcTier<'_>) -> usize {
     mrow_bands(
         t.tuning.mmv_mrow_wide_out_f_max,
         t.tuning.mmv_mrow_m16_wide_out_f_max,
@@ -7123,15 +7134,17 @@ fn q8_tile_min_m(t: NcTier<'_>) -> usize {
 
 /// Whether the prefill scans may credit a `Linear` of `dt` at this shape with taking the
 /// fp32 K-quant tile (so the mmq leg does not count it as running int8): covered
-/// ([`kq_fma_covers`]) and its own parameter on (Q8_0's coverage already carries
-/// `gemm.q8_fma`), past the Q8_0 row floor. A covered weight whose tile parameter is off
-/// still runs the int8 mmq tile, so coverage alone would call that phase f32.
+/// ([`kq_fma_covers`]) and its own parameter on (an allowance dtype's coverage already
+/// carries its parameter), past the allowance row floor. A covered weight whose tile
+/// parameter is off still runs the int8 mmq tile, so coverage alone would call that
+/// phase f32.
 ///
 /// A K-quant additionally needs `strict_ok` — the strict scan's verdict on the whole
 /// graph — because its tile is only ever chosen behind that gate: in the dense scan
 /// (`moe_counts=false`), crediting a covered Q4_K while int8 experts refuse the strict
-/// gate would let a Q8_0 tile fire beside the Q4_K's int8 mmq fallback, a dense int8
-/// Linear in the phase. Q8_0 needs no such term: its allowance is the dense scan itself.
+/// gate would let an allowance tile (Q8_0's or IQ4_XS's) fire beside the Q4_K's int8
+/// mmq fallback, a dense int8 Linear in the phase. The allowance dtypes need no such
+/// term: their allowance is the dense scan itself.
 fn kq_tile_credit(
     t: NcTier<'_>,
     dt: infr_core::DType,
@@ -7142,8 +7155,8 @@ fn kq_tile_credit(
     strict_ok: bool,
 ) -> bool {
     kq_fma_covers(t, dt, m, in_f, out_f, w_off)
-        && (if dt == infr_core::DType::Q8_0 {
-            m > q8_tile_min_m(t)
+        && (if kq_tile_allowance_dtype(dt) {
+            m > allowance_tile_min_m(t)
         } else {
             t.tuning.gemm_kq_fma && strict_ok
         })
@@ -7316,13 +7329,13 @@ fn prefill_is_f32_only(t: NcTier<'_>, graph: &Graph) -> bool {
 /// than one row takes an int8-activation kernel (the q2-warp verify twin, [`MrowArm::Int8`], or
 /// the dp4a `mmq` tile for a weight the fp32 tile will not take — [`kq_tile_credit`]). Routed-
 /// expert FFNs never refuse here, int8 or not, and neither does a routed part judged by its own
-/// rows: this is the Q8_0 tile's allowance predicate ([`nc_gemm_choice`]), scoped to the one
+/// rows: this is the allowance dtypes' tile predicate ([`nc_gemm_choice`]), scoped to the one
 /// composition it was measured for — dense Linears already on float GEMVs beside int8 experts,
 /// where GEMV-to-tile changes no mix composition. One conservatism: a covered K-quant Linear
 /// is credited only when the strict scan also passes (see [`kq_tile_credit`]), so int8 experts
 /// beside a covered Q4_K still refuse the allowance — that Q4_K would run dense int8 mmq
-/// beside the tile. `gemm.q8_fma` defaults off, so without the opt-in nothing takes this path
-/// and behavior is unchanged.
+/// beside the tile. Both allowance parameters default off, so without the opt-ins nothing
+/// takes this path and behavior is unchanged.
 fn prefill_dense_f32_only(t: NcTier<'_>, graph: &Graph) -> bool {
     let strict_ok = prefill_scan(t, graph, true, true);
     prefill_scan(t, graph, false, strict_ok)
@@ -7446,7 +7459,7 @@ fn nc_gemm_choice(
     // be f32 first: an int8-activation Linear beside an f32 one is a mixed phase, and the tile is
     // not chosen into one (see `prefill_is_f32_only`).
     let kq_fma = if t.tuning.gemm_kq_fma
-        && dt != infr_core::DType::Q8_0
+        && !kq_tile_allowance_dtype(dt)
         && kq_fma_covers(t, dt, m, in_f, out_f, w_off)
         && prefill_is_f32_only(t, graph)
     {
@@ -7454,22 +7467,25 @@ fn nc_gemm_choice(
     } else {
         None
     };
-    // The Q8_0 tile's one allowance beside the strict gate above, scoped to Q8_0 only: with
-    // `gemm.q8_fma` on, int8-running routed-expert arms no longer refuse it — only an
-    // int8-running DENSE Linear does ([`prefill_dense_f32_only`]). `gemm.q8_fma` defaults off,
-    // so with it off this block never fires and routing is unchanged. Past the multi-row bands
-    // only: decode and small rows keep their GEMV routes (see [`q8_tile_min_m`]).
-    let q8_fma = if dt == infr_core::DType::Q8_0
-        && t.tuning.gemm_q8_fma
-        && m > q8_tile_min_m(t)
+    // The allowance dtypes' one allowance beside the strict gate above, scoped to Q8_0
+    // (behind `gemm.q8_fma`) and IQ4_XS (behind `gemm.iq4xs_fma`): with the dtype's
+    // parameter on, int8-running routed-expert arms no longer refuse it — only an
+    // int8-running DENSE Linear does ([`prefill_dense_f32_only`]). Both parameters
+    // default off, so with them off this block never fires and routing is unchanged.
+    // Past the multi-row bands only: decode and small rows keep their GEMV routes (see
+    // [`allowance_tile_min_m`]).
+    let allowance_fma = if kq_tile_allowance_dtype(dt)
+        && ((dt == infr_core::DType::Q8_0 && t.tuning.gemm_q8_fma)
+            || (dt == infr_core::DType::Iq4Xs && t.tuning.gemm_iq4xs_fma))
+        && m > allowance_tile_min_m(t)
         && kq_fma_covers(t, dt, m, in_f, out_f, w_off)
         && prefill_dense_f32_only(t, graph)
     {
-        kq_fma_q8_plan_for(t, m, out_f)
+        kq_fma_allowance_plan_for(t, m, out_f)
     } else {
         None
     };
-    if let Some((bn, splits)) = q8_fma.or(kq_fma) {
+    if let Some((bn, splits)) = allowance_fma.or(kq_fma) {
         // One slice always fits where the plan's did: the grid only narrows.
         let splits = if t.tuning.gemm_kq_fma_split_k {
             splits
@@ -7758,8 +7774,9 @@ fn quant_linear(
     //    and a Q4_0/Q4_K/Q6_K weight whose plan fits the device (`kq_fma_plan`) → the fp32
     //    K-quant tile (`matmul_kq_fma_at`, native_gemm_kq_fma.comp — f32 activations, no int8
     //    prepass). A Q8_0 weight takes the same tile (BN=64 direct only) under the separate
-    //    `gemm.q8_fma` parameter and its dense-f32-only allowance (see `nc_gemm_choice`);
-    //    off, Q8_0 keeps the arms below exactly as before.
+    //    `gemm.q8_fma` parameter and its dense-f32-only allowance (see `nc_gemm_choice`),
+    //    and an IQ4_XS weight likewise under `gemm.iq4xs_fma`; off, both keep the arms
+    //    below exactly as before.
     //    A shape it declines takes the arms below.
     //  • `NcGemm::Mmq` (`nc_mmq`): weight dtype in `infr_core::tensor::MOE_MMQ_DTYPES` +
     //    `caps.i8_dot` → the DENSE dp4a mmq GEMM family (`matmul_mmq_at` — the same shader
@@ -11509,13 +11526,228 @@ mod tests {
         );
     }
 
+    /// IQ4_XS admission to the fp32 K-quant tile is conditional on `gemm.iq4xs_fma`, exactly
+    /// as Q8_0's is on `gemm.q8_fma`: off (the shipped default) `kq_fma_covers` stays false
+    /// for IQ4_XS and `nc_gemm_choice` never returns the tile for it (the generic
+    /// `gemm.kq_fma` arm does not take it either, allowance dtypes being excluded there);
+    /// on, IQ4_XS is covered at the BN=64 direct plan and the choice is that plan, never
+    /// the wide/split generic one. The two parameters are independent: each dtype stays
+    /// uncovered with only the other's parameter on. Shape refusals match Q8_0's.
+    #[test]
+    fn an_iq4xs_linear_takes_the_kq_tile_only_with_gemm_iq4xs_fma_on() {
+        let vk = infr_core::config::VulkanCfg::default();
+        let tuning = kq_tuning();
+        let no_dot = nc_caps(false);
+        let t = nc_tier(&no_dot, &vk, &tuning);
+        assert!(kq_fma_covers(t, DType::Q4K, 512, 2048, 512, 0));
+        // Both allowance parameters off (the shipped defaults): IQ4_XS is not covered,
+        // and neither is Q8_0 — the two arms do not leak into each other.
+        assert!(!kq_fma_covers(t, DType::Iq4Xs, 512, 2048, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Q8_0, 512, 2048, 512, 0));
+        let f32_only = prefill_graph(&[(DType::Iq4Xs, 512, 2048, 512)]);
+        assert!(prefill_is_f32_only(t, &f32_only));
+        // No int8 arm on this tier and no fma build for IQ4_XS: the choice stays `None`
+        // (the per-row GEMV below the tier), never the tile — even though `gemm.kq_fma`
+        // is on in `kq_tuning()` and the strict gate passes here.
+        assert_eq!(
+            nc_gemm_choice(t, &f32_only, DType::Iq4Xs, true, 512, 2048, 512, 0),
+            None
+        );
+        let dot = nc_caps(true);
+        let t = nc_tier(&dot, &vk, &tuning);
+        assert_eq!(
+            nc_gemm_choice(t, &f32_only, DType::Iq4Xs, true, 512, 2048, 512, 0),
+            Some(NcGemm::Mmq)
+        );
+        // Only the other allowance parameter on: still uncovered.
+        let q8_only = crate::tuning::Tuning {
+            gemm_q8_fma: true,
+            ..kq_tuning()
+        };
+        let t = nc_tier(&no_dot, &vk, &q8_only);
+        assert!(kq_fma_covers(t, DType::Q8_0, 512, 2048, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Iq4Xs, 512, 2048, 512, 0));
+        // `gemm.iq4xs_fma` on: covered at the same shape, refused on the same shape terms
+        // plus `out_f % 64`, and the choice is the BN=64 direct tile (never the wide/split
+        // generic plan, which at this shape would take the wide build).
+        let iq4xs_on = crate::tuning::Tuning {
+            gemm_iq4xs_fma: true,
+            ..kq_tuning()
+        };
+        let t = nc_tier(&no_dot, &vk, &iq4xs_on);
+        assert!(kq_fma_covers(t, DType::Iq4Xs, 512, 2048, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Q8_0, 512, 2048, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Iq4Xs, 512, 1152, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Iq4Xs, 512, 2048, 512, 32));
+        assert!(!kq_fma_covers(t, DType::Iq4Xs, 512, 2048, 1000, 0));
+        assert_eq!(
+            nc_gemm_choice(t, &f32_only, DType::Iq4Xs, true, 512, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
+        );
+    }
+
+    /// The IQ4_XS tile's narrow allowance, mirroring the Q8_0 pins: int8-running
+    /// routed experts beside float dense Linears no longer refuse it (the strict
+    /// `gemm.kq_fma` gate is unchanged), an int8-running dense Linear still refuses,
+    /// and with `gemm.iq4xs_fma` off the allowance does not exist. The B1 leak graph
+    /// pins the subtle case: a covered dense Q4_K beside the IQ4_XS Linear and int8
+    /// experts refuses IQ4_XS too — the dense scan fails there (the Q4_K's credit
+    /// requires the strict verdict, which the experts refuse), so the IQ4_XS allowance
+    /// never fires beside that Q4_K's dense int8 mmq fallback. Decode and small rows
+    /// never take the tile: rows 1/8/16 refused, 17 admitted.
+    #[test]
+    fn the_iq4xs_tile_takes_only_the_narrow_expert_int8_allowance() {
+        let vk = infr_core::config::VulkanCfg::default();
+        let both_on = crate::tuning::Tuning {
+            gemm_q8_fma: true,
+            gemm_iq4xs_fma: true,
+            ..kq_tuning()
+        };
+        fn push_moe(g: &mut Graph, rows: usize) {
+            let x = g.input(TensorDesc::new(vec![rows * 128], DType::F32));
+            let y = g.output(TensorDesc::new(vec![rows * 128], DType::F32));
+            g.push(Op::MoeFfn {
+                x,
+                router_x: x,
+                router: x,
+                gate_exps: x,
+                up_exps: x,
+                down_exps: x,
+                down_scale: None,
+                fused_gate_up: false,
+                dst: y,
+                ne: 128,
+                n_expert: 128,
+                n_used: 8,
+                n_ff_exp: 256,
+                scale: 1.0,
+                act: Activation::Silu,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                swiglu_clamp: None,
+                expert_ids: None,
+            });
+        }
+        // (b) Experts-int8 only: allowed for IQ4_XS (and Q8_0), still refused for Q4_K
+        // under `gemm.kq_fma` — on a hardware-dot device, and on the production no-dot
+        // device with `moe_mmq.emulated_prefill` on.
+        let mut with_experts = prefill_graph(&[(DType::Iq4Xs, 512, 2048, 512)]);
+        push_moe(&mut with_experts, 512);
+        let emulated = crate::tuning::Tuning {
+            moe_mmq_emulated_prefill: true,
+            ..both_on.clone()
+        };
+        for (caps, tuning) in [(nc_caps(true), &both_on), (nc_caps(false), &emulated)] {
+            let t = nc_tier(&caps, &vk, tuning);
+            assert!(moe_prefill_runs_int8(t, 512));
+            assert!(!prefill_is_f32_only(t, &with_experts));
+            assert!(prefill_dense_f32_only(t, &with_experts));
+            assert_eq!(
+                nc_gemm_choice(t, &with_experts, DType::Iq4Xs, true, 512, 2048, 512, 0),
+                Some(NcGemm::KqFma { bn: 64, splits: 1 })
+            );
+            let q4k_want = if caps.i8_dot { Some(NcGemm::Mmq) } else { None };
+            assert_eq!(
+                nc_gemm_choice(t, &with_experts, DType::Q4K, true, 512, 2048, 512, 0),
+                q4k_want
+            );
+        }
+        // (a) F32-only graph: allowed.
+        let f32_only = prefill_graph(&[(DType::Iq4Xs, 512, 2048, 512)]);
+        let dot = nc_caps(true);
+        let t = nc_tier(&dot, &vk, &both_on);
+        assert!(prefill_is_f32_only(t, &f32_only));
+        assert!(prefill_dense_f32_only(t, &f32_only));
+        assert_eq!(
+            nc_gemm_choice(t, &f32_only, DType::Iq4Xs, true, 512, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
+        );
+        // (c) A dense int8 Linear beside it (Q5_0 at in_f=1152 takes the mmq tile):
+        // refused, experts present or not.
+        let mut mixed = prefill_graph(&[
+            (DType::Iq4Xs, 512, 2048, 512),
+            (DType::Q5_0, 32, 1152, 1152),
+        ]);
+        push_moe(&mut mixed, 512);
+        assert!(!prefill_dense_f32_only(t, &mixed));
+        assert!(!prefill_is_f32_only(t, &mixed));
+        assert_eq!(
+            nc_gemm_choice(t, &mixed, DType::Iq4Xs, true, 512, 2048, 512, 0),
+            Some(NcGemm::Mmq)
+        );
+        // B1 leak graph: covered dense Q4_K + IQ4_XS Linear + int8 experts. The dense
+        // scan fails (the Q4_K is credited only under the strict verdict, which the
+        // experts refuse, so its mmq leg counts), and IQ4_XS is refused with it — the
+        // tile must not fire beside that Q4_K's dense int8 mmq fallback.
+        let mut leak = prefill_graph(&[
+            (DType::Q4K, 512, 4096, 4096),
+            (DType::Iq4Xs, 512, 2048, 512),
+        ]);
+        push_moe(&mut leak, 512);
+        assert!(!prefill_is_f32_only(t, &leak));
+        assert!(!prefill_dense_f32_only(t, &leak));
+        assert_eq!(
+            nc_gemm_choice(t, &leak, DType::Iq4Xs, true, 512, 2048, 512, 0),
+            Some(NcGemm::Mmq)
+        );
+        assert_eq!(
+            nc_gemm_choice(t, &leak, DType::Q4K, true, 512, 4096, 4096, 0),
+            Some(NcGemm::Mmq)
+        );
+        // Positive control: experts on the small-m float path, strict gate passes, the
+        // IQ4_XS tile fires (through the allowance arm, at its direct plan).
+        let mut ctrl = prefill_graph(&[
+            (DType::Q4K, 512, 4096, 4096),
+            (DType::Iq4Xs, 512, 2048, 512),
+        ]);
+        push_moe(&mut ctrl, 4);
+        assert!(prefill_is_f32_only(t, &ctrl));
+        assert!(prefill_dense_f32_only(t, &ctrl));
+        assert_eq!(
+            nc_gemm_choice(t, &ctrl, DType::Iq4Xs, true, 512, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
+        );
+        // (d) Both allowance parameters off: refused on the f32-only, experts-int8 and mixed graphs above.
+        let off = kq_tuning();
+        let t = nc_tier(&dot, &vk, &off);
+        for g in [&f32_only, &with_experts, &mixed] {
+            assert_eq!(
+                nc_gemm_choice(t, g, DType::Iq4Xs, true, 512, 2048, 512, 0),
+                Some(NcGemm::Mmq)
+            );
+        }
+        // Row pins: decode (1) and small rows (8, and the band edge 16) never take the
+        // tile even with `gemm_ok` forced true; the first prefill row past the bands
+        // (17) may.
+        let no_dot = nc_caps(false);
+        let t = nc_tier(&no_dot, &vk, &both_on);
+        for rows in [1usize, 8, 16] {
+            let g = prefill_graph(&[(DType::Iq4Xs, rows, 2048, 512)]);
+            assert_eq!(
+                nc_gemm_choice(t, &g, DType::Iq4Xs, true, rows, 2048, 512, 0),
+                None,
+                "rows={rows} took the IQ4_XS tile"
+            );
+        }
+        let g17 = prefill_graph(&[(DType::Iq4Xs, 17, 2048, 512)]);
+        assert_eq!(
+            nc_gemm_choice(t, &g17, DType::Iq4Xs, true, 17, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
+        );
+    }
+
     /// The Q8_0 tile's narrow allowance: int8-running routed experts beside float dense
     /// Linears no longer refuse it (the strict `gemm.kq_fma` gate is unchanged), an
     /// int8-running dense Linear still refuses both tiles, and with `gemm.q8_fma` off the
     /// allowance does not exist. Decode and small rows never take the Q8_0 tile: production
     /// reaches `nc_gemm_choice` only past the multi-row bands (`quant_linear` returns on
     /// `mrow_arm` first, and `gemm_ok` needs `m > 1`), and the choice itself refuses
-    /// `m <= q8_tile_min_m`.
+    /// `m <= allowance_tile_min_m`.
     #[test]
     fn the_q8_0_tile_takes_only_the_narrow_expert_int8_allowance() {
         let vk = infr_core::config::VulkanCfg::default();

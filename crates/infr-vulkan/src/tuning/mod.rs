@@ -665,6 +665,10 @@ pub(crate) struct Tuning {
     /// direct) for Q8_0 dense weights, under the narrow dense-f32-only allowance in
     /// adapter.rs. Default off: without the opt-in no routing changes.
     pub gemm_q8_fma: bool,
+    /// `gemm.iq4xs_fma`: the fp32 K-quant prefill tile (`native_gemm_kq_fma.comp` BN=64,
+    /// direct) for IQ4_XS dense weights, under the same narrow dense-f32-only allowance
+    /// in adapter.rs as `gemm.q8_fma`. Default off: without the opt-in no routing changes.
+    pub gemm_iq4xs_fma: bool,
     /// `gemm_kq_fma.{wide_fill_per_cu, split_k_per_cu}`: that GEMM's wide-tile grid floor and
     /// split-K aim, in workgroups per compute unit (`adapter::KqFmaFill`).
     pub gemm_kq_fma_wide_fill_per_cu: usize,

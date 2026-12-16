@@ -798,6 +798,21 @@ fn nc_kq_fma_gemm_parity_and_determinism() {
         eprintln!("skip: no Vulkan device");
         return;
     };
+    // IQ4_XS joins at its only build (BN=64 direct — no BN=128 wide build and no
+    // split-K twin exist for it, so neither loop below takes it). The shapes are the
+    // loop's own plus the slice-A3 prefill shape and the w_base>0 sliced case
+    // (w_base=2048 elements, k=2048, n=512): IQ4_XS staging reads whole words inside
+    // each 136-byte block, so a sliced base must land every sub-block header and qs
+    // word exactly as the resident base does.
+    for (m, k, n, w_base) in [
+        (2, 256, 128, 0),
+        (100, 512, 128, 0),
+        (130, 768, 256, 0),
+        (512, 2048, 512, 0),
+        (70, 2048, 512, 2048),
+    ] {
+        run_kq_fma(&be, DType::Iq4Xs, 64, m, k, n, w_base, None);
+    }
     for dt in [DType::Q4_0, DType::Q4K, DType::Q6K, DType::Q8_0] {
         for bn in [64, 128] {
             // k=768 gives 3 blocks per row, so Q6_K columns alternate 2-byte block alignment.
@@ -824,6 +839,8 @@ fn nc_kq_fma_gemm_parity_and_determinism() {
 /// The split-K twin: same host-reference parity and run-to-run determinism as the direct tile,
 /// with the k range cut into `splits` slices plus a `splitk_reduce_kahan` pass. Shapes cover a
 /// single row tile, a partial row tile and several (m=512: 4 row tiles) across both column tiles.
+/// IQ4_XS is left out deliberately: its only build is BN=64 direct (no split-K twin), so
+/// there is no split-K dispatch for it to parity against.
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn nc_kq_fma_splitk_matches_the_direct_tile() {
@@ -1083,6 +1100,191 @@ fn nc_kq_fma_q8_0_direct_dispatch_timing_at_prefill_shapes() {
         assert!(
             got.iter().all(|v| v.is_finite()) && got.iter().any(|v| *v != 0.0),
             "m{M} in{k} out{n}: Q8_0 t128 output is not finite/non-zero"
+        );
+    }
+}
+
+/// The IQ4_XS tile (BN=64 direct, its only build) at the prefill shape slice A3 sizes,
+/// held to the same two bounds as [`nc_kq_fma_q8_0_gemm_matches_the_f64_reference_at_prefill_shapes`]
+/// — tile RMS against the f64 reference no larger than the per-row GEMV's on the same
+/// input and within [`KQ_FMA_REL_BOUND_EPS`] f32 epsilons of the reference's output RMS —
+/// plus the 1e-4-of-RMS worst-element bound. Determinism and the per-element host bound
+/// are `run_kq_fma`'s, exercised by `nc_kq_fma_gemm_parity_and_determinism` (IQ4_XS at
+/// this shape and the w_base>0 sliced case).
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn nc_kq_fma_iq4xs_gemm_matches_the_f64_reference_at_prefill_shape() {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    let (m, k, n) = (512, 2048, 512);
+    let e = kq_fma_and_gemv_rms_error(&be, DType::Iq4Xs, 64, m, k, n, None);
+    let line = format!("Iq4Xs t64 m{m} k{k} n{n}: {e}");
+    println!("{line}");
+    let mut worse = Vec::new();
+    if let Some(why) = e.failure() {
+        worse.push(format!("{line}: {why}"));
+    }
+    if e.tile_max > 1e-4 * e.scale {
+        worse.push(format!(
+            "{line}: worst element {:.3e} of RMS, past the 1e-4 bound",
+            e.tile_max / e.scale
+        ));
+    }
+    assert!(
+        worse.is_empty(),
+        "the IQ4_XS tile is not as accurate as required:\n  {}",
+        worse.join("\n  ")
+    );
+}
+
+/// One leg of the IQ4_XS direct-dispatch timing probe below.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Iq4XsTimingLeg {
+    /// `linear_native_at` on a backend pinned to the plain per-row streamed GEMV at
+    /// these inputs: the route the RX 580 profile shows for the dense IQ4_XS lines
+    /// this tile would replace.
+    Baseline,
+    Kq64,
+}
+
+impl Iq4XsTimingLeg {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Kq64 => "kq_fma_iq4xs_t64",
+        }
+    }
+}
+
+/// Direct-dispatch wall timing of the IQ4_XS BN=64 kq_fma build against the plain
+/// per-row GEMV it would replace, at the two dense prefill shapes of the RX 580 pp512
+/// profile (m = 512). One timed rep is one recorder, as in
+/// [`nc_kq_fma_q8_0_direct_dispatch_timing_at_prefill_shapes`]: each leg gets one
+/// untimed warm-up, its newly built kernels are printed and pinned per leg (fresh
+/// backend per shape, so a leg cannot hide behind a stem an earlier leg built), then
+/// 5 timed reps interleaved across legs per shape; the median and range are printed.
+/// Nothing here asserts a speed: the figures are the probe, and the parity tests above
+/// hold correctness.
+///
+/// The baseline leg is `linear_native_at` on a backend pinned
+/// `mmv_mrow.chunked_prefill=true` with `chunked_prefill_max_in=512`, so at
+/// `in_f = 2048`/`4096` the shape terms refuse the mrow route and the plain streamed
+/// GEMV (`native_iq4xs`) runs — the in-situ line. Run serially on the named device
+/// (`INFR_DEV=Vulkan0`):
+/// `cargo test -p infr-vulkan --release --test nc_gemm_parity -- --ignored --nocapture nc_kq_fma_iq4xs`.
+#[test]
+#[ignore = "requires a Vulkan GPU (perf micro-bench)"]
+fn nc_kq_fma_iq4xs_direct_dispatch_timing_at_prefill_shapes() {
+    use std::time::Instant;
+    const M: usize = 512;
+    const REPS: usize = 5;
+    for (k, n) in [(2048usize, 8192usize), (4096, 2048)] {
+        let cfg = infr_testkit::gpu_env::env_config_with_tune(&[
+            ("mmv_mrow.chunked_prefill", "true"),
+            ("mmv_mrow.chunked_prefill_max_in", "512"),
+        ]);
+        let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+        else {
+            eprintln!("skip: no Vulkan device");
+            return;
+        };
+        println!("device: {}", be.capabilities().name);
+        let bank = synth_bank(DType::Iq4Xs, n * k, 0x71a + (k * n) as u64);
+        let padded = pad_to_u32_align(&bank);
+        let w = be.alloc(padded.len(), BufferUsage::Weights).unwrap();
+        be.upload(w.as_ref(), &padded).unwrap();
+        let addr = w.device_addr().expect("resident-BDA weight");
+        let x: Vec<f32> = (0..M * k)
+            .map(|i| infr_core::math::sin(i as f32 * 0.13) * 0.2 - 0.01)
+            .collect();
+        let xbuf = be.alloc(M * k * 4, BufferUsage::Activations).unwrap();
+        be.upload(xbuf.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+        let mpad = M.div_ceil(64) * 64;
+        let y = be.alloc(mpad * n * 4, BufferUsage::Activations).unwrap();
+        let legs = [Iq4XsTimingLeg::Baseline, Iq4XsTimingLeg::Kq64];
+        let record_leg = |rec: &infr_vulkan::Recorder<'_>, leg: Iq4XsTimingLeg| match leg {
+            Iq4XsTimingLeg::Baseline => {
+                rec.linear_native_at(DType::Iq4Xs, addr, 0, xbuf.as_ref(), y.as_ref(), M, k, n)
+            }
+            Iq4XsTimingLeg::Kq64 => rec.matmul_kq_fma_at(
+                DType::Iq4Xs,
+                64,
+                xbuf.as_ref(),
+                addr,
+                0,
+                y.as_ref(),
+                M,
+                k,
+                n,
+            ),
+        };
+        // Warm-up per leg (untimed), pinning each leg's own stem on its just-built set
+        // (fresh backend per shape, above).
+        for leg in &legs {
+            let before = be.built_kernel_names();
+            let rec = be.recorder().unwrap();
+            record_leg(&rec, *leg);
+            rec.finish().unwrap();
+            let built: Vec<&str> = be
+                .built_kernel_names()
+                .into_iter()
+                .filter(|name| !before.contains(name))
+                .collect();
+            println!("m{M} in{k} out{n} {}: built {built:?}", leg.label());
+            let want_stem = match leg {
+                Iq4XsTimingLeg::Baseline => "native_iq4xs",
+                Iq4XsTimingLeg::Kq64 => "native_gemm_kq_fma_iq4xs_t64",
+            };
+            assert!(
+                built.contains(&want_stem),
+                "m{M} in{k} out{n} {}: expected kernel {want_stem} built, built {built:?}",
+                leg.label()
+            );
+        }
+        let mut times: Vec<(Iq4XsTimingLeg, Vec<std::time::Duration>)> =
+            legs.iter().map(|&leg| (leg, Vec::new())).collect();
+        for _ in 0..REPS {
+            for (leg, ts) in &mut times {
+                let started = Instant::now();
+                let rec = be.recorder().unwrap();
+                record_leg(&rec, *leg);
+                rec.finish().unwrap();
+                ts.push(started.elapsed());
+            }
+        }
+        let median = |ts: &[std::time::Duration]| {
+            let mut v: Vec<f64> = ts.iter().map(|t| t.as_secs_f64() * 1e3).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            (v[v.len() / 2], v[0], v[v.len() - 1])
+        };
+        let (base_med, _, _) = median(&times[0].1);
+        for (leg, ts) in &times {
+            let (med, lo, hi) = median(ts);
+            println!(
+                "m{M} in{k} out{n} {}: median {med:.3} ms, range {lo:.3}..{hi:.3} ms ({} reps, baseline {}, speed-up {:.2}x)",
+                leg.label(),
+                ts.len(),
+                if *leg == Iq4XsTimingLeg::Baseline {
+                    "self".to_string()
+                } else {
+                    format!("{base_med:.3} ms")
+                },
+                base_med / med,
+            );
+        }
+        // The timed output buffer was last written by the final leg; one direct t64 run
+        // and a finite/non-zero check keep a silent no-op dispatch from timing as a win.
+        let rec = be.recorder().unwrap();
+        record_leg(&rec, Iq4XsTimingLeg::Kq64);
+        rec.finish().unwrap();
+        let mut got = vec![0f32; M * n];
+        be.download(y.as_ref(), bytemuck::cast_slice_mut(&mut got))
+            .unwrap();
+        assert!(
+            got.iter().all(|v| v.is_finite()) && got.iter().any(|v| *v != 0.0),
+            "m{M} in{k} out{n}: IQ4_XS t64 output is not finite/non-zero"
         );
     }
 }

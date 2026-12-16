@@ -18505,3 +18505,122 @@ row (this slice). The row decision waits on the ≥512-token end-to-end
 evidence above; the A/B says the speed is there (+28% prefill on the
 affected model) so the row, when evidence lands, is likely a
 `radv-gcn` class row like its neighbours — orchestrator's call.
+
+#### Slice A3: IQ4_XS tile wired behind `gemm.iq4xs_fma` (2026-12-16, RX 580)
+
+Slice A3 extends the allowance class of slice A2 to IQ4_XS. New tuning
+parameter `gemm.iq4xs_fma` (bool, default `false` everywhere, no device
+row): with it off, routing is bit-identical. IQ4_XS is admitted in
+`kq_fma_covers` only behind it and only at the BN=64 direct plan; the
+Q8_0-only helpers generalize to the allowance class
+(`kq_tile_allowance_dtype` = Q8_0 | IQ4_XS, `kq_fma_allowance_plan_for`,
+`allowance_tile_min_m` — same shipped floor built from the same `mrow_arm`
+bands, 16 at shipped defaults, rows 1/8/16 refused and 17 admitted).
+`kq_tile_credit` credits both allowance dtypes past the floor without the
+strict term (their coverage carries their own parameter); K-quants still
+require `strict_ok`. The generic `gemm.kq_fma` arm excludes both allowance
+dtypes (`!kq_tile_allowance_dtype(dt)`), so IQ4_XS never takes the wide or
+split plan. `native_gemm_kq_fma_supported` is unchanged (Q4_0/Q4_K/Q6_K);
+linear.rs's gate-vs-SPV test holds both allowance exceptions apart (Q8_0
+both builds, IQ4_XS BN=64 only).
+
+Kernel: `native_gemm_kq_fma_iq4xs_t64` (`-DFMT_IQ4XS -DBN=64`; no BN=128
+build — BN=64 measured fastest at every dense prefill shape in A1 and
+split-K slower at in=2048, and the direct grid already fills the card).
+Correction to the slice premise: IQ4_XS has no grid table to stage. It is
+a codebook format — the 16-entry `kvalues_iq4nl` table rides as a 4-word
+const in `native_decode.glsl` (the same local const the mmq IQ4_XS tile
+uses), so there is no `gen_grids` workgroup staging and no extra shared
+bytes: the build declares the same As/Ws tiles as every other BN=64 build
+(`BK*(BM+BN)*4` = 24 KiB of the RX 580's 64 KiB shared limit), pinned by
+`kq_fma_shared_matches_shader` (extended to the new build's `-DFMT_IQ4XS`
+define and its BN=64-only SPV entry). StoreTile derivation, verified
+against `infr-gguf`'s dequantizer, `native_decode.glsl`'s FMT_IQ4XS
+`dqblk` and `decode_spec` (136 bytes / 256 elems): each thread stages its
+EPT=8 slice of ONE 32-elem sub-block (`part*EPT` in {0,8,16,24}); the
+sub-block scale is `ls = scales_l` nibble | `scales_h` 2 bits, `dl =
+d * (ls - 32)`; low nibbles are sub-block elements 0..16, high nibbles
+16..32. The qs run is word-aligned (136%4==0, qs at +8, 16-byte sub-block
+stride), so staged words are whole words wholly inside the block — at the
+weight's last block the run's last word ends at byte 136, so no funnel
+tail word exists here and no read can pass the weight's end (the B2
+byte-frame discipline is satisfied by construction; the w_base>0 case
+below pins the sliced-base arithmetic regardless). Precision-token store
+regenerated: `native_gemm_kq_fma_iq4xs_t64` joins the Q4_K/Q6_K group
+(same token set; no `uint8_t` token, which only the Q4_0/Q8_0 funnel
+builds carry). Tuning snapshots regenerated: exactly the new
+`gemm.iq4xs_fma = false` line plus the fixture hash in each of the 12
+files, nothing else moved.
+
+Host pins (`an_iq4xs_linear_takes_the_kq_tile_only_with_gemm_iq4xs_fma_on`,
+`the_iq4xs_tile_takes_only_the_narrow_expert_int8_allowance`): admitted iff
+parameter on, covered, and past the floor; the two allowance parameters
+are independent (each dtype stays uncovered with only the other's on);
+experts-int8-only graph -> allowed for IQ4_XS and Q8_0, refused for Q4_K;
+dense-int8 present -> refused; both parameters off -> refused everywhere.
+The B1 leak graph (covered dense Q4_K + IQ4_XS Linear + int8 experts)
+refuses IQ4_XS too, as reasoned before implementing: the dense scan fails
+there — the Q4_K's credit requires the strict verdict the experts refuse,
+so its mmq leg counts and `prefill_dense_f32_only` is false — so the
+allowance never fires beside that Q4_K's dense int8 mmq fallback. Pinned
+exactly that (`Mmq` on a hardware-dot tier), with the small-m-experts
+positive control admitted.
+
+Parity (RX 580, Vulkan0): `nc_kq_fma_gemm_parity_and_determinism` now runs
+IQ4_XS at BN=64 direct including (512, 2048, 512) and the sliced case
+w_base=2048, k=2048, n=512 (three dispatches bit-identical, per-element
+`1e-3 + 1e-3|want|` against the host dequant dot). Split-K parity leaves
+IQ4_XS out deliberately (direct-only build; commented in the test).
+Against the f64 reference at (512, 2048, 512)
+(`nc_kq_fma_iq4xs_gemm_matches_the_f64_reference_at_prefill_shape`): tile
+RMS 2.392e-5 (0.914 f32 eps) against the per-row GEMV's 2.725e-5 (1.041
+eps), worst element 1.345e-4 = 6.1e-7 of the outputs' RMS (219.6) — inside
+`KQ_FMA_REL_BOUND_EPS` (1.2 eps) and the 1e-4-of-RMS worst-element bound
+with three orders to spare. Direct-dispatch timing (median of 5 against
+the plain streamed GEMV `native_iq4xs`, per-leg stem asserts, fresh
+backend per shape): 2048x8192 50.995 ms -> 5.452 ms (9.35x); 4096x2048
+25.580 ms -> 3.217 ms (7.95x).
+
+Tolerance evidence (RX 580, Vulkan0, `INFR_TUNE=gemm.iq4xs_fma=true`,
+`INFR_TOL_REFCACHE=off`, `HF_HUB_CACHE` set so the qwen3 row executes, 0
+VM faults): all 26 `gpu_seam_tolerance` rows pass except
+`gpu_seam_tolerance_paged_experts_are_the_resident_bits`, which also fails
+with the parameter unset on this tree (the pre-existing RX 580 failure
+recorded under A1 — reproduced here, not hidden); `gpu_seam_tolerance_qwen3`
+actually executed (308 s, reference recomputed) and passes;
+`qwen4exp_synthetic_vulkan_logits_match_cpu` passes (max err 8.0e-7 at
+1 token, 1.09e-4 at 8 tokens, bound 2e-2). No row exercises the tile on
+this card: qwen3-0.6B Q4_K_M has no IQ4_XS dense Linear, the synthetic
+fixtures admit no tile shape, and several model rows skip (models not in
+the cache). The ≥512-token end-to-end evidence gap and the harness
+blockers recorded under A2 stand unchanged; no bound was widened.
+
+Real-file A/B (RX 580 RADV POLARIS10, Vulkan0, Qwen4-35B-A3B IQ2_S,
+`--ctx 8192`, release binary rebuilt for this slice and md5-verified
+fresh (`d8343dac5fae21aa1f32511c3824466b`), alternating arms, 0 VM faults
+bracketed over the whole session; most starts at 1-min load < 1, the last
+pp512 pair at load ~1-1.4 while another session's CPU build ran):
+
+| cell        | off (t/s)                    | on (t/s)               |
+| ----------- | ---------------------------- | ---------------------- |
+| pp512       | 60.9, 65.6, 65.5, 66.1, 63.4 | 68.1, 74.1, 87.2, 87.3 |
+| pp2048      | 66.9, 67.0                   | 87.9, 87.8             |
+| tg128@d2048 | 14.1, 14.3                   | 14.1, 14.5             |
+
+pp2048 +31% on tight pairs; pp512's first two pairs ran during GPU clock
+ramp (both arms read low: on 68.1/74.1) and its warm pairs settle at off
+63.4-66.1 against on 87.2/87.3 (+35% on warm-pair means, reversed-order pair included).
+Decode neutral (the tile is prefill-only by construction). Shaped profile
+(pp512): with it off, every segment carries `gemv_streamed:m512:2048x8192`
+~51-54 ms and `m512:4096x2048` ~28-33 ms; with it on the 2048x8192 plain
+lines collapse entirely to `native_gemm_kq_fma_iq4xs_t64` (~5.5 ms, plus
+2048x4096 ~2.3 ms), and the tile takes 4096x2048 (~2.9 ms) in the segments
+whose tensor is IQ4_XS while plain ~32-35 ms lines remain in the others —
+by the A2 census those are the Q4_K/Q5_K tensors, which have no allowance
+path (Q4_K's tile still needs the strict gate, Q5_K has no build).
+
+Gate decision record: `gemm.iq4xs_fma` lands default-off with NO device
+row (this slice), same as A2: the orchestrator adds the row after
+verification, once the ≥512-token end-to-end evidence exists. The A/B
+says the speed is there (+31% prefill on the affected model, on top of
+A2's +28%).
