@@ -86,6 +86,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`infr_core::config::PagingCfg` gains `pub moe_lru_k2: bool`** (default `false`), and
   **`infr_core::pager::trace::PoolTrace` gains `pub policy: EvictionPolicy`**. Code building
   either struct field by field needs the new field.
+- **`infr_core::backend::Capabilities` gains `pub moe_mmq_emulated_prefill: bool`**
+  (default `false`). Code building `Capabilities` field by field needs the new
+  field. It is a settled-tuning hint (like `default_ubatch`), not a hardware
+  capability; `infr_core::tensor` also gains `pub const MOE_EMULATED_MMQ_CHUNK_CAP`
+  and `pub fn moe_small_m_chunk_cap`.
 
 ### Added
 
@@ -113,7 +118,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   off against 45.6 t/s on (+30%), tg128@d2048 15.0 t/s on both arms — a win on
   emulated dot, though still well behind llama.cpp Vulkan's float GEMM on the same
   file (pp512 108.5, pp2048 70.3, tg128 10.1 t/s). The seam's 64-row chunk cap for
-  no-dot MoE models still applies.
+  no-dot MoE models is lifted to 512 rows under the parameter in the next entry.
+
+- **Prefill chunk cap lifted to 512 rows under `moe_mmq.emulated_prefill`
+  (`MOE_EMULATED_MMQ_CHUNK_CAP`).** The settled opt-in is now copied onto
+  `Capabilities::moe_mmq_emulated_prefill` (a settled-tuning hint beside
+  `default_ubatch`, explicitly not a hardware capability: `caps.i8_dot` stays
+  false on Polaris, and the value is copied from the same settled tuning the
+  Vulkan adapter gates on, AND-merged across multi-device ranks), and the
+  shared policy `infr_core::tensor::moe_small_m_chunk_cap` lifts a
+  width-passing no-dot MoE model's prefill chunk cap from 64 to 512 rows —
+  read by both the seam pin (so the SWA ring, activation reserve and pager
+  budget all reprice at pin time, and an explicit `INFR_UBATCH=1024` stays
+  clamped to 512) and the runner's paged small-m clamp (derived from the same
+  policy, with the base cap substituted for its `None` case because that arm's
+  uncovered banks still take the paged small-m GEMV). Width-failing models
+  stay capped at 64 rows under every signal; CPU and Metal report the signal
+  false. Measured on the RX 580 (RADV POLARIS10, Vulkan0, Qwen4-35B-A3B
+  IQ2_S, `--ctx 8192`, alternating off/on arms, 1-min load 0.15-0.89 at run
+  starts, 0 VM faults in every run): pp512 off 35.4/35.4 t/s (ubatch 64)
+  against on 51.9/52.3 t/s (ubatch 512, +47%); pp2048 off 35.3/35.3 against
+  on 52.3/52.4 (+48%); tg128@d2048 off 15.0/15.1 against on 14.8/14.8 t/s
+  (decode unchanged). The pp512 pager budget shrank from 3.28 GB at 64 rows
+  to 2.99 GB at 512 with no load refusal. A shaped pp512 profile (lift on)
+  shows the largest uncovered-dtype paged small-m dispatch averaging
+  150.6 ms (`native_idm_iq2s_paged`, 2 dispatches; IQ1_S 72.6 ms, IQ1_M
+  70.5 ms) against batched `expert_gateup`/`expert_down` at 7.0/7.1 ms — far
+  under the ~1 s indivisible-dispatch risk, so 512 stands. Correctness:
+  `qwen4exp_synthetic_vulkan_logits_match_cpu` and the
+  `gpu_seam_tolerance` synthetic rows pass on the RX 580 within their existing
+  bounds (default on-disk reference cache); no bound was widened.
 
 - **Chunked-prefill multi-row groups for streamed native GEMVs
   (`mmv_mrow.chunked_prefill`, default off, no device row).** A streamed native GEMV

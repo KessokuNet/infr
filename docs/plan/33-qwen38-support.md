@@ -267,6 +267,17 @@ pool lines, host reads 69,885 vs 69,828). Peak VRAM sampled at 0.2 s
 Landing: default ON for the paged-small-m shape, knob kept as the revert
 (`INFR_NO_MOE_CHUNK_PREFILL`).
 
+**Follow-up (2026-12-16, chunk-cap lift):** the 64-row cap above is lifted to
+512 rows when the settled `moe_mmq.emulated_prefill` signal applies
+(`Capabilities::moe_mmq_emulated_prefill`; width-failing models stay at 64).
+RX 580 alternating arms (load 0.15-0.89, 0 VM faults): pp512 off 35.4/35.4
+t/s (ubatch 64) against on 51.9/52.3 (ubatch 512); pp2048 off 35.3/35.3
+against on 52.3/52.4; tg128@d2048 off 15.0/15.1 against on 14.8/14.8. The
+uncovered-dtype layers' largest paged small-m dispatch at 512 rows averaged
+150.6 ms (`native_idm_iq2s_paged`) — far under the ~1 s indivisible-dispatch
+risk, so 512 stays. See `docs/backlog.md` B-MOE-EXPERT-TILE and the RX 580
+device page.
+
 **Follow-up (IQ2_XS/IQ2_XXS batched mmq):** the two grid formats above that this note's
 file carries most (61 of its 123 expert banks: IQ2_XXS 33, IQ2_XS 28) now have batched
 dp4a mmq expert GEMMs (`native_gemm_mmq_iq2_xs` / `native_gemm_mmq_iq2_xxs`, plain +

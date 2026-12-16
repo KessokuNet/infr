@@ -243,8 +243,10 @@ cfg_struct! {
         /// `INFR_NO_MOE_CHUNK_PREFILL` (presence): let a PAGED MoE model (placement put its experts in the
         /// pager) prefill in chunk graphs even when its expert dtypes have no batched-mmq
         /// build (`moe_batched_ok` false solely on dtype coverage), capped at
-        /// `MOE_SMALL_M_CHUNK_CAP` rows so the chunk still takes `execute_paged_moe`'s paged
-        /// arms (small-m, or batched for a layer whose banks the batched arm covers).
+        /// `MOE_SMALL_M_CHUNK_CAP` rows — `MOE_EMULATED_MMQ_CHUNK_CAP` when the settled
+        /// emulated-prefill signal lifts it (`tensor::moe_small_m_chunk_cap`) — so the chunk
+        /// still takes `execute_paged_moe`'s paged arms (small-m, or batched for a layer whose
+        /// banks the batched arm covers).
         /// Resident models, DeepSeek V4, and models whose banks
         /// do have an mmq build are untouched; single-row decode never enters the gate.
         /// Default ON (measured: plan 33 Stage C — pp512 more than doubled on the RX 580

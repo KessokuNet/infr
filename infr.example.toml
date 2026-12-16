@@ -471,7 +471,8 @@ act_recycle_mb = 64
 # "moe_mmq.wide_bn_small_tile" = true
 # Batched expert MMQ at large prefill rows via emulated dp4a on a device without
 # hardware int8 dot (default false; waives caps.i8_dot for the batched expert arms
-# only — see docs/kernel-tuning.md).
+# only, and settled-on also lifts the no-dot MoE prefill chunk cap from 64
+# to 512 rows — see docs/kernel-tuning.md).
 # "moe_mmq.emulated_prefill" = false
 # The GPU's last-level cache in bytes (0 = not known, and no measurement).
 # Default: the card's published figure from a table row, else a bandwidth sweep

@@ -123,6 +123,9 @@ fn merge_conservative(mut caps: impl Iterator<Item = Capabilities>) -> Capabilit
         // Without the dot, MoE prefill takes the small-batch expert path, whose chunk the runner
         // caps; one rank without it must cap the world's chunk.
         c.i8_dot &= o.i8_dot;
+        // The emulated-prefill chunk lift likewise holds on every rank or nowhere: one rank
+        // without the settled opt-in keeps the world's chunk at the base cap.
+        c.moe_mmq_emulated_prefill &= o.moe_mmq_emulated_prefill;
     }
     c.default_ubatch = any_explicit.then_some(min_ubatch);
     // Rank 0's dense EXL3 mode is for one device: sharding a dense EXL3 weight across ranks is
@@ -187,10 +190,30 @@ mod tests {
             assert!(!m.unified_memory, "budget as the discrete rank does");
             assert!(!m.i8_dot, "a rank without the int8 dot caps the MoE chunk");
         }
+        // The emulated-prefill lift AND-merges beside the dot: one rank without the settled
+        // opt-in keeps the world's chunk at the base cap, in either order.
+        let emulated_discrete = Capabilities {
+            moe_mmq_emulated_prefill: true,
+            ..discrete.clone()
+        };
+        let plain_igpu = caps(true, 2, 32768);
+        for order in [
+            [emulated_discrete.clone(), plain_igpu.clone()],
+            [plain_igpu.clone(), emulated_discrete.clone()],
+        ] {
+            assert!(
+                !merge_conservative(order.into_iter()).moe_mmq_emulated_prefill,
+                "a rank without the emulated-prefill opt-in caps the world's chunk"
+            );
+        }
+        assert!(
+            merge_conservative(std::iter::once(emulated_discrete.clone())).moe_mmq_emulated_prefill
+        );
         let one = merge_conservative(std::iter::once(discrete.clone()));
         assert!(!one.integrated);
         assert_eq!(one.compute_units, 96);
         assert!(one.i8_dot);
+        assert!(!one.moe_mmq_emulated_prefill);
         assert_eq!(one.default_ubatch, None);
 
         // `default_ubatch` merges conservatively in both rank orders:

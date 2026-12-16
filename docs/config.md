@@ -323,7 +323,8 @@ policy with Belady's (a lower bound for that request sequence when the trace has
 no probes; its `Recency` cross-check applies to LRU-policy traces). Unset,
 tracing costs nothing measurable. `moe_chunk_prefill`
 (`INFR_NO_MOE_CHUNK_PREFILL` presence turns it off; on by default) lets a paged MoE model whose expert dtypes have no batched-mmq
-build prefill in chunk graphs capped at 64 rows (into `execute_paged_moe`'s paged arms)
+build prefill in chunk graphs capped at 64 rows — 512 when the settled `moe_mmq.emulated_prefill` lift applies
+(into `execute_paged_moe`'s paged arms)
 instead of the per-token loop; resident models and mmq-covered models are
 unaffected, and decode is single-row either way. Set it false (or set
 `INFR_NO_MOE_CHUNK_PREFILL`) for the per-token loop. Measured on the RX 580 shape
@@ -482,7 +483,8 @@ than 8 rows into at-most-8-row float multi-row groups is `mmv_mrow.chunked_prefi
 `INFR_TUNE=mmv_mrow.chunked_prefill=true`. Running the batched MoE expert MMQ GEMMs at
 large prefill rows on a device without hardware int8 dot (emulated dp4a) is
 `moe_mmq.emulated_prefill` (default `false`), settable as
-`INFR_TUNE=moe_mmq.emulated_prefill=true`.
+`INFR_TUNE=moe_mmq.emulated_prefill=true`; settled on, it also lifts the no-dot MoE prefill chunk cap from 64 to 512 rows (see
+`docs/kernel-tuning.md`).
 
 **`[spec]`** — MTP / speculative decode: `mtp`, `k`, `decode_chain`, `draft` (a
 draft-model path), the GPU-side sampling steps (`gpu_argmax`, `gpu_sample`,

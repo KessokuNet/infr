@@ -54,11 +54,34 @@ dated entries below are the record.
   streamed GEMV enabled by tuning row — see the dated entries below);
   prefill is behind
   it (25.8 vs 62.4 t/s at `b070d3b3`; pp512 31.1 → 34.1 t/s in the
-  chunked-prefill A/B below; 44.2 t/s with emulated batched MMQ). Full
+  chunked-prefill A/B below; 44.2 t/s with emulated batched MMQ at 64-row
+  chunks, 51.9/52.3 t/s after the 512-row cap lift below). Full
   residency is impossible on 8 GB, so the CPU
   oracle is the denominator.
 
 ## Dated sweeps and A/Bs
+
+### 2026-12-16: chunk-cap lift under `moe_mmq.emulated_prefill` (64 → 512 rows)
+
+With the emulated-dp4a batched experts settled on, the seam's 64-row prefill
+chunk cap is lifted to 512 rows for width-passing MoE models (settled signal
+via `Capabilities::moe_mmq_emulated_prefill`; `caps.i8_dot` stays false and
+width-failing models stay at 64), so expert weights amortize over the whole
+512-token chunk instead of being re-streamed every 64 rows. Alternating arms
+(`INFR_DEV=Vulkan0 infr bench <shard 1> -p <512|2048> -n 0 -r 1 --ctx 8192`
+and `-p 0 -n 128 -d 2048`, `--set
+kernels.vulkan.tune.moe_mmq.emulated_prefill=false|true`, 1-min load
+0.15-0.89 at run starts, 0 VM faults in every run): pp512 off 35.4/35.4 t/s
+(ubatch 64), on 51.9/52.3 t/s (ubatch 512); pp2048 off 35.3/35.3, on
+52.3/52.4; tg128@d2048 off 15.0/15.1, on 14.8/14.8 (decode unchanged). The
+pp512 pager budget shrank from 3.28 GB at 64 rows to 2.99 GB at 512 with no
+load refusal. Shaped-profile segment check (pp512, lift on): the largest
+uncovered-dtype paged small-m dispatch averaged 150.6 ms
+(`native_idm_iq2s_paged`, 2 dispatches; IQ2_XXS 87.7 ms, IQ3_XXS 87.4 ms,
+IQ1_S 72.6 ms, IQ1_M 70.5 ms, IQ2_XS 54.5 ms, IQ3_S 30.4 ms), against batched
+`expert_gateup`/`expert_down` at 7.0/7.1 ms average — far under the ~1 s
+indivisible-dispatch risk, so 512 stays. Still behind llama.cpp Vulkan pp512
+108.5 / pp2048 70.3 t/s on the same file.
 
 ### 2026-12-16: emulated-dp4a batched MMQ experts (`moe_mmq.emulated_prefill`)
 

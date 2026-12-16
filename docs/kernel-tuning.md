@@ -882,13 +882,18 @@ GEMMs (`native_gemm_mmq_*_xp*`):
   (hardware-only) unchanged. Output quantizes activations to int8, so it is
   not bit-identical to the float paged path. Measured on the RX 580 (RADV
   POLARIS10, Vulkan0, Qwen4-35B-A3B IQ2_S, `--ctx 8192`, alternating arms,
-  1-min load 0.21-0.60, 0 VM faults): pp512 35.4/35.4 t/s off against
-  44.7/44.6 t/s on (+26%), pp2048 35.2 t/s off against 45.6 t/s on (+30%),
-  tg128@d2048 15.0 t/s on both arms (decode never routes here). Built-in row
+  1-min load 0.21-0.60, 0 VM faults) at the then-64-row chunk cap: pp512
+  35.4/35.4 t/s off against 44.7/44.6 t/s on (+26%), pp2048 35.2 t/s off
+  against 45.6 t/s on (+30%), tg128@d2048 15.0 t/s on both arms (decode
+  never routes here); with the 512-row lift below, the on arms read pp512
+  51.9-52.4 t/s and pp2048 52.3-52.4 t/s (+47%/+48% over off). Built-in row
   `radv-gcn-moe-mmq-emulated` enables it on discrete GCN under RADV; the
-  parameter self-clears on drivers that expose no packed integer dot. The
-  seam's 64-row chunk cap for no-dot MoE models still applies, so prefill
-  runs in 64-row batched chunks.
+  parameter self-clears on drivers that expose no packed integer dot. Settled
+  on, it also lifts the seam's prefill chunk cap for no-dot MoE models from
+  64 to 512 rows (settled signal via `Capabilities::moe_mmq_emulated_prefill`,
+  shared policy in `infr_core::tensor::moe_small_m_chunk_cap`), so expert
+  weights amortize over the whole chunk; width-failing models and no-signal
+  runs stay at 64 rows, and an explicit larger ubatch stays clamped to 512.
 
 `gemm.mmq_wide` and `gemm.mmq_wide_min_m` select the wide, register-cached,
 bank-conflict-free non-coopmat dp4a prefill MMQ GEMM (`native_gemm_mmq_wide`:

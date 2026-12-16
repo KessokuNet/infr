@@ -4938,6 +4938,12 @@ impl VulkanBackend {
             // The tuning was resolved from facts that do not include this capability
             // (`DeviceFacts::dot_accelerated` is the driver's report), so no cycle.
             i8_dot: i8_dot_in_use(has_i8_dot, &tuned),
+            // Copied from the same settled `tuned` the adapter gates on
+            // (`be_.tuning().moe_mmq_emulated_prefill`, adapter.rs) — settled and possibly
+            // cleared above when the driver cannot make the emulated kernels legal — so the
+            // caps signal and the adapter gate cannot disagree on a single device. NOT a
+            // hardware capability: `i8_dot` above stays false on Polaris.
+            moe_mmq_emulated_prefill: tuned.moe_mmq_emulated_prefill,
             coopmat_i8,
             bf16: has_bf16,
             bf16_dot: has_bf16_dot,

@@ -1441,11 +1441,18 @@ pub(crate) fn ubatch_rows(ec: &EngineConfig) -> usize {
 
 /// The prefill chunk cap a model needs on a Vulkan backend reporting `caps`, or `None`: an MoE
 /// model runs every `Op::MoeFfn` through the small-m expert path, at any chunk height, when its
-/// expert widths fail [`infr_core::tensor::moe_expert_gemm_widths_ok`] or when the backend uses no
-/// packed int8 dot (`caps.i8_dot` off: the batched and paged expert GEMMs are dp4a only), so its
-/// chunks are held to [`infr_core::tensor::MOE_SMALL_M_CHUNK_CAP`], the rows that path was
-/// measured at. Gate/up are one GEMM of twice `n_ff_exp` when fused ([`Config::dual_moe`], as the
-/// runner emits them).
+/// expert widths fail [`infr_core::tensor::moe_expert_gemm_widths_ok`] (capped at
+/// [`infr_core::tensor::MOE_SMALL_M_CHUNK_CAP`], the rows that path was measured at, under every
+/// signal) or when the backend uses no packed int8 dot (`caps.i8_dot` off: the batched and paged
+/// expert GEMMs are dp4a only) — except that the settled emulated-prefill opt-in
+/// (`caps.moe_mmq_emulated_prefill`, copied from the backend's settled tuning, never a hardware
+/// claim) lifts a width-passing no-dot model's cap to
+/// [`infr_core::tensor::MOE_EMULATED_MMQ_CHUNK_CAP`] so its expert weights amortize over the
+/// chunk instead of being re-streamed every 64 rows. The policy itself is
+/// [`infr_core::tensor::moe_small_m_chunk_cap`], shared with the runner's paged clamp so the two
+/// cannot drift. The lifted case still returns `Some(512)`, not `None`, so an explicit
+/// `INFR_UBATCH=1024` stays clamped to the measured range (see [`ubatch_rows`]). Gate/up are one
+/// GEMM of twice `n_ff_exp` when fused ([`Config::dual_moe`], as the runner emits them).
 pub(crate) fn moe_small_m_chunk_cap(
     cfg: &Config,
     caps: &infr_core::backend::Capabilities,
@@ -1456,8 +1463,11 @@ pub(crate) fn moe_small_m_chunk_cap(
     } else {
         mc.n_ff_exp
     };
-    (!caps.i8_dot || !infr_core::tensor::moe_expert_gemm_widths_ok(gate_up_width, cfg.n_embd))
-        .then_some(infr_core::tensor::MOE_SMALL_M_CHUNK_CAP)
+    infr_core::tensor::moe_small_m_chunk_cap(
+        caps.i8_dot,
+        caps.moe_mmq_emulated_prefill,
+        infr_core::tensor::moe_expert_gemm_widths_ok(gate_up_width, cfg.n_embd),
+    )
 }
 
 /// Pin [`moe_small_m_chunk_cap`] of `cfg` on a backend reporting `caps` on the current scope's
@@ -8202,6 +8212,124 @@ mod seam_helper_tests {
         let inner = super::enter_model_scope(&cpu, &failing[0]);
         assert!(inner.is_none(), "an active scope is reused");
         assert_eq!(super::ubatch_rows(&unset), MOE_SMALL_M_CHUNK_CAP);
+    }
+
+    /// The settled emulated-prefill signal lifts a width-passing no-dot MoE model's chunk cap
+    /// to [`infr_core::tensor::MOE_EMULATED_MMQ_CHUNK_CAP`] — and only that case: width failure
+    /// stays at the base cap under the signal, no-dot without it stays at the base cap,
+    /// hardware dot needs no cap with or without it, and a dense model is never capped. The
+    /// lifted cap still binds an explicit 1024-row ubatch and every candidate a fit prices.
+    #[test]
+    fn an_emulated_prefill_moe_model_gets_the_lifted_chunk_only_when_aligned() {
+        use infr_core::tensor::{
+            MOE_EMULATED_MMQ_CHUNK_CAP, MOE_EXPERT_GEMM_TILE_N, MOE_SMALL_M_CHUNK_CAP,
+        };
+        let moe = |n_ff_exp| crate::MoeConfig {
+            n_expert: 16,
+            n_used: 2,
+            n_ff_exp,
+            scale: 1.0,
+            gating: infr_core::graph::MoeGating::Softmax,
+            norm_w: true,
+            weight_before: false,
+            n_expert_groups: 0,
+            n_expert_groups_used: 0,
+        };
+        let tile = MOE_EXPERT_GEMM_TILE_N;
+        let model = |n_embd, n_ff_exp, fused| Config {
+            n_layer: 1,
+            n_embd,
+            moe: Some(moe(n_ff_exp)),
+            gemma4_moe: fused,
+            ..Default::default()
+        };
+        let aligned = [
+            model(tile, tile, false),
+            // Fused gate|up is one GEMM of twice `n_ff_exp`: half a tile each fills it.
+            model(tile, tile / 2, true),
+        ];
+        let failing = model(tile, tile / 2, false);
+        let dense = Config {
+            n_layer: 1,
+            n_embd: tile / 2,
+            ..Default::default()
+        };
+        let unset = EngineConfig::default();
+        let explicit_1024 = EngineConfig {
+            device: infr_core::config::DeviceCfg {
+                ubatch: Some(1024),
+                ubatch_specified: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let caps = |i8_dot: bool, emulated: bool| infr_core::backend::Capabilities {
+            i8_dot,
+            moe_mmq_emulated_prefill: emulated,
+            ..Default::default()
+        };
+        let default_rows = {
+            let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+            super::ubatch_rows(&unset)
+        };
+        assert!(
+            default_rows > MOE_EMULATED_MMQ_CHUNK_CAP,
+            "the default chunk is already under the lifted cap, so this checks nothing"
+        );
+        // (false, true, aligned) -> Some(512), binding default, explicit-1024 and candidates.
+        let lifted = caps(false, true);
+        for cfg in &aligned {
+            assert_eq!(
+                super::moe_small_m_chunk_cap(cfg, &lifted),
+                Some(MOE_EMULATED_MMQ_CHUNK_CAP),
+                "{:?}",
+                cfg.moe
+            );
+            let pins = PlacementPins::for_model(&lifted, cfg);
+            let _scope = PlacementScope::enter(std::sync::Arc::new(pins));
+            assert_eq!(super::ubatch_rows(&unset), MOE_EMULATED_MMQ_CHUNK_CAP);
+            assert_eq!(
+                super::ubatch_rows(&explicit_1024),
+                MOE_EMULATED_MMQ_CHUNK_CAP,
+                "an explicit 1024-row ubatch stays clamped to the lifted cap"
+            );
+            assert!(
+                super::ubatch_candidates(&unset)
+                    .iter()
+                    .all(|&c| c <= MOE_EMULATED_MMQ_CHUNK_CAP),
+                "a fit sweep would price a chunk past the lifted cap"
+            );
+        }
+        // (false, true, width-fail) -> Some(64): the batched arm can never take it.
+        assert_eq!(
+            super::moe_small_m_chunk_cap(&failing, &lifted),
+            Some(MOE_SMALL_M_CHUNK_CAP)
+        );
+        let pins = PlacementPins::for_model(&lifted, &failing);
+        let _scope = PlacementScope::enter(std::sync::Arc::new(pins));
+        assert_eq!(super::ubatch_rows(&unset), MOE_SMALL_M_CHUNK_CAP);
+        assert_eq!(super::ubatch_rows(&explicit_1024), MOE_SMALL_M_CHUNK_CAP);
+        drop(_scope);
+        // (false, false, aligned) -> Some(64); (true, *, aligned) -> None; dense -> None.
+        assert_eq!(
+            super::moe_small_m_chunk_cap(&aligned[0], &caps(false, false)),
+            Some(MOE_SMALL_M_CHUNK_CAP)
+        );
+        for emulated in [false, true] {
+            assert_eq!(
+                super::moe_small_m_chunk_cap(&aligned[0], &caps(true, emulated)),
+                None,
+                "hardware dot needs no cap (emulated={emulated})"
+            );
+            assert_eq!(
+                super::moe_small_m_chunk_cap(&dense, &caps(false, emulated)),
+                None,
+                "a dense model is never chunk-capped (emulated={emulated})"
+            );
+        }
+        let pins = PlacementPins::for_model(&lifted, &dense);
+        let _scope = PlacementScope::enter(std::sync::Arc::new(pins));
+        assert_eq!(super::ubatch_rows(&unset), default_rows);
     }
 
     /// `default_ubatch_rows` honors a backend-supplied `Capabilities::default_ubatch` on both

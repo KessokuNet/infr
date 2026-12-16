@@ -4714,7 +4714,9 @@ fn lower_op(
             // row count but was measured only up to `infr_core::tensor::MOE_SMALL_M_CHUNK_CAP`
             // rows, and a full default chunk through it can hang the GPU (see
             // `moe_small_m_threshold`), so the seam caps such a model's prefill chunk at that
-            // height; this arm does not bound `rows` itself.
+            // height — 512 rows (`MOE_EMULATED_MMQ_CHUNK_CAP`) when the settled
+            // emulated-prefill signal lifts it, 64 otherwise (`moe_small_m_chunk_cap`);
+            // this arm does not bound `rows` itself.
             let gu_width = if *fused_gate_up { 2 * nff } else { nff };
             // Dtype/activation coverage is a term of this outer gate (as on the paged twin),
             // so an uncovered shape falls through to the small-m path below instead of
@@ -14736,12 +14738,13 @@ mod tests {
     fn emulated_prefill_dispatches_batched_mmq_experts_only_past_the_small_batch_threshold() {
         let backend_with = |emulated: bool| {
             let mut cfg = crate::test_config();
-            if emulated {
-                cfg.kernels
-                    .vulkan
-                    .tune
-                    .pin("moe_mmq.emulated_prefill", "true");
-            }
+            // Pin BOTH arms: a device row (`radv-gcn-moe-mmq-emulated`) settles the parameter
+            // on by default on GCN/RADV, so leaving the off arm unpinned made it the on arm
+            // there (found on the RX 580 when this test gained its caps assertion).
+            cfg.kernels.vulkan.tune.pin(
+                "moe_mmq.emulated_prefill",
+                if emulated { "true" } else { "false" },
+            );
             infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
         };
         let (Some(be_on), Some(be_off)) = (backend_with(true), backend_with(false)) else {
@@ -14757,6 +14760,16 @@ mod tests {
         assert!(be_on.tuning().moe_mmq_emulated_prefill);
         assert!(!be_off.tuning().moe_mmq_emulated_prefill);
         assert!(!be_on.caps().i8_dot && !be_off.caps().i8_dot);
+        // The caps signal is copied from the same settled tuning the gates below read, so the
+        // two cannot disagree on this device; `caps.i8_dot` stays false above regardless.
+        assert_eq!(
+            be_on.caps().moe_mmq_emulated_prefill,
+            be_on.tuning().moe_mmq_emulated_prefill
+        );
+        assert_eq!(
+            be_off.caps().moe_mmq_emulated_prefill,
+            be_off.tuning().moe_mmq_emulated_prefill
+        );
         let (ne, n_expert, n_used, nff) = (256usize, 4usize, 2usize, 256usize);
         let f = |i: usize, s: f32| (i as f32 * s).sin() * 0.5;
         let router: Vec<f32> = (0..n_expert * ne)
@@ -14853,6 +14866,13 @@ mod tests {
         assert!(
             !has_mmq(&on1) && has_idm(&on1),
             "decode (rows=1) must stay on the small-m id-GEMVs with the parameter on, got {on1:?}"
+        );
+        // The lifted chunk height dispatches the same batched arm (the seam cap that admits
+        // 512 rows is pinned host-side in infr-llama's seam tests).
+        let on512 = grids_for(&be_on, 512);
+        assert!(
+            has_mmq(&on512) && !has_idm(&on512),
+            "emulated_prefill on + rows=512 must dispatch the batched MMQ expert GEMMs, got {on512:?}"
         );
     }
 

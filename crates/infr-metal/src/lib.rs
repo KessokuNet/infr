@@ -357,6 +357,7 @@ impl Backend for MetalBackend {
             f4_coopmat: false,
             i8: true,
             i8_dot: false,
+            moe_mmq_emulated_prefill: false, // no settled tuning to copy on the Metal backend
             coopmat_i8: None,
             bf16: false,
             bf16_dot: false,

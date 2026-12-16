@@ -361,6 +361,48 @@ pub fn moe_expert_gemm_widths_ok(gate_up_width: usize, ne: usize) -> bool {
 /// column) workgroups at a full default chunk are what that doc records hanging the GPU.
 pub const MOE_SMALL_M_CHUNK_CAP: usize = 64;
 
+/// The tallest prefill chunk when the settled emulated-prefill opt-in
+/// (`Capabilities::moe_mmq_emulated_prefill`, copied from the backend's settled
+/// `moe_mmq.emulated_prefill` tuning) lets the batched expert MMQ kernels run on emulated
+/// int-dot: 512 rows, the full default ubatch the measured RX 580 pp512 shape uses, so expert
+/// weights amortize over the whole chunk like llama.cpp's float GEMM instead of being
+/// re-streamed every 64 rows. Still a cap (`Some`), not uncapped: past the measured range
+/// nothing has timed the paged small-m arm layers whose banks have no batched build take, and
+/// an explicit larger `INFR_UBATCH` stays clamped to it.
+pub const MOE_EMULATED_MMQ_CHUNK_CAP: usize = 512;
+
+/// The prefill chunk cap for a MoE model given the three signals that decide it — the shared
+/// policy the seam's pin and the runner's paged-chunk clamp both derive from, so the two cannot
+/// drift:
+///
+/// - widths failing [`moe_expert_gemm_widths_ok`] → [`MOE_SMALL_M_CHUNK_CAP`] under every
+///   signal (the adapter's batched arm can never take such a model);
+/// - widths passing with hardware packed int8 dot → `None` (no cap: the batched arm takes
+///   every covered layer at full chunk height);
+/// - widths passing, no hardware dot, emulated-prefill settled on →
+///   [`MOE_EMULATED_MMQ_CHUNK_CAP`];
+/// - widths passing, no hardware dot, emulated-prefill off → [`MOE_SMALL_M_CHUNK_CAP`].
+///
+/// `None` means "no cap" only for a model the batched arm can take whole; a caller whose
+/// context guarantees some layers still take the small-m arm (the paged chunk arm in the
+/// runner) must substitute the base cap for `None` there — see
+/// `infr_llama::seam::runner`'s paged clamp.
+pub fn moe_small_m_chunk_cap(
+    i8_dot: bool,
+    emulated_prefill: bool,
+    widths_ok: bool,
+) -> Option<usize> {
+    if !widths_ok {
+        Some(MOE_SMALL_M_CHUNK_CAP)
+    } else if i8_dot {
+        None
+    } else if emulated_prefill {
+        Some(MOE_EMULATED_MMQ_CHUNK_CAP)
+    } else {
+        Some(MOE_SMALL_M_CHUNK_CAP)
+    }
+}
+
 pub type Shape = Vec<usize>;
 
 /// Shape + dtype of a tensor value flowing through the graph.
@@ -476,5 +518,29 @@ mod moe_mmq_drift_tests {
         assert!(moe_mmq_ok(DType::Iq2Xs) && moe_paged_mmq_ok(DType::Iq2Xs));
         assert!(moe_mmq_ok(DType::Iq2Xxs) && moe_paged_mmq_ok(DType::Iq2Xxs));
         assert!(!moe_mmq_needs_sact(DType::Iq2Xs) && !moe_mmq_needs_sact(DType::Iq2Xxs));
+    }
+
+    /// The chunk-cap policy table: width failure caps under every signal, hardware dot lifts
+    /// the cap entirely, and the emulated opt-in lifts it only to the emulated ceiling.
+    #[test]
+    fn the_chunk_cap_policy_lifts_only_for_aligned_no_dot_emulated_models() {
+        // (i8_dot, emulated, widths_ok, expected)
+        let table = [
+            (false, false, false, Some(MOE_SMALL_M_CHUNK_CAP)),
+            (false, true, false, Some(MOE_SMALL_M_CHUNK_CAP)),
+            (true, false, false, Some(MOE_SMALL_M_CHUNK_CAP)),
+            (true, true, false, Some(MOE_SMALL_M_CHUNK_CAP)),
+            (true, false, true, None),
+            (true, true, true, None),
+            (false, true, true, Some(MOE_EMULATED_MMQ_CHUNK_CAP)),
+            (false, false, true, Some(MOE_SMALL_M_CHUNK_CAP)),
+        ];
+        for (i8_dot, emulated, widths_ok, want) in table {
+            assert_eq!(
+                moe_small_m_chunk_cap(i8_dot, emulated, widths_ok),
+                want,
+                "i8_dot={i8_dot} emulated={emulated} widths_ok={widths_ok}"
+            );
+        }
     }
 }

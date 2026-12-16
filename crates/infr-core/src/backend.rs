@@ -124,6 +124,15 @@ pub struct Capabilities {
     /// leave this `false` so kernels route to native float instead. A SEPARATE primitive from
     /// coopmat (hence not `coopmat_i8`). Independent of `f16`/`coopmat_f16`.
     pub i8_dot: bool,
+    /// Settled opt-in copied from the backend's settled tuning (`moe_mmq.emulated_prefill` on
+    /// Vulkan): the batched MoE expert MMQ kernels may run their dp4a on emulated integer dot.
+    /// This is NOT a hardware capability — a backend sets it only from the same settled tuning
+    /// value its adapter gates on (the `default_ubatch` hint's precedent, below), and
+    /// `i8_dot` above stays false on a device without hardware dot. Its one seam-side consumer
+    /// is the prefill chunk cap ([`crate::tensor::moe_small_m_chunk_cap`]): settled-on lifts a
+    /// width-passing MoE model's cap from 64 to 512 rows so expert weights amortize over the
+    /// chunk. False on backends with no such tuning (CPU, Metal).
+    pub moe_mmq_emulated_prefill: bool,
     /// The (M,N,K) tile the cooperative-matrix unit accepts for SINT8×SINT8→SINT32 components
     /// (enumerated from the device's coopmat config list, same discipline as `coopmat_f16`; only
     /// [`COOPMAT_TILE_16`] is ever selected — the shape every int8 coopmat shader is hardcoded to).

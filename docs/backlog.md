@@ -12561,14 +12561,36 @@ prefill chunk at `MOE_SMALL_M_CHUNK_CAP` through the placement pins
   `work_next`/`tag_gemm` (read in `recorder.rs`, not run), so a small-m chunk's
   cost is bounded only by the chunk height, which is why the capped model above
   relies on the chunk cap rather than on the splitter.
-- **A device without `caps.i8_dot` runs every MoE model's prefill on the small-m
-  arm at full chunk height.** The resident and paged batched arms both require
-  `i8_dot`, and nothing caps the chunk for that case, so the watchdog exposure
-  `moe_small_m_threshold`'s doc records (a 1024-row chunk through that arm hung
-  the GPU) applies there to every MoE model, not just narrow ones. Read from
-  `adapter.rs` and the seam's chunk funnel; not run (no such device here).
-  `moe_small_m_chunk_cap` could take the device's `i8_dot` as a second reason to
-  cap.
+- **A device without `caps.i8_dot` (2026-12-16, closed by the chunk-cap lift).**
+  `moe_small_m_chunk_cap` takes the settled emulated-prefill signal as a
+  third term beside the pre-existing width and `i8_dot` reasons
+  (`Capabilities::moe_mmq_emulated_prefill`,
+  copied from the settled `moe_mmq.emulated_prefill` tuning — not a hardware
+  claim; `caps.i8_dot` stays false on Polaris) lifts a width-passing no-dot
+  model to `MOE_EMULATED_MMQ_CHUNK_CAP` (512 rows) through the shared policy in
+  `infr_core::tensor::moe_small_m_chunk_cap`, read by both the seam pin and the
+  runner's paged clamp. Width-failing models stay at 64 under every signal.
+  Measured on the RX 580 (RADV POLARIS10, Vulkan0, Qwen4-35B-A3B IQ2_S,
+  `--ctx 8192`, alternating `moe_mmq.emulated_prefill` off/on arms, 1-min load
+  0.15-0.89 at run starts, 0 VM faults in every run): pp512 off 35.4/35.4 t/s
+  (ubatch 64) against on 51.9/52.3 t/s (ubatch 512); pp2048 off 35.3/35.3
+  against on 52.3/52.4; tg128@d2048 off 15.0/15.1 against on 14.8/14.8 (decode
+  unchanged). The pager grant shrank as priced (3.28 GB budget at 64 rows to
+  2.99 GB at 512 on pp512) with no load refusal. Uncovered-layer segment
+  verdict (shaped profile, pp512 lift on): the paged small-m dispatches for
+  banks with no batched build averaged `native_idm_iq2s_paged` 150.6 ms (2
+  dispatches), `native_idm_iq2xxs_paged` 87.7 ms (3), `native_idm_iq3xxs_paged`
+  87.4 ms (2), `native_idm_iq1s_paged` 72.6 ms (6), `native_idm_iq1m_paged`
+  70.5 ms (6), `native_idm_iq2xs_paged` 54.5 ms (3), `native_idm_iq3s_paged`
+  30.4 ms (2) — the largest single uncovered dispatch is ~0.15 s, an order
+  under the ~1 s this slice feared, so 512 stays (not dropped to 256); batched
+  `expert_gateup`/`expert_down` averaged 7.0/7.1 ms. Still open: llama.cpp's
+  float GEMM remains ahead at pp512 (108.5 t/s on the same file).
+  Follow-up candidate (review nit, not yet observed): lifted models'
+  `ubatch_candidates` ladder is now `[512, 256, 128]`, losing the 64 rung;
+  a borderline model that kept experts resident only at a 64-row reserve
+  would now page them (correct placement, possible narrow perf loss).
+  Restore a 64 rung for lifted models if that is ever observed.
 - **The capped path was run at toy sizes only.** `moe_batched_ffn_widths.rs` and
   the synthetic deepseek2 tests (prompts to 198 tokens, three capped chunks and
   a partial one, and the paged arm) cover it; no real-sized model with such a
@@ -18233,13 +18255,21 @@ passes with bit-identical metrics (dense model); routing pinned by
 One full-gate failure is pre-existing on this device with the parameter off
 (`gpu_seam_tolerance_paged_experts_are_the_resident_bits`). Still open:
 
-- **The 64-row seam chunk cap still applies** (`moe_small_m_chunk_cap` reads
-  `caps.i8_dot` only; the seam cannot see the tuning parameter without new
-  plumbing). At ubatch 64 the batched tiles amortize over 64 rows; lifting the
-  cap under the parameter (full 1024-row chunks, as llama.cpp's float GEMM
-  uses) is the next lever and needs a seam-side signal, not a caps change.
-- **llama.cpp's float GEMM is still 2.4x/1.5x ahead** at pp512/pp2048
-  (108.5/70.3 t/s on the same file, tg128 10.1 t/s). If the chunk-cap lift does
+- **The 64-row seam chunk cap is lifted under the parameter (2026-12-16,
+  done).** `moe_small_m_chunk_cap` reads the settled signal
+  `Capabilities::moe_mmq_emulated_prefill` (copied from the settled tuning, not
+  a hardware claim), and a width-passing no-dot MoE model now chunks at 512
+  rows (`MOE_EMULATED_MMQ_CHUNK_CAP`) through both the seam pin and the
+  runner's paged clamp; width-failing models stay at 64. Measured on the
+  RX 580 (alternating arms, load 0.15-0.89, 0 VM faults): pp512 on
+  51.9/52.3 t/s (off arm 35.3-35.4 in this A/B; the previous slice's
+  on-at-64-rows was 44.2-44.7),
+  pp2048 on 52.3/52.4, tg128@d2048 unchanged at 14.8-15.1. Uncovered-dtype
+  layers' largest paged small-m dispatch at 512 rows averaged 150.6 ms —
+  see B-MOE-EXPERT-TILE for the per-dispatch table and the keep-512 verdict.
+- **llama.cpp's float GEMM is still 2.1x/1.3x ahead** at pp512/pp2048
+  (108.5/70.3 t/s on the same file against 52.3/52.4 t/s here; tg128
+  10.1 t/s there, 14.8-15.1 t/s here). If the chunk-cap lift does
   not close most of that, the remaining candidate is a batched float-FMA expert
   GEMM (weights amortized over the chunk, f32 activations) for no-dot devices —
   the honest fallback this experiment was set up to compare against; emulated

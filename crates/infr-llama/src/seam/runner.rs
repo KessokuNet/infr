@@ -474,6 +474,24 @@ fn paged_small_m_chunk_prefill_ok(
     knob && moe_paged && is_moe && !moe_batched_ok && !deepseek4
 }
 
+/// The chunk cap the paged small-m arm (`paged_small_m_chunk_prefill_ok`) runs at, derived from
+/// the shared policy ([`infr_core::tensor::moe_small_m_chunk_cap`] via the seam's
+/// `moe_small_m_chunk_cap`, widths term included) so this clamp and the seam pin cannot drift:
+/// 512 when the settled emulated-prefill signal lifts a width-passing no-dot model
+/// ([`infr_core::tensor::MOE_EMULATED_MMQ_CHUNK_CAP`]), 64 otherwise.
+///
+/// The policy's `None` case (hardware dot + passing widths) is substituted with the base cap
+/// here, deliberately: `None` there means the seam need not cap because the batched arm takes
+/// every covered layer, but this arm exists precisely because SOME banks have no batched build
+/// and take the paged small-m GEMV at whatever chunk height runs — that arm's measured range
+/// is the base cap, so the clamp keeps it there (unchanged from before the lift) rather than
+/// letting a 1024-row chunk reach it. Width-failing models likewise stay at the base cap
+/// through the policy itself.
+fn paged_small_m_chunk_cap(cfg: &Config, caps: &infr_core::backend::Capabilities) -> usize {
+    crate::seam::moe_small_m_chunk_cap(cfg, caps)
+        .unwrap_or(infr_core::tensor::MOE_SMALL_M_CHUNK_CAP)
+}
+
 /// Handles into one freshly-built decode graph that the driver re-binds each step.
 pub(super) struct DecodeHandles {
     hidden: TensorId,
@@ -6858,7 +6876,8 @@ pub(crate) fn generate_dense_backend_bound(
     // One scoped exception, behind `paging.moe_chunk_prefill`
     // (`INFR_NO_MOE_CHUNK_PREFILL` presence turns it off; default on): a model placement PAGED (the pager session installed) whose
     // `moe_batched_ok` is false solely on mmq dtype coverage may still take chunk graphs,
-    // capped at `MOE_SMALL_M_CHUNK_CAP` rows below, so its paged `Op::MoeFfn`s reach
+    // capped below (`paged_small_m_chunk_cap`: 64 rows, 512 under the settled emulated-prefill
+    // lift), so its paged `Op::MoeFfn`s reach
     // `execute_paged_moe` with rows>1 and take that function's paged arms (small-m for the
     // uncovered banks, batched where a layer's banks are covered) — the
     // Scout note above measured that arm at uncapped chunk heights, pre-union-staging, on
@@ -6904,12 +6923,14 @@ pub(crate) fn generate_dense_backend_bound(
         } else {
             crate::seam::ubatch_rows(ec)
         };
-        // The paged chunk arm above runs only inside the row range it was measured at
-        // (`MOE_SMALL_M_CHUNK_CAP`); `ubatch_rows` already pins that cap for the no-dp4a /
-        // failing-width shapes, and this clamp keeps the promise on a backend where neither
-        // pin fires. An mmq-covered model (the Scout shape) keeps its full chunk height.
+        // The paged chunk arm above runs only inside the row range it was measured at, lifted
+        // to `MOE_EMULATED_MMQ_CHUNK_CAP` when the settled emulated-prefill signal applies
+        // (`paged_small_m_chunk_cap`, from the cached `caps` above); `ubatch_rows` already pins
+        // the seam's cap for the no-dp4a / failing-width shapes, and this clamp keeps the
+        // promise on a backend where neither pin fires. An mmq-covered model (the Scout shape)
+        // keeps its full chunk height.
         let ubatch = if paged_small_m_chunk {
-            ubatch.min(infr_core::tensor::MOE_SMALL_M_CHUNK_CAP)
+            ubatch.min(paged_small_m_chunk_cap(c, &caps))
         } else {
             ubatch
         };
@@ -8777,6 +8798,70 @@ mod tests {
         assert!(!ok(true, true, false, false, false), "dense");
         assert!(!ok(true, true, true, true, false), "mmq-covered");
         assert!(!ok(true, true, true, false, true), "deepseek4");
+    }
+
+    /// The paged small-m clamp at lifted caps: the settled emulated-prefill signal on a
+    /// width-passing no-dot model lifts the clamp to
+    /// [`infr_core::tensor::MOE_EMULATED_MMQ_CHUNK_CAP`]; everything else keeps the base cap —
+    /// including hardware dot with passing widths, where the shared policy's `None` is
+    /// substituted with the base cap because this arm's uncovered banks still take the paged
+    /// small-m GEMV at the chunk height that runs.
+    #[test]
+    fn a_paged_small_m_chunk_at_lifted_caps_uses_the_emulated_chunk_cap() {
+        use infr_core::tensor::{
+            MOE_EMULATED_MMQ_CHUNK_CAP, MOE_EXPERT_GEMM_TILE_N, MOE_SMALL_M_CHUNK_CAP,
+        };
+        let tile = MOE_EXPERT_GEMM_TILE_N;
+        let moe = |n_ff_exp| crate::MoeConfig {
+            n_expert: 16,
+            n_used: 2,
+            n_ff_exp,
+            scale: 1.0,
+            gating: infr_core::graph::MoeGating::Softmax,
+            norm_w: true,
+            weight_before: false,
+            n_expert_groups: 0,
+            n_expert_groups_used: 0,
+        };
+        let aligned = Config {
+            n_layer: 1,
+            n_embd: tile,
+            moe: Some(moe(tile)),
+            ..Default::default()
+        };
+        let failing = Config {
+            n_layer: 1,
+            n_embd: tile,
+            moe: Some(moe(tile / 2)),
+            ..Default::default()
+        };
+        let caps = |i8_dot: bool, emulated: bool| infr_core::backend::Capabilities {
+            i8_dot,
+            moe_mmq_emulated_prefill: emulated,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::paged_small_m_chunk_cap(&aligned, &caps(false, true)),
+            MOE_EMULATED_MMQ_CHUNK_CAP,
+            "lifted caps use the emulated chunk cap"
+        );
+        assert_eq!(
+            super::paged_small_m_chunk_cap(&aligned, &caps(false, false)),
+            MOE_SMALL_M_CHUNK_CAP,
+            "no emulated opt-in keeps the base cap"
+        );
+        assert_eq!(
+            super::paged_small_m_chunk_cap(&failing, &caps(false, true)),
+            MOE_SMALL_M_CHUNK_CAP,
+            "width failure keeps the base cap under the emulated signal"
+        );
+        for emulated in [false, true] {
+            assert_eq!(
+                super::paged_small_m_chunk_cap(&aligned, &caps(true, emulated)),
+                MOE_SMALL_M_CHUNK_CAP,
+                "hardware dot substitutes the base cap in this arm (emulated={emulated})"
+            );
+        }
     }
 
     /// A `prism.hadamard` file gives the logits of the model it was folded from, on both the
