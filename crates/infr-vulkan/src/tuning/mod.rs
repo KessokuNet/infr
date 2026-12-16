@@ -661,6 +661,10 @@ pub(crate) struct Tuning {
     /// `gemm.kq_fma_split_k`: whether that GEMM may split its k range across workgroups
     /// (`splitk_reduce_kahan` summing the slices), or always runs one slice.
     pub gemm_kq_fma_split_k: bool,
+    /// `gemm.q8_fma`: the fp32 K-quant prefill tile (`native_gemm_kq_fma.comp` BN=64,
+    /// direct) for Q8_0 dense weights, under the narrow dense-f32-only allowance in
+    /// adapter.rs. Default off: without the opt-in no routing changes.
+    pub gemm_q8_fma: bool,
     /// `gemm_kq_fma.{wide_fill_per_cu, split_k_per_cu}`: that GEMM's wide-tile grid floor and
     /// split-K aim, in workgroups per compute unit (`adapter::KqFmaFill`).
     pub gemm_kq_fma_wide_fill_per_cu: usize,

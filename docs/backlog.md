@@ -18351,3 +18351,157 @@ re-measurement of the gemma mixed table with the current Kahan tile;
 throughout satisfies the gate as-is, and what remains is that GEMM's parity,
 float tolerance rows, a prefill speed A/B and a measured row per device
 class before `gemm.kq_fma` defaults on anywhere. Slice A2 decides which.
+
+#### Slice A2: Q8_0 tile wired behind `gemm.q8_fma` (2026-12-16, RX 580)
+
+Slice A2 takes relaxation (a), scoped to Q8_0 only. New tuning parameter
+`gemm.q8_fma` (bool, default `false` everywhere, no device row): with it
+off, routing is bit-identical to slice A1. Q8_0 is admitted in
+`kq_fma_covers` only behind it and only at the BN=64 direct plan
+(`kq_fma_q8_plan_for`: shared-memory and grid fit, `out_f % 64 == 0`;
+BN=128 and split-K never apply — BN=64 measured fastest at every shape
+above and split-K4 lost at in=2048). Rows past every multi-row band only
+(`m > q8_tile_min_m`, built from the same tuning bands `mrow_arm` reads;
+16 at shipped defaults): `quant_linear` reaches `nc_gemm_choice` only
+past `mrow_arm` and `gemm_ok` needs `m > 1`, and the choice itself refuses
+`m <= q8_tile_min_m` — pinned with rows=1/8/16 refused and 17 admitted.
+
+Gate design: `prefill_is_f32_only` was refactored into `prefill_scan(t,
+graph, moe_counts, strict_ok)`; the strict predicate is `moe_counts=true`
+and the new allowance predicate `prefill_dense_f32_only` is
+`moe_counts=false` with `strict_ok` set to the strict verdict — the
+dense-Linear legs (q2-warp verify twin, `MrowArm::Int8`, mmq for a
+weight the tile will not take) count in both, the routed-expert legs (the
+`MoeFfn` arm and the routed-part suffix) count only in the strict one.
+The scan tuples needed no new role info: `Op::Linear` vs `Op::MoeFfn` is
+the expert/dense split. One exactness fix rode along: the mmq leg now
+reads `kq_tile_credit` (covered AND its own parameter on, past the Q8_0
+row floor) instead of coverage alone, so a covered weight whose tile
+parameter is off — which runs the int8 mmq — correctly refuses; and a
+K-quant's credit additionally requires `strict_ok`, because its tile is
+only ever chosen behind the strict gate — crediting a covered Q4_K in the
+dense scan while int8 experts refuse strict would fire the Q8_0 tile
+beside that Q4_K's int8 mmq fallback (review regression, pinned: covered
+Q4_K + Q8_0 + int8 `MoeFfn` → both refused, Q4_K is `Mmq`; same graph
+with small-m experts or as a routed part on a no-dot tier → allowed;
+routed-part suffix path pinned the same way). With `gemm.q8_fma` off the
+strict predicate is unchanged; with both parameters on it can flip
+false→true for a graph whose only strict refusal was a Q8_0 Linear's mmq
+leg (now credited) — the composition stays all-float, since in exactly
+those graphs the Q8_0 takes the tile under the allowance and the
+K-quants under the strict gate. The
+`gemm.kq_fma` block keeps its strict requirement verbatim (plus a
+`dt != Q8_0` guard so a both-parameters-on run still routes Q8_0 through
+the allowance arm, never the generic wide/split plan). Host-pinned
+(`the_q8_0_tile_takes_only_the_narrow_expert_int8_allowance`,
+`a_q8_0_linear_takes_the_kq_tile_only_with_gemm_q8_fma_on`): (a) f32-only
+graph + on → allowed; (b) experts-int8-only graph (hardware-dot caps and
+no-dot + `moe_mmq.emulated_prefill`) + on → allowed for Q8_0 as
+`KqFma { bn: 64, splits: 1 }`, still refused for Q4_K; (c) a dense-int8
+Linear present (Q5_0 at in=1152 → mmq), experts or not → refused for
+both; (d) parameter off → refused everywhere.
+
+Shape correction to the A1 profile reading: the `gemv_streamed:m512:2048x8192`
+plain lines that remain with the tile on are Iq4Xs/Q4_K/Q5_K tensors, not
+Q8_0 (a refusal-probe dispatch census at m=512: Q8_0 Linears in this file
+are 256x8192, 512x2048, 2048x512 and 8192x256 k×n, and every one takes
+the tile). The A1 direct-dispatch timing shapes stand as measured.
+
+Deferred A1 nits, closed: (i) Tail-word strict-OOB: the Q4_0/Q8_0 funnel
+hi word (`NW(qw+2)`/`NW(qw+4)`) could straddle the weight's end by up to
+2 bytes in the last block. Existing padding does NOT guarantee slack:
+the resident BDA arena rounds each slot to 256 bytes (slack in [0,255],
+0 whenever the size is a 256 multiple, and an exact-size block for an
+over-64-MiB tensor ends at the tensor), and a dense-streaming slot stride
+rounds to whole blocks (slack in [0,67], 0 when the raw size is already a
+multiple). Fixed in the shader instead (`funnel_hi` in
+`native_gemm_kq_fma.comp`, Q4_0 and Q8_0 branches): a shift of 0 loads
+nothing (the funnel discards hi there), a wholly-inside word loads as
+before, and at the tail only the bytes the shift keeps are assembled
+(1–3 byte loads; the rest is funnel-discarded) — bit-identical outputs
+(the parity suite, incl. its padded-row overrun guard, passes; t64
+timing unchanged, 1.053 ms at 256x8192). The tail byte end is derived in
+bytes from the arena base — `pc.w_base` is an element offset, converted
+by whole 32-element blocks (`((pc.w_base >> 5) + pc.n * (pc.k >> 5)) *
+bytes-per-block`); an element/byte slip there zeroed real qs bytes near
+the end for sliced Q8_0 weights (pinned by a w_base=2048 case that fails
+on the slipped formula and passes fixed; A1's w_base=256 case passed
+because its 16-byte slip never reached the nearest shift-16 hi word,
+36 bytes from the end). `funnel_hi` and its byte loads are compiled only
+into the Q4_0/Q8_0 builds (`#if defined(FMT_Q4_0) || defined(FMT_Q8_0)`),
+so only those stems carry `StorageBuffer8BitInt`. Q6_K's funnel hi words land on
+in-block scale bytes (at most block offset 195, under 210) and Q4_K has
+no funnel hi word, so those branches needed no change. Precision-token
+store regenerated (+ one `uint8_t` type token on the Q4_0/Q8_0 stems only). (ii) The
+timing probe now asserts the expected built kernel stem per leg
+(baseline `native_q8_0` at in=2048, `native_mrow_q8_0` at the small
+inputs, each leg's own t64/t128, `splitk_reduce_kahan` for split-K4).
+(iii) `kq_fma_shared_matches_shader` now also pins each build entry's
+`-DFMT_*` define to its dtype (exactly one of the four).
+
+Tolerance evidence (RX 580, Vulkan0, `INFR_TUNE=gemm.q8_fma=true,gemm.kq_fma=false`,
+`INFR_TOL_REFCACHE=off`, 0 VM faults): `gpu_seam_tolerance_qwen3`
+(actually executed — needs `HF_HUB_CACHE` set in this distrobox or it
+skips), the three synthetic rows and own-routing all pass;
+`qwen4exp_synthetic_vulkan_logits_match_cpu` passes (max err 8.0e-7 at
+1 token, 1.09e-4 at 8 tokens, bound 2e-2). None of those rows exercises
+the t64 tile on this card (qwen3-0.6B Q4_K_M has no Q8_0 dense Linear —
+its float-nocoopmat kernel list has no `native_q8_0*` at all; the
+synthetic qwen4exp fixture is ne=32 f32, admitting no tile shape). The
+kernel-level evidence at the tile's shapes stands from A1 and re-passed:
+`nc_kq_fma_q8_0_gemm_matches_the_f64_reference_at_prefill_shapes` (tile
+RMS ≤ GEMV at m=512). The two Q6_K relative-to-GEMV accuracy failures
+(`nc_kq_fma_gemm_is_as_accurate_as_the_gemv` and its split-K twin) are
+the pre-existing ones recorded in A1 (0.928 vs 0.866 eps there, inside
+the 1.2-eps absolute bound; Q6_K branch untouched).
+
+**Blocker (≥512-token end-to-end vs the CPU reference on the real file):
+not measured, and no bound was widened to hide it.** What blocks it,
+exactly: (1) there is no qwen4exp-35B entry in the tolerance harness's
+model catalogue or table, and adding a row is a bound decision for the
+gate owner, out of this slice's scope; (2) the measure/forced machinery
+(`forced_run_vulkan`'s `vulkan_upload_bind`) uploads every tensor
+resident — on this 8 GiB card the 13 GB paged file trips the VRAM guard
+at 7.70 GiB before the first dispatch, under every context/guard/
+paging-cap combination tried (with the guard off, safe-point promotion
+empties the paged set and the run falls back to per-token with
+`prefill_rows=0`, tile unreachable — measured, both arms bit-identical
+decode metrics at kl_max 5.9e-8 on that path, which says nothing about
+the batched tile); (3) the synthetic qwen4exp fixture (ne=32, f32)
+admits no tile shape at any prompt length. The CPU-reference leg itself
+is feasible (a 512-token forced reference completed in ~602 s; its
+logits were cached during the attempt). Unblocking needs a gate-owner
+decision: a qwen4exp TABLE row measured on a ≥16 GiB card (where the
+forced resident bind fits), or a paged forced bind in the harness.
+Until one exists the tile's accuracy evidence is kernel-level (f64 RMS
+at m=512, tile ≤ GEMV) plus the passing rows above.
+
+Real-file A/B (RX 580 RADV POLARIS10, Vulkan0, Qwen4-35B-A3B IQ2_S,
+`--ctx 8192`, binary rebuilt per slice instructions, md5-verified
+fresh; `INFR_DEV=Vulkan0 infr bench <shard 1>`, off/on alternating ×2
+per cell, 1-min load 0.32–0.99 at run starts, 0 VM faults bracketed
+round every run; `tune show` confirms row `radv-gcn-moe-mmq-emulated`
+sets `moe_mmq.emulated_prefill=true` here, so the allowance path is the
+production composition):
+
+| cell        | off (t/s)    | on (t/s)     |
+| ----------- | ------------ | ------------ |
+| pp512       | 52.30, 52.37 | 66.87, 67.06 |
+| pp2048      | 52.34, 52.37 | 66.92, 66.94 |
+| tg128@d2048 | 14.82, 14.78 | 14.79, 14.77 |
+
+Prefill +28%, decode neutral (the tile is prefill-only by construction).
+Shaped profile (`INFR_PROF_OPS=1 INFR_PROF_OP_SHAPES=1`, pp512, on):
+`native_gemm_kq_fma_q8_0_t64` dispatches at every Q8_0 shape
+(256x8192 ~0.88 ms vs ~18.5 ms of mrow8 groups; 512x2048 ~0.41–0.84 ms;
+8192x256 ~3.1–7.6 ms across segments; 2048x512 ~0.03 ms) and the Q8_0
+plain/mrow lines collapse out of the profile; the remaining
+`gemv_streamed:m512:2048x8192` ~52 ms lines are the non-Q8_0 dtypes
+above. Post-revert spot check on the final binary: pp512 off 52.34 /
+on 66.71 t/s.
+
+Gate decision record: `gemm.q8_fma` lands default-off with NO device
+row (this slice). The row decision waits on the ≥512-token end-to-end
+evidence above; the A/B says the speed is there (+28% prefill on the
+affected model) so the row, when evidence lands, is likely a
+`radv-gcn` class row like its neighbours — orchestrator's call.

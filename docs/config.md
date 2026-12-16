@@ -485,6 +485,10 @@ large prefill rows on a device without hardware int8 dot (emulated dp4a) is
 `moe_mmq.emulated_prefill` (default `false`), settable as
 `INFR_TUNE=moe_mmq.emulated_prefill=true`; settled on, it also lifts the no-dot MoE prefill chunk cap from 64 to 512 rows (see
 `docs/kernel-tuning.md`).
+The fp32 K-quant prefill tile for Q8_0 dense weights is `gemm.q8_fma`
+(default `false`, no built-in row sets it), settable as
+`INFR_TUNE=gemm.q8_fma=true`; it is admitted only into a prefill whose dense
+Linears all run float arms (see `docs/kernel-tuning.md`).
 
 **`[spec]`** — MTP / speculative decode: `mtp`, `k`, `decode_chain`, `draft` (a
 draft-model path), the GPU-side sampling steps (`gpu_argmax`, `gpu_sample`,

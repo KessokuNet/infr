@@ -7031,6 +7031,8 @@ enum NcGemm {
     /// The fp32 K-quant tile (`native_gemm_kq_fma.comp`): Q4_0/Q4_K/Q6_K weights dequantized
     /// in-shader, for parts without fast int8 dot (GCN) where the dp4a mmq emulation is slow. It
     /// carries the plan [`kq_fma_plan`] checked against the device: tile width and k slices.
+    /// Q8_0 reaches it only as BN=64 direct, behind `gemm.q8_fma` and the dense-f32-only
+    /// allowance (see `nc_gemm_choice`).
     KqFma {
         bn: usize,
         splits: usize,
@@ -7063,7 +7065,8 @@ impl<'a> NcTier<'a> {
 /// Whether the fp32 K-quant prefill tile can serve a `Linear` of `dt` at
 /// `[m, in_f] x [out_f, in_f]ᵀ` on `t`'s device: a dtype it dequantizes, whole 256-element k blocks
 /// from an aligned weight base, a weight the tiled kernels can address, and a plan whose tile and
-/// grid the device can build and dispatch.
+/// grid the device can build and dispatch. Q8_0 is admitted here only behind `gemm.q8_fma` and
+/// only at its BN=64 direct plan ([`kq_fma_q8_plan_for`]); the K-quants keep the generic plan.
 fn kq_fma_covers(
     t: NcTier<'_>,
     dt: infr_core::DType,
@@ -7072,11 +7075,78 @@ fn kq_fma_covers(
     out_f: usize,
     w_off: usize,
 ) -> bool {
-    crate::gemm::native_gemm_kq_fma_supported(dt)
+    let admitted = crate::gemm::native_gemm_kq_fma_supported(dt)
+        || (dt == infr_core::DType::Q8_0 && t.tuning.gemm_q8_fma);
+    let plan_ok = if dt == infr_core::DType::Q8_0 {
+        kq_fma_q8_plan_for(t, m, out_f).is_some()
+    } else {
+        kq_fma_plan_for(t, m, in_f, out_f).is_some()
+    };
+    admitted
         && in_f.is_multiple_of(256)
         && w_off.is_multiple_of(256)
         && !crate::recorder::bda_weight_breaches(dt, in_f, out_f, t.vk)
-        && kq_fma_plan_for(t, m, in_f, out_f).is_some()
+        && plan_ok
+}
+
+/// The Q8_0 fp32 tile's plan: always the BN=64 build, always direct (one k slice). BN=64
+/// measured fastest at every dense prefill shape this slice sized (the wide BN=128 fill plan
+/// would otherwise select t128 where its grid floor is met), and split-K measured slower than
+/// the direct tile at in=2048 (the direct grid already fills the card), so neither the wide
+/// fill nor `gemm.kq_fma_split_k` applies to Q8_0 here. `None` when the t64 build's shared
+/// memory or the direct grid does not fit the device, or `out_f` is not a whole number of
+/// BN=64 tiles.
+fn kq_fma_q8_plan_for(t: NcTier<'_>, m: usize, out_f: usize) -> Option<(usize, usize)> {
+    let bn = crate::gemm::KQ_FMA_BN[0];
+    if crate::gemm::native_gemm_kq_fma_shared_bytes(bn) > t.caps.max_shared_memory_bytes
+        || !out_f.is_multiple_of(bn)
+    {
+        return None;
+    }
+    crate::recorder::kq_fma_grid_x(m, out_f, bn, 1, t.max_x).ok()?;
+    Some((bn, 1))
+}
+
+/// Fewest rows that may take the Q8_0 fp32 tile: past every multi-row band's row count, built
+/// from the same tuning bands [`mrow_arm`] reads. Decode (m=1) and the small multi-row shapes
+/// (m <= 16 at shipped defaults) keep their GEMV routes even where every band is declined, so
+/// the tile is a prefill-range-only dispatch.
+fn q8_tile_min_m(t: NcTier<'_>) -> usize {
+    mrow_bands(
+        t.tuning.mmv_mrow_wide_out_f_max,
+        t.tuning.mmv_mrow_m16_wide_out_f_max,
+        t.tuning.mmv_mrow_narrow_max_m,
+        t.tuning.mmv_mrow_max_m,
+    )[MROW16_BAND]
+        .max_m
+}
+
+/// Whether the prefill scans may credit a `Linear` of `dt` at this shape with taking the
+/// fp32 K-quant tile (so the mmq leg does not count it as running int8): covered
+/// ([`kq_fma_covers`]) and its own parameter on (Q8_0's coverage already carries
+/// `gemm.q8_fma`), past the Q8_0 row floor. A covered weight whose tile parameter is off
+/// still runs the int8 mmq tile, so coverage alone would call that phase f32.
+///
+/// A K-quant additionally needs `strict_ok` — the strict scan's verdict on the whole
+/// graph — because its tile is only ever chosen behind that gate: in the dense scan
+/// (`moe_counts=false`), crediting a covered Q4_K while int8 experts refuse the strict
+/// gate would let a Q8_0 tile fire beside the Q4_K's int8 mmq fallback, a dense int8
+/// Linear in the phase. Q8_0 needs no such term: its allowance is the dense scan itself.
+fn kq_tile_credit(
+    t: NcTier<'_>,
+    dt: infr_core::DType,
+    m: usize,
+    in_f: usize,
+    out_f: usize,
+    w_off: usize,
+    strict_ok: bool,
+) -> bool {
+    kq_fma_covers(t, dt, m, in_f, out_f, w_off)
+        && (if dt == infr_core::DType::Q8_0 {
+            m > q8_tile_min_m(t)
+        } else {
+            t.tuning.gemm_kq_fma && strict_ok
+        })
 }
 
 /// [`kq_fma_plan`] against `t`'s device.
@@ -7224,8 +7294,9 @@ fn mrow_arm(
 
 /// Whether every prefill computation in `graph` runs on a float arm with the fp32 K-quant tile
 /// available: no `Linear` of more than one row takes an int8-activation kernel ([`MrowArm::Int8`],
-/// or the dp4a `mmq` tile for a weight [`kq_fma_covers`] cannot serve), and no routed-expert FFN of
-/// more than one row runs its batched int8 expert GEMMs ([`moe_prefill_runs_int8`]).
+/// or the dp4a `mmq` tile for a weight the tile will not take — [`kq_tile_credit`]), and no
+/// routed-expert FFN of more than one row runs its batched int8 expert GEMMs
+/// ([`moe_prefill_runs_int8`]).
 ///
 /// The fp32 K-quant tile is chosen only there. Mixing f32 prefill Linears with int8-activation ones
 /// in one phase measured further from the CPU reference than all-int8 (gemma-3-1b: prefill KL
@@ -7238,6 +7309,32 @@ fn mrow_arm(
 /// `MoeFfn`; it is judged by [`Graph::has_routed_experts`] and its own token rows, so the model's
 /// int8 experts still refuse the tile there.
 fn prefill_is_f32_only(t: NcTier<'_>, graph: &Graph) -> bool {
+    prefill_scan(t, graph, true, true)
+}
+
+/// Whether every DENSE prefill computation in `graph` runs on a float arm: no `Linear` of more
+/// than one row takes an int8-activation kernel (the q2-warp verify twin, [`MrowArm::Int8`], or
+/// the dp4a `mmq` tile for a weight the fp32 tile will not take — [`kq_tile_credit`]). Routed-
+/// expert FFNs never refuse here, int8 or not, and neither does a routed part judged by its own
+/// rows: this is the Q8_0 tile's allowance predicate ([`nc_gemm_choice`]), scoped to the one
+/// composition it was measured for — dense Linears already on float GEMVs beside int8 experts,
+/// where GEMV-to-tile changes no mix composition. One conservatism: a covered K-quant Linear
+/// is credited only when the strict scan also passes (see [`kq_tile_credit`]), so int8 experts
+/// beside a covered Q4_K still refuse the allowance — that Q4_K would run dense int8 mmq
+/// beside the tile. `gemm.q8_fma` defaults off, so without the opt-in nothing takes this path
+/// and behavior is unchanged.
+fn prefill_dense_f32_only(t: NcTier<'_>, graph: &Graph) -> bool {
+    let strict_ok = prefill_scan(t, graph, true, true);
+    prefill_scan(t, graph, false, strict_ok)
+}
+
+/// The shared scan behind [`prefill_is_f32_only`] (`moe_counts`, K-quant credit unconditional
+/// on the strict verdict) and [`prefill_dense_f32_only`]: the dense-Linear legs always count;
+/// the routed-expert legs (the `MoeFfn` arm and the routed-part suffix) count only when
+/// `moe_counts`. `strict_ok` is the strict verdict [`prefill_dense_f32_only`] computed for
+/// its K-quant credit (unused beyond that credit, and always true from
+/// [`prefill_is_f32_only`]).
+fn prefill_scan(t: NcTier<'_>, graph: &Graph, moe_counts: bool, strict_ok: bool) -> bool {
     let flat = graph.ops.iter().all(|op| match op {
         Op::Linear {
             weight,
@@ -7292,14 +7389,14 @@ fn prefill_is_f32_only(t: NcTier<'_>, graph: &Graph) -> bool {
                 && !t.caps.f16_coopmat()
                 && t.caps.i8_dot
                 && infr_core::tensor::moe_mmq_ok(dt)
-                && !kq_fma_covers(t, dt, m, in_f, out_f, w_off))
+                && !kq_tile_credit(t, dt, m, in_f, out_f, w_off, strict_ok))
         }
         // `x` is a flat `[batch * ne]` activation (the seam's `hn`), so the token rows are its
         // numel over `ne` — the same division the lowering makes below. `shape.first()` would read
         // `batch * ne` and call every real routed prefill an int8 one.
         Op::MoeFfn { x, ne, .. } => {
             let rows = graph.desc(*x).numel() / (*ne as usize).max(1);
-            !moe_prefill_runs_int8(t, rows)
+            !moe_counts || !moe_prefill_runs_int8(t, rows)
         }
         _ => true,
     });
@@ -7310,7 +7407,10 @@ fn prefill_is_f32_only(t: NcTier<'_>, graph: &Graph) -> bool {
     // layer span), yet the model's experts still run the batched int8 GEMM beside it. Such a graph
     // carries `part_of_routed`, so judge it by its own token rows — every op of a part shares the
     // batch — and refuse the tile there too.
-    if graph.has_routed_experts() && !graph.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. })) {
+    if moe_counts
+        && graph.has_routed_experts()
+        && !graph.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. }))
+    {
         let rows = graph.ops.iter().find_map(|op| match op {
             Op::Linear { m, .. } if *m > 1 => Some(*m as usize),
             _ => None,
@@ -7346,6 +7446,7 @@ fn nc_gemm_choice(
     // be f32 first: an int8-activation Linear beside an f32 one is a mixed phase, and the tile is
     // not chosen into one (see `prefill_is_f32_only`).
     let kq_fma = if t.tuning.gemm_kq_fma
+        && dt != infr_core::DType::Q8_0
         && kq_fma_covers(t, dt, m, in_f, out_f, w_off)
         && prefill_is_f32_only(t, graph)
     {
@@ -7353,7 +7454,22 @@ fn nc_gemm_choice(
     } else {
         None
     };
-    if let Some((bn, splits)) = kq_fma {
+    // The Q8_0 tile's one allowance beside the strict gate above, scoped to Q8_0 only: with
+    // `gemm.q8_fma` on, int8-running routed-expert arms no longer refuse it — only an
+    // int8-running DENSE Linear does ([`prefill_dense_f32_only`]). `gemm.q8_fma` defaults off,
+    // so with it off this block never fires and routing is unchanged. Past the multi-row bands
+    // only: decode and small rows keep their GEMV routes (see [`q8_tile_min_m`]).
+    let q8_fma = if dt == infr_core::DType::Q8_0
+        && t.tuning.gemm_q8_fma
+        && m > q8_tile_min_m(t)
+        && kq_fma_covers(t, dt, m, in_f, out_f, w_off)
+        && prefill_dense_f32_only(t, graph)
+    {
+        kq_fma_q8_plan_for(t, m, out_f)
+    } else {
+        None
+    };
+    if let Some((bn, splits)) = q8_fma.or(kq_fma) {
         // One slice always fits where the plan's did: the grid only narrows.
         let splits = if t.tuning.gemm_kq_fma_split_k {
             splits
@@ -7641,7 +7757,9 @@ fn quant_linear(
     //  • `NcGemm::KqFma`: the tuning parameter `gemm.kq_fma` (off unless set; see its rule)
     //    and a Q4_0/Q4_K/Q6_K weight whose plan fits the device (`kq_fma_plan`) → the fp32
     //    K-quant tile (`matmul_kq_fma_at`, native_gemm_kq_fma.comp — f32 activations, no int8
-    //    prepass).
+    //    prepass). A Q8_0 weight takes the same tile (BN=64 direct only) under the separate
+    //    `gemm.q8_fma` parameter and its dense-f32-only allowance (see `nc_gemm_choice`);
+    //    off, Q8_0 keeps the arms below exactly as before.
     //    A shape it declines takes the arms below.
     //  • `NcGemm::Mmq` (`nc_mmq`): weight dtype in `infr_core::tensor::MOE_MMQ_DTYPES` +
     //    `caps.i8_dot` → the DENSE dp4a mmq GEMM family (`matmul_mmq_at` — the same shader
@@ -11342,25 +11460,28 @@ mod tests {
         ));
     }
 
-    /// Slice A1 adds Q8_0 builds to the fp32 K-quant tile for direct-dispatch probing only:
-    /// `kq_fma_covers` stays false for Q8_0 (so `nc_gemm_choice` never returns the tile for
-    /// it, with `gemm.kq_fma` on and the prefill f32-only or not), while a Q4_K Linear at the
-    /// same shape is covered. The tile's other refusals are unchanged: an `in_f` that is not
-    /// a whole 256-element block and a weight base that is not 256-aligned stay refused.
+    /// Q8_0 admission to the fp32 K-quant tile is conditional on `gemm.q8_fma`: off (the
+    /// shipped default) `kq_fma_covers` stays false for Q8_0 and `nc_gemm_choice` never
+    /// returns the tile for it, while a Q4_K Linear at the same shape is covered; on, Q8_0
+    /// is covered at the BN=64 direct plan. The tile's other refusals are unchanged: an
+    /// `in_f` that is not a whole 256-element block, a weight base that is not 256-aligned,
+    /// and an `out_f` that is not a whole BN=64 tile stay refused.
     #[test]
-    fn a_q8_0_linear_never_takes_the_kq_tile_while_its_build_is_probe_only() {
+    fn a_q8_0_linear_takes_the_kq_tile_only_with_gemm_q8_fma_on() {
         let vk = infr_core::config::VulkanCfg::default();
         let tuning = kq_tuning();
         let no_dot = nc_caps(false);
         let t = nc_tier(&no_dot, &vk, &tuning);
         assert!(kq_fma_covers(t, DType::Q4K, 512, 2048, 512, 0));
+        // `gemm.q8_fma` off (the shipped default): Q8_0 is not covered, exactly the probe-only
+        // refusal slice A1 pinned, and the choice below the tier is unchanged.
         assert!(!kq_fma_covers(t, DType::Q8_0, 512, 2048, 512, 0));
         assert!(!kq_fma_covers(t, DType::Q4K, 512, 1152, 512, 0));
         assert!(!kq_fma_covers(t, DType::Q4K, 512, 2048, 512, 32));
         let f32_only = prefill_graph(&[(DType::Q8_0, 512, 2048, 512)]);
         assert!(prefill_is_f32_only(t, &f32_only));
         // No int8 arm on this tier and no fma build for Q8_0: the choice stays `None` (the
-        // per-row GEMV below the tier), never the probe-only tile.
+        // per-row GEMV below the tier), never the tile.
         assert_eq!(
             nc_gemm_choice(t, &f32_only, DType::Q8_0, true, 512, 2048, 512, 0),
             None
@@ -11370,6 +11491,253 @@ mod tests {
         assert_eq!(
             nc_gemm_choice(t, &f32_only, DType::Q8_0, true, 512, 2048, 512, 0),
             Some(NcGemm::Mmq)
+        );
+        // `gemm.q8_fma` on: covered at the same shape, refused on the same shape terms plus
+        // `out_f % 64`, and the choice is the BN=64 direct tile (never the wide/split plan).
+        let q8_on = crate::tuning::Tuning {
+            gemm_q8_fma: true,
+            ..kq_tuning()
+        };
+        let t = nc_tier(&no_dot, &vk, &q8_on);
+        assert!(kq_fma_covers(t, DType::Q8_0, 512, 2048, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Q8_0, 512, 1152, 512, 0));
+        assert!(!kq_fma_covers(t, DType::Q8_0, 512, 2048, 512, 32));
+        assert!(!kq_fma_covers(t, DType::Q8_0, 512, 2048, 1000, 0));
+        assert_eq!(
+            nc_gemm_choice(t, &f32_only, DType::Q8_0, true, 512, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
+        );
+    }
+
+    /// The Q8_0 tile's narrow allowance: int8-running routed experts beside float dense
+    /// Linears no longer refuse it (the strict `gemm.kq_fma` gate is unchanged), an
+    /// int8-running dense Linear still refuses both tiles, and with `gemm.q8_fma` off the
+    /// allowance does not exist. Decode and small rows never take the Q8_0 tile: production
+    /// reaches `nc_gemm_choice` only past the multi-row bands (`quant_linear` returns on
+    /// `mrow_arm` first, and `gemm_ok` needs `m > 1`), and the choice itself refuses
+    /// `m <= q8_tile_min_m`.
+    #[test]
+    fn the_q8_0_tile_takes_only_the_narrow_expert_int8_allowance() {
+        let vk = infr_core::config::VulkanCfg::default();
+        let q8_on = crate::tuning::Tuning {
+            gemm_q8_fma: true,
+            ..kq_tuning()
+        };
+        // A dense Q8_0 Linear plus a routed-expert FFN over the same 512 tokens, the Qwen4
+        // prefill composition: dense float GEMV today, experts on the batched int8 arm.
+        let mut with_experts = prefill_graph(&[(DType::Q8_0, 512, 2048, 512)]);
+        {
+            let x = with_experts.input(TensorDesc::new(vec![512 * 128], DType::F32));
+            let y = with_experts.output(TensorDesc::new(vec![512 * 128], DType::F32));
+            with_experts.push(Op::MoeFfn {
+                x,
+                router_x: x,
+                router: x,
+                gate_exps: x,
+                up_exps: x,
+                down_exps: x,
+                down_scale: None,
+                fused_gate_up: false,
+                dst: y,
+                ne: 128,
+                n_expert: 128,
+                n_used: 8,
+                n_ff_exp: 256,
+                scale: 1.0,
+                act: Activation::Silu,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                swiglu_clamp: None,
+                expert_ids: None,
+            });
+        }
+        // (b) Experts-int8 only: allowed for Q8_0, still refused for Q4_K under `gemm.kq_fma`.
+        // On a hardware-dot device, and on the production no-dot device with
+        // `moe_mmq.emulated_prefill` on — the same `moe_prefill_runs_int8` predicate.
+        let emulated = crate::tuning::Tuning {
+            moe_mmq_emulated_prefill: true,
+            ..q8_on.clone()
+        };
+        for (caps, tuning) in [(nc_caps(true), &q8_on), (nc_caps(false), &emulated)] {
+            let t = nc_tier(&caps, &vk, tuning);
+            assert!(moe_prefill_runs_int8(t, 512));
+            assert!(!prefill_is_f32_only(t, &with_experts));
+            assert!(prefill_dense_f32_only(t, &with_experts));
+            assert_eq!(
+                nc_gemm_choice(t, &with_experts, DType::Q8_0, true, 512, 2048, 512, 0),
+                Some(NcGemm::KqFma { bn: 64, splits: 1 })
+            );
+            // The strict `gemm.kq_fma` path refuses Q4_K on the same graph: int8 mmq where
+            // the device has the dot, no tile (and no fma build) where it has not.
+            let q4k_want = if caps.i8_dot { Some(NcGemm::Mmq) } else { None };
+            assert_eq!(
+                nc_gemm_choice(t, &with_experts, DType::Q4K, true, 512, 2048, 512, 0),
+                q4k_want
+            );
+        }
+        // (a) F32-only graph: allowed (the Q8_0 Linear above without experts).
+        let f32_only = prefill_graph(&[(DType::Q8_0, 512, 2048, 512)]);
+        let dot = nc_caps(true);
+        let t = nc_tier(&dot, &vk, &q8_on);
+        assert!(prefill_is_f32_only(t, &f32_only));
+        assert!(prefill_dense_f32_only(t, &f32_only));
+        assert_eq!(
+            nc_gemm_choice(t, &f32_only, DType::Q8_0, true, 512, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
+        );
+        // (c) A dense int8 Linear beside it (Q5_0 at in_f=1152 takes the mmq tile): refused
+        // for both tiles, experts present or not.
+        let mut mixed =
+            prefill_graph(&[(DType::Q8_0, 512, 2048, 512), (DType::Q5_0, 32, 1152, 1152)]);
+        {
+            let x = mixed.input(TensorDesc::new(vec![512 * 128], DType::F32));
+            let y = mixed.output(TensorDesc::new(vec![512 * 128], DType::F32));
+            mixed.push(Op::MoeFfn {
+                x,
+                router_x: x,
+                router: x,
+                gate_exps: x,
+                up_exps: x,
+                down_exps: x,
+                down_scale: None,
+                fused_gate_up: false,
+                dst: y,
+                ne: 128,
+                n_expert: 128,
+                n_used: 8,
+                n_ff_exp: 256,
+                scale: 1.0,
+                act: Activation::Silu,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                swiglu_clamp: None,
+                expert_ids: None,
+            });
+        }
+        assert!(!prefill_dense_f32_only(t, &mixed));
+        assert!(!prefill_is_f32_only(t, &mixed));
+        assert_eq!(
+            nc_gemm_choice(t, &mixed, DType::Q8_0, true, 512, 2048, 512, 0),
+            Some(NcGemm::Mmq)
+        );
+        assert_eq!(
+            nc_gemm_choice(t, &mixed, DType::Q4K, true, 512, 4096, 4096, 0),
+            Some(NcGemm::Mmq)
+        );
+        // Regression: a covered dense Q4_K beside the Q8_0 Linear must not be credited in
+        // the dense scan while int8 experts refuse the strict gate — the Q4_K would run
+        // dense int8 mmq beside the tile. Credit requires the strict scan to pass.
+        fn push_moe(g: &mut Graph, rows: usize) {
+            let x = g.input(TensorDesc::new(vec![rows * 128], DType::F32));
+            let y = g.output(TensorDesc::new(vec![rows * 128], DType::F32));
+            g.push(Op::MoeFfn {
+                x,
+                router_x: x,
+                router: x,
+                gate_exps: x,
+                up_exps: x,
+                down_exps: x,
+                down_scale: None,
+                fused_gate_up: false,
+                dst: y,
+                ne: 128,
+                n_expert: 128,
+                n_used: 8,
+                n_ff_exp: 256,
+                scale: 1.0,
+                act: Activation::Silu,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                swiglu_clamp: None,
+                expert_ids: None,
+            });
+        }
+        let mut leak =
+            prefill_graph(&[(DType::Q4K, 512, 4096, 4096), (DType::Q8_0, 512, 2048, 512)]);
+        push_moe(&mut leak, 512);
+        assert!(!prefill_is_f32_only(t, &leak));
+        assert!(!prefill_dense_f32_only(t, &leak));
+        assert_eq!(
+            nc_gemm_choice(t, &leak, DType::Q8_0, true, 512, 2048, 512, 0),
+            Some(NcGemm::Mmq)
+        );
+        assert_eq!(
+            nc_gemm_choice(t, &leak, DType::Q4K, true, 512, 4096, 4096, 0),
+            Some(NcGemm::Mmq)
+        );
+        // Positive control: experts on the small-m float path, strict gate passes, both
+        // tiles fire and the Q8_0 allowance is not needed to credit the Q4_K.
+        let mut ctrl =
+            prefill_graph(&[(DType::Q4K, 512, 4096, 4096), (DType::Q8_0, 512, 2048, 512)]);
+        push_moe(&mut ctrl, 4);
+        assert!(prefill_is_f32_only(t, &ctrl));
+        assert!(prefill_dense_f32_only(t, &ctrl));
+        assert_eq!(
+            nc_gemm_choice(t, &ctrl, DType::Q8_0, true, 512, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
+        );
+        assert!(matches!(
+            nc_gemm_choice(t, &ctrl, DType::Q4K, true, 512, 4096, 4096, 0),
+            Some(NcGemm::KqFma { .. })
+        ));
+        // Routed-part suffix variant: a part holding the Linears and not the `MoeFfn`,
+        // judged by its own rows — the same credit rule applies there.
+        let mut part =
+            prefill_graph(&[(DType::Q4K, 512, 4096, 4096), (DType::Q8_0, 512, 2048, 512)]);
+        part.part_of_routed = true;
+        assert!(!prefill_is_f32_only(t, &part));
+        assert!(!prefill_dense_f32_only(t, &part));
+        assert_eq!(
+            nc_gemm_choice(t, &part, DType::Q8_0, true, 512, 2048, 512, 0),
+            Some(NcGemm::Mmq)
+        );
+        let no_dot = nc_caps(false);
+        let t = nc_tier(&no_dot, &vk, &q8_on);
+        assert!(prefill_is_f32_only(t, &part));
+        assert_eq!(
+            nc_gemm_choice(t, &part, DType::Q8_0, true, 512, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
+        );
+        // (d) `gemm.q8_fma` off: refused on every graph above.
+        let off = kq_tuning();
+        let t = nc_tier(&dot, &vk, &off);
+        for g in [&f32_only, &with_experts, &mixed] {
+            assert_eq!(
+                nc_gemm_choice(t, g, DType::Q8_0, true, 512, 2048, 512, 0),
+                Some(NcGemm::Mmq)
+            );
+        }
+        // Row pins: decode (1) and small rows (8, and the band edge 16) never take the tile
+        // even with `gemm_ok` forced true; the first prefill row past the bands (17) may.
+        let no_dot = nc_caps(false);
+        let t = nc_tier(&no_dot, &vk, &q8_on);
+        for rows in [1usize, 8, 16] {
+            let g = prefill_graph(&[(DType::Q8_0, rows, 2048, 512)]);
+            assert_eq!(
+                nc_gemm_choice(t, &g, DType::Q8_0, true, rows, 2048, 512, 0),
+                None,
+                "rows={rows} took the Q8_0 tile"
+            );
+        }
+        let g17 = prefill_graph(&[(DType::Q8_0, 17, 2048, 512)]);
+        assert_eq!(
+            nc_gemm_choice(t, &g17, DType::Q8_0, true, 17, 2048, 512, 0),
+            Some(NcGemm::KqFma { bn: 64, splits: 1 })
         );
     }
 

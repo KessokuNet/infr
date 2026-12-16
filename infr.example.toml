@@ -426,6 +426,10 @@ act_recycle_mb = 64
 # unit: the wide BN=128 tile's floor and the split-K aim. Defaults: 1, 8.
 # "gemm_kq_fma.wide_fill_per_cu" = 1
 # "gemm_kq_fma.split_k_per_cu" = 8
+# fp32 K-quant prefill tile (BN=64 direct) for Q8_0 dense weights
+# (native_gemm_kq_fma), admitted only into a prefill whose dense Linears all run
+# float arms. Default: false.
+# "gemm.q8_fma" = false
 # Fewest rows that take the 8-warp f16 projection GEMM (gemm_proj_warp).
 # Default: 768.
 # "gemm_proj.warp_min_m" = 768

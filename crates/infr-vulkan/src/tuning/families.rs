@@ -1987,6 +1987,22 @@ pub(crate) static PARAMS: &[Param] = &[
     },
     Param {
         family: "gemm",
+        name: "q8_fma",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the fp32 K-quant prefill tile (native_gemm_kq_fma, BN=64 direct build) for Q8_0 \
+              dense weights, admitted only into a prefill whose dense Linears all run float \
+              arms (routed-expert int8 arms may run beside it; see adapter.rs)",
+        rule: "false: admitting Q8_0 changes a dense prefill that already runs beside int8 \
+               experts, so the opt-in waits on end-to-end tolerance evidence on the model \
+               and device it is enabled for (no device row sets it)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.gemm_q8_fma),
+        set: |t, _, v| t.gemm_q8_fma = v.flag(),
+    },
+    Param {
+        family: "gemm",
         name: "dp4a_kq",
         kind: Kind::Variant,
         ty: Ty::Bool,

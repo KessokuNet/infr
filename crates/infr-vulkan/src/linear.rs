@@ -517,13 +517,14 @@ mod tests {
             );
             // The non-coopmat tier gates the fp32 K-quant GEMM on the dtype alone, then loads a
             // build at whichever tile width it planned. Q8_0 is the one deliberate exception:
-            // its builds exist for the direct-dispatch probe (slice A1) while the routing gate
-            // stays false, so gate and spv availability disagree there by design.
+            // `native_gemm_kq_fma_supported` stays false for it (the unconditional set), while
+            // the adapter admits it conditionally behind `gemm.q8_fma`, so gate and spv
+            // availability disagree there by design.
             for bn in gemm::KQ_FMA_BN {
                 if d == infr_core::DType::Q8_0 {
                     assert!(
                         !gemm::native_gemm_kq_fma_supported(d),
-                        "Q8_0 kq_fma build must stay out of routing until the mixed-phase gate is re-measured"
+                        "Q8_0 must stay out of the unconditional kq_fma set; admission is behind gemm.q8_fma in the adapter"
                     );
                     assert!(
                         gemm::native_gemm_kq_fma_spv(d, bn).is_some(),

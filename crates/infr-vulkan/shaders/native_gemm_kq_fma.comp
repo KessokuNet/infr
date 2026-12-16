@@ -31,6 +31,38 @@ layout(binding = 2) writeonly buffer CB { vec4 c4[]; };
 #define NW(i) arena_word(i)
 #include "native_decode.glsl"
 
+#if defined(FMT_Q4_0) || defined(FMT_Q8_0)
+#extension GL_EXT_shader_8bit_storage : require
+// Byte read off the same arena base, for the funnel tail below: only a straddling final word
+// is ever read this way (a handful of byte loads in the weight's last block).
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ArenaBytes { uint8_t v[]; };
+uint arena_byte(uint b) { return uint(ArenaBytes(w_addr + uint64_t(b)).v[0]); }
+
+// The funnel's hi word (`fun(lo, hi, sh)` in storeTile): the word past a thread's staged run.
+// A shift of 0 contributes nothing from it, so it is not loaded at all. Otherwise only the low
+// `sh / 8` bytes survive the funnel shift, and those are run bytes inside the weight — but the
+// word holding them can straddle the weight's end in its last block (the Q4_0/Q8_0 qs runs
+// reach the block end), reading up to 3 bytes past the tensor, into whatever follows it in the
+// arena or past the allocation. `tend` is the weight's end as a byte offset from the arena
+// base (`w_addr`), in the same frame as `NW(word)`'s `word << 2` and `arena_byte(b)`:
+// callers convert `pc.w_base`, an ELEMENT offset, by whole 32-element blocks
+// (`((pc.w_base >> 5) + pc.n * (pc.k >> 5)) * bytes-per-block`; the %256 gates make the
+// shifts exact, and routing keeps every weight inside one < 4 GiB addressing unit, so the
+// product fits u32). When the word lies wholly inside, load it whole; at the tail, assemble
+// only the surviving bytes and zero the rest, which the funnel discards — same values, no
+// out-of-bounds read.
+uint funnel_hi(uint wbase, uint sh, uint tend) {
+    if (sh == 0u) return 0u;
+    uint b0 = wbase << 2u;
+    if (b0 >= tend) return 0u;
+    if (b0 + 4u <= tend) return NW(wbase);
+    uint v = 0u;
+    uint n = min(sh >> 3u, tend - b0);
+    for (uint b = 0u; b < n; b++) v |= arena_byte(b0 + b) << (8u * b);
+    return v;
+}
+#endif
+
 shared vec4 As[BK][BM / 4u];
 shared vec4 Ws[BK][uint(BN) / 4u];
 
@@ -117,10 +149,12 @@ void loadRaw(uint k0) {
     uint eblk = part * EPT;
     uint qoff = bd + 2u + (eblk & 15u);
     uint qw = qoff >> 2u;
+    uint fsh = (qoff & 3u) << 3u;
+    uint tend = ((pc.w_base >> 5u) + pc.n * (pc.k >> 5u)) * 18u;
 #if BN == 128
-    uvec4 x = NW4(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = x.z; wq[3] = x.w; wq[4] = NW(qw + 4u);
+    uvec4 x = NW4(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = x.z; wq[3] = x.w; wq[4] = funnel_hi(qw + 4u, fsh, tend);
 #else
-    uvec2 x = NW2(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = NW(qw + 2u);
+    uvec2 x = NW2(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = funnel_hi(qw + 2u, fsh, tend);
 #endif
     wd = NW(bd >> 2u);
 #elif defined(FMT_Q8_0)
@@ -128,10 +162,12 @@ void loadRaw(uint k0) {
     uint bd = (elem >> 5u) * 34u;
     uint eblk = part * EPT;
     uint qw = (bd + 2u + eblk) >> 2u;
+    uint fsh = ((bd + 2u + eblk) & 3u) << 3u;
+    uint tend = ((pc.w_base >> 5u) + pc.n * (pc.k >> 5u)) * 34u;
 #if BN == 128
-    uvec4 x = NW4(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = x.z; wq[3] = x.w; wq[4] = NW(qw + 4u);
+    uvec4 x = NW4(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = x.z; wq[3] = x.w; wq[4] = funnel_hi(qw + 4u, fsh, tend);
 #else
-    uvec2 x = NW2(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = NW(qw + 2u);
+    uvec2 x = NW2(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = funnel_hi(qw + 2u, fsh, tend);
 #endif
     wd = NW(bd >> 2u);
 #endif

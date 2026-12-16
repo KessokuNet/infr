@@ -176,6 +176,20 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
     checks both ways, the largest moves away being decode `kl_max` 8.3e-6 to
     1.4e-5 on `gpu-float` (bound 8.5e-5) and 5.3e-3 to 6.1e-3 on
     `gpu-kv-q8-float` (bound 0.039).
+- `gemm.q8_fma` turns on the fp32 K-quant prefill tile for Q8_0 dense weights
+  (`native_gemm_kq_fma`, BN=64 direct build only: no wide t128, no split-K), on a
+  device without cooperative matrices. Default: off on every device, and no
+  device row sets it. Its gate is narrower than `gemm.kq_fma`'s in one place only:
+  routed-expert FFNs running their batched int8 GEMMs beside it do not refuse it
+  (the Qwen4 composition, whose dense Linears already run float GEMVs beside
+  those experts today, so GEMV-to-tile changes no mix composition), but any dense
+  Linear running an int8 arm still refuses it, and the strict all-float gate
+  above still governs `gemm.kq_fma` itself. Shape terms: `in_f` and the weight
+  base 256-aligned, `out_f` a multiple of 64, rows past every multi-row band
+  (decode and small rows never take it); anything else keeps its existing route.
+  Measured evidence and the RX 580 A/B are in
+  [`perf/devices/rx580-radv.md`](perf/devices/rx580-radv.md) and the Q8_0 entry
+  in [`backlog.md`](backlog.md).
 - `gemm_kq_fma.wide_fill_per_cu` (`0..=64`, default `1`) is the workgroups per
   compute unit the wide (`BN=128`) tile's grid must reach before that GEMM takes
   it over the narrow one; it is taken only where its shared memory fits and

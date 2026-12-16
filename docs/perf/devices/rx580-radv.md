@@ -85,6 +85,29 @@ in=512 out=2048 baseline mrow8 6.862 ms vs t64 0.526 ms (13.04x), t128
 `docs/backlog.md`, "Q8_0 build for the fp32 K-quant tile" under the
 emulated-MMQ prefill notes.
 
+### 2026-12-16: slice-A2 Q8_0 fp32 tile behind `gemm.q8_fma` (default off, no row)
+
+Slice A2 wires the A1 Q8_0 builds into routing behind the new tuning
+parameter `gemm.q8_fma` (BN=64 direct only, rows past the multi-row
+bands only), with one narrow allowance: int8-running routed-expert arms
+no longer refuse the tile — only an int8-running dense Linear does —
+because this model's production prefill already mixes dense f32 GEMVs
+with emulated-int8 experts. `gemm.kq_fma`'s strict gate is unchanged.
+Alternating arms (`INFR_DEV=Vulkan0 infr bench <Qwen4-35B-A3B IQ2_S
+shard 1> --ctx 8192 -r 1 --set kernels.vulkan.tune.gemm.q8_fma=false|true`,
+load <1 at run starts, 0 VM faults): pp512 off 52.30/52.37 t/s, on
+66.87/67.06 (+28%); pp2048 off 52.34/52.37, on 66.92/66.94 (+28%);
+tg128@d2048 off 14.82/14.78, on 14.79/14.77 (decode untouched). Shaped
+profile (pp512, on): `native_gemm_kq_fma_q8_0_t64` takes every Q8_0
+shape (256x8192 ~0.88 ms against ~18.5 ms of mrow8 groups, 512x2048
+~0.41–0.84 ms); the `gemv_streamed:m512:2048x8192` lines that remain are
+Iq4Xs/Q4_K/Q5_K tensors, not Q8_0 (dispatch census). Tolerance rows that
+run on this card pass with the parameter forced on; the ≥512-token
+end-to-end row on the real file is blocked (no harness row for the 35B;
+the forced bind uploads resident and trips the 8 GiB guard) — full
+record in `docs/backlog.md`, "slice A2". Default stays off, no device
+row in this slice.
+
 ### 2026-12-16: chunk-cap lift under `moe_mmq.emulated_prefill` (64 → 512 rows)
 
 With the emulated-dp4a batched experts settled on, the seam's 64-row prefill

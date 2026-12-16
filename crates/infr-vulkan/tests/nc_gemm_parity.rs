@@ -810,6 +810,11 @@ fn nc_kq_fma_gemm_parity_and_determinism() {
                 run_kq_fma(&be, dt, bn, m, k, n, 0, None);
             }
             run_kq_fma(&be, dt, bn, 70, 768, 128, 256, None);
+            // Sliced weight (w_base = 2048 elements, k = 2048): the funnel-hi tail word
+            // near the weight's end is guarded by a byte end derived from the element
+            // offset, so a units slip there zeroes real qs bytes in the last blocks
+            // (Q8_0) — see `funnel_hi` in native_gemm_kq_fma.comp.
+            run_kq_fma(&be, dt, bn, 70, 2048, 512, 2048, None);
             // gemma-3-1b's ffn_down: an odd count of superblocks per row, too few to split.
             run_kq_fma(&be, dt, bn, 20, 6912, 1152, 0, None);
         }
@@ -919,24 +924,27 @@ impl Q8TimingLeg {
 #[ignore = "requires a Vulkan GPU (perf micro-bench)"]
 fn nc_kq_fma_q8_0_direct_dispatch_timing_at_prefill_shapes() {
     use std::time::Instant;
-    let cfg = infr_testkit::gpu_env::env_config_with_tune(&[
-        ("mmv_mrow.chunked_prefill", "true"),
-        ("mmv_mrow.chunked_prefill_max_in", "512"),
-    ]);
-    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
-    else {
-        eprintln!("skip: no Vulkan device");
-        return;
-    };
-    println!("device: {}", be.capabilities().name);
     const M: usize = 512;
     const REPS: usize = 5;
+    // One fresh backend per shape, so each leg's warm-up just-built set is exact: a
+    // shared backend's cumulative built list would let a stem built by an earlier
+    // shape's leg satisfy a later shape's pin without that leg dispatching it.
     for (k, n) in [
         (2048usize, 8192usize),
         (2048, 4096),
         (256, 8192),
         (512, 2048),
     ] {
+        let cfg = infr_testkit::gpu_env::env_config_with_tune(&[
+            ("mmv_mrow.chunked_prefill", "true"),
+            ("mmv_mrow.chunked_prefill_max_in", "512"),
+        ]);
+        let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+        else {
+            eprintln!("skip: no Vulkan device");
+            return;
+        };
+        println!("device: {}", be.capabilities().name);
         let bank = synth_bank(DType::Q8_0, n * k, 0x71a + (k * n) as u64);
         let padded = pad_to_u32_align(&bank);
         let w = be.alloc(padded.len(), BufferUsage::Weights).unwrap();
@@ -989,7 +997,14 @@ fn nc_kq_fma_q8_0_direct_dispatch_timing_at_prefill_shapes() {
                 splits,
             ),
         };
-        // Warm-up per leg (untimed), naming the kernels each leg actually built.
+        // Warm-up per leg (untimed), naming the kernels each leg actually built and pinning
+        // the route each leg is timed against: the baseline is the plain streamed GEMV
+        // (`native_q8_0`) at in=2048 and the at-most-8-row mrow groups (`native_mrow_q8_0`)
+        // at the small inputs, per its pinned chunked-prefill config; each kq leg must have
+        // built its own tile (and the split-K sum pass). The pin is on the just-built set
+        // of this leg's warm-up (fresh backend per shape, above), so a leg dispatching the
+        // wrong kernel cannot hide behind a stem an earlier leg built.
+        let mut built_shape: Vec<&str> = Vec::new();
         for leg in &legs {
             let before = be.built_kernel_names();
             let rec = be.recorder().unwrap();
@@ -1001,6 +1016,30 @@ fn nc_kq_fma_q8_0_direct_dispatch_timing_at_prefill_shapes() {
                 .filter(|name| !before.contains(name))
                 .collect();
             println!("m{M} in{k} out{n} {}: built {built:?}", leg.label());
+            let want_stems: &[&str] = match leg {
+                Q8TimingLeg::Baseline if k == 2048 => &["native_q8_0"],
+                Q8TimingLeg::Baseline => &["native_mrow_q8_0"],
+                Q8TimingLeg::Kq64 => &["native_gemm_kq_fma_q8_0_t64"],
+                Q8TimingLeg::Kq128 => &["native_gemm_kq_fma_q8_0_t128"],
+                Q8TimingLeg::Kq128SplitK4 => {
+                    &["native_gemm_kq_fma_q8_0_t128", "splitk_reduce_kahan"]
+                }
+            };
+            for stem in want_stems {
+                // Just-built this leg, except split-K4's t128 stem, which the Kq128 leg
+                // earlier in this shape already built (same shape, same backend): that
+                // one pins against this shape's built set.
+                let ok = built.contains(stem)
+                    || (*leg == Q8TimingLeg::Kq128SplitK4
+                        && *stem == "native_gemm_kq_fma_q8_0_t128"
+                        && built_shape.contains(stem));
+                assert!(
+                    ok,
+                    "m{M} in{k} out{n} {}: expected kernel {stem} built, built {built:?} (shape {built_shape:?})",
+                    leg.label()
+                );
+            }
+            built_shape.extend(built.iter().copied());
         }
         let mut times: Vec<(Q8TimingLeg, Vec<std::time::Duration>)> =
             legs.iter().map(|&leg| (leg, Vec::new())).collect();

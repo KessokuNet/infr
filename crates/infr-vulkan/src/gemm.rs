@@ -1594,9 +1594,10 @@ pub(crate) const fn native_gemm_kq_fma_shared_bytes(bn: usize) -> u32 {
 
 /// SPIR-V (kernel-cache name + words) for the fp32 K-quant prefill GEMM
 /// (`native_gemm_kq_fma.comp`), tiled [`KQ_FMA_BM`]` x bn`, weights dequantized in-shader; `None`
-/// for dtypes or tile widths without a build. The Q8_0 builds are probe-only in slice A1:
-/// [`native_gemm_kq_fma_supported`] does not admit Q8_0, so production routing never selects
-/// them; the parity/timing tests dispatch them through the recorder directly.
+/// for dtypes or tile widths without a build. The Q8_0 builds are admitted to routing only
+/// conditionally: [`native_gemm_kq_fma_supported`] does not list Q8_0, so the adapter's
+/// `kq_fma_covers` admits it solely behind the `gemm.q8_fma` tuning parameter (BN=64 direct
+/// only); the parity/timing tests also dispatch them through the recorder directly.
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub(crate) fn native_gemm_kq_fma_spv(
     dtype: infr_core::DType,
@@ -1622,10 +1623,11 @@ pub(crate) fn native_gemm_kq_fma_spv(
         _ => return None,
     })
 }
-/// The dtypes production routing admits to `native_gemm_kq_fma` (through `kq_fma_covers` in
-/// adapter.rs, behind `gemm.kq_fma` and the f32-only prefill gate). Q8_0 has probe builds in
-/// [`native_gemm_kq_fma_spv`] but is deliberately absent here in slice A1, so the new builds
-/// are unreachable from routing and every existing path is bit-identical; linear.rs's
+/// The dtypes production routing admits to `native_gemm_kq_fma` unconditionally (through
+/// `kq_fma_covers` in adapter.rs, behind `gemm.kq_fma` and the strict f32-only prefill gate).
+/// Q8_0 has builds in [`native_gemm_kq_fma_spv`] but is deliberately absent here: the adapter
+/// admits it only behind the separate `gemm.q8_fma` parameter and its narrower dense-f32-only
+/// gate, so with that parameter off every existing path is bit-identical; linear.rs's
 /// `kernel_name_gate_matches_spv_source` holds that one exception apart from the rest.
 pub(crate) fn native_gemm_kq_fma_supported(dtype: infr_core::DType) -> bool {
     matches!(
@@ -5758,11 +5760,11 @@ mod tests {
             "native_gemm_kq_fma.comp declares other shared memory"
         );
         let build = include_str!("../build.rs");
-        for dtype in [
-            infr_core::DType::Q4_0,
-            infr_core::DType::Q4K,
-            infr_core::DType::Q6K,
-            infr_core::DType::Q8_0,
+        for (dtype, fmt) in [
+            (infr_core::DType::Q4_0, "Q4_0"),
+            (infr_core::DType::Q4K, "Q4K"),
+            (infr_core::DType::Q6K, "Q6K"),
+            (infr_core::DType::Q8_0, "Q8_0"),
         ] {
             for bn in KQ_FMA_BN {
                 let (name, _) = native_gemm_kq_fma_spv(dtype, bn).expect("kq_fma build");
@@ -5772,6 +5774,21 @@ mod tests {
                 let entry = &build[at..at + build[at..].find(')').expect("entry end")];
                 let want = format!("\"-DBN={bn}\"");
                 assert!(entry.contains(&want), "{name}: {entry} lacks {want}");
+                // The entry's FMT define must be this dtype's and no other build's: a swapped
+                // define would compile a kernel that dequantizes the wrong block layout.
+                for other in ["Q4_0", "Q4K", "Q6K", "Q8_0"] {
+                    let def = format!("\"-DFMT_{other}\"");
+                    assert_eq!(
+                        entry.contains(&def),
+                        other == fmt,
+                        "{name}: entry {entry} {} for {def}",
+                        if other == fmt {
+                            "lacks"
+                        } else {
+                            "wrongly carries"
+                        }
+                    );
+                }
             }
         }
     }

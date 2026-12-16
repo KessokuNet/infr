@@ -913,9 +913,9 @@ fn main() {
             "native_gemm_kq_fma_q6k_t128",
             &["-DFMT_Q6K", "-DBN=128"],
         ),
-        // Q8_0 builds for the direct-dispatch parity/timing probe (slice A1): compiled and
-        // reachable through the recorder entries the parity test calls, but not admitted by
-        // `native_gemm_kq_fma_supported`, so no routing path selects them yet.
+        // Q8_0 builds: reachable through the recorder entries the parity/timing tests call,
+        // and through routing only behind `gemm.q8_fma` (the adapter admits Q8_0 there,
+        // BN=64 direct; `native_gemm_kq_fma_supported` does not list it).
         (
             "native_gemm_kq_fma",
             "native_gemm_kq_fma_q8_0_t64",

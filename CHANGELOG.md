@@ -139,6 +139,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `docs/backlog.md` ("Q8_0 build for the fp32 K-quant tile"), which relaxes
   nothing.
 
+- **Q8_0 dense weights take the fp32 K-quant tile behind `gemm.q8_fma`
+  (default off; enabled on discrete GCN under RADV by tuning row
+  `radv-gcn-q8-fma`).** Slice A2 wires the A1 Q8_0 builds into
+  prefill routing: BN=64 direct only (BN=64 measured fastest at every dense
+  prefill shape; split-K measured slower at in=2048), rows past every
+  multi-row band only (decode and small rows keep their GEMV routes), and one
+  narrow gate allowance scoped to Q8_0: int8-running routed-expert arms no
+  longer refuse the tile — only an int8-running dense Linear does — because
+  the Qwen4 production prefill already mixes dense f32 GEMVs with
+  emulated-int8 experts today, so GEMV-to-tile changes no mix composition.
+  `gemm.kq_fma`'s strict all-float gate is unchanged. With the parameter
+  off (the default everywhere) routing is bit-identical to before. The
+  tile's Q4_0/Q8_0 funnel tail word no longer reads past the weight's end
+  in the last block (byte-assembled tail load; outputs bit-identical, the
+  parity suite passes unchanged), and the direct-dispatch timing probe now
+  asserts the expected built kernel stem per leg. Measured on the RX 580
+  (RADV POLARIS10, Vulkan0, Qwen4-35B-A3B IQ2_S, `--ctx 8192`, alternating
+  off/on arms, 1-min load < 1 at run starts, 0 VM faults): pp512 off
+  52.30/52.37 t/s against on 66.87/67.06 t/s (+28%); pp2048 off 52.34/52.37
+  against on 66.92/66.94 (+28%); tg128@d2048 off 14.82/14.78 against on
+  14.79/14.77 (decode untouched). Shaped profile with it on: the Q8_0
+  shapes collapse to `native_gemm_kq_fma_q8_0_t64` (256x8192 ~0.88 ms
+  against ~18.5 ms of mrow8 groups). Tolerance: the `gpu_seam_tolerance`
+  rows that run on this card (qwen3, the three synthetics, own-routing)
+  pass with the parameter forced on, and `qwen4exp_synthetic_vulkan_logits_match_cpu`
+  passes (max err 1.09e-4 at 8 tokens); no row exercises the tile on this
+  card yet and the harness has no qwen4exp-35B row; the device row rests on
+  the per-Linear f64 parity (tile at or below the GEMV it replaces),
+  the fault-free A/B and the shaped profile (`docs/backlog.md`,
+  "Q8_0 build for the fp32 K-quant tile, slice A2").
+
 - **Prefill chunk cap lifted to 512 rows under `moe_mmq.emulated_prefill`
   (`MOE_EMULATED_MMQ_CHUNK_CAP`).** The settled opt-in is now copied onto
   `Capabilities::moe_mmq_emulated_prefill` (a settled-tuning hint beside
