@@ -5254,9 +5254,6 @@ The build runs the glslc on PATH, else the Vulkan SDK's ($VULKAN_SDK/Bin, or bin
 enum GlslcError {
     /// The process could not be started at all.
     Spawn(std::io::Error),
-    /// The cache could not key this job: one of its inputs is unreadable, or the
-    /// compiler left no dependency file. The message says which.
-    Cache(String),
     /// It ran and exited unsuccessfully, printing `stderr`.
     Failed {
         status: std::process::ExitStatus,
@@ -5283,9 +5280,8 @@ fn compile_shaders(glslc: &Path, out: &str, builds: &[Build]) -> Result<(), Stri
     }
     // Every variant is content-addressed: an unchanged shader and define set reuses the SPIR-V a
     // previous build produced, so a one-shader edit no longer recompiles the whole set. The cache
-    // lives in `<target>/shader-cache/v3`, shared by every profile and by every crate that builds
-    // with it; deleting it is always safe. One cache for the whole build script, so its stats are
-    // the run's, not one line per thread pool.
+    // lives in `<target>/shader-cache/v2`, shared by every profile and by every crate that builds
+    // with it; deleting it is always safe.
     let cache = spv_hoard::Cache::new(glslc, spv_hoard::default_cache_dir(Path::new(out)))
         .map_err(|e| format!("cannot run {}: {e}\n{GLSLC_HELP}", glslc_display(glslc)))?
         .flags(GLSLC_FLAGS.map(String::from))
@@ -5339,9 +5335,6 @@ fn compile_parallel(
                             GlslcError::Failed { status, stderr }
                         }
                         Err(spv_hoard::Error::Io(e)) => GlslcError::Spawn(e),
-                        // The cache refused an input it has to hash (an unreadable source or include),
-                        // or glslc left no dependency file: the message already names the file.
-                        Err(other) => GlslcError::Cache(other.to_string()),
                     };
                     failed.store(true, Ordering::Relaxed);
                     let mut first = first.lock().unwrap_or_else(|e| e.into_inner());
@@ -5378,7 +5371,6 @@ fn glslc_failure(glslc: &Path, what: &str, err: GlslcError) -> String {
     let shown = glslc_display(glslc);
     let (status, stderr) = match err {
         GlslcError::Spawn(e) => return format!("cannot run {shown}: {e}\n{GLSLC_HELP}"),
-        GlslcError::Cache(message) => return message,
         GlslcError::Failed { status, stderr } => (status, stderr),
     };
     let version = Command::new(glslc)

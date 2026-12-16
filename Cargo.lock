@@ -2496,8 +2496,8 @@ dependencies = [
 
 [[package]]
 name = "spv-hoard"
-version = "0.2.3"
-source = "git+https://git.cappuchino.xyz/KessokuNet/spv-hoard?tag=v0.2.3#a94be91969f0297725f8704c1aa5c0f2cfe49ef8"
+version = "0.1.0"
+source = "git+https://github.com/KessokuNet/spv-hoard?tag=v0.1.0#f63dc245c6edb5f36fd04ff29e1ee742a1d145fc"
 
 [[package]]
 name = "stable_deref_trait"

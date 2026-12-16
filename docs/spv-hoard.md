@@ -4,17 +4,16 @@
 `glslc`. Without a cache, every build-script rerun recompiles all of them, even
 when one shader changed. [`spv-hoard`][repo] keys each output on the `glslc`
 build itself, the shared flags, the per-variant defines, the shader source and
-every file the compiler reports reading — the dependency list `glslc -MD`
-writes, with a content hash per file — and keeps the results under
-`<target>/shader-cache/v3`. A rerun compiles only what changed; hitting the
+its quoted `#include "..."` files, and keeps the results under
+`<target>/shader-cache/v2`. A rerun compiles only what changed; hitting the
 cache also skips starting a process per variant, which is most of the win on
 Windows.
 
-The cache's contract, which the crate's tests pin down: the key is SHA-256 over
-every input, so two variants cannot collide; the include list is the compiler's,
-never a source scan; and a missing or unreadable dependency is a miss, never a
-stale `.spv`. `SPV_HOARD_STATS=1` makes a build print hits, misses and `glslc`
-runs, so a silent regression is visible in the log.
+The key is a 64-bit FNV-1a hash over those inputs. Equal keys race safely
+(temporary file then rename), and cache entries are never pruned: deleting
+`<target>/shader-cache` is always safe. This is the GitHub repository's
+`v0.1.0` implementation (`v0.2.3` and its SHA-256 key lived only on the
+self-hosted Forgejo, which is gone).
 
 **Why it is a separate repository.** It used to be `crates/spv-hoard` in this
 workspace. Twice an upstream rebase dropped it — the second time it took the
@@ -26,7 +25,7 @@ the dependency is a tag, so cargo either resolves it or fails loudly, and a
 rebase that touches `crates/infr-vulkan/Cargo.toml` produces a conflict instead
 of deleting files.
 
-[repo]: https://git.cappuchino.xyz/KessokuNet/spv-hoard
+[repo]: https://github.com/KessokuNet/spv-hoard
 
 ## Where infr pins it
 
@@ -34,16 +33,16 @@ of deleting files.
 
 ```toml
 [build-dependencies]
-spv-hoard = { git = "https://git.cappuchino.xyz/KessokuNet/spv-hoard", tag = "v0.2.3" }
+spv-hoard = { git = "https://github.com/KessokuNet/spv-hoard", tag = "v0.1.0" }
 ```
 
 The commit a build actually uses is in `Cargo.lock`
-(`source = "git+https://git.cappuchino.xyz/KessokuNet/spv-hoard?tag=v0.2.3#<sha>"`),
+(`source = "git+https://github.com/KessokuNet/spv-hoard?tag=v0.1.0#<sha>"`),
 so moving the tag does not change a locked build — only `cargo update -p
-spv-hoard` does. There is a GitHub mirror at
-`github.com/KessokuNet/spv-hoard` with the same content under different commits
-(and a different `v0.1.0`); **Forgejo is the one to depend on** — a tag that
-means two commits on two hosts is a trap for whoever builds next.
+spv-hoard` does. The repository was previously on the self-hosted Forgejo at
+`git.cappuchino.xyz`, which is gone; GitHub is the one to depend on. Its
+repository is SHA-1: Cargo 1.100 cannot fetch SHA-256 git repositories (it
+fails with `mismatched algorithms: client sha1; server sha256`).
 
 ## Working on both at once
 
@@ -52,7 +51,7 @@ A tag per change is not a workflow. Point cargo at a local checkout with a
 committed:
 
 ```toml
-[patch."https://git.cappuchino.xyz/KessokuNet/spv-hoard"]
+[patch."https://github.com/KessokuNet/spv-hoard"]
 spv-hoard = { path = "../spv-hoard" }
 ```
 

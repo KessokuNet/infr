@@ -183,7 +183,7 @@ markers it carries are checked by `scripts/check-fork-markers.sh` in CI.
 
 `spv-hoard` — the content-addressed `glslc` cache `infr-vulkan/build.rs` compiles
 every shader variant through — is not a workspace member. It lives at
-<https://git.cappuchino.xyz/KessokuNet/spv-hoard> and infr pins a tag, because an
+<https://github.com/KessokuNet/spv-hoard> and infr pins a tag, because an
 upstream rebase dropped the crate (and, once, its call site in `build.rs`) twice.
 Do not move it back under `crates/`. Hacking on both at once, the local `[patch]`
 stanza and the release steps are in [docs/spv-hoard.md](docs/spv-hoard.md). If a

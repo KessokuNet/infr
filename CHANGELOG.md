@@ -595,13 +595,13 @@ INFR_PROF_OP_SHAPES=1` (tg32), `gemv_streamed:m1:256x8192` averaged 57.1-57.8 µ
 - **Shader builds go through the `spv-hoard` SPIR-V cache.**
   `crates/infr-vulkan/build.rs` compiles every variant through
   `spv_hoard::Cache`, a git dependency pinned at
-  `git.cappuchino.xyz/KessokuNet/spv-hoard` `v0.2.3`: a hit is copied out of
-  `<target>/shader-cache/v3`, a miss is compiled and published. The key is
-  SHA-256 over the compiler's identity, the flags and defines, the source and
-  every file in `glslc -MD`'s dependency list, so an edited, deleted or
-  unreadable include is a miss, never a stale `.spv`. After a touch with no
-  content change, the next build compiles none (`SPV_HOARD_STATS=1` prints the
-  counts). See `docs/spv-hoard.md`.
+  `github.com/KessokuNet/spv-hoard` `v0.1.0` (the old
+  `git.cappuchino.xyz` Forgejo is gone; the GitHub repository is SHA-1 so Cargo
+  can fetch it): a hit is copied out of `<target>/shader-cache/v2`, a miss is
+  compiled and published. The key is a 64-bit FNV-1a hash over the compiler's
+  identity, the flags and defines, the source and its quoted includes, so after
+  a touch with no content change the next build compiles none. See
+  `docs/spv-hoard.md`.
 - **IQ1_S/IQ1_M decode GEMVs stage their codebook four words per round.**
   The 4096-word `G_IQ1S` table (the only grid that large) was staged one word
   per thread round by `gen_grids`' shared copy loop — 64 rounds per thread at
