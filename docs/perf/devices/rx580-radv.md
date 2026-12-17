@@ -61,6 +61,36 @@ dated entries below are the record.
 
 ## Dated sweeps and A/Bs
 
+### 2026-12-17 (later): TQ1_0 fp32 tile and Voltron-1.4 Mini
+
+Loyal 6GB prefill with the TQ1_0 tile (`native_gemm_kq_fma_tq1_t{64,128}`,
+admitted like Q5_K behind `gemm.kq_fma`): pp512@u128 4.05 -> **25.48 t/s**
+(`INFR_NO_VRAM_GUARD=1`, desktop holding VRAM; guarded runs refuse on the
+activation reserve — the tile's live activations measured 297 MiB against a
+217 MiB reserve at u128, so `dense_act_reserve_at` needs a tile term before
+guarded resident runs fit; decode unchanged, tg128 1.47 t/s). Tolerance:
+`gpu_seam_tolerance_loyal` passes on this card (worst float KL 1.63e-6 vs the
+CPU reference). The tile's `nc_gemm_parity` accuracy legs exclude TQ1_0/PTQ1_0
+from the strict tile-vs-GEMV comparison with figures recorded (4% above the
+GEMV on one synthetic shape, 0.80 eps vs the 1.2 bound; parity/determinism
+legs cover both dtypes bit-for-bit).
+
+Voltron-1.4 Mini (`Akahsizrr/voltron-1.4-mini-GGUF`, an `lfm3` fine-tune —
+no code change needed; CPU and Vulkan greedy output identical on the probe
+prompt). `INFR_DEV=Vulkan0 infr bench <file> -r 1 --ctx 8192`:
+
+| Quant            |  pp512 | pp2048 |  tg128 | tg128@d2048 |
+| ---------------- | -----: | -----: | -----: | ----------: |
+| Q4_K_M (1.25 GB) | 815.11 | 810.60 | 120.51 |      102.35 |
+| Q5_K_M (1.44 GB) | 764.46 | 772.47 |  73.24 |       65.75 |
+| Q8_0 (2.12 GB)   | 810.30 | 797.74 |  58.66 |       54.51 |
+
+(t/s, `llama-bench` workload.) The TransmuteLM M8.5 sidecar (6-view mmap
+n-gram tables + rank-8 Topos morphisms, ~2.4 GB in the _safetensors_ repo
+`Akahsizrr/voltron-1.4-mini`) is not in the GGUF and not in infr-proxy's
+cache (only the Q4_K_M GGUF blob is); infr runs the standalone backbone.
+Porting the sidecar is its own project — see `docs/backlog.md`.
+
 ### 2026-12-17: Q5_K fp32 tile, TQ1_0 mrow builds, widened chunked-prefill gate
 
 Loyal 6GB (`LoyalAI/loyal-6gb`, TQ1_0 ternary, `qwen35` trunk) and the Q4_K_M

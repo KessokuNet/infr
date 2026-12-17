@@ -18624,3 +18624,42 @@ row (this slice), same as A2: the orchestrator adds the row after
 verification, once the ≥512-token end-to-end evidence exists. The A/B
 says the speed is there (+31% prefill on the affected model, on top of
 A2's +28%).
+
+## B-TRANSMUTE-VOLTRON 2026-12-17
+
+**Voltron-1.4 Mini's TransmuteLM M8.5 sidecar is not supported; the standalone
+GGUF backbone runs unchanged.** `Akahsizrr/voltron-1.4-mini-GGUF` is plain
+`lfm3` (Q4_K_M verified: CPU and Vulkan greedy output identical, pp512
+815.1 t/s on the RX 580). The M8.5 engine lives only in the safetensors repo
+`Akahsizrr/voltron-1.4-mini/transmute_m85/` (~2.4 GB: 6-view × 1M-bucket mmap
+n-gram tables with int8 D=256 latents + top-8 teacher deltas, 2048 rank-8
+morphisms in `m8_morphisms.npz`, a Topos sheaf adapter `.pt`, a zone router)
+and runs as a vLLM `LogitsProcessor` that reads the backbone's _hidden state_
+via a monkey-patched `compute_logits` hook, morphs it through the sheaf
+adapter over up to 4 loops, re-projects through the LM head, and blends
+sparse teacher logit deltas under entropy/margin/KL gates.
+
+What a port needs, in order:
+
+1. **A hidden-state tap in the seam.** infr's graph ends at logits; the
+   morphology path needs the pre-head hidden row per decode step (an
+   `h`-tap like MTP's exists for the head input — it is post-`output_norm`,
+   which is what `compute_logits` morphs in the reference, so the tap shape
+   is compatible in principle).
+2. **The sparse-only subset first.** The M1 path (hash last ≤6 tokens +
+   structural canonicalization, look up top-8 deltas in `tok_hybrid_m8.mmap`,
+   blend into logits behind the entropy/margin gate) needs no hidden state
+   and no adapter weights — just the mmap tables (2.1 GB, memory-mapped from
+   disk exactly as infr's weight pager reads GGUFs) and a CPU-side blend in
+   `sample_logits`. That is the measurable 80%: the morphology adapter's
+   contribution is unquantified in the repo's own card (all headline numbers
+   are full-M8.5 BF16).
+3. **Provenance/license check before any of it.** The tables are derived
+   telemetry from a 27B teacher over competition traces; the GGUF card says
+   LFM Open License for the backbone. Whether the _tables_ may be redistributed
+   or used under infr's MIT terms is not stated in either repo — resolve
+   before building, and record the answer here.
+
+infr-proxy's cache holds only the Q4_K_M GGUF blob for this model (no
+transmute blobs); pulling the safetensors repo (~6 GB incl. 4 GB of BF16
+weights infr would not use) is the prerequisite for any of the above.
