@@ -1,7 +1,7 @@
 #version 460
 // fp32 K-quant prefill GEMM (C = A·Wᵀ, BMxBN tile) for GPUs without fast int8 dot or coopmat,
 // where the dp4a mmq tile would emulate the int8 dot in ALU.
-// -DFMT_Q4K|-DFMT_Q5K|-DFMT_Q6K|-DFMT_Q4_0|-DFMT_Q8_0|-DFMT_IQ4XS, -DBN (build.rs); requires n%BN, k%256, w_base%256; no subgroup
+// -DFMT_Q4K|-DFMT_Q5K|-DFMT_Q6K|-DFMT_Q4_0|-DFMT_Q8_0|-DFMT_IQ4XS|-DFMT_TQ1_0, -DBN (build.rs); requires n%BN, k%256, w_base%256; no subgroup
 // ops. The shared arrays below are what the host's shared-memory gate counts
 // (gemm.rs native_gemm_kq_fma_shared_bytes).
 // The same build serves the direct tile and split-K: the k range is cut into pc.splits slices, and
@@ -31,7 +31,7 @@ layout(binding = 2) writeonly buffer CB { vec4 c4[]; };
 #define NW(i) arena_word(i)
 #include "native_decode.glsl"
 
-#if defined(FMT_Q4_0) || defined(FMT_Q8_0)
+#if defined(FMT_Q4_0) || defined(FMT_Q8_0) || defined(FMT_TQ1_0)
 #extension GL_EXT_shader_8bit_storage : require
 // Byte read off the same arena base, for the funnel tail below: only a straddling final word
 // is ever read this way (a handful of byte loads in the weight's last block).
@@ -93,6 +93,15 @@ uvec4 whq;
 uvec2 wq;
 uvec2 whq;
 #endif
+#elif defined(FMT_TQ1_0)
+// TQ1_0 (QK=256, 54 B) / PTQ1_0 (QK=128, 28 B): [u8 qs runs][u8 qh][f16 d at the tail].
+// A thread's EPT codes sit in one 32-elem sub-block (part*EPT in {0,8,16,24} at BN=64), and
+// every such run lies within one pow-3 digit except a run-3 (qh) sub-block, whose 4- or
+// 2-element digits change inside the run — storeTile resolves the digit per element there.
+// The qs bytes the run reads are a contiguous slice of one run (bytes repeat across digits),
+// so loadRaw stages EPT/4 whole words from the run base plus the tail scale word.
+uint wq[EPT / 4u + 1u];
+uint wd;
 #elif defined(FMT_Q6K)
 uint wl[EPT / 4u + 1u];
 uint wqh[EPT / 4u + 1u];
@@ -164,6 +173,24 @@ void loadRaw(uint k0) {
     wq = NW2(qw);
     whq = NW2(hw);
 #endif
+#elif defined(FMT_TQ1_0)
+    // Block and sub-block coordinates: elem is 32-aligned (w_base%256, k0%BK==0, col*k with
+    // k%256==0), so bd/p0 are exact. The run base for the thread's first element:
+    uint bd = (elem / TQ1_0_QK) * (TQ1_0_DOFF + 2u);
+    uint p0 = elem % TQ1_0_QK + part * EPT;
+    uint rb0;
+    if (p0 < 5u * TQ1_0_C1) rb0 = bd + (p0 - (p0 / TQ1_0_C1) * TQ1_0_C1);
+    else if (p0 < 5u * (TQ1_0_C1 + TQ1_0_C2)) { uint pp = p0 - 5u * TQ1_0_C1; rb0 = bd + TQ1_0_C1 + (pp - (pp / TQ1_0_C2) * TQ1_0_C2); }
+    else { uint pp = p0 - 5u * (TQ1_0_C1 + TQ1_0_C2); rb0 = bd + TQ1_0_C1 + TQ1_0_C2 + (pp - (pp / TQ1_0_QH) * TQ1_0_QH); }
+    uint qw = rb0 >> 2u;
+    uint fsh = (rb0 & 3u) << 3u;
+    uint tend = ((pc.w_base / TQ1_0_QK) + pc.n * (pc.k / TQ1_0_QK)) * (TQ1_0_DOFF + 2u);
+#if BN == 128
+    uvec4 x = NW4(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = x.z; wq[3] = x.w; wq[4] = funnel_hi(qw + 4u, fsh, tend);
+#else
+    uvec2 x = NW2(qw); wq[0] = x.x; wq[1] = x.y; wq[2] = funnel_hi(qw + 2u, fsh, tend);
+#endif
+    wd = NW((bd + TQ1_0_DOFF) >> 2u);
 #elif defined(FMT_Q6K)
     uint bd = (elem >> 8u) * 210u;
     uint p0 = elem & 255u;
@@ -271,6 +298,36 @@ void storeTile(uint k0) {
             Ws[part * EPT + w * 4u + b][col >> 2u][col & 3u] =
                 dl * float(bitfieldExtract(packed, int(8u * b), 5)) - mm;
         }
+    }
+#elif defined(FMT_TQ1_0)
+    // Same (run, digit, byte) resolution as dqblk, but the bytes are staged in registers:
+    // loadRaw staged EPT contiguous bytes from rb0 (the first element's byte). An element
+    // whose digit wraps inside its run (run2/run3 spans of 16/8/4/2 bytes are shorter than
+    // EPT at BN=128 PTQ1_0, and a run can cross into run 3) reads the byte at staged index
+    // (bidx - rb0) taken mod its run's span — the staged window covers the whole span
+    // whenever a wrap can occur (spans that wrap are <= EPT; spans larger than EPT never
+    // wrap inside one thread's run: digit boundaries are span-aligned and the run starts
+    // at a multiple of EPT within its sub-block). d decoded once from the tail word.
+    // Identical per-element value to float(int(xi)-1)*d in dq().
+    uint bd = (elem / TQ1_0_QK) * (TQ1_0_DOFF + 2u);
+    uint p0 = elem % TQ1_0_QK + part * EPT;
+    uint rb0;
+    if (p0 < 5u * TQ1_0_C1) rb0 = bd + (p0 - (p0 / TQ1_0_C1) * TQ1_0_C1);
+    else if (p0 < 5u * (TQ1_0_C1 + TQ1_0_C2)) { uint pp = p0 - 5u * TQ1_0_C1; rb0 = bd + TQ1_0_C1 + (pp - (pp / TQ1_0_C2) * TQ1_0_C2); }
+    else { uint pp = p0 - 5u * (TQ1_0_C1 + TQ1_0_C2); rb0 = bd + TQ1_0_C1 + TQ1_0_C2 + (pp - (pp / TQ1_0_QH) * TQ1_0_QH); }
+    uint fsh = (rb0 & 3u) << 3u;
+    float d = unpackHalf2x16((wd >> (((bd + TQ1_0_DOFF) & 3u) * 8u)) & 0xFFFFu).x;
+    [[unroll]] for (uint e = 0u; e < EPT; e++) {
+        uint pe = p0 + e;
+        uint bidx; uint n; uint span;
+        if (pe < 5u * TQ1_0_C1) { n = pe / TQ1_0_C1; bidx = bd + (pe - n * TQ1_0_C1); span = TQ1_0_C1; }
+        else if (pe < 5u * (TQ1_0_C1 + TQ1_0_C2)) { uint pp = pe - 5u * TQ1_0_C1; n = pp / TQ1_0_C2; bidx = bd + TQ1_0_C1 + (pp - n * TQ1_0_C2); span = TQ1_0_C2; }
+        else { uint pp = pe - 5u * (TQ1_0_C1 + TQ1_0_C2); n = pp / TQ1_0_QH; bidx = bd + TQ1_0_C1 + TQ1_0_C2 + (pp - n * TQ1_0_QH); span = TQ1_0_QH; }
+        uint lane = bidx >= rb0 ? bidx - rb0 : bidx - rb0 + span + (rb0 - (bd + (p0 < 5u * TQ1_0_C1 ? 0u : (p0 < 5u * (TQ1_0_C1 + TQ1_0_C2) ? TQ1_0_C1 : TQ1_0_C1 + TQ1_0_C2))));
+        uint src = (fun(wq[lane >> 2u], wq[(lane >> 2u) + 1u], fsh) >> (8u * (lane & 3u))) & 0xFFu;
+        uint q = (src * POW3[n]) & 0xFFu;
+        uint xi = (q * 3u) >> 8u;
+        Ws[part * EPT + e][col >> 2u][col & 3u] = float(int(xi) - 1) * d;
     }
 #elif defined(FMT_Q6K)
     uint bd = (elem >> 8u) * 210u;

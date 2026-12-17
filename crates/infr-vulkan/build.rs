@@ -913,6 +913,29 @@ fn main() {
             "native_gemm_kq_fma_q5k_t128",
             &["-DFMT_Q5K", "-DBN=128"],
         ),
+        // TQ1_0/PTQ1_0 builds (Loyal 6GB's ternary linears): admitted like Q5_K in
+        // `native_gemm_kq_fma_supported`, behind `gemm.kq_fma` and the strict f32-only
+        // prefill gate (adapter.rs).
+        (
+            "native_gemm_kq_fma",
+            "native_gemm_kq_fma_tq1_t64",
+            &["-DFMT_TQ1_0", "-DBN=64"],
+        ),
+        (
+            "native_gemm_kq_fma",
+            "native_gemm_kq_fma_tq1_t128",
+            &["-DFMT_TQ1_0", "-DBN=128"],
+        ),
+        (
+            "native_gemm_kq_fma",
+            "native_gemm_kq_fma_ptq1_t64",
+            &["-DFMT_TQ1_0", "-DTQ1_0_QK=128u", "-DBN=64"],
+        ),
+        (
+            "native_gemm_kq_fma",
+            "native_gemm_kq_fma_ptq1_t128",
+            &["-DFMT_TQ1_0", "-DTQ1_0_QK=128u", "-DBN=128"],
+        ),
         (
             "native_gemm_kq_fma",
             "native_gemm_kq_fma_q6k_t64",

@@ -1621,6 +1621,10 @@ pub(crate) fn native_gemm_kq_fma_spv(
         (Q4K, 128) => spv!("native_gemm_kq_fma_q4k_t128"),
         (Q5K, 64) => spv!("native_gemm_kq_fma_q5k_t64"),
         (Q5K, 128) => spv!("native_gemm_kq_fma_q5k_t128"),
+        (Tq1_0, 64) => spv!("native_gemm_kq_fma_tq1_t64"),
+        (Tq1_0, 128) => spv!("native_gemm_kq_fma_tq1_t128"),
+        (Ptq1_0, 64) => spv!("native_gemm_kq_fma_ptq1_t64"),
+        (Ptq1_0, 128) => spv!("native_gemm_kq_fma_ptq1_t128"),
         (Q6K, 64) => spv!("native_gemm_kq_fma_q6k_t64"),
         (Q6K, 128) => spv!("native_gemm_kq_fma_q6k_t128"),
         (Q8_0, 64) => spv!("native_gemm_kq_fma_q8_0_t64"),
@@ -1643,6 +1647,8 @@ pub(crate) fn native_gemm_kq_fma_supported(dtype: infr_core::DType) -> bool {
             | infr_core::DType::Q4K
             | infr_core::DType::Q5K
             | infr_core::DType::Q6K
+            | infr_core::DType::Tq1_0
+            | infr_core::DType::Ptq1_0
     )
 }
 /// SPIR-V for the non-coopmat float-weight prefill GEMM (the "fma-warp" tier, see

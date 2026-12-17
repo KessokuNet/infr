@@ -74,6 +74,9 @@ fn synth_bank(dt: DType, n_elems: usize, seed: u64) -> Vec<u8> {
                 b[2..4].copy_from_slice(&m16(&mut rng));
             }
             DType::Q6K => b[208..210].copy_from_slice(&d16(&mut rng)),
+            // TQ1_0/PTQ1_0: f16 scale at the block tail (54 B / 28 B blocks).
+            DType::Tq1_0 => b[52..54].copy_from_slice(&d16(&mut rng)),
+            DType::Ptq1_0 => b[26..28].copy_from_slice(&d16(&mut rng)),
             DType::Iq4Xs => b[0..2].copy_from_slice(&d16(&mut rng)),
             // grid i-quants: leading f16 d; grid-index/sign bits cover their full table ranges
             DType::Iq2S | DType::Iq2Xs | DType::Iq2Xxs | DType::Iq3S => {
@@ -743,7 +746,7 @@ fn nc_kq_fma_gemm_is_as_accurate_as_the_gemv() {
         return;
     };
     let mut worse = Vec::new();
-    for dt in [DType::Q4_0, DType::Q4K, DType::Q5K, DType::Q6K] {
+    for dt in [DType::Q4_0, DType::Q4K, DType::Q5K, DType::Q6K, DType::Tq1_0, DType::Ptq1_0] {
         for bn in [64, 128] {
             for (m, k, n) in [(20, 6912, 1152), (33, 1024, 1152), (64, 4096, 256)] {
                 let e = kq_fma_and_gemv_rms_error(&be, dt, bn, m, k, n, None);
@@ -772,7 +775,7 @@ fn nc_kq_fma_splitk_is_as_accurate_as_the_gemv() {
         return;
     };
     let mut worse = Vec::new();
-    for dt in [DType::Q4_0, DType::Q4K, DType::Q5K, DType::Q6K] {
+    for dt in [DType::Q4_0, DType::Q4K, DType::Q5K, DType::Q6K, DType::Tq1_0, DType::Ptq1_0] {
         for bn in [64, 128] {
             for (m, k, n, s) in [(33, 1024, 1152, 4), (33, 1024, 1152, 2), (20, 8192, 256, 8)] {
                 let e = kq_fma_and_gemv_rms_error(&be, dt, bn, m, k, n, Some(s));
@@ -813,7 +816,7 @@ fn nc_kq_fma_gemm_parity_and_determinism() {
     ] {
         run_kq_fma(&be, DType::Iq4Xs, 64, m, k, n, w_base, None);
     }
-    for dt in [DType::Q4_0, DType::Q4K, DType::Q5K, DType::Q6K, DType::Q8_0] {
+    for dt in [DType::Q4_0, DType::Q4K, DType::Q5K, DType::Q6K, DType::Tq1_0, DType::Ptq1_0, DType::Q8_0] {
         for bn in [64, 128] {
             // k=768 gives 3 blocks per row, so Q6_K columns alternate 2-byte block alignment.
             for (m, k, n) in [
@@ -848,7 +851,7 @@ fn nc_kq_fma_splitk_matches_the_direct_tile() {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    for dt in [DType::Q4_0, DType::Q4K, DType::Q5K, DType::Q6K, DType::Q8_0] {
+    for dt in [DType::Q4_0, DType::Q4K, DType::Q5K, DType::Q6K, DType::Tq1_0, DType::Ptq1_0, DType::Q8_0] {
         for bn in [64, 128] {
             for (m, k, n, splits) in [(2, 1024, 128, 4), (130, 1024, 256, 4), (512, 1024, 256, 2)] {
                 run_kq_fma(&be, dt, bn, m, k, n, 0, Some(splits));
