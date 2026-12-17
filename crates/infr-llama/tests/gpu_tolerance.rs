@@ -1862,6 +1862,12 @@ fn gpu_seam_tolerance_bonsai_q1_0() {
 }
 
 #[test]
+#[ignore = "needs Loyal 6GB (TQ1_0) and a Vulkan GPU"]
+fn gpu_seam_tolerance_loyal() {
+    forced::gate("loyal-6gb");
+}
+
+#[test]
 #[ignore = "needs LFM3-1.7B Q4_K_M and F16 and a Vulkan GPU"]
 fn gpu_seam_tolerance_lfm3() {
     forced::gate("lfm3-q4");

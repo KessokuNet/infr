@@ -139,6 +139,7 @@ pub const MODELS: &[(&str, &str, &str)] = &[
         "unsloth--Qwen3-30B-A3B-GGUF",
         "Qwen3-30B-A3B-Q4_K_M.gguf",
     ),
+    ("loyal-6gb", "LoyalAI--loyal-6gb", "loyal-6gb.gguf"),
 ];
 
 /// A model that is a Hugging Face directory rather than a GGUF in the HF cache, found through an

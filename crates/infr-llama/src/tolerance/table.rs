@@ -475,6 +475,36 @@ pub const TABLE: &[Entry] = &[
     // value, KL 3.543e-6, mean 2.79e-7, cosine 0.999996 and logit deviation 4.54e-4 (`gpu`,
     // prompt 2, prefill), with no top-1 miss on any run; the integrated RDNA2 GPU measured at
     // most KL 3.2e-7. The first rows measure less and take the steady bound.
+    // Loyal 6GB (`LoyalAI/loyal-6gb`, TQ1_0 ternary on a `qwen35` trunk), Float and KvQ8.
+    // From `measure_gpu_tolerance` on 2026-12-17, RX 580 (RADV POLARIS10, Mesa RADV,
+    // `INFR_DEV=Vulkan0`), prompts 0-2 at their own ends, the float configurations against
+    // the CPU reference: worst steady KL 1.6303e-6, mean 1.4941e-7, cosine 0.999999, logit
+    // deviation 5.0463e-4 (`gpu-float-nocoopmat-ub32`, prompt 2, prefill), rank 0, no top-1
+    // miss anywhere. At the rule's factors (KL and mean x2, cosine distance x2, deviation
+    // x1.5) that is 3.3e-6, 3.0e-7, 0.99999 and 7.6e-4, near tie 0.25 (no miss to scale from)
+    // and rank 1. The first rows measure less (KL 1.6e-7) and take the steady bound. The
+    // KvQ8 row likewise from its `gpu-kv-q8-ref` lines: KL 6.7856e-4, mean 4.5378e-5,
+    // cosine 0.999564, deviation 4.8077e-3, one token ranked above the reference's choice
+    // once (rank 1, no top-1 miss), at the same factors to 1.4e-3, 9.1e-5, 0.9991, 7.2e-3,
+    // near tie 0.25 and rank 3. The first-rows bound is set by the gate run itself
+    // (`gpu_seam_tolerance_loyal`, 2026-12-17): prompt 1's first-row mean KL measured
+    // 9.4387e-5 against the steady-derived 9.1e-5, so the first bound is that value at the
+    // rule's factor, 1.9e-4, with the rest of the first tuple at the steady bound (the
+    // first rows measure less on every other metric). Measured with the TQ1_0 fp32 tile
+    // (`native_gemm_kq_fma_tq1_t{64,128}`) taking prefill; the tile's own accuracy leg is
+    // `nc_gemm_parity`'s (see `docs/testing/gpu-tolerance.md`).
+    row(
+        "loyal-6gb.gguf",
+        Float,
+        t(3.3e-6, 3.0e-7, 0.99999, 7.6e-4, 0.25, 1),
+        t(3.3e-6, 3.0e-7, 0.99999, 7.6e-4, 0.25, 1),
+    ),
+    row(
+        "loyal-6gb.gguf",
+        KvQ8,
+        t(1.4e-3, 9.1e-5, 0.9991, 7.2e-3, 0.25, 3),
+        t(1.4e-3, 1.9e-4, 0.9991, 7.2e-3, 0.25, 3),
+    ),
     row(
         "Bonsai-1.7B-Q1_0.gguf",
         Float,
