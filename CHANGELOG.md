@@ -660,6 +660,12 @@ INFR_PROF_OP_SHAPES=1` (tg32), `gemv_streamed:m1:256x8192` averaged 57.1-57.8 µ
 
 ### Fixed
 
+- **Chat requests with more than one system message render.** A client that
+  sends one system message per instruction source (`[system, system, user, …]`)
+  or injects a system message mid-conversation got a `400` `System message must
+  be at the beginning.` from the Qwen templates. The `system` messages are now
+  folded into one leading system message, in order, before the template runs;
+  a conversation the template still refuses answers `400` naming `messages`.
 - **CPU `Op::Hadamard` no longer shrinks a shared scratch tensor.** The op
   replaced its destination with a vector sized for its own row width, so a
   later wider transform writing the same scratch (Loyal 6GB's 6144-wide

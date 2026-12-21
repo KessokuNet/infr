@@ -511,6 +511,61 @@ fn message_to_json(m: &ChatMessage) -> Value {
     Value::Object(obj)
 }
 
+/// Fold every `system` message into one leading system message, in order, leaving the rest of the
+/// conversation as it was.
+///
+/// Chat templates are written for a conversation that opens with its system message: the Qwen
+/// templates render `messages[0]` as the system block and then either raise (`System message must
+/// be at the beginning.`, Qwen3.5/3.6) or silently drop any later `system` entry (Qwen3.8).
+/// Clients send them anyway: a harness injects per-turn context (hook output, tool policy,
+/// environment) as a system message after the conversation has begun, and some clients send one
+/// system message per instruction source, so `[system, system, user, …]` is ordinary
+/// OpenAI-shaped input. The template is the model's own and cannot be changed here, so folding
+/// keeps the text as an instruction instead of losing it to a refusal (or to the silent drop).
+///
+/// The cost is the KV prefix: a folded message whose text changes between turns changes the
+/// prompt from its first token, where rendering it in place would have kept the prefix. `content`
+/// is the string both entry points build; the first system message's other fields (`name`) are
+/// kept.
+fn fold_system_messages(messages: Vec<Value>) -> Vec<Value> {
+    fn is_system(m: &Value) -> bool {
+        m.get("role").and_then(Value::as_str) == Some("system")
+    }
+    let count = messages.iter().filter(|m| is_system(m)).count();
+    // Nothing to fold, or the shape the template expects already: leave the messages untouched.
+    if count == 0 || (count == 1 && messages.first().is_some_and(is_system)) {
+        return messages;
+    }
+    let mut head: Option<Value> = None;
+    let mut text = String::new();
+    let mut rest = Vec::with_capacity(messages.len());
+    for message in messages {
+        if !is_system(&message) {
+            rest.push(message);
+            continue;
+        }
+        let content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !content.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(content);
+        }
+        if head.is_none() {
+            head = Some(message);
+        }
+    }
+    let mut head = head.expect("count > 0 means there is a system message");
+    head["content"] = Value::String(text);
+    let mut folded = Vec::with_capacity(rest.len() + 1);
+    folded.push(head);
+    folded.extend(rest);
+    folded
+}
+
 /// Core renderer over a GGUF: pull the template + bos/eos out of the metadata, then delegate to
 /// [`render_template`]. Shared by every entry point so template handling lives in ONE place.
 #[allow(clippy::too_many_arguments)]
@@ -524,6 +579,7 @@ fn render_core(
     cfg: &Config,
     think: bool,
 ) -> Result<String, TemplateError> {
+    let msgs = fold_system_messages(msgs);
     let template = gguf
         .metadata()
         .str("tokenizer.chat_template")
@@ -1002,62 +1058,72 @@ mod template_tests {
         assert_eq!(TemplateError::Render(unmarked).raised(), None);
     }
 
-    /// A `tokenizer.ggml.bos_token_id` above `u32::MAX` (such as `u32::MAX as u64 + 1`) must not
-    /// silently truncate via `as u32` to token id `0` and inject token 0 as `bos_token`.
-    #[test]
-    fn overflowing_bos_token_id_does_not_wrap_to_token_zero() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use tokenizers::models::bpe::BPE;
-
-        struct TempFile(std::path::PathBuf);
-        impl Drop for TempFile {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
+    /// A temporary file, deleted on drop.
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
         }
+    }
 
-        let write_gguf = |bos_id: u64| -> TempFile {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let mut b = Vec::new();
-            let push_str = |b: &mut Vec<u8>, s: &str| {
-                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
-                b.extend_from_slice(s.as_bytes());
-            };
-            b.extend_from_slice(&0x4655_4747u32.to_le_bytes()); // "GGUF"
-            b.extend_from_slice(&3u32.to_le_bytes()); // version 3
-            b.extend_from_slice(&0u64.to_le_bytes()); // n_tensors
-            b.extend_from_slice(&2u64.to_le_bytes()); // n_kv
-                                                      // KV 1: tokenizer.chat_template (STRING = 8)
-            push_str(&mut b, "tokenizer.chat_template");
-            b.extend_from_slice(&8u32.to_le_bytes());
-            push_str(&mut b, "{{ bos_token }}{{ messages[0].content }}");
+    /// A minimal GGUF holding `template` as `tokenizer.chat_template` and, when given, `bos_id`
+    /// as `tokenizer.ggml.bos_token_id` (written raw, so an out-of-range id can be tested).
+    fn temp_gguf(template: &str, bos_id: Option<u64>) -> TempFile {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let mut b = Vec::new();
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        b.extend_from_slice(&0x4655_4747u32.to_le_bytes()); // "GGUF"
+        b.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        b.extend_from_slice(&0u64.to_le_bytes()); // n_tensors
+        let n_kv = if bos_id.is_some() { 2u64 } else { 1 };
+        b.extend_from_slice(&n_kv.to_le_bytes());
+        // KV 1: tokenizer.chat_template (STRING = 8)
+        push_str(&mut b, "tokenizer.chat_template");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut b, template);
+        if let Some(bos_id) = bos_id {
             // KV 2: tokenizer.ggml.bos_token_id (UINT64 = 10)
             push_str(&mut b, "tokenizer.ggml.bos_token_id");
             b.extend_from_slice(&10u32.to_le_bytes());
             b.extend_from_slice(&bos_id.to_le_bytes());
+        }
 
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "infr-chat-bos-wrap-{}-{n}.gguf",
-                std::process::id()
-            ));
-            std::fs::write(&path, b).expect("write temp gguf");
-            TempFile(path)
-        };
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("infr-chat-gguf-{}-{n}.gguf", std::process::id()));
+        std::fs::write(&path, b).expect("write temp gguf");
+        TempFile(path)
+    }
 
+    /// A tokenizer with just `<bos>` (id 0) and `hi` (id 1): enough for a template that prints
+    /// `bos_token` or a message.
+    fn tiny_tokenizer() -> Tokenizer {
+        use tokenizers::models::bpe::BPE;
         let vocab = [("<bos>".to_string(), 0u32), ("hi".to_string(), 1u32)]
             .into_iter()
             .collect();
-        let tok = Tokenizer::new(
+        Tokenizer::new(
             BPE::builder()
                 .vocab_and_merges(vocab, vec![])
                 .build()
                 .unwrap(),
-        );
+        )
+    }
+
+    /// A `tokenizer.ggml.bos_token_id` above `u32::MAX` (such as `u32::MAX as u64 + 1`) must not
+    /// silently truncate via `as u32` to token id `0` and inject token 0 as `bos_token`.
+    #[test]
+    fn overflowing_bos_token_id_does_not_wrap_to_token_zero() {
+        let tok = tiny_tokenizer();
         let cfg = Config::default();
 
         // Sanity check: id 0 resolves to `<bos>`.
-        let ok_file = write_gguf(0);
+        let ok_file = temp_gguf("{{ bos_token }}{{ messages[0].content }}", Some(0));
         let ok_gguf = Gguf::open(&ok_file.0).expect("open valid gguf");
         assert_eq!(
             render_chat_jinja(&ok_gguf, &tok, 1, &[("user", "hi")], true, &cfg).as_deref(),
@@ -1065,11 +1131,48 @@ mod template_tests {
         );
 
         // `u32::MAX as u64 + 1` wraps to 0 under `as u32`, which must NOT produce `<bos>`.
-        let over_file = write_gguf(u64::from(u32::MAX) + 1);
+        let over_file = temp_gguf(
+            "{{ bos_token }}{{ messages[0].content }}",
+            Some(u64::from(u32::MAX) + 1),
+        );
         let over_gguf = Gguf::open(&over_file.0).expect("open overflowing gguf");
         assert_eq!(
             render_chat_jinja(&over_gguf, &tok, 1, &[("user", "hi")], true, &cfg).as_deref(),
             Some("hi")
+        );
+    }
+
+    /// A repeated leading system message (a client sends one per instruction source) or one
+    /// injected after the conversation has begun is folded into the leading system message, in
+    /// order: Qwen's template raises `System message must be at the beginning.` on any later one.
+    #[test]
+    fn system_messages_fold_into_one_leading_message() {
+        // Qwen3.5's rule, reduced: only messages[0] may be a system message.
+        const QWEN_LIKE: &str = "{% for m in messages %}\
+            {% if m.role == 'system' %}\
+                {% if not loop.first %}{{ raise_exception('System message must be at the beginning.') }}{% endif %}\
+                <system>{{ m.content }}</system>\
+            {% else %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endif %}\
+        {% endfor %}";
+        let file = temp_gguf(QWEN_LIKE, None);
+        let gguf = Gguf::open(&file.0).expect("open gguf");
+        let tok = tiny_tokenizer();
+        let cfg = Config::default();
+        let render = |msgs: &[(&str, &str)]| render_chat_jinja(&gguf, &tok, 0, msgs, false, &cfg);
+        // The shape the template expects is unchanged.
+        assert_eq!(
+            render(&[("system", "A"), ("user", "hi")]).as_deref(),
+            Some("<system>A</system><user>hi</user>")
+        );
+        // A repeated leading system message ...
+        assert_eq!(
+            render(&[("system", "A"), ("system", "B"), ("user", "hi")]).as_deref(),
+            Some("<system>A\n\nB</system><user>hi</user>")
+        );
+        // ... and one injected after the conversation has begun.
+        assert_eq!(
+            render(&[("user", "hi"), ("system", "late")]).as_deref(),
+            Some("<system>late</system><user>hi</user>")
         );
     }
 }

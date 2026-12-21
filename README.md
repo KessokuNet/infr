@@ -223,9 +223,13 @@ by the API that defines each: `repeat_penalty` follows llama.cpp (seeded from
 the prompt and windowed to the last `repeat_last_n` tokens, default `64`, `0` to
 disable), while `presence_penalty` and `frequency_penalty` follow OpenAI
 (counting generated tokens only, unwindowed). `n` above 1 is not supported and
-answers `400`. So does a conversation the model's chat template refuses with
-`raise_exception` (roles that do not alternate, a system message it forbids): it
-answers `400` naming `messages`, with the template's message. A message
+answers `400`. A request's `system` messages are folded into one leading
+system message, in order, before the template renders: chat templates only
+render the first one (the Qwen templates raise on any later one), while clients
+send several (one per instruction source, or injected mid-conversation). So
+does a conversation the model's chat template still refuses with
+`raise_exception` (roles that do not alternate): it answers `400` naming
+`messages`, with the template's message. A message
 `content` is a string, an array of `text` parts (an assistant turn's `refusal`
 part too) or `null`; an `image_url`, `input_audio` or `file` part, any other
 part type, and a `content` that is a number, a boolean or an object answer `400`
