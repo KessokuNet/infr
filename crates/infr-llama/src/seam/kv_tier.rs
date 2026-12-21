@@ -670,12 +670,16 @@ pub(crate) struct DeviceKv<'a> {
 
 impl<'a> DeviceKv<'a> {
     pub(crate) fn new(id: u64, be: &'a dyn Backend, cfg: &'a Config, kv: &'a SeamKv) -> Self {
-        Self {
-            id,
-            be,
-            cfg,
-            slot: kv.view(),
-        }
+        Self::from_view(id, be, cfg, kv.view())
+    }
+
+    pub(crate) fn from_view(
+        id: u64,
+        be: &'a dyn Backend,
+        cfg: &'a Config,
+        slot: SlotView<'a>,
+    ) -> Self {
+        Self { id, be, cfg, slot }
     }
 
     fn check(&self, id: u64, end: usize) -> Result<()> {

@@ -52,7 +52,8 @@ before re-applying one.
 - **Cross-conversation prefix store** — `[[kv.block]]` entries (`redb` in a
   file or in memory, `redis`/`valkey` behind the `kv-redis` cargo feature) keep
   128-token blocks of captured K/V; `ParallelSeam` restores the longest stored
-  prefix before prefill and captures new blocks after the reply. Ring layers
+  prefix before prefill and captures new complete blocks write-through as they
+  materialize during prefill and decode (the turn-end capture adds the tail). Ring layers
   carry the rows past the prompt so a restore seeds the window. Re-expressed on
   upstream's `SeamKv`, with ranged `Backend::upload_at`/`download_at` and the
   planar q8 conversion in `seam/rows.rs`. A request with a tenant, and a model

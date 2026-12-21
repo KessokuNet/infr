@@ -2,6 +2,7 @@
 //! drives it through a [`Backend`]. This is the giant `generate_dense_backend` — the single
 //! forward every entry point in `super` (CPU/Vulkan/Metal, one-shot/session/verify/denoise) funnels
 //! through. Pure-move split of `seam.rs` — see `super` for the module overview.
+use super::kv_tier::SlotView;
 use super::routing::{emit_route, RouteAsk, RouteBufs, RouteHandles, RouteTap};
 use super::sc::{
     build_sc_embt, diffusion_self_cond, DenoiseCache, DenoiseReq, EbReduced, SelfCondWeights,
@@ -660,6 +661,11 @@ fn zero_unrewindable_state(
     Ok(())
 }
 
+/// Write-through KV capture hook (see [`super::kv_store::BlockCache::capture_progress`]): the
+/// runner calls it with the slot's view, the token stream and the materialized row count when a
+/// new complete 128-token block is materialized, so a store can persist the prefix mid-turn.
+pub(crate) type KvProgressFn<'a> = &'a mut dyn for<'v, 't> FnMut(SlotView<'v>, &'t [u32], usize);
+
 /// [`generate_dense_backend_bound`] with nothing bound yet: a cold `state` binds every weight
 /// through `bind_weight`.
 #[allow(clippy::too_many_arguments)]
@@ -708,6 +714,58 @@ pub(crate) fn generate_dense_backend(
         req,
         None, // prefill_logits
         None, // route
+        None, // progress
+    )
+}
+
+/// [`generate_dense_backend`] with a write-through KV progress hook.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_dense_backend_progress(
+    be: &dyn Backend,
+    bind_weight: &BindWeight,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    token_embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    prompt: &[u32],
+    max_new: usize,
+    on_token: impl FnMut(u32),
+    state: &mut Option<SeamKv>,
+    want_ctx: usize,
+    constraint: Option<&mut crate::grammar::Constraint>,
+    verify: Option<&mut Vec<f32>>,
+    verify_ids: Option<&mut Vec<u32>>,
+    logits_out: Option<&mut Vec<f32>>,
+    h_out: Option<&mut Vec<f32>>,
+    denoise_req: Option<DenoiseReq>,
+    req: Option<&crate::sampling::RequestCtx>,
+    progress: Option<KvProgressFn<'_>>,
+) -> AResult<(Vec<u32>, GenStats)> {
+    generate_dense_backend_bound(
+        None,
+        be,
+        bind_weight,
+        g,
+        cfg,
+        ec,
+        token_embd,
+        ple,
+        prompt,
+        max_new,
+        on_token,
+        state,
+        want_ctx,
+        constraint,
+        verify,
+        verify_ids,
+        logits_out,
+        h_out,
+        denoise_req,
+        req,
+        None, // prefill_logits
+        None, // route
+        progress,
     )
 }
 
@@ -1101,6 +1159,7 @@ pub(crate) fn generate_dense_backend_bound(
     // selection instead of their own. `None` everywhere but that harness: no op, no input, no
     // buffer, no download.
     mut route: Option<&mut RouteTap>,
+    mut progress: Option<KvProgressFn<'_>>,
 ) -> AResult<(Vec<u32>, GenStats)> {
     let c = cfg;
     let route_ask = route.as_deref().map(|t| RouteAsk {
@@ -6811,6 +6870,38 @@ pub(crate) fn generate_dense_backend_bound(
     let embed_scale = if gemma { (ne as f32).sqrt() } else { 1.0 };
     let mut out = Vec::new();
     let mut cur = prompt.to_vec();
+    // Write-through KV capture: whenever a new complete 128-token block is materialized, hand the
+    // slot view and token stream to the store hook (inside the caller's GPU baton, so the device
+    // reads are synchronized and a concurrent request can restore the prefix mid-turn).
+    let view_kbufs: &[Box<dyn Buffer>] = &kbufs[..];
+    let view_vbufs: &[Box<dyn Buffer>] = &vbufs[..];
+    let (view_kfmt, view_vfmt, view_max_ctx, view_kv_ring, view_ubatch) =
+        (k_fmt, v_fmt, max_ctx, kv_ring, ring_ubatch);
+    let mut flushed_blocks = 0usize;
+    let mut flush_kv =
+        |rows: usize, written: usize, cur: &[u32], progress: &mut Option<KvProgressFn<'_>>| {
+            let Some(cb) = progress.as_mut() else {
+                return;
+            };
+            let rows = rows.min(cur.len());
+            let blocks = rows / super::kv_store::BLOCK_TOKENS;
+            if blocks <= flushed_blocks {
+                return;
+            }
+            flushed_blocks = blocks;
+            let view = SlotView {
+                kbufs: view_kbufs,
+                vbufs: view_vbufs,
+                k_fmt: view_kfmt,
+                v_fmt: view_vfmt,
+                max_ctx: view_max_ctx,
+                kv_ring: view_kv_ring,
+                ubatch: view_ubatch,
+                rows: written.max(rows),
+                cached: rows,
+            };
+            (*cb)(view, cur, blocks * super::kv_store::BLOCK_TOKENS);
+        };
     let mut logits = vec![0f32; c.head_rows()];
     // INFR_PROF_STAGES=1: report prompt-ingest + decode tok/s to stderr (CPU perf iteration).
     let prof = ec.prof.stages;
@@ -7292,6 +7383,7 @@ pub(crate) fn generate_dense_backend_bound(
                     // Last span for this chunk: its uploads and its residual stream are dead.
                     if si + 1 == spans.len() {
                         live[ci] = None;
+                        flush_kv(cend, *written_end, &cur, &mut progress);
                     }
                 }
             }
@@ -7647,6 +7739,7 @@ pub(crate) fn generate_dense_backend_bound(
                     // Matches the old `prompt ++ out[..out.len()-1]` teardown on every chain case.
                     if fed > 0 {
                         last_written = Some(pos + fed - 1);
+                        flush_kv(pos + fed, *written_end, &cur, &mut progress);
                     }
                     if stop {
                         break;
@@ -7802,6 +7895,7 @@ pub(crate) fn generate_dense_backend_bound(
         // excluded from `last_written` — the fix for the `max_new==0` frontier and the
         // constrained-break unfed-forced-token cache-corruption cases.
         last_written = Some(pos);
+        flush_kv(pos + 1, *written_end, &cur, &mut progress);
         if let (Some(bufs), Some(tap)) = (&dec_route, route.as_deref_mut()) {
             bufs.download(be, tap, pos)?;
         }
@@ -12305,6 +12399,50 @@ mod tests {
         }
     }
 
+    /// The write-through hook fires once per newly completed 128-token block with the token
+    /// stream and the materialized row count, so a store can capture mid-prefill.
+    #[test]
+    fn write_through_progress_fires_at_each_completed_block() {
+        let (g, cfg) = open_synthetic("llama-progress", &llama_gguf("llama", None));
+        let prompt: Vec<u32> = (0..130u32)
+            .map(|i| (i * 5 + 3) % cfg.vocab as u32)
+            .collect();
+        let ec = EngineConfig::default();
+        let be = infr_cpu::CpuBackend::new();
+        let embd = std::sync::OnceLock::new();
+        let mut seen: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut progress = |_view: crate::seam::SlotView<'_>, tokens: &[u32], rows: usize| {
+            seen.push((rows, tokens[..rows].to_vec()));
+        };
+        let (_, stats) = super::generate_dense_backend_progress(
+            &be,
+            &crate::seam::cpu_upload_bind(&be),
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embd, &g, &cfg),
+            None,
+            &prompt,
+            0,
+            |_| {},
+            &mut None,
+            prompt.len() + 2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut progress as crate::seam::KvProgressFn<'_>),
+        )
+        .expect("prefill with progress hook");
+        assert_eq!(stats.n_prompt, prompt.len());
+        assert_eq!(seen.len(), 1, "one complete block");
+        assert_eq!(seen[0].0, 128);
+        assert_eq!(seen[0].1, prompt[..128]);
+    }
+
     /// A buffer the GPU writes and only the host reads is allocated `Readback`, not `Staging`:
     /// on a discrete card `Staging` is device-local host-visible memory the host reads uncached
     /// across PCIe, and on an integrated GPU it takes the small device-local host-visible heap.
@@ -12418,6 +12556,7 @@ mod tests {
             None,
             None,
             Some(&mut tap),
+            None,
             None,
         )
         .expect("prefill with logits");
@@ -14691,6 +14830,7 @@ mod tests {
                 None,
                 None,
                 Some(&mut tap),
+                None,
             )
             .unwrap_or_else(|e| panic!("{arch}: {e:#}"));
 

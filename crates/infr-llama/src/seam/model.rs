@@ -1521,6 +1521,7 @@ impl SeamModel {
             max_ctx,
             None,
             None,
+            None,
         );
         session.refresh_max_ctx(slot);
         let (generated, _stats) = res?;
@@ -1575,6 +1576,15 @@ impl SeamModel {
                 }
             }
         }
+        let mut progress = |view: crate::seam::SlotView<'_>, tokens: &[u32], rows: usize| {
+            if let Err(e) =
+                session
+                    .store
+                    .capture_progress(&session.be, &self.cfg, view, tokens, rows)
+            {
+                tracing::warn!(error = %e, "kv store: write-through capture failed");
+            }
+        };
         let res = crate::seam::generate_dense_vulkan_session(
             &session.be,
             &self.gguf,
@@ -1589,6 +1599,11 @@ impl SeamModel {
             max_ctx,
             constraint,
             req,
+            if use_store {
+                Some(&mut progress as crate::seam::KvProgressFn<'_>)
+            } else {
+                None
+            },
         );
         // The cold init may have re-clamped the window against the memory the device reported free
         // once the weights were resident (`crate::seam::reclamp_ctx_to_live_room`), so the slot's
@@ -2502,6 +2517,7 @@ impl SeamModel {
                 None, // constraint
                 // A sole sequence: env sampling, no gate; only the decode feed.
                 req.as_ref(),
+                None, // progress
             )?;
             Ok(stats)
         };
@@ -2712,6 +2728,15 @@ impl SeamModel {
                 }
             }
         }
+        let mut progress = |view: crate::seam::SlotView<'_>, tokens: &[u32], rows: usize| {
+            if let Err(e) =
+                session
+                    .store
+                    .capture_progress(&session.be, &self.cfg, view, tokens, rows)
+            {
+                tracing::warn!(error = %e, "kv store: write-through capture failed");
+            }
+        };
         let res = crate::seam::generate_dense_metal_session(
             &session.be,
             &self.gguf,
@@ -2726,6 +2751,11 @@ impl SeamModel {
             session.max_ctx,
             constraint,
             req,
+            if use_store {
+                Some(&mut progress as crate::seam::KvProgressFn<'_>)
+            } else {
+                None
+            },
         );
         session.refresh_max_ctx(slot);
         let (_generated, mut stats) = res?;
@@ -2878,6 +2908,7 @@ impl SeamModel {
             session.max_ctx,
             None,
             cancel_req.as_ref(),
+            None,
         )?;
         let prompt_secs = t0.elapsed().as_secs_f64();
         if crate::sampling::abort_requested(req) {
@@ -2945,6 +2976,7 @@ impl SeamModel {
                 draft_session.max_ctx,
                 None,
                 cancel_req.as_ref(),
+                None,
             ) {
                 Ok((cand, _)) => cand,
                 Err(_) if crate::sampling::abort_requested(req) => break,
@@ -3088,6 +3120,7 @@ impl SeamModel {
             session.max_ctx,
             None,
             req.as_ref(),
+            None,
         )?;
         Ok(stats)
     }

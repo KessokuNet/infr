@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use super::{
     kv_tier::{
         decode_meta, encode_meta, BlockMeta, Bounded, BudgetedStore, DeviceKv, Fnv, KvRows,
-        KvStore, RedbKv, Tiered, WriteBehind, FORMATS_META_ID,
+        KvStore, RedbKv, SlotView, Tiered, WriteBehind, FORMATS_META_ID,
     },
     weights::SeamKv,
 };
@@ -776,17 +776,44 @@ impl<S: KvStore> BlockCache<S> {
         kv: &SeamKv,
         upto: usize,
     ) -> Result<usize> {
+        self.capture_slot(be, cfg, kv.view(), &kv.cached, upto, true)
+    }
+
+    /// Write-through capture: store every complete block of `tokens` whose `rows` KV rows are
+    /// live on the slot, without waiting for the turn to end or storing a short tail. Safe at a
+    /// point where every layer has written rows `0..rows` (a chunk boundary or decode step), so a
+    /// concurrent or later request can restore the prefix while this one is still generating.
+    pub(crate) fn capture_progress(
+        &mut self,
+        be: &dyn Backend,
+        cfg: &Config,
+        slot: SlotView<'_>,
+        tokens: &[u32],
+        rows: usize,
+    ) -> Result<usize> {
+        self.capture_slot(be, cfg, slot, tokens, rows, false)
+    }
+
+    fn capture_slot(
+        &mut self,
+        be: &dyn Backend,
+        cfg: &Config,
+        slot: SlotView<'_>,
+        token_stream: &[u32],
+        upto: usize,
+        with_tail: bool,
+    ) -> Result<usize> {
         if !self.enabled() || cfg.has_unrewindable_state() {
             return Ok(0);
         }
-        let p = upto.min(kv.cached.len()).min(kv.max_ctx);
+        let p = upto.min(token_stream.len()).min(slot.max_ctx);
         if p < MIN_PREFIX_TOKENS {
             return Ok(0);
         }
-        if self.k_fmt != kv.k_fmt || self.v_fmt != kv.v_fmt {
+        if self.k_fmt != slot.k_fmt || self.v_fmt != slot.v_fmt {
             self.clear();
-            self.k_fmt = kv.k_fmt;
-            self.v_fmt = kv.v_fmt;
+            self.k_fmt = slot.k_fmt;
+            self.v_fmt = slot.v_fmt;
         }
         if self.formats_saved != Some((self.k_fmt, self.v_fmt)) {
             if let Some(blob) = encode_formats(self.k_fmt, self.v_fmt) {
@@ -794,7 +821,11 @@ impl<S: KvStore> BlockCache<S> {
                 self.formats_saved = Some((self.k_fmt, self.v_fmt));
             }
         }
-        let tokens = &kv.cached[..p];
+        let p = if with_tail { p } else { p - p % BLOCK_TOKENS };
+        if p < BLOCK_TOKENS {
+            return Ok(0);
+        }
+        let tokens = &token_stream[..p];
         let mut id = 0u64;
         let mut start = 0usize;
         let mut last = 0usize;
@@ -815,8 +846,8 @@ impl<S: KvStore> BlockCache<S> {
         // `p` and it belong to positions the conversation never had and sit in the ring slots a
         // decode reads. Capturing only `p` would leave every ring restore a window short, and
         // carrying them costs one chunk of rows on the chain's last block.
-        let written = kv.written_end.max(kv.cached.len()).min(kv.max_ctx);
-        let tail = if p == kv.cached.len() {
+        let written = slot.rows.max(slot.cached).min(slot.max_ctx);
+        let tail = if with_tail && p == slot.cached {
             written.saturating_sub(p)
         } else {
             0
@@ -830,40 +861,7 @@ impl<S: KvStore> BlockCache<S> {
         let end = p + tail;
         let started = std::time::Instant::now();
         let mut all = KvRows::default();
-        DeviceKv::new(SLOT, be, cfg, kv).get(SLOT, from..end, &mut all)?;
-        // The first row a window layer actually held at capture, per block: for each
-        // sliding-window layer, the start of its first run intersecting the block (the
-        // block's end when it holds nothing there -- the ring recycled all of it); the
-        // floor is the maximum over window layers, i.e. the first row held on *every*
-        // window layer. Full-attention layers hold everything and must not lower it.
-        // Recorded so a later restore -- including a partial-block one ending below
-        // `written` -- can tell from the index alone whether its window is seeded,
-        // instead of deriving a floor from a `written` position the prompt may never
-        // reach. With no window layer there is no floor to record: the block's start.
-        let held_from = |start: usize, len: usize| -> usize {
-            let mut floor = start;
-            let mut any_swa = false;
-            for (l, layer) in all.layers.iter().enumerate() {
-                if !cfg.is_swa_layer(l) {
-                    continue;
-                }
-                any_swa = true;
-                let mut first = start + len;
-                for run in &layer.runs {
-                    let s = run.start.max(start - from);
-                    let e = run.end.min(start - from + len);
-                    if s < e {
-                        first = first.min(from + s);
-                    }
-                }
-                floor = floor.max(first.min(start + len));
-            }
-            if any_swa {
-                floor
-            } else {
-                start
-            }
-        };
+        DeviceKv::from_view(SLOT, be, cfg, slot).get(SLOT, from..end, &mut all)?;
         for (start, len, id) in &missing {
             // The chain's last block is written below, with the rows past its tokens.
             if tail > 0 && *start == last {
@@ -872,7 +870,13 @@ impl<S: KvStore> BlockCache<S> {
             let mut rows = KvRows::default();
             rows.append(&all, start - from..start - from + len)?;
             let block = tokens[*start..*start + *len].to_vec();
-            self.insert(*id, block, rows, written, held_from(*start, *len))?;
+            self.insert(
+                *id,
+                block,
+                rows,
+                written,
+                held_from(cfg, &all, from, *start, *len),
+            )?;
         }
         // The chain's last block carries the rows past its tokens, so a restore can rebuild the
         // ring whole. Stored even when the block itself was already there: it gains the tail.
@@ -884,18 +888,58 @@ impl<S: KvStore> BlockCache<S> {
                 tokens[last..].to_vec(),
                 rows,
                 written,
-                held_from(last, end - last),
+                held_from(cfg, &all, from, last, end - last),
             )?;
         }
         self.captures += 1;
-        tracing::info!(
-            rows = p,
-            blocks = missing.len(),
-            bytes = all.bytes(),
-            elapsed_ms = started.elapsed().as_millis() as i64,
-            "kv store: saved a prefix"
-        );
+        if with_tail {
+            tracing::info!(
+                rows = p,
+                blocks = missing.len(),
+                bytes = all.bytes(),
+                elapsed_ms = started.elapsed().as_millis() as i64,
+                "kv store: saved a prefix"
+            );
+        } else {
+            tracing::debug!(
+                rows = p,
+                blocks = missing.len(),
+                bytes = all.bytes(),
+                elapsed_ms = started.elapsed().as_millis() as i64,
+                "kv store: wrote a prefix block"
+            );
+        }
         Ok(p)
+    }
+}
+
+/// The first logical row a block's window layers still held in `all` (read starting at `from`):
+/// the start of each window layer's first run intersecting `[start, start + len)`, and the
+/// maximum over window layers (the first row held on *every* window layer). A block whose window
+/// layers hold nothing in range gets `start + len`; full-attention layers do not lower the floor,
+/// and with no window layer the floor is the block's start.
+fn held_from(cfg: &Config, all: &KvRows, from: usize, start: usize, len: usize) -> usize {
+    let mut floor = start;
+    let mut any_swa = false;
+    for (l, layer) in all.layers.iter().enumerate() {
+        if !cfg.is_swa_layer(l) {
+            continue;
+        }
+        any_swa = true;
+        let mut first = start + len;
+        for run in &layer.runs {
+            let s = run.start.max(start - from);
+            let e = run.end.min(start - from + len);
+            if s < e {
+                first = first.min(from + s);
+            }
+        }
+        floor = floor.max(first.min(start + len));
+    }
+    if any_swa {
+        floor
+    } else {
+        start
     }
 }
 

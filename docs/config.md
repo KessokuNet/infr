@@ -271,7 +271,10 @@ the K/V rows of its prompt and reply are kept in 128-token blocks, chained so a
 block only matches at the position it was written at, and a later request that
 starts with the same tokens (at least 256 of them) uploads those rows instead of
 prefilling them again, even after the slot that wrote them was recycled or the
-server restarted. A request that forks a stored conversation inside a block --
+server restarted. Complete blocks are stored as soon as they materialize during
+prefill and decode, so a concurrent request can restore the prefix while the
+first turn is still generating; the turn-end capture adds the final short tail.
+A request that forks a stored conversation inside a block --
 a shared system prompt with different tails, a branched context -- hits too:
 it uploads the shared leading rows up to the divergence and prefills only the
 suffix it diverged into, rather than stopping at the last whole block. One entry

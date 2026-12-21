@@ -31,10 +31,13 @@ whole block. When at least `MIN_PREFIX_TOKENS` (256) match in total and the
 slot does not already hold a longer prefix, it resets the slot and uploads
 each layer's matched run in one copy (a partial last block is read whole and
 sliced to the match, so a tiered store never promotes a truncated extent),
-then prefills only the rest. After the reply it captures the slot's rows for
-every complete block not yet stored. A sliding-window layer's ring is captured
-with the rows past the prompt it still holds, so a restore seeds the ring the
-way prefill would have left it.
+then prefills only the rest. Complete blocks are captured write-through as they
+materialize during prefill and decode, inside the runner's step, so a
+concurrent or forked request can restore the prefix while the capturing turn
+is still generating; the turn-end capture adds the short tail block and any
+remaining rows. A sliding-window layer's ring is captured with the rows past
+the prompt it still holds, so a restore seeds the ring the way prefill would
+have left it.
 
 Each block's index entry records `held_from` (meta v5; a v4 entry's floor is
 derived from its capture position): the first row its window layers still held

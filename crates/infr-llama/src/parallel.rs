@@ -317,6 +317,7 @@ impl ParallelSeam {
                 self.max_ctx,
                 None, // constraint
                 None, // req: startup, not a request — env sampling, no gate
+                None, // progress: warmup has no store yet
             )
         })?;
         let mut slot0 = slot0.ok_or_else(|| anyhow!("warmup did not initialize a KV slot"))?;
@@ -391,7 +392,8 @@ impl ParallelSeam {
     }
 
     /// The prefix cache's `(restores, restored tokens, captures)`. A restore counts here only when
-    /// it read rows out of the store.
+    /// it read rows out of the store; captures count each store write, including write-through
+    /// block saves made while a turn is still generating.
     pub fn kv_store_stats(&self) -> (u64, u64, u64) {
         let store = self
             .store
@@ -597,6 +599,17 @@ impl ParallelSeam {
                 Err(e) => tracing::warn!(error = %e, "kv store: restore failed; re-prefilling"),
             }
         }
+        let mut progress = |view: crate::seam::SlotView<'_>, tokens: &[u32], rows: usize| {
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(e) =
+                store.capture_progress(&self.vk, self.model.config(), view, tokens, rows)
+            {
+                tracing::warn!(error = %e, "kv store: write-through capture failed");
+            }
+        };
         let (_ids, mut stats) = crate::seam::generate_dense_vulkan_session(
             &self.vk,
             self.model.gguf(),
@@ -619,6 +632,11 @@ impl ParallelSeam {
             self.max_ctx,
             constraint,
             Some(req),
+            if shared_store {
+                Some(&mut progress as crate::seam::KvProgressFn<'_>)
+            } else {
+                None
+            },
         )?;
         crate::finish_stream(
             self.model.tokenizer(),

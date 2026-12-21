@@ -476,6 +476,15 @@ INFR_PROF_OP_SHAPES=1` (tg32), `gemv_streamed:m1:256x8192` averaged 57.1-57.8 µ
   rows do not (recurrent layers, DeepSeek V4's compressor rings); a request with
   a tenant neither reads nor feeds it. `ParallelSeam::kv_store_stats` reports
   restores, restored tokens and captures. See `docs/config.md`.
+- **Write-through capture in the KV prefix store.** Complete 128-token blocks
+  are now stored as soon as their KV rows materialize during prefill and decode
+  (the runner hands the slot view and token stream to the store at each
+  completed block, inside the step's GPU baton), instead of waiting for the
+  turn to end. A concurrent or forked request on another slot or after the
+  slot was recycled can restore the prefix while the first request is still
+  generating, and a cancelled request keeps the complete blocks it already
+  produced. The turn-end capture still adds the short tail block. No new
+  config key: `[[kv.block]]` enables it.
 - **Partial-block hits in the KV prefix store.** A later request that forks a
   stored conversation inside a 128-token block now reuses the shared leading rows
   up to the divergence instead of stopping at the last whole block: the walk

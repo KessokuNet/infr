@@ -33,9 +33,10 @@ mod weights;
 pub(crate) mod wshape;
 
 pub(crate) use kv_store::{prefix_store_for, store_key, BlockCache};
-pub(crate) use kv_tier::{KvStore, NoStore};
+pub(crate) use kv_tier::{KvStore, NoStore, SlotView};
 pub use routing::Routing;
 pub(crate) use runner::generate_dense_backend;
+pub(crate) use runner::KvProgressFn;
 pub(crate) use runner::{is_norm_weight, widen_to_f32_bytes};
 pub(crate) use sc::DenoiseReq;
 pub use sc::{DenoiseOutcome, EbReduced};
@@ -888,6 +889,7 @@ pub(crate) fn generate_dense_cpu_session(
             req,
             None, // prefill_logits
             None, // route
+            None, // progress
         )
     };
     // A cold init that got as far as building `state` left the bound weights in it, whole, even
@@ -983,6 +985,7 @@ pub(crate) fn generate_dense_vulkan(
         prompt.len() + max_new + 1,
         None, // constraint
         None, // req: the one-shot runner is a sole sequence — config sampling, no gate
+        None, // progress
     )
 }
 
@@ -1011,6 +1014,7 @@ pub(crate) fn generate_dense_vulkan_session(
     want_ctx: usize,
     constraint: Option<&mut crate::grammar::Constraint>,
     req: Option<&crate::sampling::RequestCtx>,
+    progress: Option<runner::KvProgressFn<'_>>,
 ) -> AResult<(Vec<u32>, GenStats)> {
     // A caller-held `state` was sized against the pins of the scope it was made in, so the caller
     // must hold that scope across calls: a fresh one here would forget a chunk placement pinned.
@@ -1033,9 +1037,9 @@ pub(crate) fn generate_dense_vulkan_session(
         let _gp = req.and_then(|r| r.gate_pass());
         vulkan_moe_binder(vk, g, cfg, ec, true, want_ctx)?
     };
-    let out = generate_dense_backend(
+    let out = runner::generate_dense_backend_progress(
         vk, &*bind, g, cfg, ec, token_embd, ple, prompt, max_new, on_token, state, want_ctx,
-        constraint, None, None, None, None, None, req,
+        constraint, None, None, None, None, None, req, progress,
     )?;
     // INFR_PAGER_STATS=1: cumulative hit/miss/eviction counters since this pager was installed
     // (persists across calls on the same session — see `MoePagerSession`). A no-op when no paged
@@ -6758,6 +6762,7 @@ pub(crate) fn generate_dense_metal(
         prompt.len() + max_new + 1,
         None,
         req,
+        None,
     )
 }
 
@@ -6781,8 +6786,9 @@ pub(crate) fn generate_dense_metal_session(
     want_ctx: usize,
     constraint: Option<&mut crate::grammar::Constraint>,
     req: Option<&crate::sampling::RequestCtx>,
+    progress: Option<runner::KvProgressFn<'_>>,
 ) -> AResult<(Vec<u32>, GenStats)> {
-    generate_dense_backend(
+    runner::generate_dense_backend_progress(
         mtl,
         &metal_upload_bind(mtl),
         g,
@@ -6802,6 +6808,7 @@ pub(crate) fn generate_dense_metal_session(
         None,
         None,
         req,
+        progress,
     )
 }
 
@@ -7246,6 +7253,7 @@ pub(crate) fn forced_run(
         None,
         (head != PrefillHead::Off).then_some(&mut tap),
         route_tap.as_mut(),
+        None,
     )?;
     let vocab = cfg.vocab;
     let prefill_rows = tap.positions.len();
@@ -7302,6 +7310,7 @@ pub(crate) fn forced_run(
             None,
             None,
             route_tap.as_mut(),
+            None,
         )?;
         if row.len() != vocab {
             return Err(anyhow!(
@@ -7512,6 +7521,7 @@ pub(crate) fn forced_ctx_vulkan(
         None,
         None,
         None,
+        None,
     )?;
     state
         .map(|s| s.max_ctx())
@@ -7611,6 +7621,7 @@ pub(crate) fn greedy_tail_vulkan(
         |_| {},
         &mut state,
         want_ctx,
+        None,
         None,
         None,
     )?;

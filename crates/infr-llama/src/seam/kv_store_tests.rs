@@ -656,6 +656,90 @@ fn a_forked_prompt_restores_the_shared_leading_rows() {
     assert!(dst.cached.is_empty());
 }
 
+/// Write-through capture stores complete blocks as soon as their rows materialize, so a later
+/// request can restore the prefix while the capturing turn is still running; it stores no short
+/// tail until the turn-end capture.
+#[test]
+fn progress_capture_stores_complete_blocks_incrementally() {
+    let be = infr_cpu::CpuBackend::new();
+    let cfg = slot_cfg(0);
+    let src = filled_slot(&be, &cfg, false, 700);
+    let stream = src.cached.clone();
+    let mut s = cache();
+    assert_eq!(
+        s.capture_progress(&be, &cfg, src.view(), &stream, 400)
+            .unwrap(),
+        384
+    );
+    assert_eq!(s.index.len(), 3, "three full blocks, no short tail");
+    assert!(s.index.values().all(|e| e.tokens.len() == BLOCK_TOKENS));
+
+    // A fork inside the next block restores the three stored blocks now.
+    let mut fork = stream.clone();
+    fork[450] = 99;
+    let mut dst = fresh(&be, &cfg, false);
+    assert_eq!(s.restore(&be, &cfg, &mut dst, &fork).unwrap(), 384);
+    assert_eq!(dst.cached, fork[..384]);
+    assert_slot_rows(&be, &cfg, &dst, 384);
+
+    // Once the row stream reaches 512 the fourth block is stored and the same fork takes its
+    // partial hit up to the divergence.
+    assert_eq!(
+        s.capture_progress(&be, &cfg, src.view(), &stream, 512)
+            .unwrap(),
+        512
+    );
+    assert_eq!(s.index.len(), 4);
+    let mut dst = fresh(&be, &cfg, false);
+    assert_eq!(s.restore(&be, &cfg, &mut dst, &fork).unwrap(), 450);
+    assert_eq!(dst.cached, fork[..450]);
+    assert_slot_rows(&be, &cfg, &dst, 450);
+
+    // Re-capturing a prefix already stored writes nothing.
+    assert_eq!(
+        s.capture_progress(&be, &cfg, src.view(), &stream, 512)
+            .unwrap(),
+        0
+    );
+    assert_eq!(s.index.len(), 4);
+
+    // The turn-end capture adds the short tail the write-through pass left out.
+    assert_eq!(s.capture(&be, &cfg, &src, 700).unwrap(), 700);
+    assert!(s.index.values().any(|e| e.tokens.len() == 60));
+}
+
+/// Write-through capture on a sliding-window model records the block floors at the position its
+/// rows were read at, so a later request extends the prefix and restores its whole window.
+#[test]
+fn progress_capture_restores_a_ring_window() {
+    let be = infr_cpu::CpuBackend::new();
+    let cfg = slot_cfg(200);
+    let src = filled_slot(&be, &cfg, true, 512);
+    let stream = src.cached.clone();
+    let mut s = cache();
+    assert_eq!(
+        s.capture_progress(&be, &cfg, src.view(), &stream, 512)
+            .unwrap(),
+        512
+    );
+    let mut cont = stream.clone();
+    cont.extend(tokens(9, 16));
+    let mut dst = fresh(&be, &cfg, true);
+    assert_eq!(s.restore(&be, &cfg, &mut dst, &cont).unwrap(), 512);
+    assert_eq!(dst.cached, stream);
+    for side in 0..2 {
+        for l in 0..2 {
+            let from = dst.row_layout(&be, &cfg, l).oldest_resident(512);
+            let want: Vec<u8> = (from..512).flat_map(|r| row_data(l, side, r)).collect();
+            assert_eq!(
+                read_side(&be, &cfg, &dst, l, side, from..512),
+                want,
+                "layer {l} side {side} from row {from}"
+            );
+        }
+    }
+}
+
 /// A slot that already holds the stored prefix keeps its own rows: the restore would only
 /// shorten what it can reuse.
 #[test]
