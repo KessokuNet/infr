@@ -62,7 +62,11 @@ eviction. `backend = "redis"` (also spelled `valkey`) puts the same blocks in
 Redis or Valkey under a per-model key prefix, so several servers can share one
 cache; it needs the `kv-redis` cargo feature and must be the last entry. A write
 that no longer fits a tier is demoted to the next one, and a read that hits a
-lower tier promotes the block back. A startup reads only the block ids and their
+lower tier promotes the block back. The last tier writes in the background: it
+is owned by a worker thread, a demotion is queued to it instead of waiting for
+the disk, and reads round-trip through the same queue in order. The queue is
+drained when the store shuts down; a write lost to an abrupt exit is a miss,
+never a bad row. A startup reads only the block ids and their
 metadata, never the rows.
 
 Rows are stored in the cache's own format. On Vulkan a q8_0 cache is planar

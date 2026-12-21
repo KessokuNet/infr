@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::mpsc;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use infr_core::backend::{Backend, Buffer};
 use infr_core::DType;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
@@ -1010,6 +1011,192 @@ impl<S: BudgetedStore> KvStore for Bounded<S> {
     }
 }
 
+/// Messages the write-behind worker drains, in the order the request thread sent them.
+enum Msg {
+    Put {
+        id: u64,
+        first: usize,
+        rows: KvRows,
+    },
+    Remove {
+        id: u64,
+    },
+    SetMeta {
+        id: u64,
+        meta: Vec<u8>,
+    },
+    Get {
+        id: u64,
+        rows: Range<usize>,
+        reply: mpsc::Sender<Result<(bool, KvRows)>>,
+    },
+    Contains {
+        id: u64,
+        reply: mpsc::Sender<bool>,
+    },
+    Extents {
+        reply: mpsc::Sender<Result<Vec<u64>>>,
+    },
+    Meta {
+        id: u64,
+        reply: mpsc::Sender<Result<Option<Vec<u8>>>>,
+    },
+    Metas {
+        ids: Vec<u64>,
+        reply: mpsc::Sender<Result<Vec<Option<Vec<u8>>>>>,
+    },
+}
+
+/// How many messages the queue holds before a write waits. A block is tens of megabytes, so a
+/// handful is enough slack for one slow write to finish while the next captures arrive.
+const WRITE_BEHIND_QUEUE: usize = 4;
+
+/// A store whose writes run on a worker thread that owns it: a demotion into the slowest tier
+/// returns as soon as the write is queued instead of waiting for the disk, and a later read still
+/// sees every earlier write because the worker drains the queue in order.
+///
+/// Reads are round trips and wait for the worker to reach them, so a restore pays for the writes
+/// queued ahead of it. A write still waits when the queue is full (backpressure), and one queued
+/// when the process exits abruptly is lost: the block is then a miss, never a wrong row.
+pub(crate) struct WriteBehind {
+    tx: Option<mpsc::SyncSender<Msg>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WriteBehind {
+    pub(crate) fn new<S: KvStore + 'static>(store: S) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(WRITE_BEHIND_QUEUE);
+        let worker = std::thread::Builder::new()
+            .name("kv-write-behind".into())
+            .spawn(move || serve(store, rx))?;
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    fn send(&self, msg: Msg) -> Result<()> {
+        match &self.tx {
+            Some(tx) => tx
+                .send(msg)
+                .map_err(|_| anyhow!("kv store: the write-behind worker is gone")),
+            None => bail!("kv store: the write-behind worker is gone"),
+        }
+    }
+}
+
+/// Drain the queue into `store` until the handle is dropped, then exit.
+fn serve<S: KvStore>(mut store: S, rx: mpsc::Receiver<Msg>) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            Msg::Put { id, first, rows } => {
+                if let Err(e) = store.put(id, first, rows) {
+                    tracing::warn!(id, error = %e, "kv store: a background write failed");
+                }
+            }
+            Msg::Remove { id } => {
+                if let Err(e) = store.remove(id) {
+                    tracing::warn!(id, error = %e, "kv store: a background remove failed");
+                }
+            }
+            Msg::SetMeta { id, meta } => {
+                if let Err(e) = store.set_meta(id, &meta) {
+                    tracing::warn!(id, error = %e, "kv store: a background metadata write failed");
+                }
+            }
+            Msg::Get { id, rows, reply } => {
+                let mut out = KvRows::default();
+                let res = store.get(id, rows, &mut out).map(|hit| (hit, out));
+                let _ = reply.send(res);
+            }
+            Msg::Contains { id, reply } => {
+                let _ = reply.send(store.contains(id));
+            }
+            Msg::Extents { reply } => {
+                let _ = reply.send(store.extents());
+            }
+            Msg::Meta { id, reply } => {
+                let _ = reply.send(store.meta(id));
+            }
+            Msg::Metas { ids, reply } => {
+                let _ = reply.send(store.metas(&ids));
+            }
+        }
+    }
+}
+
+impl KvStore for WriteBehind {
+    fn get(&mut self, id: u64, rows: Range<usize>, out: &mut KvRows) -> Result<bool> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Msg::Get { id, rows, reply })?;
+        let (hit, got) = rx
+            .recv()
+            .map_err(|_| anyhow!("kv store: the write-behind worker is gone"))??;
+        if hit {
+            out.append(&got, 0..got.rows)?;
+        }
+        Ok(hit)
+    }
+
+    fn put(&mut self, id: u64, first: usize, rows: KvRows) -> Result<()> {
+        self.send(Msg::Put { id, first, rows })
+    }
+
+    fn remove(&mut self, id: u64) -> Result<()> {
+        self.send(Msg::Remove { id })
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        let (reply, rx) = mpsc::channel();
+        if self.send(Msg::Contains { id, reply }).is_err() {
+            return false;
+        }
+        rx.recv().unwrap_or(false)
+    }
+
+    fn extents(&mut self) -> Result<Vec<u64>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Msg::Extents { reply })?;
+        rx.recv()
+            .map_err(|_| anyhow!("kv store: the write-behind worker is gone"))?
+    }
+
+    fn meta(&mut self, id: u64) -> Result<Option<Vec<u8>>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Msg::Meta { id, reply })?;
+        rx.recv()
+            .map_err(|_| anyhow!("kv store: the write-behind worker is gone"))?
+    }
+
+    fn set_meta(&mut self, id: u64, meta: &[u8]) -> Result<()> {
+        self.send(Msg::SetMeta {
+            id,
+            meta: meta.to_vec(),
+        })
+    }
+
+    fn metas(&mut self, ids: &[u64]) -> Result<Vec<Option<Vec<u8>>>> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Msg::Metas {
+            ids: ids.to_vec(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| anyhow!("kv store: the write-behind worker is gone"))?
+    }
+}
+
+impl Drop for WriteBehind {
+    fn drop(&mut self) {
+        // Closing the queue lets the worker drain what is left and exit; joining waits for the
+        // last write to land, so a demotion queued before shutdown is not lost.
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 pub(crate) const REDB_EXTENTS: TableDefinition<'static, (u64, u64), &'static [u8]> =
     TableDefinition::new("kv_extents");
 const REDB_METAS: TableDefinition<'static, (u64, u64), &'static [u8]> =
@@ -1653,5 +1840,123 @@ mod tests {
             head.layers[0].k.iter().all(|&x| x == 0),
             "rows before the write"
         );
+    }
+
+    /// A write queued behind the worker is visible to a read sent after it: the queue is FIFO, so
+    /// a get round trip sees every earlier put, metadata write and remove.
+    #[test]
+    fn write_behind_orders_writes_before_later_reads() {
+        let mut s = WriteBehind::new(RedbKv::open_memory(0, 1 << 20).unwrap()).unwrap();
+        let a = rows(3, 1, 2);
+        s.put(7, 0, a.clone()).unwrap();
+        let mut out = KvRows::default();
+        assert!(s.get(7, 0..3, &mut out).unwrap());
+        assert_eq!(out.layers, a.layers);
+
+        s.set_meta(7, b"entry").unwrap();
+        assert_eq!(s.meta(7).unwrap().as_deref(), Some(&b"entry"[..]));
+
+        s.remove(7).unwrap();
+        assert!(!s.contains(7));
+        assert!(!s.get(7, 0..3, &mut out).unwrap());
+    }
+
+    /// Dropping the handle drains the queue: every write sent before it has landed, so a block
+    /// demoted to disk is there after a restart.
+    #[test]
+    fn a_dropped_write_behind_flushes_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kv.redb");
+        {
+            let mut s = WriteBehind::new(RedbKv::open_file(&path, 3, 1 << 20).unwrap()).unwrap();
+            for id in 0..8 {
+                s.put(id, 0, rows(2, id as u8, 2)).unwrap();
+            }
+            // No explicit flush: the drop has to drain the queue.
+        }
+        let mut back = RedbKv::open_file(&path, 3, 1 << 20).unwrap();
+        assert_eq!(back.extents().unwrap().len(), 8);
+        let mut out = KvRows::default();
+        assert!(back.get(5, 0..2, &mut out).unwrap());
+    }
+
+    /// A tiered store whose slow side writes behind still demotes on overflow and promotes on
+    /// read, and the slow side sees the demoted block by the time it is asked for it.
+    #[test]
+    fn a_write_behind_slow_tier_demotes_and_promotes() {
+        let mut t = Tiered::new(
+            RedbKv::open_memory(0, 8).unwrap(),
+            WriteBehind::new(Bounded::new(RedbKv::open_memory(1, 1 << 20).unwrap())).unwrap(),
+        );
+        let a = rows(1, 1, 1);
+        t.put(1, 0, a.clone()).unwrap();
+        t.put(2, 0, a).unwrap();
+        assert!(!t.fast().contains(1), "the older block left RAM");
+        assert!(t.slow().contains(1), "and landed in the tier below");
+
+        let mut out = KvRows::default();
+        assert!(t.get(1, 0..1, &mut out).unwrap());
+        assert!(t.fast().contains(1), "a read promoted it back");
+    }
+
+    /// A store whose `put` says it started and then waits to be let go, so a test can tell whether
+    /// the caller waited for the write.
+    struct HeldStore {
+        started: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        inner: RedbKv,
+    }
+
+    impl KvStore for HeldStore {
+        fn get(&mut self, id: u64, rows: Range<usize>, out: &mut KvRows) -> Result<bool> {
+            self.inner.get(id, rows, out)
+        }
+
+        fn put(&mut self, id: u64, first: usize, rows: KvRows) -> Result<()> {
+            let _ = self.started.send(());
+            let _ = self.release.recv();
+            self.inner.put(id, first, rows)
+        }
+
+        fn remove(&mut self, id: u64) -> Result<()> {
+            self.inner.remove(id)
+        }
+
+        fn contains(&self, id: u64) -> bool {
+            self.inner.contains(id)
+        }
+    }
+
+    /// A put into the write-behind store returns while the store below it is still writing: the
+    /// write runs on the worker, never on the request thread.
+    #[test]
+    fn a_write_behind_put_returns_before_its_store_writes() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let s = WriteBehind::new(HeldStore {
+            started: started_tx,
+            release: release_rx,
+            inner: RedbKv::open_memory(0, 1 << 20).unwrap(),
+        })
+        .unwrap();
+        // If put waited for the store, this thread would block before sending the handle back.
+        let (back_tx, back_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = s;
+            s.put(1, 0, rows(1, 1, 1)).unwrap();
+            back_tx.send(s).unwrap();
+        });
+        let mut s = back_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("put returned while the store was still writing");
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the worker started the write");
+        release_tx.send(()).unwrap();
+
+        // A read round-trips behind the write and sees it.
+        let mut out = KvRows::default();
+        assert!(s.get(1, 0..1, &mut out).unwrap());
+        assert_eq!(out.rows, 1);
     }
 }

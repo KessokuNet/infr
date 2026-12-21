@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use super::{
     kv_tier::{
         decode_meta, encode_meta, BlockMeta, Bounded, BudgetedStore, DeviceKv, Fnv, KvRows,
-        KvStore, RedbKv, Tiered, FORMATS_META_ID,
+        KvStore, RedbKv, Tiered, WriteBehind, FORMATS_META_ID,
     },
     weights::SeamKv,
 };
@@ -936,11 +936,27 @@ pub(crate) fn prefix_store_for(
                     block.describe()
                 ),
             },
-            None => Some(match opened {
-                Opened::Budgeted(store) => Box::new(Bounded::new(store)),
-                #[cfg(feature = "kv-redis")]
-                Opened::Plain(store) => store,
-            }),
+            None => {
+                let slow: Box<dyn KvStore> = match opened {
+                    Opened::Budgeted(store) => Box::new(Bounded::new(store)),
+                    #[cfg(feature = "kv-redis")]
+                    Opened::Plain(store) => store,
+                };
+                // This is the slowest tier, and everything above it demotes into it: put its
+                // writes on a worker thread so a disk write never holds up the request. A lone
+                // entry has nothing above it, so it stays direct.
+                if blocks.len() > 1 {
+                    match WriteBehind::new(slow) {
+                        Ok(behind) => Some(Box::new(behind) as Box<dyn KvStore>),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "kv store: no write-behind thread; dropping the slowest store");
+                            None
+                        }
+                    }
+                } else {
+                    Some(slow)
+                }
+            }
         };
     }
     if chain.is_some() {

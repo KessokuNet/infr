@@ -276,7 +276,10 @@ a shared system prompt with different tails, a branched context -- hits too:
 it uploads the shared leading rows up to the divergence and prefills only the
 suffix it diverged into, rather than stopping at the last whole block. One entry
 per store, fastest first: a block that no longer fits a store is demoted to the
-next, and a read promotes it back.
+next, and a read promotes it back. The last entry writes in the background
+(the entry above demotes into a worker thread that owns it), so a slow disk
+write does not hold up the request; reads still round-trip through that queue in
+order, and it is drained on shutdown.
 
 ```toml
 [[kv.block]]

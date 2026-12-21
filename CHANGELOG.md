@@ -491,6 +491,13 @@ INFR_PROF_OP_SHAPES=1` (tg32), `gemv_streamed:m1:256x8192` averaged 57.1-57.8 µ
   generation, so `infr run` chats and serial serve switch prefixes the same way.
   A model with unrewindable state opens no store on either path, and a tenant's
   request still neither reads nor feeds it.
+- **Background write-back for the slowest KV block store.** Every
+  `[[kv.block]]` entry below the first is now owned by a worker thread: a block
+  evicted from a faster tier is queued to it instead of waiting for its disk
+  write, so a capture no longer stalls on the slowest store. Reads round-trip
+  through the same queue in order, a full queue applies backpressure, and the
+  queue is drained when the store shuts down. A write lost to an abrupt exit is
+  a cache miss, never a wrong row.
 - **`infr ls` and `infr rm` for the model cache.** `infr ls` (alias `list`)
   prints every cached GGUF (a shard set counts once) with its size and shard
   count, named as a copyable `org/repo:quant` reference (`UD-` prefixes kept),
